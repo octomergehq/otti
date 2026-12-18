@@ -1490,7 +1490,9 @@ export type R5dctlUserRequestStatus = {
 };
 export type R5dctlSessionRequestsResponse = { session: R5dctlSessionDescription; requests: R5dctlUserRequestStatus[] };
 export type R5dctlSessionResumeResponse = (R5dctlSessionRunResponse | R5dctlSessionStatusUnavailable) & {
-  resume: { requestId: string; status: "queued" | "applied" | "blocked" };
+  /** `restored`: with `group: "all"`, the session went back to waiting or to idle at once, without a run, and the
+   * resume is `applied`; its status's generation is then still the one its Stop ended. */
+  resume: { requestId: string; status: "queued" | "applied" | "blocked"; restored?: "waiting" | "idle" };
   /** With `group: "all"`: what each session stopped together with it did. */
   group?: R5dctlGroupContinueResult;
 };

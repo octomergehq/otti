@@ -6526,7 +6526,8 @@ export type R5dctlCommandResponse = Partial<Omit<R5dctlSessionObservation, "chil
   headCommit?: string | null;
   headCommitError?: string;
   messageDelivery?: R5dctlMessageDelivery;
-  resume?: { requestId: string; status: "queued" | "applied" | "blocked" };
+  /** `restored`: the session went back to waiting or to idle at once, without a run (`session resume --group all`). */
+  resume?: { requestId: string; status: "queued" | "applied" | "blocked"; restored?: "waiting" | "idle" };
   /** The request was accepted but its session status could not be read; the receipt beside it is authoritative. */
   statusUnavailable?: { error: string };
   error?: string;
@@ -6978,12 +6979,15 @@ export function renderSessionRunStatus(session: R5dctlCommandResponse): string {
   const lines = [`Session: ${responseString(session, "sessionId") ?? "(unknown)"}`, `Status: ${status}`];
   const runStatus = formatStatusValue(session.runStatus);
   if (runStatus) lines.push(`Run: ${runStatus}`);
-  if (session.execution)
-    lines.push(
-      `Execution phase: ${session.execution.phase}`,
-      `Generation: ${session.execution.generationState ?? "not started"}${session.execution.runId ? ` (${session.execution.runId})` : ""}`,
-    );
-  if (session.taskOutcome) lines.push("Task outcome: unknown (generation completion does not establish task success)");
+  // A resume that put the session back to waiting or to idle made no run: its latest generation is still the one its
+  // Stop ended, which says nothing of the resume (its own line says what it did).
+  const restored = session.resume?.restored;
+  if (session.execution) {
+    lines.push(`Execution phase: ${session.execution.phase}`);
+    if (!restored)
+      lines.push(`Generation: ${session.execution.generationState ?? "not started"}${session.execution.runId ? ` (${session.execution.runId})` : ""}`);
+  }
+  if (session.taskOutcome && !restored) lines.push("Task outcome: unknown (generation completion does not establish task success)");
   if (session.wait) {
     lines.push(`Waiting for: ${session.wait.reason ?? session.wait.kind}`);
     if (session.wait.until) lines.push(`Wake at: ${formatQueuedAt(session.wait.until)}`);
@@ -7018,7 +7022,15 @@ export function renderSessionRunStatus(session: R5dctlCommandResponse): string {
   if (session.resume) {
     lines.push(`Resume request: ${session.resume.requestId}`);
     lines.push(
-      `Resume: ${session.resume.status === "queued" ? "queued (execution has not started)" : session.resume.status === "applied" ? "applied by the runner" : "blocked (execution has not started)"}`,
+      `Resume: ${
+        restored
+          ? `applied at once: back to ${restored}, no run started`
+          : session.resume.status === "queued"
+            ? "queued (execution has not started)"
+            : session.resume.status === "applied"
+              ? "applied by the runner"
+              : "blocked (execution has not started)"
+      }`,
     );
   }
   lines.push(...formatGroupContinuedLines(session.group));

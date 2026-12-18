@@ -384,7 +384,8 @@ summary; a refusal answers 409 with one of `COMPACTION_REFUSAL_CODES`, and a ret
 what the first request did. A session a Stop holds compacts at once and stays stopped (`compaction.stopped`), and a
 resume continues it from the fresh context. `sessions.resume(...)` resumes a stopped session once the user authorized
 it; its `resume.status` is `queued`, `applied` or `blocked`, and with `group: "all"`, `group` says what each session
-stopped together with it did.
+stopped together with it did. A session that went back to waiting or to idle there is `applied` at once, without a
+run, and `resume.restored` (`waiting` or `idle`) says so: its status's generation is still the one its Stop ended.
 
 ### Stop and continue choices
 
