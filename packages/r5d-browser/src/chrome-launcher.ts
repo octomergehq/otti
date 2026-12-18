@@ -81,7 +81,9 @@ export type LaunchStableChromeOptions = {
   chromePath?: string;
   profilePath: string;
   playwrightDownloadsPath: string;
-  lockPath?: string;
+  /** The run lock, in the state directory of the browser or of its session
+   * whose profile this is: one Chrome start at a time per profile. */
+  lockPath: string;
   /** Private launch identity permits reconnecting only to Chrome we launched. */
   sessionPath?: string;
   /** Start without a window and verify in a background window, so that
@@ -181,14 +183,6 @@ type ChromeTerminationTimeouts = {
 class DebuggerPortCollisionError extends Error {}
 
 class ChromeExitedDuringStartupError extends Error {}
-
-export function defaultChromeProfilePath(homeDirectory = os.homedir()): string {
-  return path.join(homeDirectory, ".r5d", "browser", "chrome-profile");
-}
-
-export function defaultChromeLockPath(homeDirectory = os.homedir()): string {
-  return path.join(homeDirectory, ".r5d", "browser", "run.lock");
-}
 
 function describeChromeRequirement(platform: NodeJS.Platform = process.platform): string {
   if (platform === "linux") return LINUX_CHROME_REQUIREMENT;
@@ -2004,7 +1998,7 @@ export function prepareStableChrome(options: LaunchStableChromeOptions): Prepare
   if (!Number.isFinite(startupTimeoutMs) || startupTimeoutMs <= 0) throw new Error("startupTimeoutMs must be positive.");
   const chromePath = resolveChromeExecutable({ chromePath: options.chromePath });
   const profilePath = validateChromeProfilePath(options.profilePath);
-  const lock = acquireChromeRunLock(options.lockPath ?? defaultChromeLockPath(), profilePath);
+  const lock = acquireChromeRunLock(options.lockPath, profilePath);
   try {
     // Read-only: the launch decides again, under the same lock.
     const previous = options.sessionPath ? readChromeSession(options.sessionPath) : undefined;

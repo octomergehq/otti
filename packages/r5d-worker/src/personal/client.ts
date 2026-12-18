@@ -8,12 +8,13 @@ import { WORKER_DATA_DIRECTORY_METADATA_KEY, WORKER_REMOVAL_CAPABILITY, WORKER_R
 import { REMOTE_ACCESS, type RemoteAccess } from "@ricsam/r5d-api/credential-scopes";
 import os from "node:os";
 import { createHash, randomUUID } from "node:crypto";
-import { promises as fs, openSync, closeSync, existsSync, readdirSync, realpathSync } from "node:fs";
+import { promises as fs, openSync, closeSync, existsSync } from "node:fs";
 import { Database } from "bun:sqlite";
 import { z } from "zod";
 import { canonicalJson, RUNTIME_PROTOCOL } from "@ricsam/r5d-api/runtime-protocol";
 import { CLIENT_IDENTITY_METADATA_KEY, NUL_INPUT_CAPABILITY, REMOTE_EXECUTION_CAPABILITY, TERMINAL_PIPES_CAPABILITY, clientCapabilityNames, clientPackageIdentity, parseWorkerDescription, type ClientUpdatePolicy, type KeeperIdentity, type LifeVestIdentity, type WorkerClientIdentity, type WorkerShell, type WorkerTools } from "@ricsam/r5d-api/client-identity";
 import { privateDirectory, readPrivateJson } from "../runtime/storage";
+import { assertNoUnfinishedMove, canonicalPath, DEFAULT_WORKER_ROOT, defaultWorkerRoot, isWorkerRoot, personalWorkerKey, within, WorkerSettingError } from "./state-paths";
 import { compactSqliteStore, type SqliteCompaction, type SqliteCompactionLimits } from "../runtime/sqlite-compaction";
 import { EXECUTOR_CAPABILITY, ExecutorError } from "../runtime/protocol";
 import { openPersonalWorkerRuntime, PersonalWorkerGrant, type PersonalWorkerRuntime } from "./runtime";
@@ -41,7 +42,7 @@ import { startWorkerToolsCheck } from "./tools";
 import { bunStartupRefusal, runningBun } from "./bun-version";
 import { prepareHostLoad, sampleHostLoad } from "./host-load";
 import { CLIENT_CUTOVER_CAPABILITY, CLIENT_REGISTRY_CAPABILITY, clientPackageRegistry, GIT_BRANCH_NAMES_CAPABILITY, GIT_REMOTES_CAPABILITY, HTTPS_REMOTES_CAPABILITY, PROJECT_RENAMES_CAPABILITY, PROJECT_SLUGS_CAPABILITY, SSH_HOST_ALIASES_CAPABILITY, type ClientUpdater } from "@ricsam/r5d-api/client-update";
-import { ClientConnectionError, ClientCredentialError, PERSONAL_LABEL_HELD, PERSONAL_RESOURCE_ALREADY_LIVE, clientConfigValues, defaultClientConfigPath, missingClientCredentialMessage, refusedClientCredentialMessage, resolveClientConnection, type ClientCredential } from "@ricsam/r5d-api/client-connection";
+import { ClientConnectionError, ClientCredentialError, PERSONAL_LABEL_HELD, PERSONAL_RESOURCE_ALREADY_LIVE, clientConfigUsesNewName, clientConfigValues, defaultClientConfigPath, missingClientCredentialMessage, refusedClientCredentialMessage, resolveClientConnection, type ClientCredential } from "@ricsam/r5d-api/client-connection";
 import { clientCommandName, currentClientLaunch, reportedClientLaunch } from "@ricsam/r5d-api/client-launch";
 import { AGENT_OTTI_CAPABILITY, OTTI_NAMES_CAPABILITY } from "@ricsam/r5d-api/command-names";
 import type { LifeVestLink } from "../life-vest/link";
@@ -94,6 +95,13 @@ export type PersonalWorkerOptions = {
   /** Where the credential came from, named when the server refuses it. */
   credentialSource?: ClientCredential;
   root: string;
+  /** `--root` or OTTI_WORKER_ROOT as given (resolved, links not followed),
+   * when one names the root: a link there is the one a move left (the
+   * update floor, `workerStatePathsFloor`). */
+  rootGiven?: string;
+  /** Whether the sign-in is in the new default config, which no earlier
+   * release reads (`clientConfigUsesNewName`). */
+  configUsesNewName?: boolean;
   cliEntrypoint?: string;
   initialSync?: PersonalWorkerInitialSync;
   /** `--shell`: the default shell for terminals and agent commands instead of
@@ -210,13 +218,6 @@ export const WORKER_ROOT_VARIABLE = "OTTI_WORKER_ROOT";
  * rather than started on the default root, another identity with a fresh
  * copy of the workspace, the old root's unpublished work stranded. */
 const RETIRED_WORKER_ROOT_VARIABLE = "R5D_WORKER_ROOT";
-/** A start refused for a setting only the person starting it can change (the
- * retired root variable): like a refused credential it ends `start` with
- * CLIENT_CREDENTIAL_EXIT_CODE (EX_CONFIG), so a service manager doesn't start
- * it again and again (`RestartPreventExitStatus=78`). */
-export class WorkerSettingError extends ClientConnectionError {
-  override name = "WorkerSettingError";
-}
 /** A start that found this worker removed from its account: its last run
  * acknowledged the removal and was
  * stopped before it finished, and this start finished it instead of
@@ -226,61 +227,60 @@ export class WorkerSettingError extends ClientConnectionError {
 export class WorkerRemoved extends WorkerSettingError {
   override name = "WorkerRemoved";
 }
-export const DEFAULT_WORKER_ROOT = () => path.join(os.homedir(), ".local", "share", "r5d");
-/** The path with every existing component resolved, so that a symlinked
- * spelling cannot hide containment. */
-function canonicalPath(target: string): string {
-  const missing: string[] = [];
-  for (let existing = target; ; ) {
+/** `--root`, else `OTTI_WORKER_ROOT`, else the default root that holds this
+ * worker's state (`personal/<key>`, `key`): ~/.local/share/r5d for a worker
+ * an earlier release set up there, which keeps its state there, else
+ * ~/.local/share/otti (`defaultWorkerRoot`) — never `OTTI_ROOT`. The root is used at its real
+ * path: a link in it, such as the one a move leaves at the old root, is
+ * followed here, since the workspace authority refuses a path through one.
+ * Workers may share a root (each keeps its own `personal/<key>`), but a root
+ * nested inside another worker's root, or inside an agent shell's managed
+ * workspace, would put this worker's private state where another worker
+ * keeps and synchronizes its own. A root a move left unfinished is refused
+ * (`assertNoUnfinishedMove`). */
+export function resolvePersonalWorkerRoot(flag: string | undefined, environment: Record<string, string | undefined>, key: string): string {
+  const explicit = flag ?? (environment[WORKER_ROOT_VARIABLE] || undefined);
+  if (explicit === undefined && environment[RETIRED_WORKER_ROOT_VARIABLE]) {
+    let fallback: string;
     try {
-      return path.join(realpathSync(existing), ...missing);
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
+      fallback = defaultWorkerRoot(key);
+    } catch {
+      fallback = DEFAULT_WORKER_ROOT();
     }
-    const parent = path.dirname(existing);
-    if (parent === existing) return target;
-    missing.unshift(path.basename(existing));
-    existing = parent;
-  }
-}
-/** A worker root holds one `personal/<key>/` state directory per worker. */
-function isWorkerRoot(directory: string): boolean {
-  const personal = path.join(directory, "personal");
-  let entries: string[];
-  try {
-    entries = readdirSync(personal);
-  } catch {
-    return false;
-  }
-  return entries.some((entry) => /^[0-9a-f]{32}$/.test(entry) && existsSync(path.join(personal, entry, "identity.json")));
-}
-const within = (child: string, parent: string) => child === parent || child.startsWith(parent.endsWith(path.sep) ? parent : parent + path.sep);
-/** `--root`, else `OTTI_WORKER_ROOT`, else ~/.local/share/r5d — never
- * `OTTI_ROOT`. Workers may share a root (each keeps its own `personal/<key>`),
- * but a root nested inside another worker's root, or inside an agent shell's
- * managed workspace, would put this worker's private state where another
- * worker keeps and synchronizes its own. */
-export function resolvePersonalWorkerRoot(flag: string | undefined, environment: Record<string, string | undefined>): string {
-  if (!flag && !environment[WORKER_ROOT_VARIABLE] && environment[RETIRED_WORKER_ROOT_VARIABLE])
     throw new WorkerSettingError(
-      `${RETIRED_WORKER_ROOT_VARIABLE} is set (${environment[RETIRED_WORKER_ROOT_VARIABLE]}), and the worker no longer reads it: rename it ${WORKER_ROOT_VARIABLE} where the worker starts, or pass --root. Without it the worker would start on its default root, ${DEFAULT_WORKER_ROOT()}, as another worker with a fresh copy of the workspace.`,
+      `${RETIRED_WORKER_ROOT_VARIABLE} is set (${environment[RETIRED_WORKER_ROOT_VARIABLE]}), and the worker no longer reads it: rename it ${WORKER_ROOT_VARIABLE} where the worker starts, or pass --root. Without it the worker would start on its default root, ${fallback}, as another worker with a fresh copy of the workspace.`,
     );
-  const root = path.resolve(flag ?? (environment[WORKER_ROOT_VARIABLE] || DEFAULT_WORKER_ROOT()));
+  }
   const setting = flag ? "--root" : environment[WORKER_ROOT_VARIABLE] ? WORKER_ROOT_VARIABLE : "the default root";
-  const canonical = canonicalPath(root);
+  // A root this user can't resolve (a directory above it that it may not
+  // search) is a setting only the person starting the worker can fix: exit
+  // 78, so a service doesn't start it again and again.
+  let root: string;
+  try {
+    root = explicit === undefined ? defaultWorkerRoot(key) : canonicalPath(path.resolve(explicit));
+  } catch (error) {
+    if (error instanceof WorkerSettingError) throw error;
+    throw new WorkerSettingError(`The worker root ${path.resolve(explicit ?? DEFAULT_WORKER_ROOT())} (${setting}) can't be resolved (${(error as NodeJS.ErrnoException).code ?? String(error)}): make the directories above it searchable by this user, or choose another with --root or ${WORKER_ROOT_VARIABLE}.`);
+  }
+  const given = explicit === undefined || path.resolve(explicit) === root ? root : `${path.resolve(explicit)} (${root})`;
   const fix = `Choose a directory outside it with --root or ${WORKER_ROOT_VARIABLE}.`;
   const managed = environment.OTTI_ROOT;
   if (managed) {
-    const workspace = canonicalPath(path.resolve(managed));
-    if (within(canonical, workspace))
-      throw new ClientConnectionError(`The worker root ${root} (${setting}) is inside this agent shell's managed workspace (OTTI_ROOT ${managed}). ${fix}`);
+    let workspace: string;
+    try {
+      workspace = canonicalPath(path.resolve(managed));
+    } catch {
+      workspace = path.resolve(managed);
+    }
+    if (within(root, workspace))
+      throw new ClientConnectionError(`The worker root ${given} (${setting}) is inside this agent shell's managed workspace (OTTI_ROOT ${managed}). ${fix}`);
   }
-  for (let directory = path.dirname(canonical); ; directory = path.dirname(directory)) {
+  for (let directory = path.dirname(root); ; directory = path.dirname(directory)) {
     if (isWorkerRoot(directory))
-      throw new ClientConnectionError(`The worker root ${root} (${setting}) is inside the root of another worker (${directory} holds worker state under personal/). ${fix}`);
+      throw new ClientConnectionError(`The worker root ${given} (${setting}) is inside the root of another worker (${directory} holds worker state under personal/). ${fix}`);
     if (path.dirname(directory) === directory) break;
   }
+  assertNoUnfinishedMove(root);
   return root;
 }
 export function parsePersonalWorkerOptions(
@@ -370,7 +370,7 @@ export function parsePersonalWorkerOptions(
   if (description && !description.ok) throw new Error(`--description: ${description.error}`);
   // Not ~/.r5d: the workspace authority lives beneath this root, and it refuses
   // any path with a `.r5d` segment, which marks a legacy worktree (privateRoot).
-  const root = resolvePersonalWorkerRoot(values.root, environment);
+  const root = resolvePersonalWorkerRoot(values.root, environment, personalWorkerKey(connection.origin, label));
   // A Windows keeper's socket is `<root>\personal\<key>.sock`, and AF_UNIX
   // takes at most WINDOWS_SOCKET_PATH_MAX bytes of path there: a longer root
   // is refused before anything registers.
@@ -387,6 +387,8 @@ export function parsePersonalWorkerOptions(
     credential: connection.credential.value,
     credentialSource: connection.credential,
     root,
+    ...(values.root ?? environment[WORKER_ROOT_VARIABLE] ? { rootGiven: path.resolve((values.root ?? environment[WORKER_ROOT_VARIABLE])!) } : {}),
+    configUsesNewName: clientConfigUsesNewName(configPath, values.config !== undefined),
     initialSync,
     ...(shell ? { shell } : {}),
     ...(description?.ok && description.description ? { description: description.description } : {}),
@@ -570,12 +572,7 @@ export function compactRelayLedger(ledger: Database, file: string, logged: { def
   return result;
 }
 export function personalWorkerStateDirectory(options: Pick<PersonalWorkerOptions, "baseUrl" | "label" | "root">) {
-  const key = createHash("sha256")
-      .update(canonicalJson([options.baseUrl, options.label]))
-      .digest("hex")
-      .slice(0, 32),
-    root = path.join(options.root, "personal", key);
-  return root;
+  return path.join(options.root, "personal", personalWorkerKey(options.baseUrl, options.label));
 }
 /** The typed identity this worker process reports beside its free-form
  * metadata: the running package, the keeper it adopted or started (none

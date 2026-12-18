@@ -27,11 +27,30 @@ export const WORKBENCH_CONFLICT_CODES: ReadonlySet<string> = new Set([
   "workbench_conflict",
   "workbench_operation_in_progress",
 ]);
+/** The prefix of the server's installation IDs (`r5d-prod-1a2b3c4d`) that
+ * the directories of an installation's state leave out:
+ * `workspace/prod-1a2b3c4d`, and the same under `workspace-authority/`,
+ * `remote/` and `remote-state/`. The ID itself stays as it is everywhere
+ * else. State that earlier releases made keeps its `r5d-` directories until
+ * it is moved (`personal/state-paths.ts`). */
+const INSTALLATION_ID_PREFIX = "r5d-";
+/** The directory name new state gives an installation: its ID without the
+ * `r5d-` prefix, or the ID itself when it has none (a server's own IDs). */
+export function installationDirectoryName(installationId: string): string {
+  return installationId.startsWith(INSTALLATION_ID_PREFIX) && installationId.length > INSTALLATION_ID_PREFIX.length
+    ? installationId.slice(INSTALLATION_ID_PREFIX.length)
+    : installationId;
+}
+/** The names an installation's directory may have: its ID, which state that
+ * earlier releases made uses, and `installationDirectoryName`. */
+export function installationDirectoryNames(installationId: string): string[] {
+  return [...new Set([installationId, installationDirectoryName(installationId)])];
+}
 export async function privateRoot(root: string, installationId: string) {
   if (
     !path.isAbsolute(root) ||
     path.normalize(root) !== root ||
-    path.basename(root) !== installationId ||
+    !installationDirectoryNames(installationId).includes(path.basename(root)) ||
     root.split(path.sep).some((p) => [".r5d", "r5d-dev", "legacy", "app-data"].includes(p.toLowerCase()))
   )
     throw new WorkspaceError("unsafe_root", "Use an independently allocated private new-installation root, never a legacy worktree");

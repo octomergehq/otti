@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { clientCommand } from "./client-launch";
@@ -71,9 +72,48 @@ export class ClientCredentialError extends ClientConnectionError {
   override name = "ClientCredentialError";
 }
 
-/** The r5dctl configuration every client reads unless `--config` names another. */
+/** The configuration every client reads, and `auth login` saves, unless
+ * `--config` names another: `~/.config/otti/config.json`, or
+ * `~/.config/r5d/r5dctl/config.json` on a machine that already has it, where
+ * earlier releases kept it. Such a machine keeps it: it holds the sign-ins
+ * its clients share, a launcher an earlier release installed reads only that
+ * file, and a copy would diverge from it at the next sign-in. Whatever is at
+ * the old path counts, a link or a file this user can't read too, so the
+ * clients read it, or say why they can't, as before; only a path with nothing
+ * there (or no directory above it) gives the new one, whose missing
+ * directories saving creates private (0700), as it always did. */
 export function defaultClientConfigPath(): string {
-  return path.join(os.homedir(), ".config", "r5d", "r5dctl", "config.json");
+  const kept = path.join(os.homedir(), ".config", "r5d", "r5dctl", "config.json");
+  try {
+    fs.lstatSync(kept);
+    return kept;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") return kept;
+  }
+  return newClientConfigPath();
+}
+
+/** The default configuration of a machine without the old file
+ * (`defaultClientConfigPath`): `~/.config/otti/config.json`. */
+export function newClientConfigPath(): string {
+  return path.join(os.homedir(), ".config", "otti", "config.json");
+}
+
+/** Whether a client's configuration is the new default file, which no
+ * release from before it reads: `--config` didn't name it, it is
+ * `~/.config/otti/config.json`, and it is there. Such a release would find no
+ * sign-in, so the updater's floor (client-update.ts) never activates one for
+ * this client. A named file, or the old one, is read by every release alike. */
+export function clientConfigUsesNewName(configPath: string, explicit: boolean): boolean {
+  const fresh = newClientConfigPath();
+  if (explicit || path.resolve(configPath) !== fresh) return false;
+  try {
+    fs.lstatSync(fresh);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** One server's saved sign-in: a device sign-in's token, or an API key that

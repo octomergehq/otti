@@ -17,7 +17,7 @@ otti-browser auth
 otti-browser start
 ```
 
-`auth` (or `auth login`) signs the machine in by approving a code in the browser and asks for Browser access, all that `start` needs. The sign-in is the machine's one account credential, saved in `~/.config/r5d/r5dctl/config.json` and shared with `otti` and `otti-worker`; `auth status` shows it and `auth logout` revokes it. No worker is needed to run the browser.
+`auth` (or `auth login`) signs the machine in by approving a code in the browser and asks for Browser access, all that `start` needs. The sign-in is the machine's one account credential, saved in `~/.config/otti/config.json` and shared with `otti` and `otti-worker`; `auth status` shows it and `auth logout` revokes it. No worker is needed to run the browser.
 
 `start` takes `--base-url <url>`, `--token <credential>`, `--config <path>`, `--profile <path>`, `--root <path>` (the private state directory), `--chrome-path <path>`, `--close-browser-on-exit`, `--auto-update` or `--no-auto-update`, and `--no-passkey-detection`. The server and credential resolve as for `otti` (`OTTI_BASE_URL`, `OTTI_TOKEN`, `OTTI_API_KEY`). Ctrl+C disconnects the client and leaves Chrome's tabs and windows open. `otti-browser --help` explains every option.
 

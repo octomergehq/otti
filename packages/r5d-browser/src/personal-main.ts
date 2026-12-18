@@ -53,6 +53,7 @@ import {
   ClientCredentialError,
   DEFAULT_CLIENT_ORIGIN,
   clientConfigValues,
+  clientConfigUsesNewName,
   clientCredentialIsSavedSignIn,
   defaultClientConfigPath,
   missingClientCredentialMessage,
@@ -119,16 +120,90 @@ function readClientConfig(configPath: string): ClientConfigValues {
   }
 }
 
-/** Keep Chrome's OS environment intact while isolating r5d state per origin.
- * The base, `--root` or `~/.r5d/personal-browser`, is used at its real path:
- * a symbolic link in it, such as macOS's `/tmp` (`/private/tmp`), is followed
+/** Keep Chrome's OS environment intact while isolating the browser's state per
+ * origin, in `<base>/<sha256(origin)[0:24]>`: its binding, Chrome's profiles
+ * with their sign-ins, its downloads and its staged updates. The base is
+ * `--root`, else `defaultBrowserBase`'s. It is used at its real path: a
+ * symbolic link in it, such as macOS's `/tmp` (`/private/tmp`), is followed
  * once here, and the private checks then see only real directories. */
 export function personalBrowserStateDirectory(origin: string, rootPath?: string) {
-  const base = resolveExistingPath(rootPath ?? path.join(os.homedir(), ".r5d", "personal-browser"));
-  const root = path.join(base, createHash("sha256").update(origin).digest("hex").slice(0, 24));
+  const key = createHash("sha256").update(origin).digest("hex").slice(0, 24);
+  const base = resolveExistingPath(rootPath ?? defaultBrowserBase(origin, key));
+  const root = path.join(base, key);
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
   assertPrivatePath(root, "directory");
   return root;
+}
+
+/** Whether anything is at `target`, a link included: only a missing entry, or
+ * a missing directory above it, is a definite no. */
+function occupied(target: string): boolean {
+  try {
+    fs.lstatSync(target);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code !== "ENOENT" && code !== "ENOTDIR";
+  }
+}
+
+function sameDirectory(a: string, b: string): boolean {
+  try {
+    return fs.realpathSync.native(a) === fs.realpathSync.native(b);
+  } catch {
+    return false;
+  }
+}
+
+/** A start refused for a state only the person starting it can sort out:
+ * the browser's state in two places. Like a refused credential it ends
+ * `start` with CLIENT_CREDENTIAL_EXIT_CODE (EX_CONFIG), so a service manager
+ * doesn't start it again and again, as the worker's `WorkerSettingError`. */
+export class BrowserSettingError extends ClientConnectionError {
+  override name = "BrowserSettingError";
+}
+
+/** The base without `--root`: `~/.local/share/otti-browser`, or
+ * `~/.r5d/personal-browser` where this machine's browser for the origin
+ * already keeps its state (the directory `key`), as earlier releases did.
+ * That state stays there, with the Chrome profile it signed in to. Whatever
+ * is at its path counts, as for the configuration (`defaultClientConfigPath`):
+ * a link there or a directory that can't be read is refused as before. State for the origin in both bases, at different real
+ * paths, is refused too, as the worker's state in two places is: either may
+ * hold Chrome's sign-ins, and only the person knows which to keep. */
+function defaultBrowserBase(origin: string, key: string): string {
+  const home = os.homedir();
+  const kept = path.join(home, ".r5d", "personal-browser");
+  const base = path.join(home, ".local", "share", "otti-browser");
+  if (!occupied(path.join(kept, key))) return base;
+  if (occupied(path.join(base, key)) && !sameDirectory(path.join(kept, key), path.join(base, key)))
+    throw new BrowserSettingError(
+      `The browser for ${origin} has state in two places on this machine, ${path.join(kept, key)} and ${path.join(base, key)}. Either may hold its Chrome profile with your sign-ins, so neither is chosen: start with --root ${kept} or --root ${base} to use one, and move the other out of the way.`,
+    );
+  return kept;
+}
+
+/** Whether this browser keeps something where no release from before
+ * `~/.local/share/otti-browser` looks, which would start it afresh or without
+ * its sign-in: the predicate of the updater's floor (client-update.ts), which
+ * then never activates such a release. That is its state, without `--root`,
+ * anywhere but where such a release computes it (`~/.r5d/personal-browser`
+ * and the origin's directory, at its real path), as under
+ * `~/.local/share/otti-browser`; or its configuration, without `--config`,
+ * the new file (`clientConfigUsesNewName`). `stateDirectory` is
+ * `personalBrowserStateDirectory`'s. It looks each time it is asked: an
+ * `auth login` meanwhile can create the new file. */
+export function personalBrowserUsesNewNames(options: Pick<BrowserCliOptions, "rootPath" | "configPath">, stateDirectory: string): boolean {
+  if (clientConfigUsesNewName(options.configPath ?? defaultClientConfigPath(), options.configPath !== undefined)) return true;
+  if (options.rootPath !== undefined) return false;
+  let earlier: string;
+  try {
+    earlier = path.join(resolveExistingPath(path.join(os.homedir(), ".r5d", "personal-browser")), path.basename(stateDirectory));
+  } catch {
+    // An earlier release can't resolve its base either.
+    return true;
+  }
+  return !sameDirectory(stateDirectory, earlier);
 }
 
 /** This machine's earlier registration, from binding.json. */

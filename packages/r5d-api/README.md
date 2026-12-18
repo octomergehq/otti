@@ -106,7 +106,7 @@ import { R5dctlClient } from "@ricsam/r5d-api";
 import { defaultClientConfigPath, resolveClientConnection } from "@ricsam/r5d-api/client-connection";
 import { readClientConfigFile } from "@ricsam/r5d-api/client-login";
 
-const configPath = defaultClientConfigPath(); // ~/.config/r5d/r5dctl/config.json
+const configPath = defaultClientConfigPath(); // ~/.config/otti/config.json
 const connection = resolveClientConnection({
   flags: {},
   config: { path: configPath, explicit: false, values: readClientConfigFile(configPath) },

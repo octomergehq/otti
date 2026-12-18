@@ -23,8 +23,8 @@ enrollment token. The image, the entrypoint, the examples and the chart depend o
   npm's `latest` names. The StatefulSet's `app.kubernetes.io/name` is `otti-worker` in the chart and the manifest. A
   selector never changes, so a StatefulSet that selects another name is deleted before its upgrade (its claim stays).
 - **User:** uid and gid 1000 (`r5d`, the base image's `node` renamed), HOME `/home/r5d`, which is the volume: the
-  credential (`~/.config/r5d`), the worker root (`~/.local/share/r5d`) and caches. The CLIs (`/usr/local/lib/r5d`),
-  Bun and tini are root's and outside HOME, so a volume never hides a newer image.
+  credential (`~/.config/otti/config.json`), the worker root (`~/.local/share/otti`) and caches. The CLIs
+  (`/usr/local/lib/r5d`), Bun and tini are root's and outside HOME, so a volume never hides a newer image.
 - **Commands:** `otti-worker` and `otti` in `/usr/local/bin`, each answering `--version` with its own name, and no
   others (an image of a release from before the front doors has `r5d-worker` and `r5dctl` instead). The build checks
   that the working packages' own entries answer `--version` with their names, as every update does.

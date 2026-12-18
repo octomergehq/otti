@@ -103,11 +103,11 @@ otti-worker start --remote --label <label> [--cwd <dir>] [the same options excep
 | --- | --- |
 | `OTTI_BASE_URL` | the server, when neither `--base-url` nor the `--config` file names one |
 | `OTTI_TOKEN` | the credential, when neither `--token` nor the `--config` file's sign-in for that server is set |
-| `OTTI_WORKER_ROOT` | where the worker's state lives without `--root`; the default is `~/.local/share/r5d` |
+| `OTTI_WORKER_ROOT` | where the worker's state lives without `--root`; the default is `~/.local/share/otti` |
 | `OTTI_LOG_TIMESTAMPS` | `on` stamps every log line with its time, `off` none (see below) |
 
 A named `--config` ignores the `OTTI_*` variables, and a saved or inherited credential is only sent to the server it
-was issued for. The default configuration is `~/.config/r5d/r5dctl/config.json`. A root inside another worker's
+was issued for. The default configuration is `~/.config/otti/config.json`. A root inside another worker's
 root or an agent's workspace is refused, and so is a start that sets only `R5D_WORKER_ROOT`, the variable's earlier
 name: rename it.
 
@@ -116,6 +116,26 @@ than 1.4 (once it said which Bun it found and how to upgrade it), and a removal 
 starting it kept a workspace lock its start asked about; 127 from the launcher when there is no Bun; 1 for every
 other failure. A service manager can leave the worker stopped on 78 until someone signs in again
 (`RestartPreventExitStatus=78`).
+
+## Where the worker keeps its state
+
+A worker keeps its state in its root (`--root`, else `OTTI_WORKER_ROOT`, else `~/.local/share/otti`), in
+`personal/<key>`, where the key is a hash of the server and the label: its identity, its update store, the keeper's
+files and, for each installation of the server, its workspace (`workspace/<installation>`, which agents' shells get as
+`OTTI_ROOT`) and the authority's repositories (`workspace-authority/<installation>`). A root is used at its real path,
+so a root that is a symbolic link works.
+
+`otti-worker move --to <dir>` moves a stopped worker's root, with everything in it, to another directory on the same
+file system and mount, and the worker keeps its identity and workspace there:
+
+- it leaves a link at each old name, so absolute paths that name the old place still resolve;
+- it repairs and checks the worker's records of its own paths (each checkout's `.git` file, for example);
+- it prints the lines of this machine's systemd units and LaunchAgents that name the old path, with what each becomes.
+
+Keep the worker's service from starting until the move is done and the service names the new path (`systemctl
+disable --now <unit>`, enabled again afterwards). `--dry-run` shows what the move would do, a move that stopped part
+way is finished by running it again, and `--to <the old path>` moves it back. `otti-worker move --help` gives its
+exit codes. A start repairs those records too, for a root moved by hand.
 
 ## Remotes
 

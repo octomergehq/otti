@@ -33,6 +33,8 @@ import { relayWorkspaceStore } from "../runtime/workspace/sync/store-client";
 import { workspacePathViolation } from "../runtime/workspace/sync/format";
 import { WORKER_COMMAND, WORKER_LOG, workerNamed } from "../log-prefix";
 import type { WorkerRemovalProblem } from "@ricsam/r5d-api/worker-removal";
+import { installationDirectory } from "./state-paths";
+import { repairMovedState } from "./state-repair";
 
 export { PersonalWorkerGrant } from "./executor-host";
 const Workbench = z
@@ -164,8 +166,12 @@ export async function openPersonalWorkerRuntime(options: {
     root = path.resolve(options.root),
     shell = options.shell ?? resolveWorkerShell();
   privateDirectory(root);
-  const workspaceRoot = path.join(root, "workspace", grant.installationId),
-    authorityRoot = path.join(root, "workspace-authority", grant.installationId);
+  // An installation's directories are named after its ID without the r5d-
+  // prefix (`prod-1a2b3c4d`), or with it where this state already has them
+  // (state an earlier release made, until it is moved: `state-paths.ts`).
+  const installation = installationDirectory(root, grant.installationId);
+  const workspaceRoot = path.join(root, "workspace", installation),
+    authorityRoot = path.join(root, "workspace-authority", installation);
   privateDirectory(workspaceRoot);
   privateDirectory(authorityRoot);
   const log = (line: string) => process.stderr.write(`${WORKER_LOG} ${line}\n`);
@@ -179,6 +185,10 @@ export async function openPersonalWorkerRuntime(options: {
   // A remote on the same root adopts the same keeper.
   const remote = await remoteProcessHolder(root, grant.installationId);
   if (remote !== null) throw new WorkspaceError("authority_busy", `An ${WORKER_COMMAND} --remote process (pid ${remote}) runs on this root; stop it before starting a worker with a workspace here.`);
+  // A state that was moved (`r5d-worker move`, or by hand) names its earlier
+  // place in its records: they are repaired before anything reads them, and
+  // what cannot be repaired is refused below as before (`state-repair.ts`).
+  await repairMovedState({ stateDirectory: root, installationId: grant.installationId, log });
   const host = await openPersonalExecutorHost({ root, grant, version: options.version, cliEntrypoint: options.cliEntrypoint });
   const keeper = host.keeper, renew = host.renew, installCredentials = host.installCredentials;
   try {

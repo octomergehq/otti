@@ -15,9 +15,10 @@ itself is described in [the package's README](../README.md).
 ## The contract
 
 - **User:** uid and gid 1000 (`r5d`, the base image's `node` renamed), with HOME `/home/r5d`, which is the one volume:
-  the sign-in (`~/.config/r5d`), the browser's state with Chrome's profiles (`~/.r5d/personal-browser`), staged client
-  updates and caches. The client (`/usr/local/lib/r5d`), Bun and tini belong to root and live outside HOME, so a volume
-  never hides a newer image. No file in the image is setuid or setgid, Chrome's setuid sandbox helper included.
+  the sign-in (`~/.config/otti/config.json`), the browser's state with Chrome's profiles and staged client updates
+  (`~/.local/share/otti-browser`), and caches. The client (`/usr/local/lib/r5d`), Bun and tini belong to root and live
+  outside HOME, so a volume never hides a newer image. No file in the image is setuid or setgid, Chrome's setuid
+  sandbox helper included.
 - **Security options, required:** `--security-opt seccomp=chrome-seccomp.json`, `--security-opt no-new-privileges` and
   `--cap-drop ALL`. Chrome's sandbox starts renderers in new user, PID and network namespaces, which Docker's default
   seccomp profile refuses; Chrome then refuses to start, since `otti-browser` never passes `--no-sandbox`.

@@ -30,6 +30,7 @@ import { commandLimitMessage, keeperRefusalMessage, openPersonalExecutorHost, Pe
 import { resolveWorkerShell } from "./shell";
 import { PersonalRemoteRequest, WORKER_WITHOUT_WORKSPACE } from "./remote-protocol";
 import { WORKER_COMMAND } from "../log-prefix";
+import { installationDirectory } from "./state-paths";
 
 const sha256 = (value: Buffer | string) => createHash("sha256").update(value).digest("hex");
 const TERMINAL_STATES = new Set(["completed", "cancelled", "unknown"]);
@@ -58,7 +59,7 @@ const RunRef = z.object({ operationId: RuntimeId }).passthrough();
 /** Where a remote's process lock lives. It names the remote's worker
  * process as the launcher's lock names the launcher: its PID and, on
  * Linux, its start time, boot and PID namespace. */
-const remoteLockFile = (root: string, installationId: string) => path.join(root, "remote-state", installationId, "process.lock");
+const remoteLockFile = (root: string, installationId: string) => path.join(root, "remote-state", installationDirectory(root, installationId), "process.lock");
 /** The pid of a live remote process that holds this root, or null. A worker
  * with a workspace refuses to start beside it, as a remote refuses to start
  * beside a workspace's sync lock: both would adopt the same keeper. A lock
@@ -102,8 +103,11 @@ export async function openPersonalRemoteRuntime(options: {
     throw new WorkspaceError("invalid_cwd", `The remote's working directory ${options.cwd} does not exist`);
   });
   if (!(await fs.stat(cwd)).isDirectory()) throw new WorkspaceError("invalid_cwd", `The remote's working directory ${cwd} is not a directory`);
-  const remoteRoot = path.join(root, "remote", grant.installationId),
-    stateRoot = path.join(root, "remote-state", grant.installationId),
+  // Named like a worker's (`installationDirectory`): `prod-1a2b3c4d`, or the
+  // installation ID where this state already has it.
+  const installation = installationDirectory(root, grant.installationId);
+  const remoteRoot = path.join(root, "remote", installation),
+    stateRoot = path.join(root, "remote-state", installation),
     writes = path.join(stateRoot, "file-writes");
   privateDirectory(path.dirname(remoteRoot));
   privateDirectory(remoteRoot);
@@ -113,7 +117,7 @@ export async function openPersonalRemoteRuntime(options: {
   // A worker with a workspace keeps its lock while it runs: it adopts the same
   // keeper, so the two never run on one root. A lock its worker provably left
   // (a crash, a reboot) holds nothing: that worker's next start archives it.
-  const workspaceLock = await inspectWorkspaceLock(path.join(root, "workspace-authority", grant.installationId));
+  const workspaceLock = await inspectWorkspaceLock(path.join(root, "workspace-authority", installation));
   if (workspaceLock.state === "held" || workspaceLock.state === "unverified")
     throw new WorkspaceError(
       "authority_busy",

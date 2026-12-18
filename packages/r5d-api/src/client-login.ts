@@ -38,7 +38,7 @@ import {
   type WorkerEnrollmentAccess,
 } from "./credential-scopes";
 import { clientCommand, currentClientLaunch } from "./client-launch";
-import { installedCommandNames, withCommandNames } from "./command-names";
+import { FRONT_DOOR_OF, installedCommandNames, withCommandNames } from "./command-names";
 
 /** The one sign-in of every r5d client. `r5dctl auth login`,
  * `r5d-worker auth login` and `r5d-browser auth login` run `loginClient`: the
@@ -1440,14 +1440,16 @@ function enrolledStartCommand(input: Pick<ClientLoginInput, "origin" | "configPa
 const logoutCommand = (input: Pick<ClientLoginInput, "client" | "origin" | "configPath" | "configExplicit">) =>
   clientLoginCommand(input.origin, { client: input.client, configPath: namedConfig(input) }).replace(" auth login", " auth logout");
 
-/** A configuration file of its own for another sign-in on an enrolled machine. */
-const separateConfig = (name: string) => `~/.config/r5d/${name}.json`;
+/** A configuration file of its own for another sign-in on an enrolled machine,
+ * beside the default configuration: `~/.config/otti/<name>.json`. */
+const separateConfig = (name: string) => `~/.config/otti/${name}.json`;
 
 /** Why `auth login` refuses on a machine whose sign-in is an enrollment:
  * no approval adds to an enrollment, so the machine signs out first,
  * or the client signs in with a configuration file of its own. */
 function enrolledMachineLoginRefusal(input: ClientLoginInput, enrollment: { workerLabel: string; access: string; asked: string }): string {
-  const own = separateConfig(input.client);
+  // Named after its command, as people use it: otti-worker.json, otti-browser.json.
+  const own = separateConfig(FRONT_DOOR_OF[input.client]);
   const login = clientLoginCommand(input.origin, { client: input.client, configPath: own, flags: loginFlagWords(input.flags) });
   return [
     `This machine's sign-in to ${input.origin} is an enrollment: ${enrollment.access}. No sign-in adds to an enrollment, so this one can't add ${enrollment.asked}.`,

@@ -17,13 +17,13 @@ otti auth login
 otti --help
 ```
 
-`auth login` prints an approval link and a code, opens the link, and saves the credential once you approve the code in the browser (`--read-only` asks for reading only, `--no-open` opens no browser). The sign-in is saved in `~/.config/r5d/r5dctl/config.json`, readable only by your account, and `otti-worker` and `otti-browser` on the same machine share it. `otti <command> --help` describes each command.
+`auth login` prints an approval link and a code, opens the link, and saves the credential once you approve the code in the browser (`--read-only` asks for reading only, `--no-open` opens no browser). The sign-in is saved in `~/.config/otti/config.json`, readable only by your account, and `otti-worker` and `otti-browser` on the same machine share it. `otti <command> --help` describes each command.
 
 Global options: `--base-url <url>`, `--config <path>`, `--token <token>`, `--api-key <key>`, `--json`, `-p, --project <slug|id>`, `-b, --branch <branch>` and `-s, --session <sessionId>`. The server is `--base-url`, else the `--config` file's default server, else `OTTI_BASE_URL`, else the default configuration's, else https://octomerge.dev. The credential is `--token` or `--api-key`, else the configuration's sign-in for that server, else `OTTI_TOKEN` or `OTTI_API_KEY`. A saved or inherited credential is only sent to the server it was issued for.
 
 ## Windows
 
-`otti` runs on Windows 10 and 11, in PowerShell, Windows PowerShell, Command Prompt and Git Bash. Its sign-in is saved in `%USERPROFILE%\.config\r5d\r5dctl\config.json`. An npm install creates an `otti.ps1` that PowerShell refuses while running scripts is disabled, as it is by default: run `otti.cmd` instead, or allow the scripts you install with `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.
+`otti` runs on Windows 10 and 11, in PowerShell, Windows PowerShell, Command Prompt and Git Bash. Its sign-in is saved in `%USERPROFILE%\.config\otti\config.json`. An npm install creates an `otti.ps1` that PowerShell refuses while running scripts is disabled, as it is by default: run `otti.cmd` instead, or allow the scripts you install with `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.
 
 ## Updates
 

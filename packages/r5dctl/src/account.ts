@@ -648,7 +648,7 @@ function filesLines(removal: R5dctlWorkerRemoval, windows: boolean): string[] {
   else
     lines.push(directory
       ? `Its files stay on its machine in ${directory}: delete them there with ${deleteCommand(directory, windows)}.`
-      : "Its files stay on its machine, under the root it started with (by default ~/.local/share/r5d/personal/).");
+      : "Its files stay on its machine, under the root it started with (by default ~/.local/share/otti/personal/).");
   // Removed anyway (--force): what it couldn't publish went with its files, or stays with them.
   if (lost) lines.push(`${removal.deleteFiles ? "Deleted with them" : "Still only there"}, as it couldn't publish ${lost === 1 ? "it" : "them"}: ${listText(removal.unpublished.map((item) => item.directory ?? "its workspace"))}${removal.unpublishedMore ? ` and ${removal.unpublishedMore} more` : ""}.`);
   return lines;

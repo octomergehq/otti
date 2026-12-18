@@ -100,8 +100,8 @@ server. `auth api-key list` shows each key with what it allows and the browsers,
 
 ### Where the credential is saved
 
-Credentials are saved, each as the sign-in for the server it was issued for, in `~/.config/r5d/r5dctl/config.json`, or
-in the file `--config <path>` names.
+Credentials are saved, each as the sign-in for the server it was issued for, in `~/.config/otti/config.json`, or in the
+file `--config <path>` names.
 
 The file keeps one sign-in per server: its default server's (`baseUrl`, with `token` or `apiKey`) at the top level, and
 other servers' under `servers`, keyed by origin. A sign-in to another server adds or replaces only that server's, and
@@ -184,7 +184,7 @@ otti auth login
 
 - Bun's installer adds `%USERPROFILE%\.bun\bin`, where the install puts `otti.exe`, to `PATH`: open a new terminal after
   installing it.
-- The sign-in is saved in `%USERPROFILE%\.config\r5d\r5dctl\config.json`, which inherits your user profile's
+- The sign-in is saved in `%USERPROFILE%\.config\otti\config.json`, which inherits your user profile's
   permissions.
 - With npm, PowerShell refuses the `otti.ps1` npm creates while running scripts is disabled, as it is by default. Run
   `otti.cmd` there, or allow the scripts you install with `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.

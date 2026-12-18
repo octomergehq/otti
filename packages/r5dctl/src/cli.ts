@@ -387,7 +387,7 @@ const CLI_ONLY_COMMAND_HELP = [
     path: ["auth", "login"],
     usage: "auth login [--access <list>] [--read-only] [--pair <token>] [--no-open] [--no-qr] [--device-name <name>]",
     description: [
-      "Sign this machine in by approving a code in the browser. The credential is saved to the --config file (~/.config/r5d/r5dctl/config.json by default) as the sign-in for the server it was issued for, beside the file's sign-ins for other servers: a sign-in to another server replaces none of them.",
+      "Sign this machine in by approving a code in the browser. The credential is saved to the --config file (~/.config/otti/config.json by default) as the sign-in for the server it was issued for, beside the file's sign-ins for other servers: a sign-in to another server replaces none of them.",
       "It asks for what r5dctl needs; the person approving sees it preselected and may change it:",
       "  (default)        r5dctl: read and change everything the API offers, including starting agents on any of your workers",
       "  --read-only      r5dctl (read only): reads, no changes",
@@ -1190,7 +1190,7 @@ export function getCliHelpText(): string {
     "Global options:",
     ...CLI_GLOBAL_OPTION_HELP.map((option) => `  ${option}`),
     "",
-    `Server: --base-url, else the --config file's default server (its baseUrl), else OTTI_BASE_URL, else the default config's (~/.config/r5d/r5dctl/config.json), else ${DEFAULT_CLIENT_ORIGIN}.`,
+    `Server: --base-url, else the --config file's default server (its baseUrl), else OTTI_BASE_URL, else the default config's (~/.config/otti/config.json), else ${DEFAULT_CLIENT_ORIGIN}.`,
     "Credential: --token/--api-key, else the --config file's sign-in for that server, else OTTI_TOKEN/OTTI_API_KEY, else the default config's sign-in for that server.",
     "A config file keeps one sign-in per server: its default server's, and those auth login saved for other servers. A named --config ignores the OTTI_* variables. A saved or inherited credential is only sent to the server it was issued for.",
   ];

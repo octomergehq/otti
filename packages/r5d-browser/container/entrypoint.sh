@@ -67,9 +67,13 @@ case "${OTTI_BROWSER_AUTO_UPDATE:-}" in
   *) fail "OTTI_BROWSER_AUTO_UPDATE is 0, 1 or unset; not '${OTTI_BROWSER_AUTO_UPDATE}'." ;;
 esac
 
-# The sign-in lives on the volume (~/.config/r5d); a token in OTTI_TOKEN or
-# OTTI_API_KEY works too.
-if [ ! -e "$HOME/.config/r5d/r5dctl/config.json" ] && [ -z "${OTTI_TOKEN:-}" ] && [ -z "${OTTI_API_KEY:-}" ]; then
+# The sign-in lives on the volume, in the configuration the client reads:
+# ~/.config/otti/config.json, or ~/.config/r5d/r5dctl/config.json on a volume
+# an earlier release signed in, which keeps that file. A token in OTTI_TOKEN
+# or OTTI_API_KEY works too.
+config="$HOME/.config/r5d/r5dctl/config.json"
+[ -e "$config" ] || [ -L "$config" ] || config="$HOME/.config/otti/config.json"
+if [ ! -e "$config" ] && [ -z "${OTTI_TOKEN:-}" ] && [ -z "${OTTI_API_KEY:-}" ]; then
   fail "this container's volume has no sign-in yet. Sign it in once, with the same volume and the command Settings → Browser shows: docker run --rm -it -v <volume>:/home/r5d <image> otti-browser auth --base-url ${OTTI_BASE_URL}"
 fi
 

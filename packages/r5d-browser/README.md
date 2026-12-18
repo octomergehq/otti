@@ -47,7 +47,7 @@ otti-browser auth
 ```
 
 `auth` (or `auth login`) signs the machine in with a device code that you approve in the browser. It saves one account
-credential for that server in `~/.config/r5d/r5dctl/config.json`. This is the same sign-in as `otti auth login` and
+credential for that server in `~/.config/otti/config.json`. This is the same sign-in as `otti auth login` and
 `otti-worker auth login`: all three clients on the machine share it, and the browser needs no worker installed or
 running. It asks for Browser access, which is all that `start` needs; the person approving may change that.
 
@@ -97,7 +97,7 @@ receipts of browser actions stay on the machine through server deployments and c
 | `--base-url <origin>` | The server ([Sign in](#sign-in)). |
 | `--token <credential>`, `--api-key <key>` | A credential instead of the saved sign-in. |
 | `--config <file>` | A configuration file instead of the default one; it also replaces the `OTTI_*` variables. |
-| `--root <path>` | The base of the client's private state, `~/.r5d/personal-browser` by default. The client adds a subdirectory for the server beneath it and resolves symbolic links in the path, so macOS's `/tmp` works. It doesn't change Chrome's `HOME`. |
+| `--root <path>` | The base of the client's private state, `~/.local/share/otti-browser` by default. The client adds a subdirectory for the server beneath it and resolves symbolic links in the path, so macOS's `/tmp` works. It doesn't change Chrome's `HOME`. |
 | `--profile <path>` | The default session's Chrome profile, `chrome-profile` in the state directory by default. Your own Chrome's profile folder is refused. |
 | `--chrome-path <path>` | The Chrome executable, instead of the standard installation location. |
 | `--close-browser-on-exit` | Close Chrome, and the Chromes of isolated sessions, when you stop the client. An update's restart still leaves Chrome open. |
@@ -121,9 +121,9 @@ in; 127 when the launcher finds no Bun.
 
 ### State
 
-The client keeps its state per server, in `~/.r5d/personal-browser/<id>/`, where `<id>` is derived from the server's
-origin, or in such a subdirectory of `--root`. It must be private to your user: the client refuses a state directory,
-state file or `--config` file that other users can access, and names the path and the fix.
+The client keeps its state per server, in `~/.local/share/otti-browser/<id>/`, where `<id>` is derived from the
+server's origin, or in such a subdirectory of `--root`. It must be private to your user: the client refuses a state
+directory, state file or `--config` file that other users can access, and names the path and the fix.
 
 - `binding.json`: the browser's registration. A state directory belongs to one account and one installation of the
   server; start with another `--root` to connect the machine as a new browser.
@@ -162,7 +162,7 @@ browser fails there and leaves no browser registration behind.
 **Windows.** Chrome is `chrome.exe` under Program Files, Program Files (x86) or `%LOCALAPPDATA%`
 (`Google\Chrome\Application`). The client uses the Windows API through Bun's FFI.
 
-- State is in `%USERPROFILE%\.r5d\personal-browser`. A `--root` that other accounts can read is refused, with the
+- State is in `%USERPROFILE%\.local\share\otti-browser`. A `--root` that other accounts can read is refused, with the
   `icacls` command that makes it private.
 - Windows doesn't draw the tabs of a minimized window, so agents' windows stay on the screen as ordinary windows behind
   yours, and requests to minimize one are refused.

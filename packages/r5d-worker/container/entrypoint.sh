@@ -5,8 +5,9 @@
 #
 #   1. otti-worker auth --enroll "$OTTI_ENROLL_TOKEN": the first start exchanges
 #      the one-time token for the container's sign-in, saved on the volume
-#      (~/.config/r5d). On a container enrolled for that label already it
-#      changes nothing and leaves the token unused, so every start runs it.
+#      (~/.config/otti/config.json). On a container enrolled for that label
+#      already it changes nothing and leaves the token unused, so every start
+#      runs it.
 #   2. The token leaves this script's environment before anything else runs,
 #      so the worker, its keeper and the agents' shells and terminals don't
 #      inherit it. tini (PID 1) keeps the environment the container started
@@ -71,11 +72,14 @@ esac
 
 # The container's saved sign-in for OTTI_BASE_URL: what `auth` and `auth
 # --enroll` save (the configuration's default server's at its top level, other
-# servers' under `servers`, keyed by origin), or a
-# credential in OTTI_TOKEN.
-config="$HOME/.config/r5d/r5dctl/config.json"
+# servers' under `servers`, keyed by origin), or a credential in OTTI_TOKEN.
+# The configuration is the one the worker reads: ~/.config/otti/config.json,
+# or ~/.config/r5d/r5dctl/config.json on a volume an earlier release signed
+# in, which keeps that file.
 signed_in() {
   [ -n "${OTTI_TOKEN:-}" ] && return 0
+  config="$HOME/.config/r5d/r5dctl/config.json"
+  [ -e "$config" ] || [ -L "$config" ] || config="$HOME/.config/otti/config.json"
   [ -s "$config" ] || return 1
   node -e '
 const origin = (value) => { try { return new URL(value).origin; } catch { return null; } };

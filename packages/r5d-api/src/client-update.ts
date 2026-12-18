@@ -279,6 +279,34 @@ export async function releasesInUse(): Promise<Set<string>> {
   return keys;
 }
 
+/** What a client's launcher starts from the update store of the state
+ * directory `stateDirectory` (`cli-updates/`), read without changing it, for
+ * `r5d-worker move`, which refuses to move state that a release from before
+ * moves would be started on:
+ * - `release`: the release `current.json` selects, installed in `directory`
+ *   (`installed` false when that directory is missing);
+ * - `launcher`: no selection, so the launcher starts its own release, whose
+ *   version `bootstrap.json` recorded at its last start (null: none), unless
+ *   updates are off (`enabled`, `settings.json`'s saved choice; null: none
+ *   saved), when a start runs whatever starts it. */
+export type SelectedClientRelease =
+  | { selected: "release"; release: ClientRelease; directory: string; installed: boolean }
+  | { selected: "launcher"; version: string | null; enabled: boolean | null };
+export function selectedClientRelease(stateDirectory: string): SelectedClientRelease {
+  const directory = path.join(stateDirectory, "cli-updates");
+  const current = optionalJson(path.join(directory, "current.json"));
+  if (current !== undefined) {
+    const release = ClientRelease.parse(current), installed = path.join(directory, releaseKey(release));
+    return { selected: "release", release, directory: installed, installed: isDirectory(installed) };
+  }
+  const bootstrap = optionalJson(path.join(directory, "bootstrap.json")), settings = optionalJson(path.join(directory, "settings.json"));
+  return {
+    selected: "launcher",
+    version: bootstrap === undefined ? null : z.object({ version: z.string() }).strict().parse(bootstrap).version,
+    enabled: settings === undefined ? null : z.object({ enabled: z.boolean() }).strict().parse(settings).enabled,
+  };
+}
+
 export class ClientUpdateStore {
   readonly directory: string;
   readonly enabled: boolean;
@@ -470,6 +498,28 @@ export function registryPackageUrl(registry: string, name: string, version?: str
 /** `registry` is where the client downloads the release: the npm registry its
  * server names, or npmjs.com's for a server that names none. */
 export type UpdateInstaller = (store: ClientUpdateStore, release: ClientRelease, signal: AbortSignal, registry: ClientRegistry) => Promise<void>;
+/**
+ * A client's floor under the releases it updates to. The updater takes any
+ * target the environment names, an earlier release too: a switch-back to an
+ * earlier generation can name one that doesn't know the paths its state and
+ * configuration have since (the new default root and config, installation
+ * directories without the `r5d-` prefix, the links a move leaves). Such a release would not find
+ * them: a worker's would start afresh at the earlier names, and its new
+ * identity take the label from this one; it would refuse a moved state and
+ * stay down; it would find no sign-in. So while `newNames` names one, the
+ * updater never stages or activates a target that lacks `marker`, and stays
+ * on its release; a target that has it, or any target once nothing uses a
+ * new name, updates as usual.
+ */
+export type StatePathsFloor = {
+  /** A file that only releases knowing the new names have, relative to the
+   * release's directory in the update store (`cli-updates/<key>`). */
+  marker: string;
+  /** What of this client's state or configuration has a name only those
+   * releases know, in a few words for the log; null while nothing has.
+   * `installationId` is the one the poll answer names. */
+  newNames(installationId: string): string | null;
+};
 /** Where a client installs an update from. `named` is false for npmjs.com's
  * fallback, where npm's own registry configuration still resolves the
  * releases' dependencies, as before servers named a registry. */
@@ -718,14 +768,48 @@ export class ClientUpdater {
   private pruning?: Promise<void>;
   private readonly abort = new AbortController();
   private base: Omit<ClientUpdateStatus, "staged">;
+  /** The targets the floor kept this client off, by key: logged once each. */
+  private readonly belowFloorLogged = new Set<string>();
   constructor(
     readonly store: ClientUpdateStore,
     readonly version: string,
     private readonly install: UpdateInstaller = installClientRelease,
     private readonly now = Date.now,
     private readonly log = (message: string) => process.stderr.write(`[${clientCommandName(store.kind)}] ${message}\n`),
+    private readonly floor?: StatePathsFloor,
   ) {
     this.base = { enabled: store.enabled, state: store.enabled ? "current" : "disabled" };
+  }
+  /** Why the floor (`StatePathsFloor`) keeps this client off `release`,
+   * which is installed, or null when it may go there. Logged once per target
+   * and process: a retry of the same target says nothing more. */
+  private belowFloor(release: ClientRelease, installationId: string): string | null {
+    if (!this.floor || fs.existsSync(path.join(this.store.releaseDirectory(release), this.floor.marker))) return null;
+    let names: string | null;
+    try {
+      names = this.floor.newNames(installationId);
+    } catch (error) {
+      names = `its paths could not be checked: ${updateFailure(error)}`;
+    }
+    if (names === null) return null;
+    const key = releaseKey(release);
+    if (!this.belowFloorLogged.has(key)) {
+      this.belowFloorLogged.add(key);
+      this.log(`Won't update to ${release.version}: it doesn't know this machine's paths (${names}); staying on ${this.version}.`);
+    }
+    return names;
+  }
+  /** Whether `release` is installed in this client's store, whole (its
+   * directory is there and verifies): the floor then needs no download to
+   * look at it. One that doesn't verify goes the install's way, which says why. */
+  private installed(release: ClientRelease): boolean {
+    if (!isDirectory(this.store.releaseDirectory(release))) return false;
+    try {
+      this.store.verify(release);
+      return true;
+    } catch {
+      return false;
+    }
   }
   get status(): ClientUpdateStatus {
     const staged = this.stagedCutover;
@@ -769,6 +853,14 @@ export class ClientUpdater {
     }
     this.target = target;
     if (this.staged || this.task || this.now() < this.retryAt) return;
+    // A target this client installed already and keeps off (the floor): it
+    // stays `failed`, checked again after the retry delay, without a download
+    // or a line in the log, which named it once when it was installed.
+    if (this.installed(target) && this.belowFloor(target, installationId)) {
+      this.retryAt = this.now() + 5 * 60_000;
+      this.status = { enabled: true, state: "failed", version: target.version };
+      return;
+    }
     const source = clientRegistryOf(registry);
     this.status = { enabled: true, state: "downloading", version: target.version };
     this.log(`Downloading update ${target.version} from ${source.url}; the current client stays connected.`);
@@ -776,6 +868,14 @@ export class ClientUpdater {
     this.task = this.install(this.store, target, this.abort.signal, source)
       .then(() => {
         if (!this.abort.signal.aborted && this.target && releaseKey(this.target) === releaseKey(target)) {
+          // An earlier release that would not find this machine's state (the
+          // floor): it stays installed, unselected, and is checked again with
+          // the next advice after the retry delay.
+          if (this.belowFloor(target, installationId)) {
+            this.retryAt = this.now() + 5 * 60_000;
+            this.status = { enabled: true, state: "failed", version: target.version };
+            return;
+          }
           this.staged = target;
           this.status = { enabled: true, state: "waiting", version: target.version };
           this.log(`Update ${target.version} ready; waiting for active work to finish.`);
@@ -837,13 +937,23 @@ export class ClientUpdater {
         this.log(`Staged ${held.release.version} failed its verification; it will be installed again.`);
       }
     }
-    if (held.state !== "verified" && !this.cutoverTask && !this.task && now >= this.cutoverRetryAt) {
+    if (held.state !== "verified" && !this.cutoverTask && !this.task && now >= this.cutoverRetryAt && this.installed(held.release) && this.belowFloor(held.release, installationId)) {
+      // Installed already and kept off (the floor): failed again, quietly.
+      held.state = "failed";
+      this.cutoverRetryAt = now + STAGED_RETRY_MS;
+    } else if (held.state !== "verified" && !this.cutoverTask && !this.task && now >= this.cutoverRetryAt) {
       held.state = "downloading";
       const release = held.release, id = held.id;
       this.cutoverTaskRelease = release;
       this.cutoverTask = this.install(this.store, release, this.abort.signal, clientRegistryOf(registry))
         .then(() => {
           if (this.cutover?.id === id && releaseKey(this.cutover.release) === releaseKey(release)) {
+            // The floor holds for a cutover's build too: never staged, so never activated.
+            if (this.belowFloor(release, installationId)) {
+              this.cutover.state = "failed";
+              this.cutoverRetryAt = this.now() + STAGED_RETRY_MS;
+              return;
+            }
             this.cutover.state = "verified";
             this.cutover.verifiedAt = this.now();
             this.log(`Cutover ${id}: ${release.version} downloaded and verified; it activates only when the environment asks.`);
@@ -1184,6 +1294,18 @@ export function withoutInitialReset(args: readonly string[]): string[] {
   );
 }
 
+/** Whether `named` (a launcher's CHILD) is the store directory `directory`,
+ * at any spelling of its path. */
+function sameDirectory(named: string | undefined, directory: string): boolean {
+  if (!named) return false;
+  if (named === directory) return true;
+  try {
+    return fs.realpathSync(named) === fs.realpathSync(directory);
+  } catch {
+    return false;
+  }
+}
+
 /** The initial CLI remains a small launcher, including under systemd. It reloads
  * the private selected version after orderly exit 75 and on subsequent starts.
  * It never restarts after Ctrl+C, crashes or an unverified installation: the
@@ -1196,6 +1318,8 @@ export async function runUpdatingClient(input: {
   enabled?: boolean;
   /** How updates install; `installClientRelease` by default. */
   install?: UpdateInstaller;
+  /** The floor under the releases this client updates to (`StatePathsFloor`). */
+  statePathsFloor?: StatePathsFloor;
   /** `launched` is true in the process the launcher started: a "restart"
    * there exits 75, and the launcher starts the release it selected. The
    * launcher starts its first client right away and another only after such
@@ -1209,11 +1333,16 @@ export async function runUpdatingClient(input: {
   // run from source (`bun run r5d-worker`, version "development") keeps them
   // off: the environment's release would replace the code under development.
   const store = new ClientUpdateStore(input.root, input.kind, input.enabled, input.version !== "development");
-  const isChild = process.env[CHILD] === store.directory;
+  // The launcher names its store in CHILD by the path it computed. A
+  // launcher installed by an earlier release computes the old root, which
+  // after a move (`r5d-worker move`) is a link to where the state is now, and
+  // this release computes the real path: the same directory, so compared by
+  // real path, never by spelling.
+  const isChild = sameDirectory(process.env[CHILD], store.directory);
   // Check selection only after the launcher lock and bootstrap override. A
   // manual package upgrade must be able to replace a damaged old selection.
   if (!isChild && !store.enabled && !fs.existsSync(path.join(store.directory, "current.json"))) {
-    const updates = new ClientUpdater(store, input.version, input.install);
+    const updates = new ClientUpdater(store, input.version, input.install, undefined, undefined, input.statePathsFloor);
     try {
       await input.start(updates, { launched: false });
     } finally {
@@ -1222,7 +1351,7 @@ export async function runUpdatingClient(input: {
     return;
   }
   if (isChild) {
-    const updates = new ClientUpdater(store, input.version, input.install);
+    const updates = new ClientUpdater(store, input.version, input.install, undefined, undefined, input.statePathsFloor);
     try {
       if ((await input.start(updates, { launched: true })) === "restart") process.exitCode = RESTART;
     } finally {

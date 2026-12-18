@@ -207,15 +207,18 @@ export class WorkspaceLockDeclined extends WorkspaceError {
 
 /** The locks of a worker's state directory that cannot tell (`unverified`),
  * one per installation it opened (`workspace-authority/<installation>`), for
- * the question a start asks before it registers. */
+ * the question a start asks before it registers. A link there is the one a
+ * move left at an installation's earlier name (`r5d-prod-…` → `prod-…`,
+ * `personal/state-move.ts`): the directory it leads to is listed by its own
+ * name, so it is skipped rather than asked about twice. */
 export async function unverifiedWorkspaceLocks(stateDirectory: string): Promise<WorkspaceLockQuestion[]> {
   const parent = path.join(stateDirectory, "workspace-authority");
-  const names = await fs.readdir(parent).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === "ENOENT") return [] as string[];
+  const entries = await fs.readdir(parent, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return [];
     throw error;
   });
   const questions: WorkspaceLockQuestion[] = [];
-  for (const name of names.sort()) {
+  for (const name of entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort()) {
     const inspection = await inspectWorkspaceLock(path.join(parent, name));
     if (inspection.state === "unverified") questions.push({ lock: inspection.lock, reason: inspection.reason });
   }
