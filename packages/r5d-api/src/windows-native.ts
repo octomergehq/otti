@@ -1,0 +1,614 @@
+/**
+ * The Windows API calls the clients need on Windows, through Bun's FFI
+ * (`bun:ffi`), which loads Windows DLLs: what a process runs (its command
+ * line and executable), when it started, whether it still runs and how it
+ * exited; the processes of this machine; which boot this is; who owns a file
+ * and who may access it; which process is in front, and letting another come
+ * to the front; whether anyone sees this session's desktop; and the job
+ * objects and consoles a native Windows remote runs its commands in.
+ *
+ * Elsewhere, and under Node, nothing here loads: `loadWindowsNative` answers
+ * false and the other functions throw. The functions are synchronous, as the
+ * checks before a client's start are, so the library is loaded once, with
+ * `loadWindowsNative`, before them. Every value passes in buffers this module
+ * allocates, and nothing it gets from Windows outlives the call that read it,
+ * except the handles it returns, which their caller closes
+ * (`windowsCloseHandle`).
+ */
+import type * as BunFfi from "bun:ffi";
+
+type Ffi = typeof BunFfi;
+
+const KERNEL32 = {
+  OpenProcess: { args: ["u32", "i32", "u32"], returns: "ptr" },
+  CloseHandle: { args: ["ptr"], returns: "i32" },
+  GetLastError: { args: [], returns: "u32" },
+  GetExitCodeProcess: { args: ["ptr", "ptr"], returns: "i32" },
+  GetProcessTimes: { args: ["ptr", "ptr", "ptr", "ptr", "ptr"], returns: "i32" },
+  QueryFullProcessImageNameW: { args: ["ptr", "u32", "ptr", "ptr"], returns: "i32" },
+  K32EnumProcesses: { args: ["ptr", "u32", "ptr"], returns: "i32" },
+  LocalFree: { args: ["ptr"], returns: "ptr" },
+  CreateJobObjectW: { args: ["ptr", "ptr"], returns: "ptr" },
+  OpenJobObjectW: { args: ["u32", "i32", "ptr"], returns: "ptr" },
+  AssignProcessToJobObject: { args: ["ptr", "ptr"], returns: "i32" },
+  QueryInformationJobObject: { args: ["ptr", "i32", "ptr", "u32", "ptr"], returns: "i32" },
+  TerminateJobObject: { args: ["ptr", "u32"], returns: "i32" },
+  AttachConsole: { args: ["u32"], returns: "i32" },
+  FreeConsole: { args: [], returns: "i32" },
+  GenerateConsoleCtrlEvent: { args: ["u32", "u32"], returns: "i32" },
+  ExitProcess: { args: ["u32"], returns: "void" },
+} as const;
+const NTDLL = {
+  NtQueryInformationProcess: { args: ["ptr", "i32", "ptr", "u32", "ptr"], returns: "i32" },
+} as const;
+const ADVAPI32 = {
+  GetNamedSecurityInfoW: { args: ["ptr", "i32", "u32", "ptr", "ptr", "ptr", "ptr", "ptr"], returns: "u32" },
+  OpenProcessToken: { args: ["ptr", "u32", "ptr"], returns: "i32" },
+  GetTokenInformation: { args: ["ptr", "i32", "ptr", "u32", "ptr"], returns: "i32" },
+  RegGetValueW: { args: ["ptr", "ptr", "ptr", "u32", "ptr", "ptr", "ptr"], returns: "i32" },
+  ConvertStringSecurityDescriptorToSecurityDescriptorW: { args: ["ptr", "u32", "ptr", "ptr"], returns: "i32" },
+} as const;
+/** The desktop's windows, loaded the first time a client asks about them. */
+const USER32 = {
+  SendInput: { args: ["u32", "ptr", "i32"], returns: "u32" },
+  AllowSetForegroundWindow: { args: ["u32"], returns: "i32" },
+  GetForegroundWindow: { args: [], returns: "ptr" },
+  GetWindowThreadProcessId: { args: ["ptr", "ptr"], returns: "u32" },
+} as const;
+/** The sessions' state, loaded the first time a client asks about it. */
+const WTSAPI32 = {
+  WTSQuerySessionInformationW: { args: ["ptr", "u32", "i32", "ptr", "ptr"], returns: "i32" },
+  WTSFreeMemory: { args: ["ptr"], returns: "void" },
+} as const;
+
+type Api = {
+  ffi: Ffi;
+  kernel32: BunFfi.Library<typeof KERNEL32>["symbols"];
+  ntdll: BunFfi.Library<typeof NTDLL>["symbols"];
+  advapi32: BunFfi.Library<typeof ADVAPI32>["symbols"];
+  user32?: BunFfi.Library<typeof USER32>["symbols"];
+  wtsapi32?: BunFfi.Library<typeof WTSAPI32>["symbols"];
+};
+
+let api: Api | null | undefined;
+let unavailable: string | undefined;
+
+/** Loads the Windows API once; true when it is there. False off Windows, under
+ * Node, or when Bun's FFI fails (`windowsNativeProblem` says why). */
+export async function loadWindowsNative(): Promise<boolean> {
+  if (api !== undefined) return api !== null;
+  if (process.platform !== "win32" || !process.versions.bun) {
+    unavailable = process.platform !== "win32" ? "this is not Windows" : "this runs on Node, not Bun";
+    api = null;
+    return false;
+  }
+  try {
+    const ffi = (await import("bun:ffi")) as Ffi;
+    api = {
+      ffi,
+      kernel32: ffi.dlopen("kernel32.dll", KERNEL32).symbols,
+      ntdll: ffi.dlopen("ntdll.dll", NTDLL).symbols,
+      advapi32: ffi.dlopen("advapi32.dll", ADVAPI32).symbols,
+    };
+  } catch (error) {
+    unavailable = `Bun's FFI could not load the Windows API: ${error instanceof Error ? error.message.slice(0, 300) : String(error)}`;
+    api = null;
+  }
+  return api !== null;
+}
+
+/** Whether `loadWindowsNative` loaded the API. */
+export function windowsNativeLoaded(): boolean {
+  return !!api;
+}
+
+/** Why the API is not loaded, for a message; undefined once it is. */
+export function windowsNativeProblem(): string | undefined {
+  if (api) return undefined;
+  return unavailable ?? "the Windows API was not loaded";
+}
+
+function loaded(): Api {
+  if (!api) throw new Error(`No Windows API: ${windowsNativeProblem()}`);
+  return api;
+}
+
+function user32(): NonNullable<Api["user32"]> {
+  const windows = loaded();
+  return (windows.user32 ??= windows.ffi.dlopen("user32.dll", USER32).symbols);
+}
+
+function wtsapi32(): NonNullable<Api["wtsapi32"]> {
+  const windows = loaded();
+  return (windows.wtsapi32 ??= windows.ffi.dlopen("wtsapi32.dll", WTSAPI32).symbols);
+}
+
+/** The size of an INPUT on 64-bit Windows: its type, then a MOUSEINPUT
+ * (32 bytes, 8-aligned). */
+const INPUT_SIZE = 40;
+
+/**
+ * Lets process `pid` bring one of its windows to the front, as the user's
+ * request to see it does (a tab link's Bring to front). Windows lets a
+ * process come to the front only when the user gave it the last input, and
+ * a process that may come to the front can pass that on
+ * (`AllowSetForegroundWindow`). A client that runs in the background may not,
+ * so it first sends an empty mouse input (no movement, no button, so nothing
+ * happens on the screen), which counts as the user's input to it. Measured on
+ * Windows 11: Chrome's own activation then brings its window to the front,
+ * also from minimized; without this it only flashes in the taskbar. Returns
+ * whether Windows allowed it; it does not while the session is locked, or when
+ * the window in front belongs to an elevated program.
+ */
+export function windowsAllowForeground(pid: number): boolean {
+  const { SendInput, AllowSetForegroundWindow } = user32();
+  // INPUT_MOUSE (0) with every field zero: no movement and no button.
+  SendInput(1, new Uint8Array(INPUT_SIZE), INPUT_SIZE);
+  return AllowSetForegroundWindow(pid) !== 0;
+}
+
+/** The process whose window is in front, or null when no window is (as while
+ * the session is locked). */
+export function windowsForegroundProcessId(): number | null {
+  const { GetForegroundWindow, GetWindowThreadProcessId } = user32();
+  const window = GetForegroundWindow();
+  if (!window) return null;
+  const pid = new Uint32Array(1);
+  GetWindowThreadProcessId(window, pid);
+  return pid[0] || null;
+}
+
+/** WTS_CURRENT_SESSION: the session of the calling process. */
+const CURRENT_SESSION = 0xffff_ffff;
+/** WTS_INFO_CLASS WTSSessionInfoEx: a WTSINFOEXW. */
+const WTS_SESSION_INFO_EX = 25;
+/** WTS_CONNECTSTATE_CLASS WTSActive: a user is signed in and a display shows the session. */
+const WTS_ACTIVE = 0;
+/** SessionFlags WTS_SESSIONSTATE_LOCK (Windows 8 and newer; Windows 7 swapped it with UNLOCK). */
+const WTS_SESSIONSTATE_LOCK = 0;
+
+/**
+ * Whether nobody sees this session's desktop: the session is locked (the
+ * lock screen shows, as after Windows+L, or after a wake that asks for the
+ * sign-in), or no display shows it (a disconnected session, as when another
+ * user signed in on this PC). Chrome's windows on the screen may then draw
+ * nothing. Asks Windows each time
+ * (`WTSQuerySessionInformationW` for the calling process's session); throws
+ * a WindowsApiError when it can't say.
+ */
+export function windowsSessionHidden(): boolean {
+  const { WTSQuerySessionInformationW, WTSFreeMemory } = wtsapi32();
+  const { kernel32, ffi } = loaded();
+  const info = new BigUint64Array(1);
+  const size = new Uint32Array(1);
+  // A null server handle is WTS_CURRENT_SERVER_HANDLE, this computer.
+  if (!WTSQuerySessionInformationW(null, CURRENT_SESSION, WTS_SESSION_INFO_EX, info, size)) throw new WindowsApiError("WTSQuerySessionInformation", kernel32.GetLastError());
+  const pointer = info[0]!;
+  if (!pointer) throw new WindowsApiError("WTSQuerySessionInformation: no answer", 0);
+  try {
+    // WTSINFOEXW: { DWORD Level; union { WTSINFOEX_LEVEL1_W } Data }, Data 8-aligned (it holds
+    // LARGE_INTEGERs): Level1's SessionId at 8, SessionState at 12, SessionFlags at 16.
+    if (size[0]! < 20) throw new WindowsApiError(`WTSQuerySessionInformation: ${size[0]} bytes`, 0);
+    const view = new DataView(ffi.toArrayBuffer(address(pointer), 0, 20));
+    if (view.getUint32(0, true) !== 1) throw new WindowsApiError(`WTSQuerySessionInformation: level ${view.getUint32(0, true)}`, 0);
+    return view.getInt32(12, true) !== WTS_ACTIVE || view.getInt32(16, true) === WTS_SESSIONSTATE_LOCK;
+  } finally {
+    WTSFreeMemory(address(pointer));
+  }
+}
+
+/** A Windows API call that failed, with Windows' error code. */
+export class WindowsApiError extends Error {
+  constructor(
+    readonly call: string,
+    readonly code: number,
+  ) {
+    super(`${call} failed (Windows error ${code})`);
+  }
+}
+
+const ERROR_ACCESS_DENIED = 5;
+const ERROR_INVALID_PARAMETER = 87;
+const ERROR_INSUFFICIENT_BUFFER = 122;
+/** Enough for any process to be asked about its own identity, also a
+ * protected one's (Windows 8.1 and newer give it for the command line). */
+const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+const STILL_ACTIVE = 259;
+/** NtQueryInformationProcess's class for a process's command line (Windows 8.1+). */
+const PROCESS_COMMAND_LINE_INFORMATION = 60;
+const STATUS_INFO_LENGTH_MISMATCH = 0xc0000004;
+const STATUS_BUFFER_OVERFLOW = 0x80000005;
+const STATUS_BUFFER_TOO_SMALL = 0xc0000023;
+
+/** `text` as a NUL-terminated UTF-16 string, as the W functions take it. */
+const wide = (text: string) => Buffer.from(`${text}\0`, "utf16le");
+
+/** A pointer as the functions here take it: a bigint holds any address. */
+const address = (value: bigint) => value as unknown as BunFfi.Pointer;
+
+export type WindowsProcess = {
+  pid: number;
+  /** False once it exited, while something still holds a handle to it. */
+  running: boolean;
+  /** When it started: its creation time in 100 ns since 1601 (a FILETIME),
+   * as a decimal string. With its PID, it names one process for good. */
+  creationTime: string;
+  /** Its executable's full path, when asked for. */
+  image?: string;
+  /** Its command line as it was started, when asked for. */
+  commandLine?: string;
+};
+
+/**
+ * The process with `pid`, or null when no process has that PID. Throws a
+ * WindowsApiError when one has it that this user may not ask (another
+ * user's, or a protected system process: `code` 5), and when the API is
+ * not loaded. `details` asks for its executable and command line too.
+ */
+export function windowsProcess(pid: number, details: { image?: boolean; commandLine?: boolean } = {}): WindowsProcess | null {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0xffff_ffff) return null;
+  const { kernel32 } = loaded();
+  const handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+  if (!handle) {
+    const code = kernel32.GetLastError();
+    // Windows answers an unused PID with ERROR_INVALID_PARAMETER.
+    if (code === ERROR_INVALID_PARAMETER) return null;
+    throw new WindowsApiError(`OpenProcess(${pid})`, code);
+  }
+  try {
+    const exitCode = new Uint32Array(1);
+    if (!kernel32.GetExitCodeProcess(handle, exitCode)) throw new WindowsApiError(`GetExitCodeProcess(${pid})`, kernel32.GetLastError());
+    const creation = new BigUint64Array(1), exit = new BigUint64Array(1), kernel = new BigUint64Array(1), user = new BigUint64Array(1);
+    if (!kernel32.GetProcessTimes(handle, creation, exit, kernel, user)) throw new WindowsApiError(`GetProcessTimes(${pid})`, kernel32.GetLastError());
+    const process: WindowsProcess = { pid, running: exitCode[0] === STILL_ACTIVE, creationTime: creation[0]!.toString() };
+    if (details.image) {
+      const size = new Uint32Array([32_768]);
+      const name = new Uint16Array(size[0]!);
+      if (kernel32.QueryFullProcessImageNameW(handle, 0, name, size)) process.image = Buffer.from(name.buffer, 0, size[0]! * 2).toString("utf16le");
+    }
+    if (details.commandLine) process.commandLine = commandLineOf(handle, pid);
+    return process;
+  } finally {
+    kernel32.CloseHandle(handle);
+  }
+}
+
+/** The command line of the process `handle` opens: a UNICODE_STRING at the
+ * start of the buffer, its characters after it, in the same buffer. The
+ * buffer's address is taken before the call (`ptr` pins it), since Windows
+ * answers with a pointer into it. */
+function commandLineOf(handle: BunFfi.Pointer | bigint, pid: number): string {
+  const { ntdll, ffi } = loaded();
+  let size = 2048;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const buffer = new Uint8Array(size);
+    const base = ffi.ptr(buffer);
+    const returned = new Uint32Array(1);
+    const status = ntdll.NtQueryInformationProcess(handle, PROCESS_COMMAND_LINE_INFORMATION, base, size, returned) >>> 0;
+    if (status === 0) {
+      const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+      const length = view.getUint16(0, true);
+      const characters = view.getBigUint64(8, true);
+      if (!length || !characters) return "";
+      const offset = Number(characters - BigInt(base));
+      if (offset >= 16 && offset + length <= size) return Buffer.from(buffer.buffer, buffer.byteOffset + offset, length).toString("utf16le");
+      throw new WindowsApiError(`NtQueryInformationProcess(${pid}): the command line is not in its buffer`, status);
+    }
+    if (status !== STATUS_INFO_LENGTH_MISMATCH && status !== STATUS_BUFFER_OVERFLOW && status !== STATUS_BUFFER_TOO_SMALL)
+      throw new WindowsApiError(`NtQueryInformationProcess(${pid})`, status);
+    size = Math.max(returned[0]! + 16, size * 2);
+  }
+  throw new WindowsApiError(`NtQueryInformationProcess(${pid})`, STATUS_INFO_LENGTH_MISMATCH);
+}
+
+/** The PIDs of every process on this machine, other users' too. */
+export function windowsProcessIds(): number[] {
+  const { kernel32 } = loaded();
+  for (let count = 4096; count <= 1 << 20; count *= 4) {
+    const pids = new Uint32Array(count);
+    const returned = new Uint32Array(1);
+    if (!kernel32.K32EnumProcesses(pids, pids.byteLength, returned)) throw new WindowsApiError("EnumProcesses", kernel32.GetLastError());
+    // A full buffer may have left some out: ask again with a larger one.
+    if (returned[0]! < pids.byteLength) return Array.from(pids.subarray(0, returned[0]! / 4)).filter((pid) => pid > 0);
+  }
+  throw new Error("EnumProcesses listed more than a million processes");
+}
+
+const HKEY_LOCAL_MACHINE = 0xffff_ffff_8000_0002n;
+const RRF_RT_REG_DWORD = 0x10;
+
+/**
+ * This boot of Windows, as the boot counter Windows keeps in the registry
+ * (`BootId` of the prefetcher's parameters, which every start of Windows
+ * raises); null where it cannot be read. With a process's creation time it
+ * tells a process from one of an earlier boot with its PID.
+ */
+export function windowsBootId(): string | null {
+  const { advapi32 } = loaded();
+  const value = new Uint32Array(1);
+  const size = new Uint32Array([4]);
+  const status = advapi32.RegGetValueW(
+    address(HKEY_LOCAL_MACHINE),
+    wide("SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management\\PrefetchParameters"),
+    wide("BootId"),
+    RRF_RT_REG_DWORD,
+    null,
+    value,
+    size,
+  );
+  return status === 0 ? String(value[0]) : null;
+}
+
+/** A SID (security identifier) as text, `S-1-5-…`, from its bytes. */
+function sidText(bytes: Uint8Array): string {
+  const revision = bytes[0]!, count = bytes[1]!;
+  let authority = 0;
+  for (let index = 2; index < 8; index += 1) authority = authority * 256 + bytes[index]!;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const parts = [`S-${revision}-${authority}`];
+  for (let index = 0; index < count; index += 1) parts.push(String(view.getUint32(8 + index * 4, true)));
+  return parts.join("-");
+}
+
+/** The SID at `pointer`, in memory Windows owns. */
+function sidAt(pointer: bigint): string {
+  const { ffi } = loaded();
+  const head = new Uint8Array(ffi.toArrayBuffer(address(pointer), 0, 8));
+  return sidText(new Uint8Array(ffi.toArrayBuffer(address(pointer), 0, 8 + head[1]! * 4)).slice());
+}
+
+const TOKEN_QUERY = 0x0008;
+const TOKEN_USER = 1;
+/** GetCurrentProcess()'s pseudo-handle, (HANDLE)-1. */
+const CURRENT_PROCESS = 0xffff_ffff_ffff_ffffn;
+
+let userSid: string | undefined;
+/** The SID of the account this process runs as. */
+export function windowsUserSid(): string {
+  if (userSid) return userSid;
+  const { advapi32, kernel32, ffi } = loaded();
+  const token = new BigUint64Array(1);
+  if (!advapi32.OpenProcessToken(address(CURRENT_PROCESS), TOKEN_QUERY, token)) throw new WindowsApiError("OpenProcessToken", kernel32.GetLastError());
+  try {
+    let size = 256;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const buffer = new Uint8Array(size);
+      // Pinned before the call: Windows answers with a pointer into it.
+      const base = ffi.ptr(buffer);
+      const returned = new Uint32Array(1);
+      if (advapi32.GetTokenInformation(address(token[0]!), TOKEN_USER, base, size, returned)) {
+        // TOKEN_USER: { SID_AND_ATTRIBUTES User { PSID Sid; DWORD Attributes } }, the SID in the same buffer.
+        const pointer = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength).getBigUint64(0, true);
+        const offset = Number(pointer - BigInt(base));
+        if (offset < 16 || offset + 8 > size) throw new WindowsApiError("GetTokenInformation: the SID is not in its buffer", 0);
+        userSid = sidText(buffer.subarray(offset, offset + 8 + buffer[offset + 1]! * 4));
+        return userSid;
+      }
+      const code = kernel32.GetLastError();
+      if (code !== ERROR_INSUFFICIENT_BUFFER) throw new WindowsApiError("GetTokenInformation", code);
+      size = Math.max(returned[0]!, size * 2);
+    }
+    throw new WindowsApiError("GetTokenInformation", ERROR_INSUFFICIENT_BUFFER);
+  } finally {
+    kernel32.CloseHandle(address(token[0]!));
+  }
+}
+
+/** An access-allowed entry of a file's access list (DACL) that applies to the
+ * file itself: who (a SID) and what (its access mask). */
+export type WindowsGrant = { sid: string; mask: number };
+
+export type WindowsFileAccess = {
+  /** Who owns it, as a SID. */
+  owner: string;
+  /** Who may access it, and how; null when it has no access list at all,
+   * which lets everyone do everything. */
+  grants: WindowsGrant[] | null;
+};
+
+const SE_FILE_OBJECT = 1;
+const OWNER_SECURITY_INFORMATION = 0x1;
+const DACL_SECURITY_INFORMATION = 0x4;
+const INHERIT_ONLY_ACE = 0x08;
+/** The entry types that grant access: plain, object, callback and callback object. */
+const ACCESS_ALLOWED_TYPES = new Set([0x0, 0x5, 0x9, 0xb]);
+const OBJECT_TYPES = new Set([0x5, 0xb]);
+const ACE_OBJECT_TYPE_PRESENT = 0x1;
+const ACE_INHERITED_OBJECT_TYPE_PRESENT = 0x2;
+
+/**
+ * Who owns `filename` and who its access list lets in, read from the file
+ * itself (`GetNamedSecurityInfoW`, which follows a link: check for links
+ * first). Entries that only pass to what is created inside a directory
+ * (inherit-only) are left out; entries that deny are too, since they only
+ * take away. Throws a WindowsApiError when Windows can't say.
+ */
+export function windowsFileAccess(filename: string): WindowsFileAccess {
+  const { advapi32, kernel32, ffi } = loaded();
+  const owner = new BigUint64Array(1), dacl = new BigUint64Array(1), descriptor = new BigUint64Array(1);
+  const status = advapi32.GetNamedSecurityInfoW(wide(filename), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, owner, null, dacl, null, descriptor);
+  if (status !== 0) throw new WindowsApiError(`GetNamedSecurityInfo(${filename})`, status);
+  try {
+    if (!owner[0]) throw new WindowsApiError(`GetNamedSecurityInfo(${filename}): no owner`, 0);
+    const result: WindowsFileAccess = { owner: sidAt(owner[0]), grants: null };
+    if (!dacl[0]) return result;
+    // ACL: { BYTE AclRevision; BYTE Sbz1; WORD AclSize; WORD AceCount; WORD Sbz2 }, its entries after it.
+    const head = new DataView(ffi.toArrayBuffer(address(dacl[0]), 0, 8));
+    const list = new Uint8Array(ffi.toArrayBuffer(address(dacl[0]), 0, head.getUint16(2, true))).slice();
+    const view = new DataView(list.buffer);
+    const grants: WindowsGrant[] = [];
+    let offset = 8;
+    for (let index = 0; index < head.getUint16(4, true) && offset + 8 <= list.length; index += 1) {
+      // ACE_HEADER: { BYTE AceType; BYTE AceFlags; WORD AceSize }, then the access mask.
+      const type = list[offset]!, flags = list[offset + 1]!, size = view.getUint16(offset + 2, true);
+      if (size < 8 || offset + size > list.length) break;
+      if (ACCESS_ALLOWED_TYPES.has(type) && !(flags & INHERIT_ONLY_ACE)) {
+        let sid = offset + 8;
+        if (OBJECT_TYPES.has(type)) {
+          // An object entry's flags, then the GUIDs they say it holds, then the SID.
+          const objectFlags = view.getUint32(offset + 8, true);
+          sid += 4 + (objectFlags & ACE_OBJECT_TYPE_PRESENT ? 16 : 0) + (objectFlags & ACE_INHERITED_OBJECT_TYPE_PRESENT ? 16 : 0);
+        }
+        if (sid + 8 <= offset + size) grants.push({ sid: sidText(list.subarray(sid, sid + 8 + list[sid + 1]! * 4)), mask: view.getUint32(offset + 4, true) });
+      }
+      offset += size;
+    }
+    result.grants = grants;
+    return result;
+  } finally {
+    kernel32.LocalFree(address(descriptor[0]!));
+  }
+}
+
+/** Whether `error` says this user may not ask, as for another user's process. */
+export function accessDenied(error: unknown): boolean {
+  return error instanceof WindowsApiError && error.code === ERROR_ACCESS_DENIED;
+}
+
+/** A kernel object handle this module opened (a job or a process), which
+ * its caller closes with `windowsCloseHandle`. */
+export type WindowsHandle = BunFfi.Pointer | bigint;
+
+export function windowsCloseHandle(handle: WindowsHandle): void {
+  loaded().kernel32.CloseHandle(handle);
+}
+
+const ERROR_FILE_NOT_FOUND = 2;
+const ERROR_ALREADY_EXISTS = 183;
+const ERROR_MORE_DATA = 234;
+const SYNCHRONIZE = 0x0010_0000;
+/** A job's rights: add a process, read its processes, end them. */
+export const JOB_OBJECT_ASSIGN_PROCESS = 0x1;
+export const JOB_OBJECT_QUERY = 0x4;
+export const JOB_OBJECT_TERMINATE = 0x8;
+const JOB_OBJECT_BASIC_PROCESS_ID_LIST = 3;
+const CTRL_BREAK_EVENT = 1;
+const SDDL_REVISION_1 = 1;
+
+/**
+ * Creates the named job object `name` (`Local\\…`, this session's namespace)
+ * whose access list lets only this account and SYSTEM in, without
+ * kill-on-close: its processes outlive every handle to it. A job of that name
+ * that exists already is refused (a WindowsApiError with code 183), never
+ * joined: whoever made it controls it.
+ */
+export function windowsCreateJob(name: string): WindowsHandle {
+  const { kernel32, advapi32 } = loaded();
+  const descriptor = new BigUint64Array(1);
+  // P: no entries inherited from above; GA: every right; SY: SYSTEM.
+  if (!advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(wide(`D:P(A;;GA;;;${windowsUserSid()})(A;;GA;;;SY)`), SDDL_REVISION_1, descriptor, null))
+    throw new WindowsApiError("ConvertStringSecurityDescriptorToSecurityDescriptor", kernel32.GetLastError());
+  try {
+    // SECURITY_ATTRIBUTES: { DWORD nLength; LPVOID lpSecurityDescriptor; BOOL bInheritHandle }, 24 bytes on 64-bit Windows.
+    const attributes = new Uint8Array(24);
+    const view = new DataView(attributes.buffer);
+    view.setUint32(0, 24, true);
+    view.setBigUint64(8, descriptor[0]!, true);
+    const job = kernel32.CreateJobObjectW(attributes, wide(name));
+    const code = kernel32.GetLastError();
+    if (!job) throw new WindowsApiError(`CreateJobObject(${name})`, code);
+    if (code === ERROR_ALREADY_EXISTS) {
+      kernel32.CloseHandle(job);
+      throw new WindowsApiError(`CreateJobObject(${name}): it exists already`, code);
+    }
+    return job;
+  } finally {
+    kernel32.LocalFree(address(descriptor[0]!));
+  }
+}
+
+/** The named job `name` with `access`, or null when no job has that name: it
+ * never existed, or its last process ended and its last handle closed. */
+export function windowsOpenJob(name: string, access: number): WindowsHandle | null {
+  const { kernel32 } = loaded();
+  const job = kernel32.OpenJobObjectW(access, 0, wide(name));
+  if (job) return job;
+  const code = kernel32.GetLastError();
+  if (code === ERROR_FILE_NOT_FOUND) return null;
+  throw new WindowsApiError(`OpenJobObject(${name})`, code);
+}
+
+/** Puts this process into `job` (it needs JOB_OBJECT_ASSIGN_PROCESS): every
+ * process it starts from then on is in the job too. */
+export function windowsJoinJob(job: WindowsHandle): void {
+  const { kernel32 } = loaded();
+  if (!kernel32.AssignProcessToJobObject(job, address(CURRENT_PROCESS))) throw new WindowsApiError("AssignProcessToJobObject", kernel32.GetLastError());
+}
+
+/** The processes `job` holds now (it needs JOB_OBJECT_QUERY). */
+export function windowsJobProcessIds(job: WindowsHandle): number[] {
+  const { kernel32 } = loaded();
+  for (let capacity = 64; capacity <= 1 << 16; capacity *= 4) {
+    // JOBOBJECT_BASIC_PROCESS_ID_LIST: { DWORD assigned; DWORD listed; ULONG_PTR ids[] }.
+    const buffer = new Uint8Array(8 + 8 * capacity);
+    if (kernel32.QueryInformationJobObject(job, JOB_OBJECT_BASIC_PROCESS_ID_LIST, buffer, buffer.byteLength, null)) {
+      const view = new DataView(buffer.buffer);
+      const listed = Math.min(view.getUint32(4, true), capacity);
+      return Array.from({ length: listed }, (_, index) => Number(view.getBigUint64(8 + index * 8, true))).filter((pid) => pid > 0);
+    }
+    const code = kernel32.GetLastError();
+    if (code !== ERROR_MORE_DATA) throw new WindowsApiError("QueryInformationJobObject", code);
+  }
+  throw new Error("A job held more than 65536 processes");
+}
+
+/** Ends every process of `job` at once, with `exitCode` (it needs
+ * JOB_OBJECT_TERMINATE): Windows' kill, which nothing can refuse. */
+export function windowsTerminateJob(job: WindowsHandle, exitCode: number): void {
+  const { kernel32 } = loaded();
+  if (!kernel32.TerminateJobObject(job, exitCode >>> 0)) throw new WindowsApiError("TerminateJobObject", kernel32.GetLastError());
+}
+
+/**
+ * Sends Ctrl+Break to process group `group`: a console program's polite stop,
+ * the one a process group can get (Ctrl+C can't be sent to one). Windows sends
+ * console events only within a console, so this process attaches to the
+ * console of the first of `candidates` that has one, sends it, and detaches
+ * again. Only for a process without a console of its own (AttachConsole
+ * refuses one that has one), which must not be in `group`: a member of the
+ * group that is attached to the console gets the event too. Returns the PID
+ * whose console it used; null when none of them had one.
+ */
+export function windowsBreakProcessGroup(candidates: readonly number[], group: number): number | null {
+  const { kernel32 } = loaded();
+  for (const pid of candidates) {
+    if (!kernel32.AttachConsole(pid)) continue;
+    try {
+      if (kernel32.GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, group)) return pid;
+    } finally {
+      kernel32.FreeConsole();
+    }
+  }
+  return null;
+}
+
+/** A handle to process `pid` for its exit code, which keeps the process (and
+ * its PID) from going away while it is open; null when no process has the PID. */
+export function windowsOpenProcess(pid: number): WindowsHandle | null {
+  const { kernel32 } = loaded();
+  const handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid);
+  if (handle) return handle;
+  const code = kernel32.GetLastError();
+  if (code === ERROR_INVALID_PARAMETER) return null;
+  throw new WindowsApiError(`OpenProcess(${pid})`, code);
+}
+
+/** The exit code of the process `handle` opens, all 32 bits of it, as Windows'
+ * own tools show it (cmd's %ERRORLEVEL%, PowerShell's $LASTEXITCODE): a
+ * signed number, so Ctrl+C's STATUS_CONTROL_C_EXIT (0xC000013A) is
+ * -1073741510. Bun's child processes report only its low 8 bits (58 for
+ * that one). Null while the process runs (an exit code of 259, STILL_ACTIVE,
+ * reads as running too). */
+export function windowsExitCode(handle: WindowsHandle): number | null {
+  const { kernel32 } = loaded();
+  const code = new Uint32Array(1);
+  if (!kernel32.GetExitCodeProcess(handle, code)) throw new WindowsApiError("GetExitCodeProcess", kernel32.GetLastError());
+  return code[0] === STILL_ACTIVE ? null : code[0]! | 0;
+}
+
+/** Ends this process at once with `code`, all 32 bits of it: Bun's
+ * `process.exit` keeps only the low 8. Nothing else runs afterwards. */
+export function windowsExitProcess(code: number): never {
+  loaded().kernel32.ExitProcess(code >>> 0);
+  throw new Error("ExitProcess returned");
+}

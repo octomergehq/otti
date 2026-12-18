@@ -1,0 +1,43 @@
+# An Octomerge worker with Docker Compose. Settings → Workers makes the
+# one-time enrollment token and shows this file with your label, address and
+# version. Replace my-worker, the token and the address, then:
+#
+#   docker compose up -d
+#   docker compose logs -f worker
+#
+# The token works once, within an hour. The first start saves the worker's
+# sign-in in the volume, so later starts (docker compose down and up, a new
+# image) need no new token. docker compose down -v would delete the volume
+# with the worker's workspace: don't. A newer image is a new tag of
+# ghcr.io/octomergehq/otti-worker.
+#
+# latest is the image of Octomerge's current release, which the worker
+# updates from by itself; docker compose pull && docker compose up -d brings a
+# newer image. A version's own tag, such as the one Settings shows, never
+# changes.
+#
+# The project is named after the worker, so its container (my-worker-worker-1)
+# and volume (my-worker_home) are too, wherever this file is: without a name,
+# Compose names the project after the file's directory, and two workers' files
+# in directories of the same name would share one container and one volume.
+name: my-worker
+
+services:
+  worker:
+    image: ghcr.io/octomergehq/otti-worker:latest
+    hostname: my-worker
+    restart: unless-stopped
+    # Time to end its commands and release its workspace on a stop.
+    stop_grace_period: 90s
+    environment:
+      OTTI_BASE_URL: https://octomerge.dev
+      OTTI_WORKER_LABEL: my-worker
+      OTTI_ENROLL_TOKEN: r5de_REPLACE_WITH_YOUR_TOKEN
+      # OTTI_WORKER_REMOTE: "1"   # for a token made for a Remote
+      # OTTI_WORKER_DESCRIPTION: Compose worker on my server
+    volumes:
+      - home:/home/r5d
+
+volumes:
+  # The worker's home: its sign-in, its workspace and caches.
+  home: {}

@@ -1,0 +1,62 @@
+/** The environment every process the worker spawns for the user runs with.
+ *
+ * It is the host account's own environment, as the worker itself was started
+ * with — HOME, PATH, agent sockets, configs — with only a UTF-8 locale added
+ * when the host set none. The worker is a machine boundary, not a sandbox:
+ * shells and agents behave exactly like the host user, and isolation is a
+ * dedicated account or machine, never an environment variable. Re-pointing
+ * HOME at the checkout was tried and abandoned: tools that ignore HOME
+ * confused more than it isolated, and the caches that honoured it landed
+ * inside checkouts, where the publication guard measured them and two workers
+ * conflicted on them.
+ *
+ * A worker npx started has the environment of the person who ran npx: its
+ * launcher already removed what npm's exec added (`npm_*` and its PATH
+ * prefix). The variables the worker's own launcher and updater pass to
+ * the worker process are not given on either: `R5D_CLIENT_LAUNCH`,
+ * `R5D_CLIENT_UPDATE_CHILD`, and `R5D_CLIENT_UPDATE_RESTARTED`, which
+ * launchers installed from an older release set on a client they start again
+ * after an update's restart (no client reads it any more, but those launchers
+ * keep running until their install is replaced); nor the life vest's
+ * `R5D_LIFE_VEST`, which names where the worker writes its heartbeat.
+ *
+ * On Windows (a native remote) the search path is `Path` and every variable
+ * name compares without regard to case, so no POSIX PATH is added beside it,
+ * and `SystemRoot`, `windir`, `ComSpec`, `PATHEXT`, `TEMP` and `TMP` stay as
+ * the host has them: a program started without `SystemRoot` loses Winsock and
+ * its crypto. */
+const LAUNCHER_VARIABLES = new Set(["R5D_CLIENT_LAUNCH", "R5D_CLIENT_UPDATE_CHILD", "R5D_CLIENT_UPDATE_RESTARTED", "R5D_LIFE_VEST"]);
+export function hostEnvironment(): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [name, value] of Object.entries(process.env)) if (typeof value === "string" && !LAUNCHER_VARIABLES.has(name)) env[name] = value;
+  if (process.platform !== "win32" && !env.PATH) env.PATH = "/usr/local/bin:/usr/bin:/bin";
+  if (!environmentValue(env, "LANG") && !environmentValue(env, "LC_ALL")) env.LANG = "C.UTF-8";
+  return env;
+}
+
+/** The name `env` holds `name` under: itself, or on Windows, where names
+ * compare without regard to case, the spelling `env` uses (`Path` for PATH). */
+export function environmentName(env: Record<string, string>, name: string, platform: NodeJS.Platform = process.platform): string | undefined {
+  if (name in env) return name;
+  if (platform !== "win32") return undefined;
+  const folded = name.toLowerCase();
+  return Object.keys(env).find((key) => key.toLowerCase() === folded);
+}
+
+export function environmentValue(env: Record<string, string>, name: string, platform: NodeJS.Platform = process.platform): string | undefined {
+  const key = environmentName(env, name, platform);
+  return key === undefined ? undefined : env[key];
+}
+
+/** Sets every variable of `values` in `env`. On Windows a variable replaces
+ * the one `env` holds under another spelling (PATH replaces `Path`) instead
+ * of standing beside it: Windows would pass a child both, and which of the
+ * two it reads is not defined. */
+export function mergeEnvironment(env: Record<string, string>, values: Record<string, string>, platform: NodeJS.Platform = process.platform): Record<string, string> {
+  for (const [name, value] of Object.entries(values)) {
+    const existing = environmentName(env, name, platform);
+    if (existing !== undefined && existing !== name) delete env[existing];
+    env[name] = value;
+  }
+  return env;
+}

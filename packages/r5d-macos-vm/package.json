@@ -1,0 +1,35 @@
+{
+  "name": "@ricsam/r5d-macos-vm",
+  "version": "0.0.196",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/cjs/cli.cjs",
+  "module": "./dist/mjs/cli.mjs",
+  "types": "./dist/types/cli.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/types/cli.d.ts",
+      "import": "./dist/mjs/cli.mjs",
+      "require": "./dist/cjs/cli.cjs"
+    },
+    "./front-door": {
+      "types": "./dist/types/front-door.d.ts",
+      "import": "./dist/mjs/front-door.mjs",
+      "require": "./dist/cjs/front-door.cjs"
+    }
+  },
+  "bin": {
+    "r5d-macos-vm": "dist/cjs/main.cjs"
+  },
+  "scripts": {
+    "build": "bun ../../scripts/build.ts r5d-macos-vm",
+    "typecheck": "tsc --noEmit --project tsconfig.json"
+  },
+  "dependencies": {
+    "@ricsam/r5d-api": "workspace:*"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

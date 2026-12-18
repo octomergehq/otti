@@ -1,0 +1,21 @@
+apiVersion: v2
+# The chart's name is the last segment of where it is published
+# (oci://ghcr.io/octomergehq/charts/otti-worker): `helm push` appends it.
+name: otti-worker
+description: An Octomerge worker in Kubernetes, enrolled with a one-time token from Settings → Workers, with its home on a persistent volume.
+type: application
+# The release packages the chart for every CLI version a server can name,
+# at that version (oci://ghcr.io/octomergehq/charts/otti-worker --version <version>):
+# both version and appVersion become it, and the image's tag defaults to
+# appVersion. Installed from a checkout, set image.tag.
+version: 0.0.0
+appVersion: "0.0.0"
+# fsGroupChangePolicy (OnRootMismatch) is part of Kubernetes from 1.23.
+kubeVersion: ">=1.23.0-0"
+home: https://octomerge.dev
+keywords:
+  - octomerge
+  - worker
+  - agents
+annotations:
+  artifacthub.io/license: MIT

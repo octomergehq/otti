@@ -1,0 +1,17 @@
+{
+  "name": "@octomerge/otti",
+  "version": "0.0.196",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "main": "./bin/otti.cjs",
+  "exports": {
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "otti": "bin/otti.cjs"
+  },
+  "dependencies": {
+    "@ricsam/r5dctl": "workspace:*"
+  }
+}

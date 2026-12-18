@@ -1,0 +1,41 @@
+# An Octomerge browser with Docker Compose (README.md in this folder). Replace
+# my-browser and the address; keep this file beside
+# chrome-seccomp.json (in this folder, and in the image at
+# /usr/local/share/r5d-browser/chrome-seccomp.json). Sign the volume in once
+# (Settings → Browser shows the command with its --pair token):
+#
+#   docker compose run --rm --no-deps browser otti-browser auth --base-url https://octomerge.dev
+#   docker compose up -d
+#   docker compose logs -f browser
+#
+# latest is the image of Octomerge's current release with the newest Chrome.
+# A newer Chrome: docker compose pull && docker compose up -d.
+# docker compose down -v would delete the volume with the browser's sign-in
+# and Chrome's profiles: don't, unless that is what you want.
+name: my-browser
+
+services:
+  browser:
+    image: ghcr.io/octomergehq/otti-browser:latest
+    hostname: my-browser
+    restart: unless-stopped
+    # Time to finish the current browser action and close Chrome on a stop.
+    stop_grace_period: 60s
+    # Chrome's sandbox needs this profile: Docker's default refuses its user namespaces.
+    security_opt:
+      - seccomp=./chrome-seccomp.json
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    shm_size: 2gb
+    mem_limit: 4g
+    cpus: 2
+    environment:
+      OTTI_BASE_URL: https://octomerge.dev
+      # OTTI_BROWSER_AUTO_UPDATE: "0"   # keep the image's otti-browser
+    volumes:
+      - home:/home/r5d
+
+volumes:
+  # The browser's home: its sign-in, Chrome's profiles and the client's state.
+  home: {}

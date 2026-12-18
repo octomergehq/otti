@@ -1,0 +1,514 @@
+import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  fsyncSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  rmSync,
+  writeSync,
+} from "node:fs";
+import { join } from "node:path";
+import { privateAccessProblem, sameFile } from "@ricsam/r5d-api/private-access";
+import { ExecutorError, type OutputOrder, type RunReceipt, type StreamRead } from "./protocol";
+
+const windows = process.platform === "win32";
+
+/** A private directory of this user, made when missing: mode 0700 and owned by
+ * this user on macOS and Linux; on Windows, whose modes and owners say nothing,
+ * owned by this account (or SYSTEM or Administrators) with an access list that
+ * lets nobody else in (`privateAccessProblem`), as a directory in the user's
+ * profile is by inheritance. */
+export function privateDirectory(path: string): void {
+  mkdirSync(path, { mode: 0o700, recursive: true });
+  const stat = lstatSync(path);
+  if (!stat.isDirectory() || stat.isSymbolicLink()) throw new ExecutorError("insecure_directory");
+  if (windows) {
+    const problem = privateAccessProblem(path, stat, "directory");
+    if (problem) throw new ExecutorError("insecure_directory", `${path} is not private: ${problem}`);
+    return;
+  }
+  if (stat.uid !== process.getuid?.() || stat.mode & 0o077) throw new ExecutorError("insecure_directory");
+}
+
+/** Opens a private regular file of this user for reading, without following a
+ * link: owned by this user and inaccessible to others (on Windows,
+ * `privateAccessProblem`), at most `maxBytes`, and with one link when
+ * `singleLink`. Windows has no O_NOFOLLOW (it is undefined there and ORs in as
+ * nothing), so there the file is checked not to be a link first, and the
+ * opened file to be the one checked (`sameFile`). Throws `code` otherwise,
+ * and the file system's own error (ENOENT) for a missing file. */
+export function openPrivateFile(path: string, code: string, maxBytes: number, options: { singleLink?: boolean } = {}): number {
+  const named = windows ? lstatSync(path) : null;
+  if (named && (named.isSymbolicLink() || !named.isFile())) throw new ExecutorError(code);
+  const fd = openSync(path, constants.O_RDONLY | (windows ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK));
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > maxBytes || (options.singleLink && stat.nlink !== 1)) throw new ExecutorError(code);
+    if (named) {
+      if (!sameFile(named, stat)) throw new ExecutorError(code);
+      const problem = privateAccessProblem(path, stat, "file");
+      if (problem) throw new ExecutorError(code, `${path} is not private: ${problem}`);
+    } else if (stat.uid !== process.getuid?.() || stat.mode & 0o077) throw new ExecutorError(code);
+    return fd;
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
+}
+export function readPrivateJson(path: string): unknown {
+  const fd = openPrivateFile(path, "insecure_config", 1024 * 1024);
+  try {
+    return JSON.parse(readFileSync(fd, "utf8"));
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** `renameSync`, tried again for a moment on Windows while another program
+ * (an antivirus scanner, the indexer) holds the target open without letting
+ * it be replaced (EPERM, EBUSY, EACCES). */
+export function renamePatiently(from: string, to: string): void {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      renameSync(from, to);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code ?? "";
+      if (!windows || attempt >= 20 || !["EPERM", "EBUSY", "EACCES"].includes(code)) throw error;
+      Bun.sleepSync(50);
+    }
+  }
+}
+
+function privateDatabase(path: string): Database {
+  // SQLite copies the main file's mode when creating its journal/WAL/SHM.
+  // Provision it before opening: chmod after schema writes leaves public
+  // companions behind under the ordinary 022 umask.
+  try {
+    closeSync(openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (windows ? 0 : constants.O_NOFOLLOW), 0o600));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  }
+  for (const file of [path, `${path}-journal`, `${path}-wal`, `${path}-shm`]) {
+    try {
+      const stat = lstatSync(file);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) throw new ExecutorError("insecure_store_file");
+      if (windows) {
+        const problem = privateAccessProblem(file, stat, "file");
+        if (problem) throw new ExecutorError("insecure_store_file", `${file} is not private: ${problem}`);
+      } else if (stat.uid !== process.getuid?.() || stat.mode & 0o077) throw new ExecutorError("insecure_store_file");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+  return new Database(path);
+}
+
+/** Format of the executor store (`receipts.sqlite`), recorded in its `identity`
+ * row. A keeper reports it, so the worker and the server know which store
+ * format an adopted keeper writes. The `run_hosts` and `output_rotation`
+ * tables and `output_order` (`host-output-order-v1`) are additions an
+ * earlier keeper never reads. */
+export const EXECUTOR_STORE_FORMAT = 1;
+
+type Stream = "stdout" | "stderr";
+/** Where a stream's bytes are: the current file holds logical offsets from
+ * `base`, and after a rotation the previous file holds `[prevBase, base)`. */
+type Rotation = { prevBase: number | null; base: number };
+/** A stream as the order records it. */
+type StreamCode = 0 | 1;
+const STREAMS: readonly [Stream, Stream] = ["stdout", "stderr"];
+const streamCode = (stream: Stream): StreamCode => (stream === "stdout" ? 0 : 1);
+/** One row of a run's output order: `length` bytes of one stream from its
+ * byte `start`, which arrived after every row with a lower `seq`. */
+type OrderRow = { seq: number; stream: StreamCode; start: number; length: number };
+/** The most order rows a run keeps (a row per change of stream). Past it the
+ * oldest go, and the bytes they covered read as written before every row
+ * left: a run that switches streams a million times keeps the order of its
+ * latest 200 000 switches. */
+export const OUTPUT_ORDER_MAX_ROWS = 200_000;
+/** Rows an ordered read takes from the store at a time. */
+const ORDER_PAGE = 1024;
+/** An ordered read (`orderedRead`): each stream's bytes, as `read` answers
+ * them, and the order they were written in. */
+export type OrderedRead = { stdout: StreamRead; stderr: StreamRead; order: OutputOrder };
+
+/** Single host authority: a separate rollback-mode SQLite exclusive lock survives no process death. */
+export class ExecutorStore {
+  readonly db!: Database;
+  private readonly lock: Database;
+  /**
+   * `epoch` is what the host's processes share until it restarts
+   * (`hostProcessEpoch`). A run recorded under another epoch ended with the
+   * host: it is settled `cancelled` with reason `host_restarted` instead of
+   * becoming unknown.
+   */
+  constructor(
+    readonly root: string,
+    installationId: string,
+    workerId: string,
+    epoch: string | null = null,
+  ) {
+    privateDirectory(root);
+    this.lock = privateDatabase(join(root, "authority.lock.sqlite"));
+    try {
+      this.lock.exec(
+        "PRAGMA busy_timeout=0; PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; CREATE TABLE IF NOT EXISTS keeper_lock (id INTEGER)",
+      );
+    } catch {
+      this.lock.close();
+      throw new ExecutorError("executor_already_running");
+    }
+    try {
+      this.db = privateDatabase(join(root, "receipts.sqlite"));
+      this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;
+        CREATE TABLE IF NOT EXISTS identity (id INTEGER PRIMARY KEY CHECK (id=1), installation TEXT NOT NULL, worker TEXT NOT NULL, version INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS authority (id INTEGER PRIMARY KEY CHECK (id=1), fence TEXT NOT NULL, valid_until INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, receipt TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS actions (run_id TEXT NOT NULL REFERENCES runs(id), id TEXT NOT NULL, hash TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY(run_id,id));
+        CREATE TABLE IF NOT EXISTS run_hosts (run_id TEXT PRIMARY KEY, epoch TEXT, start_ticks INTEGER);
+        CREATE TABLE IF NOT EXISTS output_rotation (run_id TEXT NOT NULL, stream TEXT NOT NULL, prev_base INTEGER, base INTEGER NOT NULL, PRIMARY KEY(run_id,stream));
+        CREATE TABLE IF NOT EXISTS output_order (run_id TEXT NOT NULL, seq INTEGER NOT NULL, stream INTEGER NOT NULL, start INTEGER NOT NULL, length INTEGER NOT NULL, PRIMARY KEY(run_id,seq)) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS output_order_stream ON output_order(run_id,stream,start);`);
+      const identity = this.db.query("SELECT * FROM identity WHERE id=1").get() as {
+        installation: string;
+        worker: string;
+        version: number;
+      } | null;
+      if (identity && (identity.installation !== installationId || identity.worker !== workerId || identity.version !== EXECUTOR_STORE_FORMAT))
+        throw new ExecutorError("wrong_store_identity");
+      if (!identity) this.db.query("INSERT INTO identity VALUES (1,?,?,?)").run(installationId, workerId, EXECUTOR_STORE_FORMAT);
+      privateDirectory(join(root, "output"));
+      privateDirectory(join(root, "secrets"));
+      // Admission is never replayed. No guessing about PIDs following a daemon
+      // crash/reboot: a run is settled only when its host restarted since (its
+      // processes are gone); the executor checks the rest (reconcileOrphans).
+      // That holds for a run a previous keeper had left unresolved too.
+      for (const receipt of this.all()) {
+        if (receipt.state === "accepted" || receipt.state === "running" || receipt.state === "unknown") {
+          const recorded = this.host(receipt.operationId)?.epoch;
+          if (epoch && recorded && recorded !== epoch) {
+            receipt.state = "cancelled";
+            receipt.reason = "host_restarted";
+            receipt.stdinClosed = true;
+          } else if (receipt.state !== "unknown") {
+            receipt.state = "unknown";
+            receipt.reason = "executor_restarted_reconciliation_required";
+          } else continue;
+          this.put(receipt);
+        }
+      }
+      this.db.exec("UPDATE actions SET state='unknown' WHERE state='accepted'; UPDATE authority SET valid_until=0; DELETE FROM actions WHERE run_id IN (SELECT id FROM runs WHERE json_extract(receipt,'$.state') IN ('completed','cancelled'));");
+      // Only this locked, private daemon-owned directory; never arbitrary credential paths.
+      rmSync(join(root, "secrets"), { recursive: true });
+      privateDirectory(join(root, "secrets"));
+    } catch (error) {
+      this.db?.close();
+      this.lock.close();
+      throw error;
+    }
+  }
+  all(): RunReceipt[] {
+    return (this.db.query("SELECT receipt FROM runs").all() as { receipt: string }[]).map((row) => JSON.parse(row.receipt));
+  }
+  /** The runs whose outcome is unknown: their processes could not be
+   * confirmed stopped, or their keeper restarted. Each holds its slot. */
+  unresolved(): RunReceipt[] {
+    return (this.db.query("SELECT receipt FROM runs WHERE json_extract(receipt,'$.state')='unknown'").all() as { receipt: string }[]).map((row) => JSON.parse(row.receipt));
+  }
+  get(id: string): RunReceipt | null {
+    const row = this.db.query("SELECT receipt FROM runs WHERE id=?").get(id) as { receipt: string } | null;
+    return row ? JSON.parse(row.receipt) : null;
+  }
+  put(receipt: RunReceipt): void {
+    const write=()=>this.db.query("INSERT INTO runs VALUES (?,?) ON CONFLICT(id) DO UPDATE SET receipt=excluded.receipt").run(receipt.operationId,JSON.stringify(receipt));
+    if(receipt.state!=="completed" && receipt.state!=="cancelled") { write(); return; }
+    // A durable final process state refuses every future input/resize and
+    // makes cancellation a no-op. It owns retirement of its control ledger;
+    // the state and deletion commit together, including after a lost ACK.
+    this.db.transaction(()=>{write();this.db.query("DELETE FROM actions WHERE run_id=?").run(receipt.operationId);}).immediate();
+  }
+  /** The host a run's processes started on: its epoch and the leader's start
+   * (`processStartTicks`), recorded at spawn. */
+  recordHost(id: string, epoch: string | null, startTicks: number | undefined): void {
+    this.db.query("INSERT INTO run_hosts VALUES (?,?,?) ON CONFLICT(run_id) DO UPDATE SET epoch=excluded.epoch,start_ticks=excluded.start_ticks")
+      .run(id, epoch, startTicks ?? null);
+  }
+  host(id: string): { epoch: string | null; startTicks: number | null } | null {
+    const row = this.db.query("SELECT epoch,start_ticks FROM run_hosts WHERE run_id=?").get(id) as { epoch: string | null; start_ticks: number | null } | null;
+    return row ? { epoch: row.epoch, startTicks: row.start_ticks } : null;
+  }
+  /** A run's output file. A run's ID may hold `:` (an agent's
+   * `shell:agent:…`), which names an alternate data stream on NTFS, and
+   * differ from another only in case, which NTFS does not tell apart: on
+   * Windows the file is named after the ID's SHA-256 instead. */
+  outputPath(id: string, stream: Stream): string {
+    return join(this.root, "output", `${windows ? createHash("sha256").update(id).digest("hex") : id}.${stream}`);
+  }
+  private previousPath(id: string, stream: Stream): string {
+    return `${this.outputPath(id, stream)}.prev`;
+  }
+  private rotation(id: string, stream: Stream): Rotation {
+    const row = this.db.query("SELECT prev_base,base FROM output_rotation WHERE run_id=? AND stream=?").get(id, stream) as { prev_base: number | null; base: number } | null;
+    return row ? { prevBase: row.prev_base, base: row.base } : { prevBase: null, base: 0 };
+  }
+  /** The oldest byte of a stream still kept: output beyond the budget drops
+   * its oldest bytes. */
+  droppedBytes(id: string, stream: Stream): number {
+    const rotation = this.rotation(id, stream);
+    return rotation.prevBase ?? rotation.base;
+  }
+  private syncOutputDirectory(): void {
+    // Windows opens no directory for an fsync (EPERM), and NTFS journals its
+    // directories (`syncDirectory` in private-access.ts).
+    if (windows) return;
+    const directory = openSync(join(this.root, "output"), constants.O_RDONLY | constants.O_DIRECTORY);
+    try {
+      fsyncSync(directory);
+    } finally {
+      closeSync(directory);
+    }
+  }
+  /**
+   * Appends output whose first byte has logical offset `total`. A stream keeps
+   * at most two files of `segmentBytes`: once the current one would grow
+   * past it, it becomes the previous one (replacing the oldest) and a new one
+   * starts, so a run that prints forever keeps its latest output instead of
+   * ending at the budget. Answers the oldest byte still kept.
+   */
+  append(id: string, stream: Stream, data: Buffer, total: number, segmentBytes: number): number {
+    let rotation = this.rotation(id, stream);
+    const current = total - rotation.base;
+    if (current > 0 && current + data.length > segmentBytes) {
+      // The rename replaces the oldest segment atomically; the row follows.
+      renamePatiently(this.outputPath(id, stream), this.previousPath(id, stream));
+      this.syncOutputDirectory();
+      const kept = rotation.base;
+      rotation = { prevBase: kept, base: total };
+      this.db.transaction(() => {
+        this.db.query("INSERT INTO output_rotation VALUES (?,?,?,?) ON CONFLICT(run_id,stream) DO UPDATE SET prev_base=excluded.prev_base,base=excluded.base")
+          .run(id, stream, kept, total);
+        // The order of the bytes dropped goes with them: the stream's rows
+        // that end at or before the oldest byte kept.
+        this.db.query("DELETE FROM output_order WHERE run_id=? AND stream=? AND start<? AND start+length<=?").run(id, streamCode(stream), kept, kept);
+      })();
+    }
+    const fd = openSync(
+      this.outputPath(id, stream),
+      constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | (windows ? 0 : constants.O_NOFOLLOW),
+      0o600,
+    );
+    try {
+      let offset = 0;
+      while (offset < data.length) offset += writeSync(fd, data, offset);
+      fsyncSync(fd); // Data before publishing its durable byte offset.
+      this.syncOutputDirectory(); // Persist first-create directory entry too.
+    } finally {
+      closeSync(fd);
+    }
+    return rotation.prevBase ?? rotation.base;
+  }
+  /** Bytes of a stream from `offset` up to `end` (at most `max`). A read
+   * from before the oldest byte still kept starts at that byte and says so
+   * (`offset`); one that starts in the previous file goes on in the current
+   * one, so a read comes up short only at `end`. */
+  read(id: string, stream: Stream, offset: number, end: number, max: number): StreamRead {
+    const { bytes, start } = this.readBytes(id, stream, offset, end, max);
+    return { base64: bytes.toString("base64"), nextOffset: start + bytes.length, ...(start === offset ? {} : { offset: start }) };
+  }
+  /** `read`'s bytes, and the byte of the stream they start at. */
+  private readBytes(id: string, stream: Stream, offset: number, end: number, max: number): { bytes: Buffer; start: number } {
+    if (offset > end) throw new ExecutorError("invalid_offset");
+    const rotation = this.rotation(id, stream);
+    const start = Math.max(offset, rotation.prevBase ?? rotation.base);
+    const buffer = Buffer.alloc(Math.max(0, Math.min(end - start, max)));
+    // The previous file holds [prevBase, base), the current one from base.
+    let n = 0;
+    if (start < rotation.base) n = this.readFile(this.previousPath(id, stream), start - rotation.prevBase!, buffer, 0, Math.min(buffer.length, rotation.base - start));
+    this.readFile(this.outputPath(id, stream), start + n - rotation.base, buffer, n, buffer.length - n);
+    return { bytes: buffer, start };
+  }
+  /** Fills `length` bytes of `buffer` from `at` with the file's bytes from
+   * `position`; `output_truncated` when it does not hold them. */
+  private readFile(path: string, position: number, buffer: Buffer, at: number, length: number): number {
+    if (length <= 0) return 0;
+    if (!existsSync(path)) throw new ExecutorError("output_truncated");
+    const fd = openSync(path, constants.O_RDONLY | (windows ? 0 : constants.O_NOFOLLOW));
+    try {
+      let n = 0;
+      while (n < length) {
+        const read = readSync(fd, buffer, at + n, length - n, position + n);
+        if (!read) throw new ExecutorError("output_truncated");
+        n += read;
+      }
+      return n;
+    } finally {
+      closeSync(fd);
+    }
+  }
+  /**
+   * Records that `length` bytes of a pipe run's `stream`, from its byte
+   * `start`, arrived after everything recorded of the run before them
+   * (`host-output-order-v1`), and writes the run's receipt as `put` does, in
+   * one transaction: the receipt never counts a byte its order lacks. A row
+   * grows while the same stream goes on writing; a change of stream starts
+   * the next one. Past OUTPUT_ORDER_MAX_ROWS rows the oldest go. A PTY has
+   * stdout alone and records no order.
+   */
+  recordOutput(receipt: RunReceipt, stream: Stream, start: number, length: number): void {
+    const id = receipt.operationId, code = streamCode(stream);
+    this.db.transaction(() => {
+      if (length > 0) {
+        const last = this.db.query("SELECT seq,stream,start,length FROM output_order WHERE run_id=? ORDER BY seq DESC LIMIT 1").get(id) as OrderRow | null;
+        if (last && last.stream === code && last.start + last.length === start)
+          this.db.query("UPDATE output_order SET length=length+? WHERE run_id=? AND seq=?").run(length, id, last.seq);
+        else {
+          const seq = last ? last.seq + 1 : 0;
+          this.db.query("INSERT INTO output_order VALUES (?,?,?,?,?)").run(id, seq, code, start, length);
+          if (seq >= OUTPUT_ORDER_MAX_ROWS) this.db.query("DELETE FROM output_order WHERE run_id=? AND seq<=?").run(id, seq - OUTPUT_ORDER_MAX_ROWS);
+        }
+      }
+      this.put(receipt);
+    }).immediate();
+  }
+  /** Whether the keeper recorded the order of a run's output: a pipe run
+   * that wrote something, started by a keeper with `host-output-order-v1`. */
+  private hasOrder(id: string): boolean {
+    return this.db.query("SELECT 1 FROM output_order WHERE run_id=? LIMIT 1").get(id) !== null;
+  }
+  /** Where a stream's rows begin and end (the start of its first row, the
+   * end of its last), or null when it has none. */
+  private orderSpan(id: string, code: StreamCode): { first: number; last: number } | null {
+    const first = this.db.query("SELECT start FROM output_order WHERE run_id=? AND stream=? ORDER BY start LIMIT 1").get(id, code) as { start: number } | null;
+    if (!first) return null;
+    const last = this.db.query("SELECT start+length AS end FROM output_order WHERE run_id=? AND stream=? ORDER BY start DESC LIMIT 1").get(id, code) as { end: number };
+    return { first: first.start, last: last.end };
+  }
+  /** The `seq` of a stream's first row that ends after its byte `position`,
+   * or null when none does. A stream's rows follow each other without gaps,
+   * so it is the row holding that byte, or the first row when the byte is
+   * before it. */
+  private orderRowAfter(id: string, code: StreamCode, position: number): number | null {
+    const holding = this.db.query("SELECT seq,start,length FROM output_order WHERE run_id=? AND stream=? AND start<=? ORDER BY start DESC LIMIT 1").get(id, code, position) as OrderRow | null;
+    if (holding && holding.start + holding.length > position) return holding.seq;
+    const next = this.db.query("SELECT seq FROM output_order WHERE run_id=? AND stream=? AND start>? ORDER BY start LIMIT 1").get(id, code, position) as { seq: number } | null;
+    return next?.seq ?? null;
+  }
+  /**
+   * Reads a run's output from `offsets` (stdout's, stderr's) in the order it
+   * was written, up to `max` bytes of both streams together
+   * (`host-output-order-v1`); `ends` are the receipt's byte counts. Null for a
+   * run whose order was not recorded (`hasOrder`): read it with `read`.
+   *
+   * The order is the run's rows by `seq`, each stream read on from where it
+   * stands, so a stream's bytes before its first row (their rows went past
+   * OUTPUT_ORDER_MAX_ROWS) read with that row. A stream without any row reads
+   * before every row, and bytes the receipt counts beyond a stream's last row
+   * after all of them. The read stops at the first row the budget or the
+   * receipt's count cuts, so it ends at a consistent cut: every byte written
+   * before its last byte is returned, or was before `offsets`. Each stream's
+   * bytes are then read as `read` reads them, from the oldest byte kept at
+   * the earliest.
+   */
+  orderedRead(id: string, offsets: readonly [number, number], ends: readonly [number, number], max: number): OrderedRead | null {
+    if (offsets[0] > ends[0] || offsets[1] > ends[1]) throw new ExecutorError("invalid_offset");
+    if (!this.hasOrder(id)) return null;
+    const from: [number, number] = [Math.max(offsets[0], this.droppedBytes(id, "stdout")), Math.max(offsets[1], this.droppedBytes(id, "stderr"))];
+    const { order, to } = this.walkOrder(id, from, ends, max);
+    const read = (s: StreamCode): StreamRead => {
+      const { bytes } = this.readBytes(id, STREAMS[s], from[s], to[s], to[s] - from[s]);
+      return { base64: bytes.toString("base64"), nextOffset: from[s] + bytes.length, ...(from[s] === offsets[s] ? {} : { offset: from[s] }) };
+    };
+    return { stdout: read(0), stderr: read(1), order };
+  }
+  /** The order of a read from `from` within `max` bytes, as `orderedRead`
+   * describes it, and where each stream's bytes in it end. */
+  private walkOrder(id: string, from: readonly [number, number], ends: readonly [number, number], max: number): { order: OutputOrder; to: [number, number] } {
+    const at: [number, number] = [from[0], from[1]], order: OutputOrder = [];
+    let budget = max;
+    /** Takes stream `s` on up to its byte `until`; false when the budget or
+     * the receipt's count stopped it short of that. */
+    const take = (s: StreamCode, until: number): boolean => {
+      const n = Math.max(0, Math.min(Math.min(until, ends[s]) - at[s], budget));
+      if (n > 0) {
+        const last = order.at(-1);
+        if (last && last[0] === s) last[1] += n;
+        else order.push([s, n]);
+        at[s] += n;
+        budget -= n;
+      }
+      return at[s] >= until;
+    };
+    const spans = [this.orderSpan(id, 0), this.orderSpan(id, 1)] as const;
+    for (const s of [0, 1] as const) if (!spans[s] && !take(s, ends[s])) return { order, to: at };
+    const firsts = ([0, 1] as const).flatMap((s) => {
+      const seq = spans[s] ? this.orderRowAfter(id, s, at[s]) : null;
+      return seq === null ? [] : [seq];
+    });
+    if (firsts.length) {
+      for (let after = Math.min(...firsts) - 1; ; ) {
+        const rows = this.db.query("SELECT seq,stream,start,length FROM output_order WHERE run_id=? AND seq>? ORDER BY seq LIMIT ?").all(id, after, ORDER_PAGE) as OrderRow[];
+        for (const row of rows) {
+          const end = row.start + row.length;
+          if (end > at[row.stream] && !take(row.stream, end)) return { order, to: at };
+        }
+        if (rows.length < ORDER_PAGE) break;
+        after = rows.at(-1)!.seq;
+      }
+    }
+    for (const s of [0, 1] as const) if (spans[s] && !take(s, ends[s])) return { order, to: at };
+    return { order, to: at };
+  }
+  /**
+   * Where a read of the last `max` bytes of a run's output, in the order it
+   * was written, starts: per stream, the first byte to return, for
+   * `orderedRead`. It walks `orderedRead`'s order from its end, the first row
+   * of each stream reaching down to the stream's oldest byte kept; a row the
+   * budget ends in is cut inside. Null for a run whose order was not recorded.
+   */
+  tailCut(id: string, ends: readonly [number, number], max: number): [number, number] | null {
+    if (!this.hasOrder(id)) return null;
+    const kept = [this.droppedBytes(id, "stdout"), this.droppedBytes(id, "stderr")] as const;
+    const cut: [number, number] = [ends[0], ends[1]];
+    let budget = max;
+    /** Takes stream `s` back to its byte `lower` from where it stands, or
+     * from `upper` when that is earlier; false once the budget is spent. */
+    const take = (s: StreamCode, lower: number, upper = cut[s]): boolean => {
+      cut[s] = Math.min(cut[s], upper);
+      const n = Math.max(0, Math.min(cut[s] - Math.max(lower, kept[s]), budget));
+      cut[s] -= n;
+      budget -= n;
+      return budget > 0;
+    };
+    const spans = [this.orderSpan(id, 0), this.orderSpan(id, 1)] as const;
+    // From the end: bytes beyond a stream's last row, the rows, then the
+    // streams without any row (each the mirror of `walkOrder`).
+    for (const s of [1, 0] as const) {
+      const span = spans[s];
+      if (span && !take(s, span.last)) return cut;
+    }
+    for (let before = Number.MAX_SAFE_INTEGER; ; ) {
+      const rows = this.db.query("SELECT seq,stream,start,length FROM output_order WHERE run_id=? AND seq<? ORDER BY seq DESC LIMIT ?").all(id, before, ORDER_PAGE) as OrderRow[];
+      for (const row of rows) {
+        const first = row.start === spans[row.stream]?.first;
+        if (!take(row.stream, first ? kept[row.stream] : row.start, row.start + row.length)) return cut;
+      }
+      if (rows.length < ORDER_PAGE) break;
+      before = rows.at(-1)!.seq;
+    }
+    for (const s of [1, 0] as const) if (!spans[s] && !take(s, kept[s])) return cut;
+    return cut;
+  }
+  close(): void {
+    this.db.close();
+    this.lock.close();
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "name": "@octomerge/otti-macos-vm",
+  "version": "0.0.196",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "main": "./bin/otti-macos-vm.cjs",
+  "exports": {
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "otti-macos-vm": "bin/otti-macos-vm.cjs"
+  },
+  "dependencies": {
+    "@ricsam/r5d-macos-vm": "workspace:*"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

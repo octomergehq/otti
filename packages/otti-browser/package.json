@@ -1,0 +1,21 @@
+{
+  "name": "@octomerge/otti-browser",
+  "version": "0.0.196",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "main": "./bin/otti-browser.mjs",
+  "exports": {
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "otti-browser": "bin/otti-browser.mjs"
+  },
+  "dependencies": {
+    "@ricsam/r5d-browser": "workspace:*"
+  },
+  "engines": {
+    "bun": ">=1.3.0",
+    "node": ">=18"
+  }
+}

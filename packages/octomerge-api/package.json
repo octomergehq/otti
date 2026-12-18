@@ -1,0 +1,25 @@
+{
+  "name": "@octomerge/api",
+  "version": "0.0.196",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "main": "./lib/index.cjs",
+  "module": "./lib/index.mjs",
+  "types": "./lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "import": "./lib/index.mjs",
+      "require": "./lib/index.cjs"
+    },
+    "./model-efforts": {
+      "types": "./lib/model-efforts.d.ts",
+      "import": "./lib/model-efforts.mjs",
+      "require": "./lib/model-efforts.cjs"
+    }
+  },
+  "dependencies": {
+    "@ricsam/r5d-api": "workspace:*"
+  }
+}

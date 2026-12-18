@@ -1,0 +1,212 @@
+import { chmodSync, lstatSync, unlinkSync } from "node:fs";
+import { createServer, type Socket } from "node:net";
+import { join } from "node:path";
+import { windowsAccessProblem } from "@ricsam/r5d-api/private-access";
+import { loadWindowsNative, windowsNativeProblem, WindowsApiError } from "@ricsam/r5d-api/windows-native";
+import { HostExecutor, type HostExecutorHooks } from "./executor";
+import { ExecutorConfig, ExecutorError, isStartNonAdmissionCode, MAX_FRAME_BYTES, type ExecutorConfig as Config, type StreamFrame, type StreamSink } from "./protocol";
+import { preflightNativePty } from "./pty";
+import { nativePtyBlockedOnMusl } from "./pty-support";
+
+const windows = process.platform === "win32";
+
+/** Removes the socket file a previous keeper left. Its store lock (held by
+ * the caller) already excludes a second live keeper; the file must be this
+ * user's. On Windows `lstat` of an AF_UNIX socket file fails (EACCES: it is
+ * a reparse point), so its owner and access list are read instead. */
+function removeStaleSocket(socketPath: string): void {
+  if (windows) {
+    let problem: string | null;
+    try {
+      problem = windowsAccessProblem(socketPath, "file");
+    } catch (error) {
+      // 2, 3: no such file or directory.
+      if (error instanceof WindowsApiError && (error.code === 2 || error.code === 3)) return;
+      throw error;
+    }
+    if (problem) throw new ExecutorError("unsafe_socket_path", `${socketPath}: ${problem}`);
+    unlinkSync(socketPath);
+    return;
+  }
+  try {
+    const stat = lstatSync(socketPath);
+    if (!stat.isSocket() || stat.uid !== process.getuid?.()) throw new ExecutorError("unsafe_socket_path");
+    unlinkSync(socketPath); // Store lock already excludes a second live keeper.
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+}
+
+/** Start only from the process that owns the executor, the personal keeper
+ * (`keeper-main.ts`), never from an adapter. `hooks` belong to that process. */
+export async function startHostExecutor(input: Config, hooks: HostExecutorHooks = {}) {
+  // A native Windows remote asks Windows itself for private paths, process
+  // identities, its boot and its job objects.
+  if (windows && !(await loadWindowsNative())) throw new ExecutorError("unsupported_platform", `The keeper needs the Windows API: ${windowsNativeProblem()}`);
+  const config = ExecutorConfig.parse(input);
+  let terminals = false;
+  if (windows) {
+    // On Windows the keeper (Bun) never loads node-pty itself: its helper,
+    // under Node, opens every terminal in a pseudo console (ConPTY), so
+    // terminals are offered when node-pty loads there.
+    try {
+      preflightNativePty();
+      terminals = true;
+    } catch {
+      /* Capability absent; PTY admission fails closed. */
+    }
+  } else if (!nativePtyBlockedOnMusl()) {
+    // On musl, node-pty's glibc binary would load and crash the first
+    // terminal.
+    let pty: typeof import("node-pty") | undefined;
+    try {
+      pty = await import("node-pty");
+    } catch {
+      /* Capability absent; PTY admission fails closed. */
+    }
+    if (pty) {
+      preflightNativePty(); // Before executor creation or any admission receipt.
+      terminals = true;
+    }
+  }
+  const executor = new HostExecutor(config, terminals, hooks);
+  const socketPath = config.socketPath ?? join(config.stateDir, "executor.sock");
+  const sockets = new Set<Socket>();
+  // Connections whose request is answered with one reply (not a subscription)
+  // and has not closed yet: a draining close lets their replies arrive.
+  const replying = new Set<Socket>();
+  let closing: Promise<void> | undefined;
+  let pending = 0;
+  const server = createServer((socket) => {
+    // Reserve transport headroom for authenticated authority renewal even when resource calls fill their queue.
+    if (sockets.size >= 72) {
+      socket.destroy();
+      return;
+    }
+    sockets.add(socket);
+    socket.on("close", () => {
+      sockets.delete(socket);
+      replying.delete(socket);
+    });
+    socket.on("error", () => {});
+    socket.setTimeout(10000, () => socket.destroy());
+    let bytes = Buffer.alloc(0);
+    let received = false;
+    socket.on("data", (chunk: Buffer) => {
+      if (received) {
+        socket.destroy();
+        return;
+      }
+      bytes = Buffer.concat([bytes, chunk]);
+      if (bytes.length > MAX_FRAME_BYTES) {
+        socket.destroy();
+        return;
+      }
+      const newline = bytes.indexOf(10);
+      if (newline < 0) return;
+      received = true;
+      if (newline !== bytes.length - 1) {
+        socket.destroy();
+        return;
+      }
+      let request: unknown;
+      try {
+        request = JSON.parse(bytes.subarray(0, newline).toString("utf8"));
+      } catch {
+        socket.end(JSON.stringify({ ok: false, error: { code: "invalid_request" } }) + "\n");
+        return;
+      }
+      const method = (request as { command?: { method?: unknown } } | null)?.command?.method;
+      const authorityHint = method === "authority";
+      // The hint only selects queue headroom; executor.handle still validates and authenticates it.
+      if (pending >= 72 || (pending >= 64 && !authorityHint)) {
+        socket.end(JSON.stringify({ ok: false, error: { code: "ipc_busy" } }) + "\n");
+        return;
+      }
+      pending++;
+      let sink: StreamSink | undefined;
+      let ready: (() => void) | undefined;
+      if (method !== "subscribe") replying.add(socket);
+      if (method === "subscribe") {
+        // A subscription keeps its socket: frames follow the admission reply
+        // for as long as the PTY lives, so the one-request idle timeout must
+        // not cut it. Closing the socket, from either side, ends the subscription.
+        socket.setTimeout(0);
+        sink = {
+          ready: new Promise<void>((resolve) => {
+            ready = resolve;
+          }),
+          send: (frame: StreamFrame) =>
+            new Promise<void>((resolve, reject) => {
+              if (socket.destroyed || socket.writableEnded) return reject(new ExecutorError("stream_closed"));
+              if (socket.write(JSON.stringify(frame) + "\n")) resolve();
+              else socket.once("drain", resolve);
+            }),
+          end: () => socket.end(),
+        };
+        const bound = sink;
+        socket.once("close", () => executor.unsubscribe(bound));
+      }
+      void executor
+        .handle(request, sink)
+        .then(
+          (result) => {
+            if (!sink) return socket.end(JSON.stringify({ ok: true, result }) + "\n");
+            socket.write(JSON.stringify({ ok: true, result }) + "\n");
+            ready!();
+          },
+          (error: unknown) =>
+            socket.end(
+              JSON.stringify({
+                ok: false,
+                error: {
+                  code: error instanceof ExecutorError ? error.code : "invalid_request",
+                  ...((request as { command?: { method?: unknown } } | null)?.command?.method === "start" &&
+                  error instanceof ExecutorError &&
+                  error.rejectedBeforeAdmission &&
+                  isStartNonAdmissionCode(error.code)
+                    ? { rejectedBeforeAdmission: true }
+                    : {}),
+                },
+              }) + "\n",
+            ),
+        )
+        .finally(() => {
+          pending--;
+        });
+    });
+  });
+  try {
+    removeStaleSocket(socketPath);
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(socketPath, () => {
+        server.removeListener("error", reject);
+        resolve();
+      });
+    });
+    // On Windows the socket file takes the access list of its private
+    // directory, as 0600 does on POSIX.
+    if (!windows) chmodSync(socketPath, 0o600);
+  } catch (error) {
+    await executor.close();
+    throw error;
+  }
+  return {
+    executor,
+    socketPath,
+    /** `drainMs` stops accepting connections first and lets replies already
+     * being answered reach their callers (up to that long) before the
+     * remaining sockets are cut; the default cuts them at once. */
+    close(options: { drainMs?: number } = {}): Promise<void> {
+      return (closing ??= (async () => {
+        const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+        const drainUntil = Date.now() + Math.max(0, options.drainMs ?? 0);
+        while (replying.size && Date.now() < drainUntil) await new Promise((resolve) => setTimeout(resolve, 10));
+        for (const socket of sockets) socket.destroy();
+        await closed;
+        await executor.close();
+      })());
+    },
+  };
+}

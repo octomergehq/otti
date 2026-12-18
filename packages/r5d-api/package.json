@@ -1,0 +1,246 @@
+{
+  "name": "@ricsam/r5d-api",
+  "version": "0.0.196",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/cjs/index.cjs",
+  "module": "./dist/mjs/index.mjs",
+  "types": "./dist/types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/types/index.d.ts",
+      "import": "./dist/mjs/index.mjs",
+      "require": "./dist/cjs/index.cjs"
+    },
+    "./artifact-transfer": {
+      "types": "./dist/types/artifact-transfer.d.ts",
+      "import": "./dist/mjs/artifact-transfer.mjs",
+      "require": "./dist/cjs/artifact-transfer.cjs"
+    },
+    "./branch-names": {
+      "types": "./dist/types/branch-names.d.ts",
+      "import": "./dist/mjs/branch-names.mjs",
+      "require": "./dist/cjs/branch-names.cjs"
+    },
+    "./browser-action-policy": {
+      "types": "./dist/types/browser-action-policy.d.ts",
+      "import": "./dist/mjs/browser-action-policy.mjs",
+      "require": "./dist/cjs/browser-action-policy.cjs"
+    },
+    "./browser-http-auth-input": {
+      "types": "./dist/types/browser-http-auth-input.d.ts",
+      "import": "./dist/mjs/browser-http-auth-input.mjs",
+      "require": "./dist/cjs/browser-http-auth-input.cjs"
+    },
+    "./browser-secret-input": {
+      "types": "./dist/types/browser-secret-input.d.ts",
+      "import": "./dist/mjs/browser-secret-input.mjs",
+      "require": "./dist/cjs/browser-secret-input.cjs"
+    },
+    "./browser-takeover-protocol": {
+      "types": "./dist/types/browser-takeover-protocol.d.ts",
+      "import": "./dist/mjs/browser-takeover-protocol.mjs",
+      "require": "./dist/cjs/browser-takeover-protocol.cjs"
+    },
+    "./browser-upload": {
+      "types": "./dist/types/browser-upload.d.ts",
+      "import": "./dist/mjs/browser-upload.mjs",
+      "require": "./dist/cjs/browser-upload.cjs"
+    },
+    "./client-connection": {
+      "types": "./dist/types/client-connection.d.ts",
+      "import": "./dist/mjs/client-connection.mjs",
+      "require": "./dist/cjs/client-connection.cjs"
+    },
+    "./client-identity": {
+      "types": "./dist/types/client-identity.d.ts",
+      "import": "./dist/mjs/client-identity.mjs",
+      "require": "./dist/cjs/client-identity.cjs"
+    },
+    "./client-launch": {
+      "types": "./dist/types/client-launch.d.ts",
+      "import": "./dist/mjs/client-launch.mjs",
+      "require": "./dist/cjs/client-launch.cjs"
+    },
+    "./client-login": {
+      "types": "./dist/types/client-login.d.ts",
+      "import": "./dist/mjs/client-login.mjs",
+      "require": "./dist/cjs/client-login.cjs"
+    },
+    "./client-update": {
+      "types": "./dist/types/client-update.d.ts",
+      "import": "./dist/mjs/client-update.mjs",
+      "require": "./dist/cjs/client-update.cjs"
+    },
+    "./command-names": {
+      "types": "./dist/types/command-names.d.ts",
+      "import": "./dist/mjs/command-names.mjs",
+      "require": "./dist/cjs/command-names.cjs"
+    },
+    "./context-compaction": {
+      "types": "./dist/types/context-compaction.d.ts",
+      "import": "./dist/mjs/context-compaction.mjs",
+      "require": "./dist/cjs/context-compaction.cjs"
+    },
+    "./credential-scopes": {
+      "types": "./dist/types/credential-scopes.d.ts",
+      "import": "./dist/mjs/credential-scopes.mjs",
+      "require": "./dist/cjs/credential-scopes.cjs"
+    },
+    "./credential-uses": {
+      "types": "./dist/types/credential-uses.d.ts",
+      "import": "./dist/mjs/credential-uses.mjs",
+      "require": "./dist/cjs/credential-uses.cjs"
+    },
+    "./env-lifetime": {
+      "types": "./dist/types/env-lifetime.d.ts",
+      "import": "./dist/mjs/env-lifetime.mjs",
+      "require": "./dist/cjs/env-lifetime.cjs"
+    },
+    "./forward-stream-protocol": {
+      "types": "./dist/types/forward-stream-protocol.d.ts",
+      "import": "./dist/mjs/forward-stream-protocol.mjs",
+      "require": "./dist/cjs/forward-stream-protocol.cjs"
+    },
+    "./host-paths": {
+      "types": "./dist/types/host-paths.d.ts",
+      "import": "./dist/mjs/host-paths.mjs",
+      "require": "./dist/cjs/host-paths.cjs"
+    },
+    "./import-progress": {
+      "types": "./dist/types/import-progress.d.ts",
+      "import": "./dist/mjs/import-progress.mjs",
+      "require": "./dist/cjs/import-progress.cjs"
+    },
+    "./index": {
+      "types": "./dist/types/index.d.ts",
+      "import": "./dist/mjs/index.mjs",
+      "require": "./dist/cjs/index.cjs"
+    },
+    "./message-kind": {
+      "types": "./dist/types/message-kind.d.ts",
+      "import": "./dist/mjs/message-kind.mjs",
+      "require": "./dist/cjs/message-kind.cjs"
+    },
+    "./message-sender": {
+      "types": "./dist/types/message-sender.d.ts",
+      "import": "./dist/mjs/message-sender.mjs",
+      "require": "./dist/cjs/message-sender.cjs"
+    },
+    "./model-efforts": {
+      "types": "./dist/types/model-efforts.d.ts",
+      "import": "./dist/mjs/model-efforts.mjs",
+      "require": "./dist/cjs/model-efforts.cjs"
+    },
+    "./personal-action-lifecycle": {
+      "types": "./dist/types/personal-action-lifecycle.d.ts",
+      "import": "./dist/mjs/personal-action-lifecycle.mjs",
+      "require": "./dist/cjs/personal-action-lifecycle.cjs"
+    },
+    "./private-access": {
+      "types": "./dist/types/private-access.d.ts",
+      "import": "./dist/mjs/private-access.mjs",
+      "require": "./dist/cjs/private-access.cjs"
+    },
+    "./product": {
+      "types": "./dist/types/product.d.ts",
+      "import": "./dist/mjs/product.mjs",
+      "require": "./dist/cjs/product.cjs"
+    },
+    "./runtime": {
+      "types": "./dist/types/runtime/index.d.ts",
+      "import": "./dist/mjs/runtime/index.mjs",
+      "require": "./dist/cjs/runtime/index.cjs"
+    },
+    "./runtime-protocol": {
+      "types": "./dist/types/runtime-protocol.d.ts",
+      "import": "./dist/mjs/runtime-protocol.mjs",
+      "require": "./dist/cjs/runtime-protocol.cjs"
+    },
+    "./runtime/index": {
+      "types": "./dist/types/runtime/index.d.ts",
+      "import": "./dist/mjs/runtime/index.mjs",
+      "require": "./dist/cjs/runtime/index.cjs"
+    },
+    "./session-links": {
+      "types": "./dist/types/session-links.d.ts",
+      "import": "./dist/mjs/session-links.mjs",
+      "require": "./dist/cjs/session-links.cjs"
+    },
+    "./team-webhooks": {
+      "types": "./dist/types/team-webhooks.d.ts",
+      "import": "./dist/mjs/team-webhooks.mjs",
+      "require": "./dist/cjs/team-webhooks.cjs"
+    },
+    "./telemetry-classification": {
+      "types": "./dist/types/telemetry-classification.d.ts",
+      "import": "./dist/mjs/telemetry-classification.mjs",
+      "require": "./dist/cjs/telemetry-classification.cjs"
+    },
+    "./telemetry-cli": {
+      "types": "./dist/types/telemetry-cli.d.ts",
+      "import": "./dist/mjs/telemetry-cli.mjs",
+      "require": "./dist/cjs/telemetry-cli.cjs"
+    },
+    "./telemetry-common": {
+      "types": "./dist/types/telemetry-common.d.ts",
+      "import": "./dist/mjs/telemetry-common.mjs",
+      "require": "./dist/cjs/telemetry-common.cjs"
+    },
+    "./telemetry-http": {
+      "types": "./dist/types/telemetry-http.d.ts",
+      "import": "./dist/mjs/telemetry-http.mjs",
+      "require": "./dist/cjs/telemetry-http.cjs"
+    },
+    "./telemetry-node": {
+      "types": "./dist/types/telemetry-node.d.ts",
+      "import": "./dist/mjs/telemetry-node.mjs",
+      "require": "./dist/cjs/telemetry-node.cjs"
+    },
+    "./telemetry-personal": {
+      "types": "./dist/types/telemetry-personal.d.ts",
+      "import": "./dist/mjs/telemetry-personal.mjs",
+      "require": "./dist/cjs/telemetry-personal.cjs"
+    },
+    "./terminal-exit": {
+      "types": "./dist/types/terminal-exit.d.ts",
+      "import": "./dist/mjs/terminal-exit.mjs",
+      "require": "./dist/cjs/terminal-exit.cjs"
+    },
+    "./windows-native": {
+      "types": "./dist/types/windows-native.d.ts",
+      "import": "./dist/mjs/windows-native.mjs",
+      "require": "./dist/cjs/windows-native.cjs"
+    },
+    "./worker-capacity": {
+      "types": "./dist/types/worker-capacity.d.ts",
+      "import": "./dist/mjs/worker-capacity.mjs",
+      "require": "./dist/cjs/worker-capacity.cjs"
+    },
+    "./worker-removal": {
+      "types": "./dist/types/worker-removal.d.ts",
+      "import": "./dist/mjs/worker-removal.mjs",
+      "require": "./dist/cjs/worker-removal.cjs"
+    },
+    "./worker-state": {
+      "types": "./dist/types/worker-state.d.ts",
+      "import": "./dist/mjs/worker-state.mjs",
+      "require": "./dist/cjs/worker-state.cjs"
+    },
+    "./workspace-counting": {
+      "types": "./dist/types/workspace-counting.d.ts",
+      "import": "./dist/mjs/workspace-counting.mjs",
+      "require": "./dist/cjs/workspace-counting.cjs"
+    }
+  },
+  "scripts": {
+    "build": "bun ../../scripts/build.ts r5d-api",
+    "typecheck": "tsc --noEmit --project tsconfig.json"
+  },
+  "dependencies": {
+    "zod": "^4.1.13",
+    "@sentry/node": "^10.75.0",
+    "qrcode": "^1.5.4"
+  }
+}

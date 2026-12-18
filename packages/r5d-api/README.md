@@ -1,0 +1,711 @@
+# @ricsam/r5d-api
+
+Octomerge's TypeScript client for its API: `R5dctlClient`, with a typed method for each route that `otti` uses, and
+the helpers Octomerge's clients share.
+
+`@ricsam/r5d-api` is the client's working package. People install its front door, `@octomerge/api`, which re-exports
+this package's main entry and its `model-efforts` entry, at exactly the same version. The manual describes the client
+in [TypeScript API client](https://docs.octomerge.dev/cli/api-client).
+
+## Install
+
+From Octomerge's npm registry, npm.octomerge.dev:
+
+```bash
+npm install @octomerge/api --registry https://npm.octomerge.dev
+```
+
+The client runs on Node.js and Bun and sends its requests with the global `fetch`, or with the one you pass.
+
+`@octomerge/api` has the main entry and `model-efforts` only. This package's other modules, such as
+`client-connection` below, are entries of `@ricsam/r5d-api` alone (`@ricsam/r5d-api/<module>`): a program that
+imports them installs it the same way, `npm install @ricsam/r5d-api --registry https://npm.octomerge.dev`.
+
+## Usage
+
+```ts
+import { R5dctlClient } from "@octomerge/api";
+
+const client = new R5dctlClient({
+  baseUrl: "https://octomerge.dev",
+  apiKey: process.env.OTTI_API_KEY,
+});
+
+const projects = await client.projects.list();
+const sessions = await client.projects.sessions.list(projects[0]!.id, { branch: "main" });
+const overview = await client.sessions.conversationOverview(sessions[0]!.id, { view: "skeleton", tail: 12 });
+```
+
+Each method returns its route's answer, typed, and throws `R5dctlApiError` for a response that isn't a success
+([Errors](#errors)).
+
+## Authentication
+
+`new R5dctlClient(options)` takes:
+
+- `baseUrl`: the server, `https://octomerge.dev` when omitted. A credential belongs to the server that issued it.
+  `https://r5d.dev`, Octomerge's former address, keeps working.
+- `token` or `apiKey`: the credential, sent as `Authorization: Bearer <credential>` (`token` when both are set). A
+  device sign-in or an agent credential goes in `token`, an API key in `apiKey`. `setToken(...)`, `setApiKey(...)`
+  and `setBaseUrl(...)` change them later.
+- `headers`: headers sent with every request. With `authMode: "headers"`, a trusted server-side caller that
+  authenticates with them, such as with a session cookie, needs no credential. In the default mode, `"bearer"`, a
+  request that needs a credential throws `R5dctlApiError` with status 401 before it is sent when there is none.
+- `fetch`: the `fetch` that sends the requests; the global one when omitted.
+
+The credentials, by their prefix:
+
+- An account credential, `r5d_<public id>_<secret>`: an API key, created under Settings → CLI & API or with
+  `otti auth api-key create`, or a device sign-in, which `auth login` of `otti`, `otti-worker` or `otti-browser` saves
+  on a machine for all three.
+- An agent credential, `r5da1.…`, which an agent's shell receives as `OTTI_TOKEN`. It reaches what the user's own
+  credentials reach with Full access, apart from the web app's own chat routes.
+- A team API key, `r5d_team_…`, which reads what is shared with one team and nothing else
+  ([Team integrations](#team-integrations)).
+
+### Access
+
+An account credential allows what the person approving its sign-in, or the creator of the API key, chose:
+
+| Scope | Allows |
+| - | - |
+| `browser` | Connecting otti-browser. |
+| `remote` | Connecting a remote (`otti-worker start --remote`). A remote whose sign-in allows no more gets none of your secrets. |
+| `remote:secrets` | A remote whose commands get your secrets, but never the agent credential. Implies `remote`. |
+| `agents` | Connecting a computer as an agent host with Otti Connect, and nothing else. |
+| `r5dctl:read` | The API's reads, for otti and scripts. |
+| `r5dctl:write` | The API's changes too, such as starting agents on any worker. Implies `r5dctl:read`. |
+| `full` | Everything the account can do: all of the above, connecting a worker with a workspace, approving sign-ins and managing credentials. |
+
+An API key created without `scopes` allows `r5dctl:write`. A request the credential doesn't allow is refused with
+403, and its message names the missing access and how to add it. The main entry exports this vocabulary:
+`CREDENTIAL_SCOPES`, `credentialAllows(scopes, need)`, `describeCredentialScopes(scopes)`,
+`parseCredentialScopeArgument(value)` (the CLIs' `--access` values: `browser`, `remote`, `remote:secrets`, `otti`,
+`otti:read` and `full`) and `clientRequestedScopes(client, options?)` (what each client's `auth login` asks for).
+
+`machineSignOutPlan(signIn, use, "only" | "whole", grantable?)`, also from the main entry, says what signing one
+client of a sign-in out does: with `"only"`, the sign-in is narrowed to what the rest of the machine still needs
+(`scopesWithout`), or revoked when nothing else needs it; with `"whole"`, it is revoked. The plan lists what the
+sign-in loses (`LOSS_TEXT` says each in a sentence), which of its other clients are signed out or stay signed in, and
+which remotes become restricted or keep your secrets without Full access.
+
+### The configuration file and `OTTI_*` variables
+
+`R5dctlClient` reads no file and no environment variable. Octomerge's CLIs choose their server and credential with
+`resolveClientConnection` (`@ricsam/r5d-api/client-connection`), and a script can do the same:
+
+```ts
+import { R5dctlClient } from "@ricsam/r5d-api";
+import { defaultClientConfigPath, resolveClientConnection } from "@ricsam/r5d-api/client-connection";
+import { readClientConfigFile } from "@ricsam/r5d-api/client-login";
+
+const configPath = defaultClientConfigPath(); // ~/.config/r5d/r5dctl/config.json
+const connection = resolveClientConnection({
+  flags: {},
+  config: { path: configPath, explicit: false, values: readClientConfigFile(configPath) },
+  environment: process.env,
+});
+if (connection.refusal) throw new Error(connection.refusal);
+const credential = connection.credential;
+const client = new R5dctlClient({
+  baseUrl: connection.origin,
+  ...(credential?.type === "token" ? { token: credential.value } : credential ? { apiKey: credential.value } : {}),
+});
+```
+
+- The configuration file, which `auth login` of the three CLIs writes, holds one sign-in per server: its default
+  server's at the top level (`baseUrl`, https://octomerge.dev when it names none, with `token` or `apiKey`), and other
+  servers' in `servers`, keyed by origin.
+- The server is the first of: `flags.baseUrl` (the CLIs' `--base-url`), the default server of a file the caller named
+  (`explicit: true`, the CLIs' `--config`), `OTTI_BASE_URL`, the default file's `baseUrl`, and https://octomerge.dev.
+- The credential is the first of: `flags.token` or `flags.apiKey`, the named file's sign-in for that server,
+  `OTTI_TOKEN` or `OTTI_API_KEY`, and the default file's sign-in for that server.
+- A named file replaces the environment and the default file. A file's sign-in only goes to the server it was saved
+  for.
+- `OTTI_TOKEN` and `OTTI_API_KEY` count as issued for `OTTI_BASE_URL` (https://octomerge.dev when it is unset): an
+  agent's shell inherits `OTTI_BASE_URL` and `OTTI_TOKEN` for the server the agent runs on. When the server chosen is
+  another one, the connection holds a `refusal` instead of a credential, and no other credential takes its place.
+
+`@ricsam/r5d-api/client-login` is the sign-in the CLIs run: `loginClient` (the device authorization flow, which saves
+the approved credential in the configuration file), `clientAuthStatus`, `clientLogout` and `runClientAuthCommand`.
+
+## Main API surface
+
+`projectRef` is a project's slug or ID.
+
+- `auth`: `deviceStart({ deviceName, client?, scopes? }, { upgrade? })`, `devicePoll(requestId, { deviceCode })`,
+  `deviceVerify({ userCode })`, `deviceApprove({ userCode, scopes? })`, `deviceDeny({ userCode })`, `status()` (the
+  credential's user and `scopes`), `logout()` (revokes the credential for every client that signed in with it),
+  `devices.list()`, `devices.revoke(id)`, `apiKeys.create({ name, scopes? })`, `apiKeys.list()`, `apiKeys.revoke(id)`,
+  `credentials.update(id, { scopes })` (narrows a device sign-in or an API key; it never adds access).
+- `account`: `status()` (setup readiness: models, workers, browsers, plan and access), `getSettings()`,
+  `instructions.get()`, `instructions.set(content)`, `instructions.delete()`, `environment.save(entry)`,
+  `environment.revoke(id)`, `environment.delete(id)`, `gitIdentity.get()`, `gitIdentity.set({ identity?, coAuthor? })`,
+  `browsers.list()`, `browsers.setDefault(browser)`, `browsers.forget(browser, defaultBrowser?)`, `workers.list()`,
+  `workers.setDescription(label, description)`, `workers.setCommandSlots(label, commandSlots)`,
+  `workers.remove(label, { requestId, signIn, deleteFiles, force? })`, `workers.removal(id)`; and
+  `agentFiles.readAccountInstructions()` and `agentFiles.readProjectInstructions(projectRef)` (the account's AGENTS.md,
+  or a project's private one, with its `sha256`).
+- `projects`: `list()`, `create({ slug, remote })`, `describe(projectRef)`,
+  `update(projectRef, { mode?, gitIdentity?, gitCoAuthorEnabled? })`, `rename(projectRef, { slug, wait? })`,
+  `delete(projectRef, { wait? })`, `archive(projectRef, { wait? })`, `unarchive(projectRef, { onlyPrimary?, branches? })`,
+  `instructions.get(projectRef)`, `instructions.set(projectRef, content)`, `instructions.delete(projectRef)` (the
+  project's private AGENTS.md, [below](#account-instructions-and-environment)).
+  A project's `mode` is `greenfield`, or `prod` for a project that keeps backwards compatibility.
+- `projects.remote`: `get(projectRef)`, `connect(projectRef, { remote })`, `sync(projectRef, { use? })`,
+  `checkAccess(projectRef)`, `importRepository(projectRef)`, `retryImport(projectRef)`, `setUrl(projectRef, url)`,
+  `remove(projectRef)`. A `remote` is `{ type: "none" }`, `{ type: "ssh", url, key }`,
+  `{ type: "https", url, username?, token? }` or `{ type: "repository", provider, repositoryId }`. `checkAccess` reads
+  the remote, tests write access with a dry-run push and records what it found, and starts no import (a provider's
+  remote is checked by its repository ID). `importRepository` imports the repository of an SSH or HTTPS remote being
+  set up: it checks access as `checkAccess` does, and a check that can't read the repository starts nothing (409
+  `remote_unreadable`); the import runs in the request and goes on in the background past its wait. `setUrl` changes
+  the URL of an SSH or HTTPS remote while its import hasn't started, keeping its key or token; an HTTPS remote is
+  checked again at once, and neither starts the import.
+- `projects.branches`: `list(projectRef, { archived? })`, `describe(projectRef, branch)`,
+  `create(projectRef, { requestId, branchName, source, workingTree, wait? })`, `delete(projectRef, { branches, wait? })`,
+  `describeDeletion(projectRef, branchId)`, `archive(projectRef, { branches, wait? })`,
+  `previewArchive(projectRef, { branches })`, `unarchive(projectRef, { branches })`, `files(projectRef, branch, { path? })`,
+  `fileContent(projectRef, branch, path)`, `remote(projectRef, { filter?, q?, limit? })`,
+  `readRemote(projectRef, { force? })`, `resolveRemote(projectRef, { name?, url? })`.
+- `projects.env`: `get(projectId)`, `update(projectId, variables)`, `remove(projectId, names)`.
+- `projects.sessions`: `list(projectRef, { branch?, mine? })`, `create(projectRef, { branchName, name? })`,
+  `start(projectRef, input)` ([below](#branches-and-new-worktrees)).
+- `sessions`: `describe(sessionId)`, `status(sessionId)`, `update(sessionId, { name })`, `delete(sessionId)`,
+  `children(sessionId)`, `recent({ limit?, worker? })`, `prompt(sessionId, input)`, `answerQuestions(sessionId, input)`,
+  `answerEnvRequest(sessionId, input)`, `dismissRequest(sessionId, input)`, `requests(sessionId)`,
+  `resume(sessionId, { requestId, confirm: true, group? })`, `stop(sessionId, { subagents?, parent?, reason? })`,
+  `compact(sessionId, { requestId, instructions? })`, `detach(sessionId)`, `setWorker(sessionId, { worker, wait? })`,
+  `archive(sessionId, { confirm?, team? })`, `unarchive(sessionId, { team? })`, `archived({ project? })`.
+- Conversations: `sessions.conversation(sessionId, { format?, includeTools?, includeSystem? })`,
+  `sessions.conversationOverview(sessionId, { view?, tail? })`, `sessions.lastConversationMessage(sessionId)`,
+  `sessions.inspectConversationNode(sessionId, nodeId)`,
+  `sessions.inspectConversationWork(sessionId, workId, { detail?, calls?, polls? })`, `sessions.events(sessionId, { signal? })`,
+  `sessions.moveConversationHead(sessionId, nodeId, { subagents?, branch? })`,
+  `sessions.forkConversation(sessionId, nodeId, { name? })`,
+  `sessions.files.list(sessionId, { cursor?, limit? })`, `sessions.files.read(sessionId, { id } | { path, nodeId? }, { signal? })`,
+  `sessions.workItems.list(sessionId)`, `sessions.workItems.add(sessionId, { url, label?, shortLabel?, title?, icon? })`,
+  `sessions.workItems.remove(sessionId, url)`, `sessions.publication.get/publish/unpublish(sessionId)`, and
+  `search({ q, project?, branch?, session?, since?, until?, kinds?, mine?, limit?, cursor? })`, which searches the
+  conversations you read.
+- `workspace`: `status()`, `sync({ worker? })`, `reset({ worker?, confirmed: true })`,
+  `recoverHydration({ worker, transactionId, confirmed: true })`, `startOperation(input)`, `operation(operationId)`,
+  `sessions.start({ prompt, worker?, model?, effort?, provider?, requestId?, parentSessionId? })` (a conversation in the
+  account workspace).
+- `processes`: `list({ project?, branch?, session?, subagents?, worker? })`,
+  `history({ project?, branch?, session?, worker?, limit? })`, `inventory(filters?)`, `historyInventory(filters?)`,
+  `inspect(runId)`, `log(runId, { tail?, grep? })`, `stop(runId)`, `release(runId)`, `stopSession(sessionId, { subagents? })`;
+  and `transfers.list(sessionId)`, `transfers.cancel(sessionId, operationId)`.
+- `claims`: `acquire({ topic, sessionId?, scope?, ttlSeconds?, note?, notify? })`,
+  `renew({ topic, generation, sessionId?, scope?, ttlSeconds? })`, `release({ topic, generation, sessionId?, scope? })`,
+  `list({ sessionId?, topic?, scope? })`; and `checkouts.path({ sessionId?, projectId, branchName })`.
+- `schedules`: `create(projectRef, { requestId, worker, worktree, prompt, timing, model?, effort?, provider?, parentSessionId? })`,
+  `list({ project?, worker? })`, `remove(scheduleId)`.
+- `models.list({ project?, branch? })`, `skills.list({ session?, project?, branch? })`,
+  `mcpServers.list({ session?, project? })`, `gitProviders.listRepositories(provider)`,
+  `gitProviders.createRepository(provider, { name, description?, visibility? })`.
+- `operations`: `wait(operationId, { waitMs?, signal? })`, `cancel(operationId)` ([below](#operations-that-wait)).
+- `shares`, `teams` and `public`: [Work items and shares](#work-items-and-shares),
+  [Conversations published to the web](#conversations-published-to-the-web) and [Team integrations](#team-integrations).
+- Helpers: `isR5dctlOperationQueued(value)`, `r5dctlAnswerLost(error)`, `r5dctlErrorCode(error)`,
+  `r5dctlChoiceRefusal(error)`, `DEFINITE_SERVER_REFUSAL_CODES`, `describeRequester(requester)`, `sessionLinkTarget(value)`,
+  `sameServerOrigin(left, right)`, `verifyTeamWebhookSignature(body, signatureHeader, secret)`,
+  `signTeamWebhookPayload(body, secret)`, `branchNameProblem(name)` (why a branch name is refused, or null),
+  `MESSAGE_SENDER_MAX_LENGTH`, `COMPACTION_REFUSAL_CODES`, `AGENT_MESSAGE_KINDS`, the model efforts below, and the stop
+  and continue choices' `R5DCTL_SUBAGENT_CHOICES`, `R5DCTL_PARENT_CHOICES`, `R5DCTL_GROUP_CHOICES`,
+  `R5DCTL_BRANCH_CHOICES`, `R5DCTL_STOP_REASON_MAX_CHARS` and `R5DCTL_CHOICE_REFUSAL_CODES`
+  ([below](#stop-and-continue-choices)).
+
+### Models and efforts
+
+`model` is a model ID that `models.list(...)` returns: every model the account's enabled providers offer, each with
+its `provider`, the `efforts` it accepts and its `defaultEffort`, a `description` written for agents, and `default`
+marking the model sessions of the project and branch asked about (else the account's) run on without one. `effort` is
+one of the model's efforts; omitted, its default. `provider` (a provider's name) is needed only when two enabled
+providers offer the same model ID. The efforts are `MODEL_EFFORTS` (`none`, `minimal`, `low`, `medium`, `high`,
+`xhigh`, `max`), exported with the `ModelEffort` type, `isModelEffort`, `modelEffortSchema` (zod) and
+`MODEL_EFFORT_LABELS`, also from `@octomerge/api/model-efforts`. `sessions.describe(...)` returns the `model`, `effort`
+and `provider` the session runs on now.
+
+### Input to a session
+
+Prompts, answers and dismissals are input to an existing session: without `model` or `effort`, the session keeps its
+current model and effort. A supplied `model` changes the session's model from that input on, and an `effort` alone
+keeps the model at that effort. Omit them for reports from one agent to another. `projects.sessions.start(...)`
+without a `model` runs on the branch's default model.
+
+`sessions.prompt(sessionId, input)` takes `prompt` and `requestId`, and optionally, besides `model`, `effort`,
+`provider` and the worker options below:
+
+- `delivery`: `steer` (the default: the agent reads it after its next tool result), `queue` (held until the agent's
+  turn ends) or `force` (it replaces the agent's current tool round);
+- `kind`: one of `AGENT_MESSAGE_KINDS` (`direction`, `question`, `answer`, `report`, `notification`), what the
+  message asks of its recipient;
+- `sender`: a display title above the message, at most `MESSAGE_SENDER_MAX_LENGTH` (200) characters. It is a label,
+  not an identity: the recipient also sees the sending session's verified ID and name;
+- `group`: `all` or `this`, needed while a Stop that reached other sessions too holds the session
+  ([Stop and continue choices](#stop-and-continue-choices)). `answerQuestions(...)`, `answerEnvRequest(...)` and a
+  `dismissRequest(...)` that tells the agent take it too.
+
+An input reaches the session on the worker it runs on now and never moves it (`R5dctlInputWorker`). `worker` only
+checks: when the session runs on another worker, or on none, the input is refused with 409
+`recipient_on_another_worker` (marked `rejectedBeforeAdmission`) and nothing is delivered or moved. `moveTo` moves an
+idle or stopped session to that worker first, then delivers the input; the session's agent reads that it moved, under
+the message's sender. A session without a worker takes input only with `moveTo` (409 `recipient_without_worker`). Pass
+at most one of them. Nothing else rebinds a session implicitly: `sessions.setWorker(...)` is the explicit rebind of a
+stopped session (it publishes the current worker's workspace, synchronizes the target, and answers once the session is
+switched), and a running agent moves itself with its `switch_worker` tool.
+
+`sessions.prompt(...)`, `answerQuestions(...)`, `answerEnvRequest(...)` and `dismissRequest(...)` answer
+`messageDelivery: { messageId, queueId, status, blocker, worker, move }`:
+
+- `worker` is the worker the input was accepted on, and `move` is `{ from, to }` when `moveTo` moved the session first
+  (`from` is null when it had no worker), else null.
+- `messageId` is the input's ID; `queueId` is its queue key, or null once it has left the queue.
+- `status` is `queued`, `starting`, `started`, `steered`, `forced` or `blocked`; `recorded` for a retry of a request
+  that was already accepted, which starts nothing new; and `quiet` for a quiet dismissal, which closes its request
+  without telling the agent.
+- `blocker` says why accepted input can't start yet: `pending_tool_replay` (with `pendingToolNames`), `manual_stop`,
+  `model_failure`, `worker_recovery`, `interactive_input`, `explicit_continuation_required` or
+  `workspace_remediation`. `superseded_message` marks an obsolete notice that was discarded. Input on its way has
+  `blocker: null`.
+
+Read these fields rather than infer execution from HTTP success or from the recipient's run status. Repeat an
+uncertain prompt with the same `requestId` and body.
+
+### Operations that wait
+
+Workspace operations run in the request and answer with their outcome: `projects.branches.create(...)`,
+`projects.branches.delete(...)`, `projects.branches.archive(...)`, `projects.rename(...)`, `projects.delete(...)`,
+`projects.archive(...)`, `sessions.setWorker(...)` and a `newWorktree` start of `projects.sessions.start(...)`. When a
+precondition that clears by itself does not hold (a conversation of the branch still running, the target worker
+offline or stopped for remediation, storage restarting), `wait: false` refuses at once with the reason and its `code`
+(409), and `wait: true` waits for it. Without `wait`, the credential decides: a person's credential is refused at once,
+an agent's waits.
+
+A wait that outlasts the request answers `202` `{ status: "queued", operationId, condition: { kind, message }, message }`
+(`isR5dctlOperationQueued`; the branch deletions and archives answer it per branch): the operation runs as soon as the
+condition clears. `operations.wait(operationId, { waitMs })` waits up to `waitMs` (at most 60 seconds) for its
+outcome: `waiting`, then `completed` with its `result` or `failed` with its `error` and `code`; a settled outcome is
+handed over once. `operations.cancel(operationId)` cancels one that still waits, and none of it runs; one whose
+condition cleared already runs, and is refused with 409. An agent's session also receives the outcome as a wake
+(`operation_completed`). Repeating the original request with the same identity continues the same operation instead of
+starting another one.
+
+A person's queued operation (a credential without an agent session) is bound to its reader: each
+`operations.wait(...)` renews a one-minute lease on it and runs it once its condition changed. Read again at once after
+each answer and within seconds after a failed read; once nothing has read it for a minute, the server cancels it (none
+of it runs) and `operations.wait(...)` answers 404 `operation_not_found`. If a read's answer was lost before that 404,
+the read may have run the operation: repeat the original request, which answers its outcome or queues it again.
+
+### Branches and new worktrees
+
+`projects.branches.create(...)` creates a branch in the request. Its `source` is either
+`{ type: "worktree", branchName }`, Octomerge's copy of another branch as last synchronized from its checkout (a
+worker publishes a change once it notices it, usually within seconds), with `workingTree: "carry"` (its commit and its
+uncommitted changes, as `git switch -c` takes them) or `"clean"` (its commit only); or `{ type: "remote", branchName }`,
+a branch of the project's remote, fetched when the branch is created (`"clean"` only). It answers the ready branch
+(`status: "ready"`, never a commit hash), the refusal with its reason and `code` (such as `branch_exists` or
+`source_not_synchronized`), or `202` `queued`. Every worker receives the branch's files and installs its checkout
+itself. Repeat a lost answer (a network error, a 502 or 504, a 503 that doesn't say nothing changed) with the same
+`requestId`: the server continues the same creation and answers its outcome.
+
+`projects.sessions.start(...)` takes `worker`, `prompt`, `requestId`, optionally `model`, `effort`, `provider` and
+`parentSessionId` (a session to notify when the run ends), and either an existing `worktree`, or a `newWorktree` with a
+`source`, a `workingTree` and optionally `wait`. A `newWorktree` start creates its branch first, as
+`projects.branches.create(...)` does (it may answer `202` `queued`), then starts the session. A `"clean"` request is
+refused, rather than carried, when the selected worker is too old for it. Poll `sessions.status(...)` until the run
+is queued, running, failed or stopped before following `sessions.events(...)`, an async iterable over the session's
+server-sent events (`/api/sessions/:sessionId/events`); abort its `signal` to stop. Reusing the same `requestId` and
+body is idempotent.
+
+`projects.branches.delete(...)` deletes 1 to 100 branch incarnations (`{ branchName, branchId }`, as
+`projects.branches.list` names them) and their sessions in the request, and answers `200 { results }`, one per branch
+in request order: `deleted` (with the `sessionIds` it deleted, also for an incarnation that is already gone), `refused`
+with its `error` and `code` (the primary branch, the caller's own conversation's branch, a running conversation, a
+pending worker switch or launch), `failed` with its `error` and what `remaining` (requesting the deletion again repeats
+what remains), `queued` or `pending` (another request is deleting it). A `503 { error, status: "unknown" }` leaves the
+outcome unknown: ask again, which continues the same deletion. `projects.branches.describeDeletion(projectRef, branchId)`
+reports a deletion's state. `projects.branches.archive(...)` answers the same way (`archived`, `refused`, `failed` or
+`queued`), and `previewArchive(...)` says what archiving would do, changing nothing.
+
+`projects.branches.list(...)` returns the live branches, each with its stored `state` (primary, merged, own work, how
+it stands against the remote, review; null for a name that only has sessions) and what an unfinished deletion left
+(`deletion`); `archived: "include"` adds the archived branches, and `"only"` lists them alone. A live branch the server
+could not give its checkout is listed by `workspace.status()` (`accountWorkspace.checkoutProblems`), not on the branch.
+
+### Sessions
+
+`projects.sessions.list(...)` returns only top-level sessions: yours, and those your teams share with you on the
+project's repository, each with its `owner` and `shared` (`mine: true` leaves them out). `sessions.children(id)`
+returns a session's direct subagents, across projects, branches and workers. Both answer `R5dctlSessionListEntry[]`
+with `projectId`, `projectPath`, `branchName` (null for account workspace children), `parentSessionId`, `childCount`,
+the live `runState` and timestamps, sorted by `updatedAt`, newest first, then by ID. Counts leave out hidden, deleted
+and other users' children and ignore the branch filter. A session without children answers `[]`; one that is missing
+or not readable answers 404. Lists and conversation reads never wake an agent.
+
+`sessions.status(...)` reports the run, not Git: `sourceBranch` and `workingTree` say where a new worktree came from
+and whether it carried uncommitted changes (both null for a run on an existing worktree). Read a branch's state with
+git in its checkout. While a new worktree is provisioning, `provisioningQueuePosition` and `provisioningQueuedAt` say
+where the worker's branch creation stands in its queue and since when; a worker that sends no receipt leaves them out.
+
+`sessions.status(...)` also answers `model` (`R5dctlSessionModel`; older servers omit it): the model, effort and
+provider the conversation's head runs on. Its next model step runs on it, and a resume, or an input without `model`
+and `effort`, keeps it. It is what the latest input on the path that ends at the selected head chose (a message's
+selection, or a Resume's), else the default model of the project and branch (the account's, for a workspace
+conversation), and it follows the head: a message that changes the model, a Resume that chooses one, or a head moved
+back to an earlier turn changes it.
+
+- `state`: `resolved` (it runs on `id` at `effort` on `provider`; `effort` is null for a model that takes no effort),
+  `unavailable` (what the head selects can't run: a deleted provider or model, an effort the model doesn't take, no
+  provider set up; its next model step is refused, `reason` says why, and `id`, `effort` and `provider` are what it
+  names, null where they can't be determined) or `unknown` (the conversation's history can't be read right now:
+  `reason` says why, and nothing is known).
+- `source`: `input` when an input on the head's path chose the model; `default` when none did, so the default model
+  runs, and follows that default.
+- `provider` is absent on a teammate's or a published session, whose reader never sees the owner's connections.
+
+A queued input that will change the model carries `model` in `queuedInputs.items[]` (`R5dctlQueuedInputModel`:
+`id`, `effort`, `provider`): what the conversation runs on once that input is delivered. Inputs are delivered in
+order, each from what the one before it left.
+
+`sessions.detach(id)` detaches a subagent from the session that started it: it becomes a top-level session
+(`parentSessionId` null in lists, `detachedFrom: { sessionId, at }` in `sessions.status(...)`), whose turns and
+questions no longer reach that session. It answers `detachedFrom` (the former parent, its name and when), `changed`
+(false for a retry of an accepted detach), `parentNotified` (the former parent was working and was told once) and
+`sharedWith` (teams that read the session only through a session above it, which now read it through a share of its
+own). A session that was never a subagent answers 409 `not_a_subagent`.
+
+`sessions.dismissRequest(...)` dismisses an open question or environment request without answering it, as the chat's
+Dismiss does: the one `toolCallId` names, else the newest. Its `note` reaches the asking agent; `quiet` closes it
+without telling the agent. `sessions.requests(...)` lists a session's questions and environment requests and what
+became of each. `sessions.compact(...)` asks the session to compact its context, with optional `instructions` for the
+summary; a refusal answers 409 with one of `COMPACTION_REFUSAL_CODES`, and a retry with the same `requestId` answers
+what the first request did. A session a Stop holds compacts at once and stays stopped (`compaction.stopped`), and a
+resume continues it from the fresh context. `sessions.resume(...)` resumes a stopped session once the user authorized
+it; its `resume.status` is `queued`, `applied` or `blocked`, and with `group: "all"`, `group` says what each session
+stopped together with it did.
+
+### Stop and continue choices
+
+A Stop, and every input that continues a stopped session (a prompt, an answer, a dismissal that tells the agent, a
+resume, a move of the conversation's head), can mean more than one thing in an orchestration of agents. Wherever it
+does, the request says which: nothing is chosen by default, and a request that leaves a choice open is refused before
+anything happens. A choice that doesn't apply is accepted and ignored.
+
+- `sessions.stop(sessionId, { subagents?, parent?, reason? })`. `subagents` (`R5DCTL_SUBAGENT_CHOICES`) is needed
+  when the session has subagents at work (queued, running, waiting or blocked, at any depth): `stop` stops them too;
+  `continue` stops only this session and leaves them working, and their reports wait for it until it is continued.
+  `parent` (`R5DCTL_PARENT_CHOICES`) is needed when the session is a subagent and the session that started it isn't
+  the one stopping it: `tell` tells that session, with `reason` if you give one (the user's words, at most
+  `R5DCTL_STOP_REASON_MAX_CHARS`, 2,000 characters; a person's credential only); `quiet` doesn't tell it and takes no
+  `reason`, and the stopped session's status says it was paused quietly.
+- `group` (`R5DCTL_GROUP_CHOICES`) is needed to continue a session that was stopped together with other sessions (by
+  a Stop that reached them all, a database restore's Stop, or a model failure that spread from a subagent to the
+  sessions above it): on `sessions.resume(...)`, and while such a Stop holds the session, on `prompt`,
+  `answerQuestions`, `answerEnvRequest` and a `dismissRequest` that tells the agent (a quiet one takes no `group`).
+  `all` continues every one of them, each resuming, going back to waiting or back to idle, and removes the stop
+  notices they left; `this` continues only this one, which reads the notices of those that stay stopped. A resume with
+  `group: "all"` answers what each did as `group` (`R5dctlGroupContinueResult`: `resumedSessionIds`,
+  `restoredWaitingSessionIds`, `restoredIdleSessionIds` and `removedStopNoticesCount`).
+- `sessions.moveConversationHead(sessionId, nodeId, { subagents?, branch? })` moves the conversation's head to a
+  recorded node: only the transcript moves, and with `branch: "switch"` the conversation's branch; files and commits
+  never change. `subagents` is needed when subagents the session started after that node are still working or stopped
+  (`stop`: the working ones stop quietly and the stopped ones stay stopped; `continue`: they keep working or continue,
+  and report when they finish), and `branch` (`R5DCTL_BRANCH_CHOICES`) when the conversation was on another branch at
+  that node: `switch` back to it, or `stay`.
+
+`sessions.status(...)` says which choices a Stop and a continuation of the session need, as `choices`
+(`R5dctlSessionChoices`; older servers omit it): `stop` (`R5dctlStopChoicePlan`: the `workingSubagents` a Stop with
+`subagents: "stop"` reaches, empty when there is no such choice, and the `parent` a Stop tells unless it is `quiet`,
+null when there is none to ask about), `continue` while the session is stopped (`R5dctlContinueChoicePlan`: the
+`group` stopped together with it, with what continuing them all does to each session and why one can't continue now;
+the `subagents` and the `branch` a move of its head concerns) and `pausedQuietly`.
+
+A request that leaves a choice open answers 409 `stop_choice_required` or `continue_choice_required`, and one whose
+sessions changed since they were seen `continue_choices_changed` (`R5DCTL_CHOICE_REFUSAL_CODES`); nothing was
+recorded. `r5dctlChoiceRefusal(error)` returns such a refusal's body (`R5dctlChoiceRefusal`), else null: `error` says
+what to choose, `required` names the choices left open and `choices` what each concerns. A continuation's `required`
+can also hold `confirmPendingToolReplay`: continuing would run interrupted tool calls again, which only a resume
+confirms, so a prompt or an answer with `group: "all"` is refused there, and `sessions.resume(...)` with
+`group: "all"` continues them.
+
+```ts
+import { r5dctlChoiceRefusal } from "@octomerge/api";
+
+try {
+  await client.sessions.stop(sessionId);
+} catch (error) {
+  const refusal = r5dctlChoiceRefusal(error);
+  if (refusal?.code !== "stop_choice_required") throw error;
+  // refusal.required: the choices left open; refusal.choices: the subagents at work and the parent they concern.
+  await client.sessions.stop(sessionId, { subagents: "continue", parent: "tell" });
+}
+```
+
+### Work items and shares
+
+`sessions.workItems.*` manages the tracker items a session works on, which Octomerge shows as badges on it: `url`
+(the item's link and identity: adding a URL the session has replaces that item's attributes, `replaced: true`),
+`label` (`acme/api#42`; without one, Octomerge labels the URL itself), `shortLabel` for compact rows (`#42`; the label
+when absent), `title` and `icon` (`issue`, `pull-request` or `link`, the default). A session has at most 20 (409
+`work_item_limit`); `remove` answers `removed: false` when the session had no item with the URL.
+
+`shares.create(...)` shares a session (with the subagents it starts), a branch or a project read-only with a team the
+user is a member of: `{ scope: "session", team, sessionId }`, `{ scope: "branch", team, projectId, branchName }` or
+`{ scope: "project", team, projectId }`. It answers `201` with `created: true` for a new share, and `200` with
+`created: false` for one that existed. An account workspace conversation is shared by session alone: it has no project
+or branch (`shares.list({ sessionId })` answers `project: null` for it). `shares.list(...)` returns the shares that
+cover a session (`{ sessionId }`), or those of a project and one of its branches (`{ projectId, branchName? }`), with
+the branch's page on each team (`branchPages`). An agent's own credential (`OTTI_TOKEN` in its shell) does all of this
+for any of the user's sessions, branches and projects, and reaches the team routes, as the user's own credentials do.
+The manual describes sharing in [Teams](https://docs.octomerge.dev/platform/teams).
+
+### Workers and browsers
+
+`account.workers.remove(label, { requestId, signIn, deleteFiles, force? })` removes a worker or remote. Its sign-in
+changes as `signIn` says: `"only"` takes away this machine's access, `"whole"` signs the whole machine out (see
+`machineSignOutPlan` in [Access](#access)), and `"keep"`, for a worker that is offline, leaves it as it is. The worker
+leaves the account's lists, and a connected one whose release takes the removal first publishes what it can, stops for
+good and, with `deleteFiles`, deletes its data directory; `force` goes on although it couldn't publish everything. The
+call answers once the removal is persisted (or 409 with a `code` such as `keep_needs_offline` or `removal_active`),
+and `account.workers.removal(id)` follows it to its end: `status` `succeeded`, or `failed` with `phase` `paused` when
+the worker couldn't publish everything and nothing changed.
+
+`account.browsers.forget(browser, defaultBrowser?)` forgets an offline browser, by its ID or label: it leaves the
+account's lists until it registers again, and conversations that chose it use the default browser again. Forgetting
+the default browser while others remain needs `defaultBrowser`, the new default (409 `default_browser_required`); a
+connected browser is refused (409 `client_live`). Its sign-in stays: revoke it under Settings → CLI & API.
+
+## Conversations published to the web
+
+`sessions.publication.*` publishes one of the user's conversations to the web, as the **Share…** dialog's **Anyone
+with the link** does: anyone with its link (`url`, `<origin>/p/<id>`) reads it, with its subagents, read-only and
+without signing in, and search engines don't list it ([Publish a chat](https://docs.octomerge.dev/platform/publish-chats)).
+`get` answers `{ sessionId, published, url, publication, inherited }`: `publication` (`{ id, publishedAt }`) is its
+own, `inherited` (`{ sessionId, sessionName, depth, publishedAt }`) the nearest session above it whose publication
+covers it. `publish` publishes it (nothing changes when it is published already; the route answers `201` for a new
+publication, `200` otherwise); `unpublish` ends its own (`unpublished: false` when it had none), after which its link
+answers as for a conversation that doesn't exist. An agent's credential reads and unpublishes, as the user's own do,
+but never publishes: `publish` refuses it with 403 `agent_publish_forbidden`, since putting a conversation on the open
+web is the user's call in the app.
+
+`public.sessions.*` reads a published conversation as anyone with its link does, in the format of `sessions.*`, and
+sends no credential, so a client without one reads it too:
+
+```ts
+import { R5dctlClient, sessionLinkTarget } from "@octomerge/api";
+
+const anyone = new R5dctlClient({ baseUrl: "https://octomerge.dev" });
+const target = sessionLinkTarget("https://octomerge.dev/p/SESSION_ID"); // { sessionId, origin }
+const { session, publication } = await anyone.public.sessions.info(target!.sessionId); // whose it is, what publishes it
+const overview = await anyone.public.sessions.conversationOverview(target!.sessionId, { view: "skeleton" });
+```
+
+The reads are `info`, `conversation`, `conversationOverview`, `lastConversationMessage`, `inspectConversationNode`,
+`inspectConversationWork`, `status`, `events`, `children` and `files.list`/`files.read`. A publication shows what a
+team member sees, so they read what `teams.sessions.*` reads of a shared session, in the same format: `conversation`
+gives the system prompt and tool definitions too (`includeSystem`, `includeTools`). `info` answers the session as a
+team reads it (`{ id, name, projectSlug, branchName, workspace, repositoryKey, owner, parentSessionId, execution,
+status, agentRunning, agentWaiting, workItems, archived, createdAt, updatedAt, path }`, with `projectSlug` and
+`branchName` null for an account workspace conversation), the publication that covers it (its own, `depth` 0, or that
+of the session `depth` levels above it that started it), its parent and direct subagents a publication covers, how
+many others it has (`unreadableSubagents`) and its branch's `review`. `children` lists its subagents as
+`R5dctlSessionListEntry` with `owner`, their project and branch (`projectPath`, `branchName`) and `published: { path }`;
+`files` lists and reads the recorded files anyone may open. `inspectConversationWork` takes a shell run's outcome from
+the conversation only. A conversation that isn't published answers 404 `conversation_not_found`, as one that doesn't
+exist; too many reads from one address answer 429 `rate_limited`.
+
+`sessionLinkTarget(value)` returns the session a conversation's link names, `{ sessionId, team?, origin?, node? }`:
+`/p/<id>` (published), `/t/<team>/s/<id>` (a team's page, with its team), `/b/<project>/<branch>/chat/<id>` and
+`/workspace/chat/<id>` (the owner's chat), or a `…/file` page after one of them, as a path or an absolute http(s) URL
+(with its `origin`), and a bare session ID as it is; null for anything else. A message's link, as a chat's Copy
+reference copies it, is its chat's link with `?item=<id>` (a search match's has `?match=<id>`): `node` is that node.
+`sameServerOrigin(left, right)` says whether two origins are one server's: the same origin, or a server's host and its
+legacy host (`r5d.dev` for `octomerge.dev`, `stage.r5d.dev` for `stage.octomerge.dev`).
+
+## Team integrations
+
+`client.teams.*` reads what is shared with a team: with a team API key (`r5d_team_…`, which a team admin creates on the
+team's Integrations page, `/t/<team>/integrations`), which reads exactly what a member of the team reads and is refused
+(403) on every write and every route outside the team, or with a member's own credentials, an agent's (`OTTI_TOKEN`)
+included. `team` is the team's URL name (`acme` in `/t/acme`) or its ID.
+
+```ts
+const client = new R5dctlClient({ baseUrl: "https://octomerge.dev", apiKey: process.env.OCTOMERGE_TEAM_KEY });
+
+const { sessions, cursor } = await client.teams.sessions.list("acme", {
+  workItem: "https://github.com/acme/api/issues/42",
+  status: ["running", "waiting_for_input"],
+});
+const overview = await client.teams.sessions.overview("acme", sessions[0]!.id); // the skeleton view by default
+
+for await (const event of client.teams.events.follow("acme", { after: cursor })) {
+  // session.shared, share.revoked, session.status, session.updated, branch.review_request,
+  // branch.archived, branch.unarchived, session.archived, session.unarchived
+}
+```
+
+- `teams.get(team)`: the team, how you read it (`access`: `member` or `api_key`) and `cursor`, its newest event.
+- `teams.sessions.list(team, filters?)` and `teams.branches.list(team, filters?)`: the shared sessions, and the shared
+  branches with their sessions, work items and pull request, each with a `cursor`. Both take `remote`, `branch`,
+  `workItem` and `status` (one status or several).
+- `teams.sessions.get(team, sessionId)` (with its subagents and its branch's pull request) and
+  `teams.sessions.overview(team, sessionId, { view?, tail? })`.
+- `teams.sessions.find(sessionId)`: which of your teams read another member's session, nearest share first, and whose
+  it is.
+- The reads of `sessions.*` for a shared session, in the same format, each with `team` and `sessionId` first:
+  `teams.sessions.conversation`, `conversationOverview`, `lastConversationMessage`, `inspectConversationNode`,
+  `inspectConversationWork`, `status`, `events`, `children` and `files.list`/`files.read`. A shell run's outcome comes
+  from the conversation only.
+- `teams.events.list(team, { after?, wait?, limit?, signal? })` and `teams.events.follow(team, { after?, wait?, signal? })`:
+  the event feed.
+- `teams.sidebar.get(team)` and `teams.sidebar.set(team, projects)`: a member's own choice of the team's projects in
+  their sidebar, with their own credentials only.
+
+Sessions carry `status` (`provisioning`, `running`, `waiting_for_input`, `completed`, `failed`, `stopped` or `idle`),
+`statusVersion`, `workItems` (`{ url, label, shortLabel?, title?, icon? }`: how Octomerge shows each item, never which
+tracker it comes from; find your items by `url`, which the `workItem` filter takes too), `repository`, `owner`,
+`teamArchive` (`{ archivedAt, archivedBy, scope }` while its conversation, `scope: "session"`, or its branch,
+`"branch"`, is archived for the team, else null; branches carry `{ archivedAt, archivedBy }`) and `links` (`session`:
+the team's read-only page; `branch`: the branch's permanent team page). An account workspace conversation shared with
+the team works in no project and on no branch: its `projectSlug`, `branchName` and `links.branch` are null and its
+`repository` is its owner's workspace (`key` `~<handle>`); `teams.branches.list` leaves it out.
+
+`teams.events.list` is the long-poll feed `GET /api/v1/teams/:team/events?after=<cursor>&wait=<seconds>` (at most 30):
+pass the returned `cursor` as the next `after`, ask again at once while `hasMore`, and list the sessions again after
+`truncated` (events are kept 30 days); `teams.events.follow` throws `R5dctlTeamEventsTruncatedError` instead. Delivery
+is at least once: deduplicate by event `id`, and order `session.status` events by `data.version`. `session.updated`
+(`{ sessionId, session }`) reports a session's new work items or name without a new status; ignore it when a newer
+status version than its `session.statusVersion` was applied. `branch.archived` and `branch.unarchived` report a branch
+archived for the team and back, and `session.archived` and `session.unarchived` a conversation; removing a branch from
+the team is a `share.revoked`. Ignore event types you don't know: new ones can be added.
+
+Webhooks get the same event objects, signed in `x-r5d-signature-256` (`R5D_TEAM_WEBHOOK_SIGNATURE_HEADER`):
+`sha256=<hex HMAC-SHA256 of the raw body>`. Verify with
+`verifyTeamWebhookSignature(rawBody, request.headers.get("x-r5d-signature-256"), secret)` before parsing.
+
+## Account instructions and environment
+
+All authenticated account credentials, agent credentials included, use the same account API, as far as their access
+allows. Each operation applies to the caller's account. Account values reach that account's projects, workspace
+chats and connected workers, except a restricted remote (one whose sign-in allows Remote alone); they are never
+delivered to another account's workers.
+
+```ts
+const settings = await client.account.getSettings();
+// settings.entries: id, name, description, kind, secret, configured, updatedAt and the lifetime fields.
+
+await client.account.instructions.set("Run the project checks before reporting completion.\n");
+const instructions = await client.account.instructions.get(); // { content, updatedAt, exists }
+await client.account.instructions.delete(); // { deleted: false } when there was none
+
+await client.account.environment.save({
+  name: "DEPLOY_ENV",
+  description: "Default deployment environment",
+  kind: "env",
+  secret: false,
+  value: "staging",
+});
+
+const entry = settings.entries.find((item) => item.name === "SERVICE_TOKEN");
+if (entry) {
+  await client.account.environment.save({
+    id: entry.id,
+    name: entry.name,
+    description: "Authentication for the service API",
+    kind: entry.kind,
+    // No value: the stored value stays.
+  });
+}
+```
+
+`instructions.set(content)` saves the account's AGENTS.md over the version it read just before, and answers the saved
+`{ content, updatedAt, exists }`. When the file changed in between, nothing is written; that, and an outcome it can't
+confirm, throw `R5dctlAccountInstructionsError` with the save's `requestId`. Empty content saves an empty file, which
+gives agents nothing; `instructions.delete()` removes the file. Instruction edits apply to the next model request,
+including later steps of a running agent.
+
+`projects.instructions.get(projectRef)`, `set(projectRef, content)` and `delete(projectRef)` manage a project's private
+AGENTS.md the same way, by the project's slug or ID, in the request and with no worker needed. Every conversation in
+the project receives it, on every branch, beside the account's and the repository's AGENTS.md: what the project's
+agents need but its repository must not hold. It is a file of the account workspace outside every checkout
+(`$OTTI_ROOT/project-instructions/<project ID>/AGENTS.md`), never committed; it is private from the repository, not
+secret. `set` saves at most 32 KiB of UTF-8 (400 `private_instructions_too_large`), and a conflict or an outcome it
+can't confirm throws `R5dctlProjectInstructionsError` with the save's `requestId`.
+
+`getSettings()` answers `{ entries }`, each an `R5dctlAccountEnvironmentEntry` with its `kind` (`env` or `file`) and
+whether it is a `secret`. A secret's value is never returned; a plain variable's (`secret: false`) comes as `value`,
+unless an administrator set it (`setByAdministrator`). Values and file contents are encrypted at rest. A file entry
+binds its name to the path of a protected file on the worker, rather than exposing its contents in an environment
+variable; pass the file's contents as `value` (the client reads no local file).
+
+`environment.save(entry)` requires `name`, `description` and `kind`; `secret` defaults to true for a new entry and is
+kept when omitted. A new entry may have no value (`value` omitted or null); the CLI requires one. To edit an entry,
+supply its `id`: omitting `value` keeps the stored value, and `value: null` revokes it. `environment.revoke(id)`
+clears only the stored value and keeps the entry; `environment.delete(id)` removes it. An entry an administrator set
+refuses all three with 409 `admin_managed_entry`. These methods take entry IDs: the CLI finds them by name in
+`getSettings()`. They answer `{ success }`.
+
+`projects.env.get(projectId)` answers a project's variables by name, each with its `description`, `secret`, `value`
+and lifetime; `projects.env.update(projectId, { NAME: { description, secret?, value? } })` sets them and
+`projects.env.remove(projectId, names)` removes them.
+
+A project's variable and an account entry can have one lifetime: `expiresAt` (listed as expired from then; nothing
+else changes), `deleteAfter` (deleted then) or `ttl` (deleted that long after each new value is saved: a number and
+`s`, `m`, `h` or `d`, from `1m` to `366d`, such as `10m`). Reads answer all three, null when unset, and `expired`.
+`environment.save(...)` and `projects.env.update(...)` take the three keys: naming none keeps the lifetime, naming one
+sets it, and null for all three removes it. `@ricsam/r5d-api/env-lifetime` holds the rules and their wording
+(`lifetimeRuleOf`, `parseDuration`, `formatTtl`, `lifetimeText`).
+
+Updates and revocation affect newly admitted commands: dispatched or running commands keep the environment they
+started with. Revoking delivery cannot erase copies already made on a worker; revoke or rotate the credential with its
+issuer when existing use must stop.
+
+## Errors
+
+A response that isn't a success throws `R5dctlApiError` with `status`, `path` (with its query) and `body`: the
+answer's JSON, or `{ raw }` for a body that isn't JSON. Its message is the body's `error`, else
+`Request failed (<status>)`. A refusal carries a stable `code` beside its `error`: `r5dctlErrorCode(error)` returns it,
+or null. Avoid logging credentials, submitted values or error bodies that may hold sensitive data.
+
+Which failures to repeat: `r5dctlAnswerLost(error)` says whether an answer was lost, so the operation may have run or
+still runs: a network failure (`fetch` throws a `TypeError`), a 502 or 504, or another 5xx whose `code` does not say
+nothing changed, such as `operation_continues`. Repeat such a request with the same identity (its `requestId`). A
+4xx, a 5xx with a code of `DEFINITE_SERVER_REFUSAL_CODES` (`storage_unavailable`, `storage_busy`, `server_handover`,
+`storage_upgrade_required`: nothing was recorded or changed) and one with `rejectedBeforeAdmission: true` are definite
+refusals: report them, don't repeat them.
+
+Other errors: `teams.events.follow` throws `R5dctlTeamEventsTruncatedError` (`team`, `after`) when the events after its
+cursor are gone; `account.instructions.set` and `delete` throw `R5dctlAccountInstructionsError`, and
+`projects.instructions.set` and `delete` `R5dctlProjectInstructionsError` (`requestId`, above). A refusal for a stop or
+continue choice left open is an `R5dctlApiError` that `r5dctlChoiceRefusal(error)` reads
+([Stop and continue choices](#stop-and-continue-choices)).
+
+## Other modules
+
+The modules outside the main entry, entries of `@ricsam/r5d-api` alone, are what Octomerge's clients share:
+
+- `client-connection` and `client-login`: the server, credential and sign-in of the CLIs
+  ([above](#the-configuration-file-and-otti_-variables)).
+- `env-lifetime`: the environment lifetimes' rules ([above](#account-instructions-and-environment)).
+- `worker-removal`: what the server and a worker say to each other during a removal
+  ([above](#workers-and-browsers)).
+- The others: the clients' updates, telemetry and protocols with the server.
+
+## Updates
+
+The client doesn't update itself. New releases are published to npm.octomerge.dev, where `latest` names the current
+one; update the same way you installed:
+
+```bash
+npm install @octomerge/api@latest --registry https://npm.octomerge.dev
+```
+
+`@octomerge/api` depends on `@ricsam/r5d-api` at exactly its own version, so the two always match. Fields that newer
+servers added are optional in the types, so the client also works with an older server that leaves them out. New team
+event types can be added: ignore those you don't know.
+
+## License
+
+MIT License; see the LICENSE file. The license grants no rights to the Octomerge and Otti names or logos, which are trademarks.

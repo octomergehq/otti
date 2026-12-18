@@ -1,0 +1,252 @@
+import Darwin
+import Foundation
+@preconcurrency import Virtualization
+
+@MainActor
+final class VMManager {
+    private let paths: VMPaths
+    private let reporter: ProgressReporter
+
+    init(paths: VMPaths, reporter: ProgressReporter) {
+        self.paths = paths
+        self.reporter = reporter
+    }
+
+    func doctor() async throws {
+#if !arch(arm64)
+        throw VMError.unsupportedHost("macOS guests require an Apple-silicon Mac.")
+#else
+        guard ProcessInfo.processInfo.isOperatingSystemAtLeast(
+            OperatingSystemVersion(majorVersion: 14, minorVersion: 0, patchVersion: 0)
+        ) else {
+            throw VMError.unsupportedHost("R5DMacOSVM requires macOS 14 or later.")
+        }
+        guard VZVirtualMachine.isSupported else {
+            throw VMError.unsupportedHost("Apple's Virtualization framework is not supported on this Mac.")
+        }
+        try paths.prepareRoots()
+        let executable = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
+        let entitlement = Self.hasVirtualizationEntitlement(executable: executable)
+        let image = try await latestSupportedRestoreImage()
+        guard let requirements = image.mostFeaturefulSupportedConfiguration else {
+            throw VMError.unsupportedHost("Apple did not return a macOS restore configuration supported by this Mac.")
+        }
+        let defaults = VMConfigurationFactory.defaultResources(requirements: requirements)
+        let capacity = try paths.stateRoot.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+            .volumeAvailableCapacityForImportantUsage ?? 0
+        let recommendedFreeBytes: Int64 = 40 * 1024 * 1024 * 1024
+        if capacity > 0, capacity < recommendedFreeBytes {
+            reporter.emit(
+                "warning",
+                phase: "doctor",
+                message: "Less than 40 GiB is available. A macOS restore download and installation may run out of space."
+            )
+        }
+        if !entitlement {
+            reporter.emit(
+                "warning",
+                phase: "doctor",
+                message: "The current executable does not contain com.apple.security.virtualization. Development builds need ad-hoc entitlement signing; releases must be Developer ID signed."
+            )
+        }
+        reporter.result(fields: [
+            "architecture": "arm64",
+            "hostOS": ProcessInfo.processInfo.operatingSystemVersionString,
+            "virtualizationSupported": true,
+            "virtualizationEntitlement": entitlement,
+            "latestRestoreVersion": Self.versionString(image.operatingSystemVersion),
+            "latestRestoreBuild": image.buildVersion,
+            "defaultCPUCount": defaults.cpuCount,
+            "defaultMemoryBytes": defaults.memoryBytes,
+            "defaultDiskBytes": VMConfigurationFactory.defaultDiskBytes,
+            "minimumCPUCount": requirements.minimumSupportedCPUCount,
+            "minimumMemoryBytes": requirements.minimumSupportedMemorySize,
+            "maximumHostCPUCount": VZVirtualMachineConfiguration.maximumAllowedCPUCount,
+            "maximumHostMemoryBytes": VZVirtualMachineConfiguration.maximumAllowedMemorySize,
+            "availableCapacityBytes": capacity,
+            "stateRoot": paths.stateRoot.path,
+            "cacheRoot": paths.cacheRoot.path,
+        ])
+#endif
+    }
+
+    func create(_ options: CreateOptions) async throws {
+        try paths.prepareRoots()
+        let capacity = try paths.stateRoot.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+            .volumeAvailableCapacityForImportantUsage ?? 0
+        let minimumFreeBytes: Int64 = 25 * 1024 * 1024 * 1024
+        guard capacity == 0 || capacity >= minimumFreeBytes else {
+            throw VMError.invalidConfiguration(
+                "At least 25 GiB of currently available disk space is required to download and install macOS."
+            )
+        }
+        let bundle = try await VMInstaller(paths: paths, reporter: reporter).create(options)
+        reporter.result(vm: options.name, fields: ["path": bundle.path, "state": "installed"])
+        // The synchronous process entry point starts AppKit after this async
+        // installation returns; entering NSApplication.run() here would starve
+        // every later MainActor job, including the VM boot itself.
+    }
+
+    func run(name: String) throws -> Never {
+        try paths.prepareRoots()
+        let runner = try VMRunner(name: name, paths: paths, reporter: reporter)
+        return try runner.run()
+    }
+
+    func status(name: String) throws {
+        try paths.prepareRoots()
+        let bundle = try paths.bundle(for: name)
+        guard FileManager.default.fileExists(atPath: bundle.path) else {
+            throw VMError.missingVM("VM \(name) does not exist.")
+        }
+        let lockAvailable = try LockProbe.isAvailable(url: paths.lockFile(for: name))
+        if !lockAvailable {
+            do {
+                let response = try RuntimeControlClient.request(socketURL: paths.socketFile(for: name), command: "status")
+                guard response.ok else { throw VMError.runtime(response.message ?? "VM status failed.") }
+                reporter.result(vm: name, fields: ["state": response.state ?? "running", "pid": response.pid ?? 0, "path": bundle.path])
+                return
+            } catch {
+                reporter.result(vm: name, fields: ["state": "busy", "path": bundle.path])
+                return
+            }
+        }
+        let manifest = try VMManifest.load(from: paths.manifest(forBundle: bundle))
+        let state = FileManager.default.fileExists(atPath: paths.savedState(forBundle: bundle).path) ? "saved" : "stopped"
+        reporter.result(vm: name, fields: ["state": state, "installState": manifest.installState.rawValue, "path": bundle.path])
+    }
+
+    func stop(name: String, force: Bool) throws {
+        try paths.prepareRoots()
+        let bundle = try paths.bundle(for: name)
+        guard FileManager.default.fileExists(atPath: bundle.path) else {
+            throw VMError.missingVM("VM \(name) does not exist.")
+        }
+        guard !(try LockProbe.isAvailable(url: paths.lockFile(for: name))) else {
+            reporter.result(vm: name, fields: ["state": "stopped", "accepted": false])
+            return
+        }
+        let response = try RuntimeControlClient.request(
+            socketURL: paths.socketFile(for: name),
+            command: force ? "force-stop" : "stop"
+        )
+        guard response.ok else { throw VMError.runtime(response.message ?? "VM stop request failed.") }
+        reporter.result(vm: name, fields: ["state": response.state ?? "stopping", "accepted": response.accepted ?? true])
+    }
+
+    func deleteCheck(name: String) throws {
+        try paths.prepareRoots()
+        let bundle = try validatedDeletableBundle(name: name)
+        guard try LockProbe.isAvailable(url: paths.lockFile(for: name)) else {
+            throw VMError.vmBusy("VM \(name) is running or being changed and cannot be deleted.")
+        }
+        _ = try VMManifest.load(from: paths.manifest(forBundle: bundle))
+        reporter.result(vm: name, fields: ["safeToDelete": true, "path": bundle.path])
+    }
+
+    func delete(name: String, confirmed: Bool, purge: Bool) throws {
+        guard confirmed else { throw VMError.usage("Deleting a VM requires --yes.") }
+        try paths.prepareRoots()
+        let bundle = try validatedDeletableBundle(name: name)
+        let lock = try VMExclusiveLock(url: paths.lockFile(for: name), vmName: name)
+        defer { lock.release() }
+        // Revalidate after taking the lock so start/create/delete cannot race this removal.
+        _ = try VMManifest.load(from: paths.manifest(forBundle: bundle))
+        if purge {
+            try FileManager.default.removeItem(at: bundle)
+            reporter.result(vm: name, fields: ["deleted": true, "purged": true, "path": bundle.path])
+        } else {
+            var resultingURL: NSURL?
+            try FileManager.default.trashItem(at: bundle, resultingItemURL: &resultingURL)
+            reporter.result(vm: name, fields: [
+                "deleted": true,
+                "trashed": true,
+                "path": bundle.path,
+                "trashPath": resultingURL?.path ?? "",
+            ])
+        }
+    }
+
+    func list() throws {
+        try paths.prepareRoots()
+        let urls = try FileManager.default.contentsOfDirectory(
+            at: paths.stateRoot,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        )
+        var entries: [[String: Any]] = []
+        for url in urls where url.pathExtension == "r5dvm" {
+            guard let manifest = try? VMManifest.load(from: paths.manifest(forBundle: url)) else { continue }
+            let name = manifest.name
+            let running = !(try LockProbe.isAvailable(url: paths.lockFile(for: name)))
+            let state = running ? "running" : (FileManager.default.fileExists(atPath: paths.savedState(forBundle: url).path) ? "saved" : "stopped")
+            entries.append(["name": name, "workerLabel": manifest.workerLabel, "state": state, "path": url.path])
+        }
+        entries.sort { ($0["name"] as? String ?? "") < ($1["name"] as? String ?? "") }
+        reporter.result(fields: ["vms": entries])
+    }
+
+    func cachePrune() throws {
+        try paths.prepareRoots()
+        let lock = try VMExclusiveLock(url: paths.restoreCacheLockFile(), vmName: "restore-image cache")
+        defer { lock.release() }
+        let restoreDirectory = try paths.prepareRestoreCache()
+        let files = try FileManager.default.contentsOfDirectory(
+            at: restoreDirectory,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        )
+        var count = 0
+        var bytes: Int64 = 0
+        for file in files {
+            let values = try file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            guard values.isRegularFile == true, file.pathExtension == "ipsw" || file.pathExtension == "partial" else { continue }
+            bytes += Int64(values.fileSize ?? 0)
+            try FileManager.default.removeItem(at: file)
+            count += 1
+        }
+        reporter.result(fields: ["pruned": true, "filesRemoved": count, "bytesRemoved": bytes])
+    }
+
+    nonisolated static func hasVirtualizationEntitlement(executable: URL) -> Bool {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        process.arguments = ["-d", "--entitlements", ":-", executable.path]
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = output
+        do { try process.run() } catch { return false }
+        process.waitUntilExit()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        return String(decoding: data, as: UTF8.self).contains("com.apple.security.virtualization")
+    }
+
+    private static func versionString(_ version: OperatingSystemVersion) -> String {
+        "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)"
+    }
+
+    private func validatedDeletableBundle(name: String) throws -> URL {
+        let bundle = try paths.bundle(for: name)
+        guard FileManager.default.fileExists(atPath: bundle.path) else {
+            throw VMError.missingVM("VM \(name) does not exist.")
+        }
+        let standardizedBundle = bundle.standardizedFileURL
+        var fileInfo = stat()
+        guard lstat(standardizedBundle.path, &fileInfo) == 0 else {
+            throw VMError.invalidVM("Could not inspect VM bundle before deletion.")
+        }
+        guard fileInfo.st_mode & S_IFMT != S_IFLNK else {
+            throw VMError.invalidVM("Refusing to delete a symbolic-link VM bundle.")
+        }
+        let resolvedRootPrefix = paths.stateRoot.resolvingSymlinksInPath().path + "/"
+        let resolvedBundle = standardizedBundle.resolvingSymlinksInPath()
+        guard resolvedBundle.path.hasPrefix(resolvedRootPrefix), standardizedBundle.path.hasSuffix(".r5dvm") else {
+            throw VMError.invalidVM("Refusing to delete an unsafe VM path: \(standardizedBundle.path)")
+        }
+        return standardizedBundle
+    }
+
+    private func latestSupportedRestoreImage() async throws -> VZMacOSRestoreImage {
+        try await VZMacOSRestoreImage.latestSupported
+    }
+}

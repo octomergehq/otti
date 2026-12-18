@@ -1,0 +1,5498 @@
+import fs from "node:fs/promises";
+import { statSync, type BigIntStats } from "node:fs";
+import path from "node:path";
+import { AsyncResource } from "node:async_hooks";
+import { randomUUID } from "node:crypto";
+import type { PublicationEvidence, PublicationRefusal, PublicationRefusalPath, WorkspacePublicationReport } from "@ricsam/r5d-api/runtime-protocol";
+import { CHECKOUT_KEPT_AFTER_RESTORE_CODE, keptAsideText, restoreKeptText } from "@ricsam/r5d-api/worker-state";
+import { WorkspaceError } from "../contracts";
+import { gitTransportResult } from "../files";
+import { gitBelowMinimum } from "../git-version";
+import { capacityMessage, isStorageCapacityCode, StorageRefusalError } from "../storage-refusals";
+import { directoryEntriesProblem, groupEvidence, measureLargeContent, refusalLine, ruleRefusals, stopEvidence, UNEXPLAINED_LIMIT_BYTES, type RuleProblem, type UnexplainedFile } from "./checks";
+import { EMPTY_TREE_ID, isAdoptingDirectory, isObjectId, objectId, platformEntryOf, WORKSPACE_LIMITS, workspacePathViolation } from "./format";
+import { hasConflictMarkers, mergeTrees, type MergeConflict, type MergeResult } from "./merge";
+import { DirectoryEntriesError, LocalObjectStore, MissingObjectError, STREAM_BYTES } from "./objects";
+import { buildOurs, type DiskSource, type OursResult } from "./ours";
+import { applyResult, hashFile, type ApplyResult } from "./apply";
+import { makeDurable } from "./durable";
+import { burstMoves, DepartureLedger, pairingOrder, pairMoves, type BurstFile, type Departure, type RememberedDeparture } from "./moves";
+import { scopeChanges, type ScopeChanges, type Tracking } from "./removals";
+import { blobsAt, changedBetween, checkoutFromIndex, downloadLfsContent, holdsLfsPointer, indexBlobsOf, indexVersionComparer, lfsFiltered, lfsFilteredByFiles, lfsFilteredStdin, lfsPointerSize, lfsSetup, listIndex, modifiedOf, NAMES_LFS_FILTER, POINTER_BYTES, recordOf, rememberPointer, RESTORE_LIMITS, sameAsRecord, sameRecord, sameStatOf, UNLISTED_RECORDS, type PointerCache, type ProvidedRecord } from "./oversized";
+import { SyncState, SYNC_STATE_DATABASE, EMPTY_BASE, type BaseRow, type ConflictRow, type StatRow, type StopKind, type StopRow, type SyncStateTransaction } from "./state";
+import { refusalReason, type LargeStoredObject, type StoredObject, type WorkspaceSnapshot, type WorkspaceStore } from "./store-client";
+import { collectObjects, diffTrees, editTree, entryAt, isDirectoryMode, listFiles, newObjects, parentOf, sameEntry, within, type PathEntry } from "./tree";
+import type { Inclusion } from "./scope";
+import { walkIncluded, type WalkItem } from "./walk";
+import { WorkspaceWatcher, type WatchEvent, type WatchLimit } from "./watcher";
+import { DirtyPaths } from "./dirty";
+import { caseGroups, caseRenames, caseShadows, foldName, shadowedBy, type CaseGroup, type CaseShadows } from "./case-collisions";
+
+/** Publications one cycle attempts while the snapshot moves underneath. */
+const PUBLISH_ATTEMPTS = 3;
+/** The quiet period of settling (`dirty.ts`). */
+const QUIET_MS = 500;
+/** Where no watcher works, or the Linux watcher leaves subtrees unwatched
+ * past its limit, a stat scan stands in for watching: of the whole
+ * workspace, or of those subtrees. It runs at most this share of the
+ * time (a scan of 1,000,000 files took 127 s, and one a minute kept an
+ * idle worker at 1.5 cores): the next one waits at least
+ * (1 / STAND_IN_DUTY - 1) times as long as the last one took. */
+const STAND_IN_DUTY = 0.1;
+/** ...and at least this long after one that found nothing, doubling while
+ * scans of a second or more keep finding nothing, up to
+ * STAND_IN_SCAN_MAX_MS (or the duty cycle's wait, when that is longer). */
+const UNWATCHED_SCAN_MS = 60_000;
+const STAND_IN_SCAN_MAX_MS = 10 * 60_000;
+/** Scans shorter than this never back off: they cost next to nothing. */
+const STAND_IN_BACKOFF_FROM_MS = 1_000;
+/** ...and at least this long after one that found changes (or, without a
+ * watcher, after a cycle that did): a scan follows every cycle that found
+ * changes, without a file written all the time keeping the worker
+ * scanning. */
+const UNWATCHED_RESCAN_MS = 2_000;
+/** Past the Linux watcher's limit: a checkout idle this long may stop being
+ * watched to make room for one that is active (its changes then come from
+ * the scans), so what stays unwatched is what changed least lately. */
+const RELEASE_IDLE_MS = 10 * 60_000;
+/** Activity in a checkout the watcher leaves (partly) unwatched is acted on
+ * this long after it, with whatever came meanwhile; a checkout whose
+ * adoption found no room is tried again no sooner than ADOPT_RETRY_MS. */
+const ADOPT_DELAY_MS = 1_000;
+const ADOPT_RETRY_MS = 60_000;
+/** A Linux watcher that failed (its instance, its reader thread, its
+ * watches) is started again this long after, doubling up to
+ * WATCHER_RETRY_MAX_MS while it keeps failing; the scans stand in meanwhile. */
+const WATCHER_RETRY_MS = 5 * 60_000;
+const WATCHER_RETRY_MAX_MS = 60 * 60_000;
+/** How the Linux watcher's limit reads in the log. */
+function watchLimitText(limit: WatchLimit): string {
+  const count = (value: number) => value.toLocaleString("en-US");
+  switch (limit.source) {
+    case "half":
+      return `its limit, half of this machine's fs.inotify.max_user_watches (${count(limit.maxUserWatches ?? limit.directories * 2)})`;
+    case "setting":
+      return `its limit, OTTI_WORKSPACE_WATCH_LIMIT (${count(limit.directories)})`;
+    case "unknown":
+      return `its limit where fs.inotify.max_user_watches cannot be read (${count(limit.directories)})`;
+    case "exhausted":
+      return `as many as inotify allowed (${limit.code ?? "ENOSPC"}: this user's fs.inotify.max_user_watches${limit.maxUserWatches !== null ? ` (${count(limit.maxUserWatches)})` : ""} are used up, by this worker and other programs)`;
+  }
+}
+/** How to watch every synchronized directory, for the log. */
+function watchLimitAdvice(limit: WatchLimit): string {
+  return limit.source === "setting"
+    ? "To watch them all, raise OTTI_WORKSPACE_WATCH_LIMIT where the worker starts, or remove it, and restart the worker."
+    : "To watch them all, raise fs.inotify.max_user_watches on this machine to twice the synchronized directories or more (sudo sysctl fs.inotify.max_user_watches=1048576, and the same line in a file in /etc/sysctl.d to keep it): the worker watches more within 5 minutes.";
+}
+/** How long after the engine's own write to a path the watcher's events for
+ * it are told apart from changes (they come within milliseconds). */
+const ECHO_MS = 10_000;
+/** At most this long, the worker publishes nothing while a carry's uploads
+ * wait for the server's `workspace.createDirectory` (a publication consumes
+ * them): a failure-detection deadline, fixed by the
+ * first `prepareBranch` of a source; later ones do not extend it. */
+const CARRY_HOLD_MS = 120_000;
+/** `sync` waits this long at most for a carry's hold to end, then refuses
+ * (transiently, naming it): well within the HTTP edge's 100 s, with room for
+ * its cycles. */
+const SYNC_CARRY_WAIT_MS = 30_000;
+/** A stop the server did not answer with its incident is reported again
+ * after this long, doubling up to REPORT_RETRY_MAX_MS. */
+const REPORT_RETRY_MS = 5_000;
+const REPORT_RETRY_MAX_MS = 5 * 60_000;
+/** A seeding that waits for the checkout inventory is tried again after
+ * this long, doubling up to SEED_RETRY_MAX_MS. */
+const SEED_RETRY_MS = 10_000;
+const SEED_RETRY_MAX_MS = 10 * 60_000;
+/** A kept checkout's move aside that waits: its next attempt at the latest. */
+const KEPT_RETRY_MS = 30_000;
+const KEPT_RETRY_MAX_MS = 10 * 60_000;
+/** Objects written since the last collection that make the next cycle
+ * collect unreferenced local objects (and at start). */
+const COLLECT_AFTER_OBJECTS = 4000;
+/** Debounce of the burst measure (a burst over 5 MiB stops the
+ * worker before it settles). */
+const BURST_CHECK_MS = 200;
+/** A failed cycle is tried again after this long, doubling up to
+ * RETRY_MAX_MS while it keeps failing (an event starts one sooner). */
+const RETRY_MS = 1000;
+const RETRY_MAX_MS = 60_000;
+/** The first retry of a cycle storage refused `busy` (past the store
+ * client's own retries, `BUSY_RETRY_MS`). */
+const BUSY_RETRY_FIRST_MS = 5000;
+/** The release's sweep for gitfiles the snapshot or the disk tree hold
+ * (`removals.ts`): once per worker, then only where theirs changes. */
+const GITFILE_SWEEP = "1";
+/** Changes and ignore files a confirmation lists at most (it counts all). */
+const PUBLISHED_CHANGES_MAX = 200;
+const PUBLISHED_IGNORE_FILES_MAX = 50;
+/** A large-content stop of a worker that was synchronizing is reported (the
+ * server then opens an incident, pauses the worker's sessions and starts a
+ * remediation) only once its content stayed this long: a build's
+ * temporary file renamed into ignored output, or anything deleted again,
+ * ends the stop by itself. Until then the worker neither publishes nor
+ * applies, as for any stop. */
+const LARGE_CONTENT_RECHECK_MS = 10_000;
+/** Meanwhile, what the stop named is looked at this often: once none of it
+ * is left, the stop ends at once. */
+const LARGE_CONTENT_POLL_MS = 1_000;
+/** A large-content stop that names what an earlier one still held when it
+ * ended at its recheck is reported at once, within this long after that
+ * end: the content stayed (else it would stop the worker again and again). */
+const LARGE_CONTENT_STAYED_MS = 30_000;
+/** `sync` waits this long at most, in all, for large-content stops to end
+ * at their recheck, then refuses with the stop. */
+const SYNC_RECHECK_WAIT_MS = LARGE_CONTENT_RECHECK_MS + 5_000;
+/** The meta row of a large-content stop waiting for its recheck: its attempt
+ * and when it is reported at the latest (epoch milliseconds). */
+const LARGE_CONTENT_RECHECK = "largeContentRecheck";
+
+/** A checkout as the engine sees it: its root, and the Git directories that
+ * hold its index (`gitDir`) and its `info/exclude` (`commonDir`). `branchId`:
+ * the inventory's branch for it; null when the inventory lists none (its
+ * branch was deleted), undefined while the inventory is not read yet. */
+export type SyncCheckout = { root: string; workbenchId: string; gitDir: string | null; commonDir: string | null; branchId?: string | null };
+/** What the engine asks of the workspace authority for checkout structure,
+ * which follows the server. */
+export type SyncCheckoutHost = {
+  /** The Git checkouts installed beneath the workspace root. */
+  checkouts(): Promise<SyncCheckout[]>;
+  /** Removes the checkout at `directory`: its terminals hung up, its
+   * workbench archived, the directory moved out of the workspace and deleted
+   * in the background. `busy` while a process started from it runs: only
+   * this removal waits. A directory without a checkout is moved out alone. */
+  removeCheckout(directory: string, reason: string): Promise<"removed" | "busy">;
+  /** Moves a checkout's directory and its registration; `busy` while a
+   * process started from it runs. */
+  moveCheckout(from: string, to: string): Promise<"moved" | "busy">;
+  /** Where the checkout kept for a restore at `directory` would move aside,
+   * its branch created again under the same name: the first
+   * `projects/<slug>/.kept-after-restore/<branch>` (then `-2`, `-3`, …) whose
+   * directory and ref `refs/r5d/kept/<branch>` (with the same suffix) are
+   * both free, the repository its commits are in (null: it has no Git
+   * registration) and its workbench. Changes nothing. */
+  keptAside(directory: string): Promise<KeptAsideTarget>;
+  /** Moves that checkout there: its ref keeps its commits, its HEAD is
+   * detached and its branch's ref freed, its worktree registration follows
+   * and its workbench is archived. `busy` (with what it waits for) before
+   * anything changed while a process started from it runs, a Git operation
+   * of the worker runs in its repository or one is in progress in it, or
+   * something else is at the destination; `gone` when neither directory is
+   * there. A move an interruption left done on disk is finished. */
+  keepAside(input: { from: string; to: string; ref: string; workbenchId?: string }): Promise<KeepAsideOutcome>;
+  /** A moved-aside copy is gone from disk: the ref that kept its commits and
+   * its worktree registration go too. Repeatable. */
+  forgetKept(input: { directory: string; ref: string | null; repositoryId: string | null; worktree: string | null }): Promise<void>;
+  /** Checkout directories frozen for the engine: a reset deleting and
+   * copying them afresh (`reset_unfinished`). The merge leaves them out, the
+   * base and the disk tree keep them as they were, and a publication carries
+   * them as the snapshot holds them, so what a reset deletes is never
+   * published as a deletion. */
+  frozen(): string[];
+};
+export type WorkspaceSyncOptions = {
+  userId: string;
+  installationId: string;
+  workspaceRoot: string;
+  /** `<authority root>/workspace-sync`: objects/ and state.sqlite. */
+  stateDirectory: string;
+  store: WorkspaceStore;
+  host: SyncCheckoutHost;
+  inclusion: Inclusion;
+  caseInsensitive: boolean;
+  /** Reports a stop to the server (`handlePersonalWorkspacePublication`);
+   * the answer names the incident it elected. */
+  report?: (report: WorkspacePublicationReport) => Promise<{ incidentId?: string } | void>;
+  /** After each cycle, never awaited (it must not hold the next cycle): the
+   * checkouts whose history to synchronize (their Git data changed), or all
+   * of them (the inventory revision moved, a start, a reconnection); whether
+   * the cycle delivered a checkout's files (its installation is due); and
+   * the cycle's outcome, for the worker's publication state. */
+  afterCycle?: (input: { history: ReadonlySet<string> | "all"; delivered: boolean; outcome: { error?: string; detail?: string } }) => void;
+  /** The base, the hydration or the stop changed: the worker's state report is due. */
+  onStateChange?: () => void;
+  log?: (line: string) => void;
+};
+export type SyncConfirmation = { largeContent: boolean };
+/** One file or link a publication changes in the snapshot
+ * (workspace-relative). `excluded`: the publication takes it out of the
+ * synchronized workspace, but it is still on this worker's disk (an ignore
+ * rule excludes it now). */
+export type PublishedChange = { path: string; status: "added" | "modified" | "deleted" | "excluded" };
+/** What a remediation's confirmation publishes from this worker:
+ * every path its publication changes in the snapshot it is based on,
+ * whichever tool changed the disk. `total` counts all of them; `changes`
+ * holds the first PUBLISHED_CHANGES_MAX, and `ignoreFiles` every
+ * `.gitignore` among them (up to PUBLISHED_IGNORE_FILES_MAX). */
+export type PublishedChanges = { total: number; changes: PublishedChange[]; ignoreFiles: PublishedChange[] };
+export type SyncOutcome = { sequence: number; published: boolean; publishedChanges?: PublishedChanges };
+/** A stat scan that stands in for watching (`scheduleStandInScan`), as its
+ * cycle measured it: the directories it scanned whole (`""`: the whole
+ * workspace), how long building ours took, whether it found changes beneath
+ * them and in which scopes, and the directories and files beneath them (null
+ * when another scan of the cycle covered one of them, so they were not
+ * counted apart). */
+type ScanMeasure = { roots: string[]; ms?: number; changed?: boolean; changedScopes?: string[]; directories?: number | null; files?: number | null; walked?: Set<string> };
+/** The last scan that stood in for watching, for status. */
+type StandInScan = { at: string; ms: number; directories: number | null; files: number | null };
+/** A cycle's outcome inside the engine: whether ours changed (local changes
+ * found), how many files kept changing while they were read, whether a
+ * carry held its publication back, and the scan that stood in for watching
+ * if it ran one. */
+type CycleOutcome = SyncOutcome & { changed: boolean; unsettled: number; fullScan: boolean; held: boolean; scan?: ScanMeasure };
+/** What a confirmation's cycle publishes, from its last attempt (a retry's
+ * replaces an earlier attempt's: its publication is the one storage took). */
+type ConfirmationReport = { published?: PublishedChanges };
+/** How a cycle ended, for the callers waiting for it. */
+type CycleResult = { outcome: CycleOutcome } | { error: unknown };
+/** A refusal storage made before admitting the request: nothing was
+ * changed. Any other failure may have been admitted (an answer lost). A
+ * capacity refusal of a workspace method is one whatever its flag says
+ * (`STORAGE_CAPACITY_CODES`: refused while planning, before anything is
+ * written), for an upload as for a publication. */
+const isDefinite = (error: unknown) =>
+  error instanceof WorkspaceError && (error.rejectedBeforeAdmission === true || (error instanceof StorageRefusalError && isStorageCapacityCode(error.code)));
+
+/** The definite refusal of a stopped worker's synchronization. A capacity
+ * stop carries storage's measurements (`storageDetail`), which the relay
+ * passes on to the server with the refusal. */
+export class SyncStoppedError extends WorkspaceError {
+  constructor(readonly stop: StopRow) {
+    super(stop.kind === "sync_conflict" ? "sync_conflict" : stop.code, stop.message, true);
+    this.name = "SyncStoppedError";
+  }
+  get storageDetail() {
+    return this.stop.evidence?.refusals.find((refusal) => refusal.storageDetail)?.storageDetail;
+  }
+}
+
+type CheckoutStructure = {
+  base: string; ours: string; scans: string[]; masked: string[];
+  delivered: Array<{ directory: string; branchId: string; projectId: string }>;
+  removed: string[];
+  moved: Array<{ from: string; to: string; branchId: string; projectId: string }>;
+};
+/** A rebase onto the snapshot a restore of the server's database left
+ * (`rebase`) that no cycle merged yet: the base's sequence before it,
+ * the restored head's sequence and root (null: none, the empty tree), when. */
+type RestoreRebase = { from: number; sequence: number; root: string | null; at: string };
+/** A checkout whose branch a restore of the server's database lost
+ * (`reconcile`), kept as it is, since when, with the workbench
+ * installed there (its history step reports it). Its branch created again
+ * under the same name, it moves aside: `moving` records where to
+ * before anything changes, and once it moved, `directory` is where it is
+ * (`projects/<slug>/.kept-after-restore/<branch>`) and `aside` says where
+ * it came from, the ref that keeps its commits (null: none), the commit
+ * they end at, their repository and worktree registration, whether the
+ * branch made again belongs to another project (made again under the same
+ * slug: its checkout has another repository), and when. */
+export type RestoreKept = {
+  directory: string; branchId: string; projectId: string; since: string; workbenchId?: string;
+  moving?: KeptAsideTarget;
+  aside?: { from: string; ref: string | null; commit: string | null; repositoryId: string | null; worktree?: string | null; otherProject?: true; at: string };
+};
+/** Where a kept checkout moves aside (`SyncCheckoutHost.keptAside`). */
+export type KeptAsideTarget = { directory: string; ref: string; repositoryId: string | null; workbenchId?: string };
+/** How a kept checkout's move aside went (`SyncCheckoutHost.keepAside`):
+ * `reason` says what it waits for. */
+export type KeepAsideOutcome = { outcome: "moved"; commit: string | null; repositoryId: string | null; worktree: string | null } | { outcome: "busy"; reason: string } | { outcome: "gone" };
+/** A kept checkout's history step in the worker's publication state:
+ * its history stays as it is. */
+export const CHECKOUT_KEPT_CODE = CHECKOUT_KEPT_AFTER_RESTORE_CODE;
+export const CHECKOUT_KEPT_DETAIL = "Its branch is gone: a restore of the server's database lost it. This worker keeps the checkout's files and commits as they are. Created again under the same name, the branch takes this directory and the worker moves the checkout aside; its log says how to bring the work back.";
+/** What the checkout of a branch a restore lost tells the user: that
+ * this worker keeps it, and how to bring its work back. Its directory is
+ * `projects/<slug>/<branch>`. */
+export function keptNotice(directory: string): string {
+  return restoreKeptText({ worker: "this worker", directory, branch: null });
+}
+/** What a cycle saves in one transaction (`save`). */
+type SaveInput = {
+  base?: BaseRow; ours: string; stats: Map<string, StatRow | null>; structure: CheckoutStructure;
+  /** Record the delivered checkouts: their files were written. */
+  delivered?: boolean;
+  conflicts?: ConflictRow[]; pending?: { expected: number; root: string } | null; resolved?: boolean; hydrated?: boolean;
+  stop?: StopRow;
+  /** Meta rows the cycle moves on (null: delete). */
+  meta?: Record<string, string | null>;
+};
+/** A checkout's Git LFS downloads to try again (`WorkspaceSync.lfsRetries`):
+ * the files, the attempts made, whether one is due now, and when it is. */
+type LfsRetry = { files: Set<string>; attempts: number; due: boolean; at: number; timer: ReturnType<typeof setTimeout> | null };
+/** A path's queued `git check-attr` question (`isLfsPath`), answered with
+ * whether it counts as an lfs path and whether that is known. */
+type LfsQuery = { path: string; resolve: (verdict: { lfs: boolean; known: boolean }) => void };
+/** A checkout whose `git check-attr` fails: since when, why (with what to
+ * do), the files held back (each by its latest judgement), and whether
+ * every file is (the scratch check failed too). */
+type AttributeFailure = { since: string; error: string; held: Set<string>; all: boolean };
+/** Held-back files status counts at most. */
+const ATTRIBUTE_HELD_MAX = 10_000;
+/** While a checkout's `git check-attr` fails, it is tried again this long
+ * after the failure, the wait doubling up to the bound. */
+const ATTRIBUTE_RECHECK_MS = { first: 10_000, max: 120_000 } as const;
+
+/**
+ * The workspace sync engine: a cycle at a time, triggered by
+ * settled changes, a newer snapshot, a changed inventory revision, a start
+ * or reconnection, a remediation's confirmation and the `sync` action.
+ */
+export class WorkspaceSync {
+  private readonly dirty: DirtyPaths;
+  private watcher: WorkspaceWatcher | null = null;
+  private running: Promise<void> | null = null;
+  /** The async context the engine was made in: its cycles, their timers and
+   * the history steps `afterCycle` starts run there, never in a caller's
+   * (an authority task holding a checkout's queue). */
+  private readonly scope = new AsyncResource("WorkspaceSync");
+  private again = false;
+  private requests = 0;
+  private completed = 0;
+  private waiters: Array<{ request: number; resolve: (result: CycleResult) => void }> = [];
+  private confirmation: { request: number; confirm: SyncConfirmation; resolve: (outcome: SyncOutcome) => void; reject: (error: unknown) => void } | null = null;
+  private fullScan = true;
+  private history: Set<string> | "all" = "all";
+  private observed: { sequence: number; inventoryRevision: number } | null = null;
+  private current: WorkspaceSnapshot | null = null;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private scanTimer: ReturnType<typeof setTimeout> | null = null;
+  private burstTimer: ReturnType<typeof setTimeout> | null = null;
+  private written = COLLECT_AFTER_OBJECTS;
+  private closed = false;
+  private lastCycle: { at: string; outcome: string; error?: string } | null = null;
+  private lastError: { code: string; message: string; at: string } | null = null;
+  private readonly masked = new Set<string>();
+  /** Kept checkouts' directories at which the snapshot lists a checkout
+   * again, with what the new one waits for, logged once each. */
+  private readonly keptListedLogged = new Map<string, string>();
+  /** A kept checkout's move aside that waits is tried again after
+   * this long at the latest, doubling up to KEPT_RETRY_MAX_MS: what it waits
+   * for (a Git operation in progress in it) may end without any event. */
+  private keptRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private keptRetryMs = KEPT_RETRY_MS;
+  /** Directories frozen by a reset in progress (`freeze`), with their holders. */
+  private readonly freezes = new Map<string, number>();
+  /** The installed checkouts, as the host last listed them. */
+  private installed: SyncCheckout[] = [];
+  /** A cycle since the last `afterCycle` delivered a checkout's files. */
+  private checkoutsDelivered = false;
+  /** A checkout removal or move waits for a process or a local Git
+   * operation: the end of either starts a cycle (`runEnded`, `queueDrained`). */
+  private structureWaiting = false;
+  private closing: Promise<void> | null = null;
+  /** Cycles wait for `start`: its watcher must be ready before the first
+   * full scan, or a change in between would go unseen. */
+  private started = false;
+  /** The checkouts the scope last knew, to notice when they change. */
+  private checkoutKey = "";
+  /** Paths the engine itself is writing or wrote lately (the apply step):
+   * until when, and what the path holds since (`pending` while the write is
+   * under way). Oldest first: each write moves its path to the end. */
+  private readonly echo = new Map<string, { until: number; holds: StatRow | "absent" | "directory" | "pending" }>();
+  /** Carries waiting for the server's `createDirectory`, by
+   * source directory: the trees prepared for it, and the deadline its first
+   * `prepareBranch` set. No publication runs meanwhile. */
+  private readonly carries = new Map<string, { trees: Set<string>; until: number }>();
+  private carryTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The requests of `sync` calls whose cycle takes every dirty path,
+   * settled or not: the first cycle whose request reaches one does. */
+  private readonly takeAllRequests = new Set<number>();
+  /** The scans that stand in for watching (`scheduleStandInScan`): when
+   * the next is due (engine clock), how many in a row found nothing, and the
+   * last one. */
+  private standIn: { nextAt: number; idle: number; last: StandInScan | null } = { nextAt: Infinity, idle: 0, last: null };
+  /** The next cycle scans the subtrees the watcher leaves unwatched. */
+  private unwatchedScan = false;
+  /** Each checkout's last activity (epoch milliseconds): a change reported
+   * or found there, a file tool's write, a run that ended there; before any,
+   * when its Git last wrote its index or reflog. Past the Linux watcher's
+   * limit, the most active checkouts are watched and the least active ones
+   * scanned (`rankOf`, `adoptActive`, `roomFor`). */
+  private readonly activity = new Map<string, number>();
+  /** Checkouts with activity lately that may have unwatched subtrees, and
+   * when each last tried to have them watched. */
+  private readonly adoptPending = new Set<string>();
+  private readonly adoptTried = new Map<string, number>();
+  private adoptTimer: ReturnType<typeof setTimeout> | null = null;
+  /** A failed watcher's next start, and the wait before the one after. */
+  private watcherTimer: ReturnType<typeof setTimeout> | null = null;
+  private watcherRetryMs = WATCHER_RETRY_MS;
+  /** The unwatched subtrees the log last spoke of (0: none). */
+  private loggedUnwatched = 0;
+  /** The burst check's sizes of unsettled paths, against one base root. */
+  private burstSizes: { root: string; sizes: Map<string, { changedAt: number; bytes: number }> } = { root: "", sizes: new Map() };
+  /** Files of the base that left their paths lately: what a file at a new
+   * path is recognized as moved content by (`moves.ts`). */
+  private readonly departures = new DepartureLedger();
+  /** The next look at what a large-content stop waiting for its recheck
+   * named (`LARGE_CONTENT_RECHECK`). */
+  private recheckTimer: ReturnType<typeof setTimeout> | null = null;
+  /** What a large-content stop that ended at its recheck still held then,
+   * and until when a stop naming it is reported at once (engine clock). */
+  private stayed: { paths: string[]; until: number } | null = null;
+  private reportTimer: ReturnType<typeof setTimeout> | null = null;
+  private reportRetryMs = REPORT_RETRY_MS;
+  private reportProblem: string | null = null;
+  private seedRetryMs = SEED_RETRY_MS;
+  /** Each checkout's tracked files over the file limit (`oversized.ts`), as
+   * last listed (`lfs`: those that are Git LFS content; `pointers`: of
+   * those, the ones that hold their pointer here), and the checkouts
+   * waiting to be listed and restored. */
+  private readonly oversized = new Map<string, { paths: string[]; missing: string[]; lfs: string[]; pointers: string[] }>();
+  private readonly oversizedDue = new Set<string>();
+  private oversizedRun: Promise<void> | null = null;
+  private readonly oversizedProblems = new Map<string, string>();
+  private constructor(
+    private readonly options: WorkspaceSyncOptions,
+    private readonly state: SyncState,
+    private readonly objects: LocalObjectStore,
+  ) {
+    // New content settles on the quiet of new content in its scope: a log or
+    // database file written all the time, already known, must not hold every
+    // new file of its checkout back for good.
+    this.dirty = new DirtyPaths({ quietMs: QUIET_MS, scopeOf: (file) => this.scopeOf(file), classify: (file) => this.classify(file), scopeEvents: "new" });
+  }
+  static async open(options: WorkspaceSyncOptions) {
+    await fs.mkdir(options.stateDirectory, { recursive: true, mode: 0o700 });
+    const state = SyncState.open(path.join(options.stateDirectory, SYNC_STATE_DATABASE), { userId: options.userId, installationId: options.installationId });
+    const objects = await LocalObjectStore.open(path.join(options.stateDirectory, "objects"));
+    // Scratch space of an earlier process: line merges, the apply step's
+    // temporary files (on the workspace's file system), the copies of what
+    // checkout writes that a comparison made (`compareWithCheckout`), and
+    // the scratch repositories that judge attributes (`lfsFilteredByFiles`).
+    for (const scratch of ["merge", "staging", "compare", "attributes"]) {
+      await fs.rm(path.join(options.stateDirectory, scratch), { recursive: true, force: true });
+      await fs.mkdir(path.join(options.stateDirectory, scratch), { recursive: true, mode: 0o700 });
+    }
+    return new WorkspaceSync(options, state, objects);
+  }
+  private log(line: string) {
+    this.options.log?.(line);
+  }
+
+  // ---- Triggers -------------------------------------------------------------
+
+  /** Starts watching, then runs the first cycle (a full stat scan): cycles
+   * asked for before wait for it. */
+  async start() {
+    if (this.started || this.closed) return;
+    this.installed = await this.options.host.checkouts();
+    this.pruneAttributeState();
+    this.updateCheckouts(null);
+    // Past the Linux watcher's limit, the checkouts used last are watched first.
+    this.seedActivity();
+    this.watcher = this.createWatcher();
+    // Never rejects: a watcher that cannot work leaves mode "none", and the
+    // workspace is scanned instead.
+    await this.watcher.start();
+    const watching = this.watcher.state();
+    if (watching.mode === "none") {
+      this.log(`workspace watcher unavailable, the workspace is scanned instead: ${watching.error ?? "no supported mode"}`);
+      this.scheduleWatcherRestart();
+    }
+    this.logUnwatched();
+    this.watchCheckouts();
+    this.started = true;
+    this.fullScan = true;
+    this.trigger();
+    // Tracked files over the file limit come from each checkout's Git; the
+    // Git LFS downloads to retry from before a restart with them.
+    this.loadLfsRetries();
+    this.requestOversized(this.installed.map((checkout) => checkout.root));
+  }
+  private createWatcher() {
+    return new WorkspaceWatcher({
+      root: this.options.workspaceRoot,
+      shouldWatch: async (directory: string) => !this.isMasked(directory) && (await this.options.inclusion.decide(directory, true)) !== "excluded",
+      onEvents: (events: WatchEvent[]) => this.events(events),
+      onRescan: (reason: string) => {
+        this.log(`workspace watcher: ${reason}; scanning the workspace`);
+        this.fullScan = true;
+        this.trigger();
+        if (this.watcher?.state().mode === "none") this.scheduleWatcherRestart();
+      },
+      onUnwatched: () => this.unwatchedChanged(),
+      rank: (directory: string) => this.rankOf(directory),
+    });
+  }
+  /** A poll answer's `workspace`: a newer snapshot or a changed inventory
+   * revision starts a cycle (a stopped worker only reads the snapshot again
+   * when it moved, for status and to drop problems of deleted checkouts). */
+  observe(answer: { sequence: number; inventoryRevision: number }) {
+    const previous = this.observed;
+    this.observed = answer;
+    const revised = !!previous && previous.inventoryRevision !== answer.inventoryRevision;
+    if (revised) this.history = "all";
+    const moved = !previous || previous.sequence !== answer.sequence;
+    const base = this.state.base();
+    if (revised || (moved && (!base || answer.sequence !== base.sequence))) this.trigger();
+  }
+  /** One of the authority's queues ran empty: a checkout removal or move
+   * that waited for a local Git operation is tried again. */
+  queueDrained() {
+    if (this.structureWaiting && !this.closed && !this.state.stop()) this.trigger();
+  }
+  /** Paths the worker's own file tools wrote: taken at once. */
+  wrote(paths: Iterable<string>) {
+    const scopes = new Set<string>();
+    for (const file of paths)
+      if (!workspacePathViolation(file)) {
+        this.dirty.mark(file, "tool", performance.now());
+        scopes.add(this.options.inclusion.scopeOf(file));
+      }
+    this.noteActivity(scopes);
+    this.trigger();
+  }
+  /** A shell or terminal run ended in `directory` (absolute). What it wrote
+   * in its scope (its checkout, or the root's own scope) settled: with a
+   * working watcher, whose events named those paths, they are taken at
+   * once, without waiting for their quiet; other scopes' paths keep waiting
+   * for theirs (a burst in a checkout is measured whole however many root
+   * commands end). Without a watcher, the run's checkout (or the root) gets
+   * a stat scan, and so do the subtrees of its scope that the
+   * Linux watcher leaves unwatched past its limit (no event names what the
+   * run wrote there). */
+  runEnded(directory: string) {
+    const relative = this.relative(directory);
+    if (relative === null) return;
+    const scope = this.options.inclusion.scopeOf(relative);
+    const now = performance.now();
+    if (this.watcher && this.watcher.state().mode !== "none") {
+      this.dirty.promote(scope, now);
+      for (const root of this.watcher.unwatchedRoots()) {
+        // The whole scope is unwatched (an ancestor of it is).
+        if (within(scope, root)) this.dirty.markScan(scope, now);
+        // An unwatched subtree of the scope's own: not one above other checkouts.
+        else if (within(root, scope) && this.options.inclusion.scopeOf(root) === scope && (scope || !this.holdsCheckouts(root))) this.dirty.markScan(root, now);
+      }
+    } else this.dirty.markScan(scope, now);
+    this.noteActivity([scope]);
+    this.trigger();
+  }
+  /** Polls work again after failing. A working Linux watcher missed nothing
+   * meanwhile (its events kept marking paths, and failed cycles mark theirs
+   * again): only the subtrees it leaves unwatched are scanned. Otherwise a
+   * full stat scan. */
+  reconnected() {
+    if (this.watcher?.state().mode === "directories") this.unwatchedScan = true;
+    else this.fullScan = true;
+    this.history = "all";
+    this.trigger();
+  }
+  private relative(absolute: string): string | null {
+    const relative = path.relative(this.options.workspaceRoot, absolute);
+    if (relative.startsWith("..") || path.isAbsolute(relative)) return null;
+    return relative.split(path.sep).join("/");
+  }
+
+  // ---- Past the watcher's limit ----------------------------------------------
+
+  /** Each installed checkout's activity before this process saw any: when
+   * its Git last wrote its index or HEAD's reflog. */
+  private seedActivity() {
+    for (const checkout of this.installed) {
+      if (this.activity.has(checkout.root) || !checkout.gitDir) continue;
+      let at = 0;
+      for (const file of [path.join(checkout.gitDir, "index"), path.join(checkout.gitDir, "logs", "HEAD")]) {
+        try {
+          at = Math.max(at, statSync(file).mtimeMs);
+        } catch {
+          // Not there: no activity known.
+        }
+      }
+      this.activity.set(checkout.root, at);
+    }
+  }
+  /** The watcher's order of siblings (highest first): a checkout's
+   * directories by its last activity, a directory above checkouts by its
+   * most recently active one, and the workspace root's own directories
+   * before all of them. Before the first cycle (a first copy) the checkouts
+   * known are those with activity. */
+  private rankOf(directory: string): number {
+    let checkout = this.options.inclusion.checkoutOf(directory);
+    for (let candidate = directory; checkout === null && candidate; candidate = parentOf(candidate)) if (this.activity.has(candidate)) checkout = candidate;
+    if (checkout !== null) return this.activity.get(checkout) ?? 0;
+    let best: number | null = null;
+    for (const root of new Set([...this.options.inclusion.checkoutRoots(), ...this.activity.keys()])) if (within(root, directory)) best = Math.max(best ?? 0, this.activity.get(root) ?? 0);
+    return best ?? Number.MAX_SAFE_INTEGER;
+  }
+  /** Whether a checkout root lies at or beneath `directory`. */
+  private holdsCheckouts(directory: string) {
+    return this.options.inclusion.checkoutRoots().some((root) => within(root, directory));
+  }
+  /** Something changed in these scopes (checkout roots; the workspace root's
+   * own scope `""` counts for nothing): their activity is now, and those the
+   * watcher leaves (partly) unwatched past its limit are watched, in place
+   * of checkouts idle longer (`adoptActive`). */
+  private noteActivity(scopes: Iterable<string>) {
+    const now = Date.now();
+    let partial: boolean | undefined;
+    for (const scope of scopes) {
+      if (!scope) continue;
+      this.activity.set(scope, now);
+      partial ??= !!this.watcher?.state().unwatched;
+      if (partial) this.adoptPending.add(scope);
+    }
+    if (!this.adoptPending.size || this.adoptTimer || this.closed) return;
+    this.adoptTimer = setTimeout(() => {
+      this.adoptTimer = null;
+      void this.adoptActive().catch((error) => this.log(`workspace watcher: watching an active checkout deferred: ${error instanceof Error ? error.message : String(error)}`));
+    }, ADOPT_DELAY_MS);
+    this.adoptTimer.unref?.();
+  }
+  /** Has the unwatched subtrees of the checkouts active lately watched,
+   * releasing checkouts idle for RELEASE_IDLE_MS to make room (`roomFor`):
+   * their changes come from the scans from then on. A checkout that found no
+   * room tries again no sooner than ADOPT_RETRY_MS. */
+  private async adoptActive() {
+    const watcher = this.watcher;
+    const scopes = [...this.adoptPending];
+    this.adoptPending.clear();
+    if (!watcher || this.closed || !watcher.state().unwatched) return;
+    const now = Date.now();
+    for (const [scope, at] of this.adoptTried) if (now - at >= ADOPT_RETRY_MS) this.adoptTried.delete(scope);
+    for (const scope of scopes) {
+      const unwatchedHere = () => watcher.unwatchedRoots().filter((root) => within(root, scope) || within(scope, root));
+      if (this.closed || this.watcher !== watcher || this.adoptTried.has(scope) || !unwatchedHere().length) continue;
+      this.adoptTried.set(scope, now);
+      const released: string[] = [];
+      const adopted = await watcher.adopt(scope, (target) => {
+        const victim = this.roomFor(target);
+        if (victim) released.push(victim);
+        return victim;
+      });
+      if (!adopted) continue;
+      const left = unwatchedHere().length;
+      const instead = released.length
+        ? `, in place of ${released.length === 1 ? "a checkout" : `${released.length} checkouts`} idle for ${RELEASE_IDLE_MS / 60_000} minutes or more (${released.slice(0, 3).map((root) => JSON.stringify(root)).join(", ")}${released.length > 3 ? ", …" : ""}), scanned from now on`
+        : "";
+      this.log(`workspace watcher: ${JSON.stringify(scope)} changed, so it is watched${left ? ` as far as the watch limit allows (${left} of its subtrees stay unwatched)` : ""}${instead}`);
+    }
+  }
+  /** The checkout to stop watching so that `target` can be: the one idle
+   * longest, for at least RELEASE_IDLE_MS, that neither holds nor lies in
+   * it; null when none is. */
+  private roomFor(target: string): string | null {
+    const watcher = this.watcher;
+    if (!watcher) return null;
+    const now = Date.now();
+    let victim: string | null = null;
+    let oldest = Infinity;
+    for (const root of this.options.inclusion.checkoutRoots()) {
+      if (within(root, target) || within(target, root) || !watcher.isWatched(root)) continue;
+      const at = this.activity.get(root) ?? 0;
+      if (now - at < RELEASE_IDLE_MS || at >= oldest) continue;
+      oldest = at;
+      victim = root;
+    }
+    return victim;
+  }
+  /** The watcher's unwatched subtrees changed: the log says so when there
+   * come to be some or none, and their scans are scheduled. */
+  private unwatchedChanged() {
+    if (this.closed) return;
+    this.logUnwatched();
+    this.scheduleStandInScan(null);
+  }
+  private logUnwatched() {
+    const watching = this.watcher?.state();
+    const subtrees = watching?.unwatched?.subtrees ?? 0;
+    if (subtrees && !this.loggedUnwatched && watching?.unwatched)
+      this.log(`workspace watcher: watching ${watching.directories.toLocaleString("en-US")} directories, ${watchLimitText(watching.unwatched.limit)}; the rest of the synchronized directories (${subtrees.toLocaleString("en-US")} subtrees) stay unwatched and are scanned instead, at most ${STAND_IN_DUTY * 100}% of the time, so their changes can take minutes to publish. ${watchLimitAdvice(watching.unwatched.limit)}`);
+    else if (!subtrees && this.loggedUnwatched) this.log("workspace watcher: every synchronized directory is watched again");
+    this.loggedUnwatched = subtrees;
+  }
+  /** A Linux watcher that failed is started again later (the scans stand in
+   * meanwhile): what failed (its instance, its reader thread, a watch) may
+   * work again. */
+  private scheduleWatcherRestart() {
+    if (this.closed || this.watcherTimer || process.platform !== "linux") return;
+    const watching = this.watcher?.state();
+    if (!watching?.ready || watching.mode !== "none" || watching.error === "closed") return;
+    const wait = this.watcherRetryMs;
+    this.watcherRetryMs = Math.min(wait * 2, WATCHER_RETRY_MAX_MS);
+    this.watcherTimer = setTimeout(() => {
+      this.watcherTimer = null;
+      void this.scope.runInAsyncScope(() => this.restartWatcher()).catch((error) => this.log(`workspace watcher did not start again: ${error instanceof Error ? error.message : String(error)}`));
+    }, wait);
+    this.watcherTimer.unref?.();
+  }
+  private async restartWatcher() {
+    if (this.closed || this.watcher?.state().mode !== "none") return;
+    this.watcher?.close();
+    const watcher = this.createWatcher();
+    this.watcher = watcher;
+    this.loggedUnwatched = 0;
+    await watcher.start();
+    if (this.closed || this.watcher !== watcher) return watcher.close();
+    const watching = watcher.state();
+    if (watching.mode === "none") {
+      // The scans that stand in for watching keep their schedule.
+      this.log(`workspace watcher still unavailable, the workspace is scanned instead: ${watching.error ?? "no supported mode"}`);
+      this.scheduleWatcherRestart();
+      return;
+    }
+    this.log(`workspace watcher works again: ${watching.directories.toLocaleString("en-US")} directories watched`);
+    this.watcherRetryMs = WATCHER_RETRY_MS;
+    this.logUnwatched();
+    this.watchCheckouts();
+    // What changed before its watches were in place.
+    this.fullScan = true;
+    this.trigger();
+  }
+  private events(events: WatchEvent[]) {
+    const echoes: string[] = [];
+    const scopes = new Set<string>();
+    let keptAside = false;
+    for (const event of events) {
+      if ("external" in event) {
+        // A copy of a kept checkout moved aside, or the directory holding it,
+        // changed: the next cycle forgets one that is gone.
+        if (!keptAside && this.keptAsideParents().some((directory) => within(event.external, directory))) keptAside = true;
+        // A checkout's index, HEAD or reflog (its Git data) or its info/exclude.
+        for (const checkout of this.installed) {
+          const inGit = checkout.gitDir && within(event.external, checkout.gitDir);
+          const inCommon = checkout.commonDir && within(event.external, path.join(checkout.commonDir, "info"));
+          if (!inGit && !inCommon) continue;
+          if (inGit) scopes.add(checkout.root);
+          this.options.inclusion.invalidateCheckout(checkout.root);
+          // Attributes come from `.gitattributes` files and info/attributes,
+          // never from the index or HEAD: only a change in info/ drops the
+          // lfs verdicts (`git status` writes the index).
+          if ([checkout.commonDir, checkout.gitDir].some((directory) => directory && within(event.external, path.join(directory, "info")))) this.lfsAttributes.delete(checkout.root);
+          this.dirty.markScan(checkout.root, performance.now());
+          // What is synchronized beneath it may have changed (tracked paths, submodules).
+          void this.watcher?.recheck(checkout.root).catch(() => undefined);
+          if (this.history !== "all") this.history.add(checkout.root);
+          // A history step may have brought tracked files over the file limit.
+          if (inGit) this.requestOversizedSoon(checkout.root);
+        }
+        continue;
+      }
+      const file = event.path;
+      if (!file || platformEntryOf(file, (directory) => this.isCheckoutRoot(directory))) continue;
+      if (file === ".gitignore" || file.endsWith("/.gitignore")) {
+        const directory = parentOf(file);
+        this.options.inclusion.invalidateDirectory(directory);
+        this.dirty.markScan(directory, performance.now());
+        void this.watcher?.recheck(directory).catch(() => undefined);
+      }
+      // Attributes name the Git LFS filter (`keptLfsPointer`): the files
+      // beneath are looked at again.
+      if (file === ".gitattributes" || file.endsWith("/.gitattributes")) {
+        const root = this.options.inclusion.checkoutOf(file);
+        if (root && this.lfsAttributes.delete(root)) this.dirty.markScan(parentOf(file), performance.now());
+      }
+      // A path the engine wrote lately: told apart from a change below.
+      if (this.echo.has(file)) echoes.push(file);
+      else {
+        this.dirty.mark(file, "watcher", performance.now());
+        // A subtree watched again is scanned, but nothing changed there for it.
+        if (!event.adopted) scopes.add(this.options.inclusion.scopeOf(file));
+      }
+    }
+    if (echoes.length) void this.markEchoes(echoes).catch((error) => this.log(`watcher event deferred: ${error instanceof Error ? error.message : String(error)}`));
+    this.noteActivity(scopes);
+    if (keptAside) this.trigger();
+    this.schedule();
+    this.scheduleBurstCheck();
+  }
+  /** Events for paths the engine wrote within ECHO_MS: an echo of its own
+   * write while the path still holds what it wrote (then it settles as a
+   * known path), else a change like any other (the path is classified again:
+   * a file regenerated where the engine just deleted one is new content). */
+  private async markEchoes(paths: readonly string[]) {
+    for (const file of paths) {
+      if (this.closed) return;
+      const entry = this.echo.get(file);
+      if (entry && !(await this.holdsOwnWrite(file, entry))) {
+        this.echo.delete(file);
+        this.dirty.reclassify(file, performance.now());
+      }
+      this.dirty.mark(file, "watcher", performance.now());
+    }
+    this.schedule();
+    this.scheduleBurstCheck();
+  }
+  /** Whether `file` still holds the engine's write `entry` (a write under way counts). */
+  private async holdsOwnWrite(file: string, entry: { until: number; holds: StatRow | "absent" | "directory" | "pending" }, known?: BigIntStats | null) {
+    if (entry.until < performance.now()) return false;
+    if (entry.holds === "pending") return true;
+    const stat = known !== undefined ? known : await fs.lstat(path.join(this.options.workspaceRoot, file), { bigint: true }).catch(() => null);
+    if (entry.holds === "absent") return !stat;
+    if (entry.holds === "directory") return !!stat?.isDirectory();
+    const row = entry.holds;
+    return !!stat && !stat.isDirectory() && Number(stat.size) === row.size && String(stat.mtimeNs) === row.mtime && String(stat.ctimeNs) === row.ctime && String(stat.ino) === row.ino;
+  }
+  private isCheckoutRoot(directory: string) {
+    return !!this.current?.checkouts[directory] || this.installed.some((checkout) => checkout.root === directory);
+  }
+  private isMasked(file: string, except?: string) {
+    for (const directory of this.masked) if (directory !== except && within(file, directory)) return true;
+    return false;
+  }
+  /** The checkouts' Git directories, watched for their index and info/exclude,
+   * and the directories holding copies of kept checkouts moved aside. */
+  private watchCheckouts() {
+    const external = new Set<string>();
+    for (const checkout of this.installed) {
+      if (checkout.gitDir) {
+        external.add(checkout.gitDir);
+        external.add(path.join(checkout.gitDir, "logs"));
+      }
+      if (checkout.commonDir) external.add(path.join(checkout.commonDir, "info"));
+    }
+    for (const directory of this.keptAsideParents()) external.add(directory);
+    this.watcher?.setExternal([...external]);
+  }
+  /** On Linux, the directories holding copies of kept checkouts moved aside:
+   * their watch stops at the excluded copies, so a copy's deletion
+   * starts a cycle (which forgets it) only through a watch of its parent.
+   * macOS's recursive watch reports it as it is. */
+  private keptAsideParents(): string[] {
+    if (this.watcher?.state().mode !== "directories") return [];
+    return [...new Set(this.restoreKept().flatMap((entry) => (entry.aside ? [path.join(this.options.workspaceRoot, ...parentOf(entry.directory).split("/"))] : [])))];
+  }
+  /** Classifies a dirty path for settling: known paths settle on their own
+   * quiet, new unexplained content on its scope's. A path the engine itself
+   * just wrote, and that still holds its write (`markEchoes`), is known. */
+  private readonly classify = (file: string): "known" | "new" =>
+    this.echoed(file) || this.state.hasStat(file) || this.options.inclusion.isTrackedLoaded(file) === true ? "known" : "new";
+  private readonly scopeOf = (file: string) => this.options.inclusion.scopeOf(file);
+  /** Whether the engine wrote `file` within ECHO_MS. */
+  private echoed(file: string) {
+    const entry = this.echo.get(file);
+    if (!entry) return false;
+    if (entry.until >= performance.now()) return true;
+    this.echo.delete(file);
+    return false;
+  }
+  /** Records the apply step's writes as the engine's own: before one
+   * (`pending`), and after it, with what the path holds since. */
+  private readonly ownWrite = (file: string) => this.setEcho(file, "pending");
+  private readonly ownWritten = (file: string, holds: StatRow | "absent" | "directory") => this.setEcho(file, holds);
+  private setEcho(file: string, holds: StatRow | "absent" | "directory" | "pending") {
+    const now = performance.now();
+    // Oldest first: what expired is at the front.
+    for (const [entry, value] of this.echo) {
+      if (value.until >= now) break;
+      this.echo.delete(entry);
+    }
+    this.echo.delete(file);
+    this.echo.set(file, { until: now + ECHO_MS, holds });
+  }
+  /** After an apply: a write it announced and never made (left alone, or
+   * failed) is nobody's echo. */
+  private settleEchoes() {
+    for (const [file, entry] of this.echo) if (entry.holds === "pending") this.echo.delete(file);
+  }
+  /** Makes what the apply step wrote durable before the stat cache records
+   * it (`durable.ts`): a power loss must not leave a file empty or old that
+   * the cache says is new, which would publish it as this worker's change.
+   * Links are made durable with their directories. */
+  private async makeAppliedDurable(touched: ApplyResult["touched"]) {
+    if (!touched.length) return;
+    const absolute = (file: string) => path.join(this.options.workspaceRoot, file);
+    await makeDurable({
+      root: this.options.workspaceRoot,
+      files: touched.filter((entry) => entry.stat && entry.stat.mode !== "120000").map((entry) => absolute(entry.path)),
+      directories: touched.map((entry) => absolute(parentOf(entry.path))),
+    });
+  }
+  /** `.gitignore` files the apply step wrote or removed change the scope:
+   * also without a watcher, their directories are decided and scanned again. */
+  private followIgnoreFiles(touched: ApplyResult["touched"]) {
+    for (const { path: file, directory } of touched) {
+      if (directory) continue;
+      // Attributes the apply wrote: lfs verdicts are asked of Git again
+      // (also without a watcher), the files beneath looked at again.
+      if (file === ".gitattributes" || file.endsWith("/.gitattributes")) {
+        const root = this.options.inclusion.checkoutOf(file);
+        if (root && this.lfsAttributes.delete(root)) this.dirty.markScan(parentOf(file), performance.now());
+        continue;
+      }
+      if (file !== ".gitignore" && !file.endsWith("/.gitignore")) continue;
+      const parent = parentOf(file);
+      this.options.inclusion.invalidateDirectory(parent);
+      this.dirty.markScan(parent, performance.now());
+      void this.watcher?.recheck(parent).catch(() => undefined);
+    }
+  }
+  /** Sets the timer for the next dirty path that settles; after a failed
+   * cycle, for its retry, no sooner than its backoff. */
+  private schedule() {
+    if (this.closed) return;
+    const ripe = this.dirty.nextRipeAt();
+    const at = this.failures ? Math.max(ripe ?? this.retryAt, this.retryAt) : ripe;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+    if (at === null) return;
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      this.trigger();
+    }, Math.max(0, at - performance.now()));
+    this.timer.unref?.();
+  }
+  /** Cycles that failed in a row (a stop is no failure), and when the next
+   * may run by itself: the failure's own recovery, backing off. */
+  private failures = 0;
+  private retryAt = 0;
+  /** Starts a cycle, or makes exactly one more run after the one running.
+   * Before `start`, the request waits for it. */
+  trigger() {
+    if (this.closed) return;
+    this.requests++;
+    if (!this.started) return;
+    if (this.running) {
+      this.again = true;
+      return;
+    }
+    this.running = this.scope.runInAsyncScope(() => this.loop())
+      // A throw in the loop's tail (outside a cycle's own handling) is
+      // logged, and the next request runs: an unhandled rejection would end
+      // the worker (Bun exits on one). What the throw skipped
+      // (the timer for paths that settle later, the unwatched scan) is asked
+      // for again after a backoff that grows while the tail keeps failing.
+      .then(
+        () => {
+          this.tailFailures = 0;
+        },
+        (error) => {
+          this.log(`workspace synchronization loop failed: ${error instanceof Error ? error.message : String(error)}`);
+          this.tailFailures++;
+          if (this.closed) return;
+          if (this.tailTimer) clearTimeout(this.tailTimer);
+          this.tailTimer = setTimeout(() => {
+            this.tailTimer = null;
+            this.trigger();
+          }, Math.min(RETRY_MAX_MS, RETRY_MS * 2 ** Math.min(this.tailFailures - 1, 10)));
+          this.tailTimer.unref?.();
+        },
+      )
+      .finally(() => {
+        this.running = null;
+        // A request made after the loop last looked at `again`, while it was
+        // still running, would wait for the next one: a confirmation during a
+        // stop, where nothing else asks, forever.
+        if (this.again && !this.closed) this.trigger();
+      });
+  }
+  /** Loops whose tail threw in a row, and the trigger that follows one. */
+  private tailFailures = 0;
+  private tailTimer: ReturnType<typeof setTimeout> | null = null;
+  private async loop() {
+    do {
+      this.again = false;
+      const request = this.requests;
+      const confirmation = this.confirmation && this.confirmation.request <= request ? this.confirmation : null;
+      if (confirmation) this.confirmation = null;
+      let result: { error?: string; detail?: string } = {};
+      let cycle: CycleResult;
+      try {
+        const outcome = await this.exclusive(() => this.cycle(request, confirmation?.confirm));
+        cycle = { outcome };
+        confirmation?.resolve({ sequence: outcome.sequence, published: outcome.published, ...(outcome.publishedChanges ? { publishedChanges: outcome.publishedChanges } : {}) });
+        this.lastCycle = { at: new Date().toISOString(), outcome: outcome.published ? "published" : "synchronized" };
+        this.lastError = null;
+        this.failures = 0;
+        this.retryAt = 0;
+      } catch (error) {
+        cycle = { error };
+        confirmation?.reject(error);
+        const code = error instanceof WorkspaceError ? error.code : "sync_failed";
+        const message = error instanceof Error ? error.message : String(error);
+        this.lastCycle = { at: new Date().toISOString(), outcome: "failed", error: code };
+        result = { error: code, ...(error instanceof SyncStoppedError ? {} : { detail: message.replace(/\s+/g, " ").slice(0, 300) }) };
+        if (!(error instanceof SyncStoppedError)) {
+          if (this.lastError?.code !== code) this.log(`workspace synchronization deferred: ${code}: ${message.replace(/\s+/g, " ").slice(0, 300)}`);
+          this.lastError = { code, message: message.slice(0, 600), at: new Date().toISOString() };
+          this.failures++;
+          // Storage's `busy` (its decode gate full) lasts seconds: the
+          // first retry waits that long too.
+          this.retryAt = performance.now() + Math.max(code === "busy" ? BUSY_RETRY_FIRST_MS : 0, Math.min(RETRY_MAX_MS, RETRY_MS * 2 ** Math.min(this.failures - 1, 10)));
+        }
+      }
+      this.completed = request;
+      for (const waiter of this.waiters.filter((entry) => entry.request <= request)) waiter.resolve(cycle);
+      this.waiters = this.waiters.filter((entry) => entry.request > request);
+      const history = this.history, delivered = this.checkoutsDelivered;
+      this.history = new Set();
+      this.checkoutsDelivered = false;
+      try {
+        this.options.afterCycle?.({ history, delivered, outcome: result });
+      } catch (error) {
+        this.log(`checkout history step deferred: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      // Alone with the cycles, carries, resets and rechecks: what it keeps is
+      // counted from the roots as they are, and none is written meanwhile.
+      await this.exclusive(() => this.collectIfDue()).catch((error) => this.log(`local object collection deferred: ${error instanceof Error ? error.message : String(error)}`));
+      // A stopped worker takes no dirty paths, so it sets no timer for them.
+      if (!this.state.stop()) this.schedule();
+      this.scheduleStandInScan("outcome" in cycle ? cycle.outcome : null);
+      // Storage busy (its decode gate full): a cycle asked for meanwhile
+      // waits out the first retry's wait, never one more refusal at once
+      // (`halt` ends the wait).
+      if (this.again && this.lastError?.code === "busy" && !this.closed)
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            this.busyWait = null;
+            resolve();
+          }, Math.max(0, this.retryAt - performance.now()));
+          this.busyWait = { timer, resolve };
+        });
+    } while (this.again && !this.closed);
+  }
+  private busyWait: { timer: ReturnType<typeof setTimeout>; resolve: () => void } | null = null;
+  /** What stands in for watching: `"all"` without a working watcher (a
+   * stat scan of the whole workspace), `"unwatched"` where the Linux watcher
+   * leaves subtrees unwatched past its limit (a stat scan of those), null
+   * where everything is watched. */
+  private standInKind(): "all" | "unwatched" | null {
+    const watching = this.watcher?.state();
+    if (!watching || watching.mode === "none") return "all";
+    return watching.unwatched ? "unwatched" : null;
+  }
+  /** The stat scan that stands in for watching: soon
+   * after one that found changes (or, without a watcher, after a cycle that
+   * did), else a minute after the last one, doubling while scans of a second
+   * or more keep finding nothing, up to 10 minutes; never sooner than nine
+   * times as long as the last one took (at most 10% of the time). Timed from
+   * those scans: cycles that other workers' publications start never put it
+   * off. */
+  private scheduleStandInScan(outcome: CycleOutcome | null) {
+    if (this.closed) return;
+    const kind = this.standInKind();
+    if (this.state.stop() || !kind) {
+      if (this.scanTimer) clearTimeout(this.scanTimer);
+      this.scanTimer = null;
+      this.standIn.nextAt = Infinity;
+      return;
+    }
+    const now = performance.now();
+    const scan = outcome?.scan;
+    if (scan?.ms !== undefined) {
+      this.standIn.idle = scan.changed ? 0 : this.standIn.idle + 1;
+      // Past the watcher's limit, a full scan (a start, an overflow, a first
+      // copy) is no measure of the scans of what the watcher leaves unwatched:
+      // those set the schedule and status, and its counts are the whole
+      // workspace's.
+      const representative = kind === "all" || !scan.roots.includes("");
+      if (representative)
+        this.standIn.last = { at: new Date().toISOString(), ms: scan.ms, directories: scan.directories ?? this.standIn.last?.directories ?? null, files: scan.files ?? this.standIn.last?.files ?? null };
+      this.standIn.nextAt = now + this.standInWait(representative ? scan.ms : (this.standIn.last?.ms ?? 0), !!scan.changed);
+      if (scan.changedScopes?.length) this.noteActivity(scan.changedScopes);
+    } else if (outcome?.changed && kind === "all") this.standIn.nextAt = Math.min(this.standIn.nextAt, now + this.standInWait(this.standIn.last?.ms ?? 0, true));
+    if (this.standIn.nextAt === Infinity) this.standIn.nextAt = now + this.standInWait(this.standIn.last?.ms ?? 0, false);
+    if (this.scanTimer) clearTimeout(this.scanTimer);
+    this.scanTimer = setTimeout(() => {
+      this.scanTimer = null;
+      // Asked for: the next scan that stands in sets the time of the one after
+      // (a cycle that fails marks its scans again, and its retry takes them).
+      this.standIn.nextAt = Infinity;
+      if (this.standInKind() === "all") this.fullScan = true;
+      else this.unwatchedScan = true;
+      this.trigger();
+    }, Math.max(0, this.standIn.nextAt - now));
+    this.scanTimer.unref?.();
+  }
+  /** How long after a scan that stands in for watching, of `ms`, the next one waits. */
+  private standInWait(ms: number, changed: boolean): number {
+    const duty = ms * (1 / STAND_IN_DUTY - 1);
+    if (changed) return Math.max(UNWATCHED_RESCAN_MS, duty);
+    const wait = Math.max(UNWATCHED_SCAN_MS, duty);
+    if (ms < STAND_IN_BACKOFF_FROM_MS || this.standIn.idle < 2) return wait;
+    return Math.min(wait * 2 ** Math.min(this.standIn.idle - 1, 16), Math.max(STAND_IN_SCAN_MAX_MS, duty));
+  }
+  /** Waits for a cycle that starts after this call (at once once closed),
+   * and answers how it ended. */
+  private nextCycle(): Promise<CycleResult> {
+    if (this.closed) return Promise.resolve({ error: new WorkspaceError("authority_closed", "The workspace synchronization is stopping", true) });
+    const request = this.requests + 1;
+    const done = new Promise<CycleResult>((resolve) => this.waiters.push({ request, resolve }));
+    this.trigger();
+    return done;
+  }
+
+  // ---- Worker actions --------------------------------------------------------
+
+  /** `sync`: a cycle now that takes every dirty path, settled or not; the
+   * base's sequence after it, and whether a cycle it waited for published
+   * (a sync that sent nothing is what `r5dctl workspace sync` reports as
+   * `no_change`). `atLeast`: once the base is at least that
+   * sequence. A stopped worker refuses definitely, and a cycle that fails
+   * refuses with its reason: the answer always means that what the disk
+   * held when it was asked is in the snapshot (only files that kept changing
+   * while they were read, twice, may be missing). A carry waiting for the
+   * server's `createDirectory` is waited for first, and so is a
+   * large-content stop waiting for its recheck: the stop is the
+   * answer only once it stayed. */
+  async sync(options: { atLeast?: number; signal?: AbortSignal } = {}): Promise<SyncOutcome> {
+    // A carry's hold is waited for at most this long in all (the answer must
+    // come well within the HTTP edge's 100 s).
+    const holdDeadline = performance.now() + SYNC_CARRY_WAIT_MS;
+    const recheckDeadline = performance.now() + SYNC_RECHECK_WAIT_MS;
+    let published = false;
+    for (let attempt = 0; ; attempt++) {
+      await this.recheckSettled(recheckDeadline, options.signal);
+      const stop = this.state.stop();
+      if (stop) throw new SyncStoppedError(stop);
+      await this.carriesSettled(holdDeadline, options.signal);
+      this.takeAllRequests.add(this.requests + 1);
+      const cycle = await this.nextCycle();
+      options.signal?.throwIfAborted();
+      const stopped = this.state.stop();
+      // A large-content stop this cycle made waits for its recheck too: the
+      // cycle after it is this attempt's.
+      if (stopped && this.recheckDue(stopped) !== null && performance.now() < recheckDeadline) {
+        attempt--;
+        continue;
+      }
+      if (stopped) throw new SyncStoppedError(stopped);
+      if ("error" in cycle) throw cycle.error;
+      published ||= cycle.outcome.published;
+      // A carry that started meanwhile held the publication back: wait for it again.
+      if (cycle.outcome.held) continue;
+      const sequence = this.state.base()?.sequence ?? 0;
+      if (cycle.outcome.unsettled && attempt < 1) continue;
+      if (options.atLeast === undefined || sequence >= options.atLeast) return { sequence, published };
+      if (attempt >= 2) throw new WorkspaceError("workspace_behind", `The workspace on this worker is at snapshot ${sequence}, not yet ${options.atLeast}`);
+    }
+  }
+  /** Resolves once no carry waits for the server any more; refuses
+   * (transiently, naming the hold) at `deadline`. */
+  private async carriesSettled(deadline: number, signal?: AbortSignal) {
+    while (!this.closed && this.carryPending()) {
+      signal?.throwIfAborted();
+      if (performance.now() >= deadline) {
+        const held = [...this.carries].map(([source, carry]) => `${JSON.stringify(source)} (until ${new Date(Date.now() + Math.max(0, carry.until - performance.now())).toISOString()})`);
+        throw new WorkspaceError("carry_pending", `This worker publishes nothing while a branch created from ${held.join(", ")} waits for the server to create its checkout; synchronize again once it is created, or after that time`, true);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+  /** Resolves once no large-content stop waits for its recheck (it ended,
+   * or it stayed and was reported), or at `deadline`. */
+  private async recheckSettled(deadline: number, signal?: AbortSignal) {
+    while (!this.closed && this.recheckDue(this.state.stop()) !== null && performance.now() < deadline) {
+      signal?.throwIfAborted();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+  /** A remediation's confirmation: a cycle that may carry
+   * large content, once every conflicted text file is free of markers. */
+  async confirm(confirm: SyncConfirmation): Promise<SyncOutcome> {
+    await this.assertResolved();
+    await this.assertCaseRestorable();
+    if (this.closed) throw new WorkspaceError("authority_closed", "The workspace synchronization is stopping", true);
+    return new Promise<SyncOutcome>((resolve, reject) => {
+      // A confirmation not taken yet joins this one: one cycle answers both.
+      const previous = this.confirmation;
+      this.confirmation = previous
+        ? {
+            request: this.requests + 1,
+            confirm: { largeContent: previous.confirm.largeContent || confirm.largeContent },
+            resolve: (outcome) => { previous.resolve(outcome); resolve(outcome); },
+            reject: (error) => { previous.reject(error); reject(error); },
+          }
+        : { request: this.requests + 1, confirm, resolve, reject };
+      this.trigger();
+    });
+  }
+  /** Conflicted text files must be free of conflict markers; the file on disk is the resolution. */
+  private async assertResolved() {
+    const marked: string[] = [];
+    for (const conflict of this.state.conflicts()) {
+      if (conflict.kind !== "text") continue;
+      const bytes = await fs.readFile(path.join(this.options.workspaceRoot, conflict.path)).catch(() => null);
+      if (bytes && hasConflictMarkers(bytes)) marked.push(conflict.path);
+    }
+    if (!marked.length) return;
+    const refusal: PublicationRefusal = {
+      code: "sync_conflict",
+      rule: "Conflicted text files must be free of conflict markers before the remediation is confirmed: the file on disk is the resolution",
+      paths: marked.slice(0, 50).map((file) => ({ path: file, rule: "still holds a conflict block (lines starting with <<<<<<<, ======= and >>>>>>>)" })),
+      omitted: Math.max(0, marked.length - 50),
+    };
+    throw Object.assign(new WorkspaceError("sync_conflict", `Conflict markers remain in ${marked.length} file${marked.length === 1 ? "" : "s"}: ${marked.slice(0, 3).map((file) => JSON.stringify(file)).join(", ")}`, true), { evidence: stopEvidence([refusal]) });
+  }
+
+  // ---- The cycle -------------------------------------------------------------
+
+  private async cycle(request: number, confirm?: SyncConfirmation): Promise<CycleOutcome> {
+    await this.initialize();
+    // A publication in flight is repeated before anything else, and a repeat
+    // storage did not accept yet would consume a carry's uploads: with both,
+    // the cycle waits for the carry.
+    if (this.state.pending() && !confirm && this.carryPending())
+      return { sequence: this.state.base()?.sequence ?? 0, published: false, changed: false, unsettled: 0, fullScan: false, held: true };
+    // A publication accepted now (its earlier answer lost) is this cycle's.
+    const settled = await this.settlePending();
+    const stop = this.state.stop();
+    if (stop && !confirm) {
+      await this.refreshStop(stop);
+      throw new SyncStoppedError(this.state.stop() ?? stop);
+    }
+    const now = performance.now();
+    // `sync` asked this cycle (or an earlier one) to take every dirty path;
+    // a confirmation does too (what the disk holds now is the resolution: a
+    // burst stopped before it settled must not settle after the stop ended).
+    let all = !!confirm;
+    for (const asked of [...this.takeAllRequests])
+      if (asked <= request) {
+        all = true;
+        this.takeAllRequests.delete(asked);
+      }
+    const taken = all ? this.dirty.takeAll(now) : this.dirty.take(now);
+    // The subtrees the watcher leaves unwatched past its limit, when their
+    // scan is due (a full scan covers them too).
+    const unwatched = this.unwatchedScan && !this.fullScan ? (this.watcher?.unwatchedRoots() ?? []) : [];
+    this.unwatchedScan = false;
+    const scans = [...taken.scans, ...(this.fullScan ? [""] : unwatched)];
+    const fullScan = scans.includes("");
+    this.fullScan = false;
+    // The scan that stands in for watching, measured for the time of the
+    // next one (`scheduleStandInScan`).
+    const measure: ScanMeasure | undefined = fullScan ? { roots: [""] } : unwatched.length ? { roots: unwatched } : undefined;
+    // A full scan reads attributes again too where no watcher works: no
+    // `.gitattributes` event says they changed.
+    if (fullScan && (this.watcher?.state().mode ?? "none") === "none") this.lfsAttributes.clear();
+    let paths = taken.paths;
+    const report: ConfirmationReport = {};
+    try {
+      for (let attempt = 1; ; attempt++) {
+        const outcome = await this.attempt({ paths, scans, confirm, attempt, ...(confirm ? { report } : {}), ...(measure && attempt === 1 ? { measure } : {}) });
+        if (outcome !== "retry")
+          return { ...outcome, published: outcome.published || settled, fullScan, ...(report.published ? { publishedChanges: report.published } : {}), ...(measure?.ms !== undefined ? { scan: measure } : {}) };
+        paths = [];
+        scans.length = 0;
+      }
+    } catch (error) {
+      // What this cycle took is looked at again by the next one.
+      for (const file of paths) this.dirty.mark(file, "scan", performance.now());
+      for (const directory of scans) this.dirty.markScan(directory, performance.now());
+      if (error instanceof MissingObjectError) await this.repairMissing(error.id).catch((repair) => this.log(`local object repair deferred: ${repair instanceof Error ? repair.message : String(repair)}`));
+      // A directory the merge would make past the directory limit (ours and
+      // the snapshot each under it): nothing can publish it, so the worker
+      // stops, naming it, instead of failing every cycle.
+      if (error instanceof DirectoryEntriesError)
+        throw await this.stopFor("unsafe_content", ruleRefusals([directoryEntriesProblem(error.directory, error.entries, error.limit, this.options.inclusion.checkoutOf(error.directory))]), undefined, [error.directory]);
+      throw error;
+    }
+  }
+  /** A local object the state names is gone or damaged (a power loss before
+   * it reached the disk): it is fetched again from storage, while a snapshot
+   * storage keeps still holds it. Failing that, what names it drops what it
+   * cannot trust and the disk is read again: a lost base root becomes the
+   * snapshot storage keeps as this worker's slot (else the base is empty:
+   * every path merges as two additions), a lost disk tree root
+   * becomes the base, a lost snapshot root is no `have` any more, and a
+   * pending publication naming it is merged again. Paths whose entry it is
+   * lose their base and disk-tree entries. */
+  private async repairMissing(id: string) {
+    try {
+      await this.options.store.objects([{ id, kind: "blob", size: 0 }], async (object) => {
+        await this.objects.putStored(object.id, object.stored);
+      }, this.receiveLarge);
+      this.log(`workspace snapshots: fetched local object ${id} again from storage`);
+      return;
+    } catch (error) {
+      if (!(error instanceof StorageRefusalError && error.code === "not_found")) throw error;
+    }
+    const base = this.state.base() ?? EMPTY_BASE;
+    const oursRoot = this.state.meta("oursRoot") ?? base.root;
+    const pending = this.state.pending();
+    const dropPending = !!pending && (pending.root === id || (await this.pathsNaming(pending.root, id)).length > 0);
+    if (id === base.root || id === oursRoot || id === base.snapshotRoot) {
+      // A lost base root: the snapshot storage keeps as this worker's slot
+      // stands in for it (`snapshotBase`); only without one is the base empty.
+      const fallback = id === base.root ? await this.snapshotBase(base, id === oursRoot ? null : oursRoot) : null;
+      await this.commit((tx) => {
+        if (id === base.root) tx.setBase({ sequence: base.sequence, root: fallback ?? EMPTY_TREE_ID, snapshotRoot: fallback ? base.snapshotRoot : null });
+        else if (id === base.snapshotRoot) tx.setBase({ ...base, snapshotRoot: null });
+        if (id === oursRoot) tx.setMeta("oursRoot", id === base.root ? (fallback ?? EMPTY_TREE_ID) : base.root);
+        if (dropPending) {
+          tx.setPending(null);
+          tx.setMeta("pendingRemovals", null);
+        }
+      });
+      this.fullScan = true;
+      this.log(`workspace snapshots: local object ${id} (${[id === base.root ? "the base's root" : null, id === oursRoot ? "the disk tree's root" : null, id === base.snapshotRoot ? "the base snapshot's root" : null].filter(Boolean).join(", ")}) is gone and storage no longer holds it; the next cycle scans the workspace${id === base.root ? (fallback ? ` and merges against snapshot ${base.sequence}` : " and merges against an empty base") : ""}`);
+      return;
+    }
+    const named = new Set([...(await this.pathsNaming(base.root, id)), ...(await this.pathsNaming(oursRoot, id))]);
+    if (named.size) {
+      const removals = [...named].map((file) => [file, null] as [string, null]);
+      const keep = (directory: string) => !!this.current?.checkouts[directory];
+      const newBase = await editTree(this.objects, base.root, removals, keep);
+      const newOurs = await editTree(this.objects, oursRoot, removals, keep);
+      await this.commit((tx) => {
+        tx.setBase({ ...base, root: newBase });
+        tx.setMeta("oursRoot", newOurs);
+        for (const file of named) tx.deleteStatsUnder(file);
+        if (dropPending) {
+          tx.setPending(null);
+          tx.setMeta("pendingRemovals", null);
+        }
+      });
+      for (const file of named) this.dirty.markScan(file, performance.now());
+      this.log(`workspace snapshots: local object ${id} is gone and storage no longer holds it; ${[...named].slice(0, 3).map((file) => JSON.stringify(file)).join(", ")}${named.size > 3 ? ", …" : ""} merge without a base and are read from disk again`);
+      return;
+    }
+    if (dropPending) await this.commit((tx) => {
+      tx.setPending(null);
+      tx.setMeta("pendingRemovals", null);
+    });
+    // Named by nothing the state holds (a snapshot's object read meanwhile):
+    // the next cycle fetches what it lacks again.
+    this.fullScan = true;
+    this.log(`workspace snapshots: local object ${id} is gone and storage no longer holds it${dropPending ? "; the pending publication is merged again" : ""}`);
+  }
+  /** The base a lost base root falls back to: the snapshot storage keeps as
+   * this worker's slot (`base.snapshotRoot`, fetched again from storage when
+   * the local store lost it too), except where this worker left paths alone
+   * outside its scope. There it takes the disk tree's entries, which the
+   * base agreed with (no opinion), so nothing it never wrote turns into a
+   * deletion once it comes into scope. Null when storage no longer holds
+   * that snapshot either. */
+  private async snapshotBase(base: BaseRow, oursRoot: string | null): Promise<string | null> {
+    const snapshot = base.snapshotRoot;
+    if (!snapshot || snapshot === base.root) return null;
+    try {
+      await this.objects.tree(snapshot);
+    } catch (error) {
+      if (!(error instanceof MissingObjectError)) throw error;
+      // Storage keeps it as this worker's slot: fetched again, whole.
+      try {
+        await this.fetchTree(snapshot);
+        await this.objects.tree(snapshot);
+      } catch (fetch) {
+        if (fetch instanceof MissingObjectError || refusalReason(fetch)?.code === "object_missing" || (fetch instanceof StorageRefusalError && fetch.code === "not_found")) return null;
+        throw fetch;
+      }
+    }
+    return this.baseOver(snapshot, oursRoot);
+  }
+  /** `snapshot` as this worker's base, except where it left paths alone
+   * outside its scope: there the disk tree's entries (`oursRoot`), which the
+   * base agreed with (no opinion), so nothing it never wrote turns into a
+   * deletion once it comes into scope. */
+  private async baseOver(snapshot: string, oursRoot: string | null): Promise<string> {
+    if (!oursRoot) return snapshot;
+    const changes: Array<[string, PathEntry | null]> = [];
+    await diffTrees(this.objects, snapshot, oursRoot, async (file, _before, after) => {
+      if (await this.outOfScope(file, false)) changes.push([file, after]);
+    });
+    return changes.length ? editTree(this.objects, snapshot, changes, (directory) => !!this.current?.checkouts[directory]) : snapshot;
+  }
+  /** The paths of `root` whose entry is `id` (a lost subtree's own entry
+   * included); subtrees that are lost too are passed over. */
+  private async pathsNaming(root: string, id: string): Promise<string[]> {
+    const found: string[] = [];
+    const visit = async (tree: string, prefix: string): Promise<void> => {
+      let entries;
+      try {
+        entries = await this.objects.tree(tree);
+      } catch (error) {
+        if (error instanceof MissingObjectError) return;
+        throw error;
+      }
+      for (const entry of entries) {
+        const file = prefix ? `${prefix}/${entry.name}` : entry.name;
+        if (entry.id === id) found.push(file);
+        else if (isDirectoryMode(entry.mode)) await visit(entry.id, file);
+      }
+    };
+    if (root === id) return [""];
+    await visit(root, "");
+    return found;
+  }
+
+  private async attempt(input: { paths: string[]; scans: string[]; confirm?: SyncConfirmation; attempt: number; report?: ConfirmationReport; measure?: ScanMeasure }): Promise<Omit<CycleOutcome, "fullScan"> | "retry"> {
+    this.diskListings.clear();
+    this.applyLfsUnknown.clear();
+    this.diskCollisions.clear();
+    // A base the store's history no longer has (a restore of the server's
+    // database discarded it) is rebased first (`readSnapshot`).
+    const S = await this.readSnapshot(this.state.base() ?? EMPTY_BASE);
+    const base = this.state.base() ?? EMPTY_BASE;
+    const theirs = S.root ?? EMPTY_TREE_ID;
+    this.useLfsTrees([theirs]);
+    await this.fetchSnapshot(S, base);
+    await this.releaseCarries(S);
+    const structure = await this.reconcile(S, base);
+    // Names that differ only in case, on a case-insensitive file system.
+    // At a confirmation: a case-only rename's conflict resolved by deleting
+    // the renamed name.
+    const restores = input.confirm ? await this.caseRestores() : new Map<string, { held: string; path: string }>();
+    await this.updateCaseShadows(theirs, structure.ours, restores);
+    const keepEmpty = (directory: string) => !!S.checkouts[directory];
+    // A name no opinion here that the base or the disk tree still holds (the
+    // held name moved to another name of its group: a case-only rename onto
+    // a name the snapshot holds, or back) leaves both: this
+    // worker has no version of it, so nothing of it is published (its
+    // deletion least of all), and it is written as an addition once it is
+    // held again.
+    const unshadowed = new Set<string>();
+    // The base and the disk tree as they were before (the renamed-from
+    // name's version this worker held, for a stop's save).
+    const baseBeforeDrop = structure.base;
+    const oursBeforeDrop = structure.ours;
+    // A stop's save from before the merge: the renamed-from names keep
+    // their base, and this cycle's case-only renames stay unrecorded.
+    const savedBeforeMerge = async (save: SaveInput) =>
+      this.keepingCaseRenames(save.base ? { ...save, base: await this.withShadowedBases(save.base, { base: baseBeforeDrop, ours: oursBeforeDrop }, keepEmpty) } : save, baseBeforeDrop, oursBeforeDrop, keepEmpty);
+    if (this.caseShadowed.size) {
+      structure.base = await this.dropShadowed(structure.base, keepEmpty);
+      structure.ours = await this.dropShadowed(structure.ours, keepEmpty, unshadowed);
+    }
+    // A case-only rename undone by its deletion during the stop: the name
+    // this worker held comes back as the snapshot holds it, an addition:
+    // neither the base nor the disk tree keeps a version of it (the base
+    // kept the one from before the rename).
+    if (restores.size) {
+      const held = new Set([...restores.values()].map((restore) => (parentOf(restore.path) ? `${parentOf(restore.path)}/${restore.held}` : restore.held)));
+      structure.base = await this.dropPaths(structure.base, held, keepEmpty);
+      structure.ours = await this.dropPaths(structure.ours, held, keepEmpty, unshadowed);
+      for (const restore of restores.values())
+        this.log(`the case-only rename onto another worker's name at ${JSON.stringify(restore.path)} was undone by its deletion during the stop: nothing of it is published, and ${JSON.stringify(parentOf(restore.path) ? `${parentOf(restore.path)}/${restore.held}` : restore.held)} comes back as the snapshot holds it`);
+    }
+    const scanStarted = performance.now();
+    const ours = await buildOurs({
+      caseInsensitive: this.options.caseInsensitive,
+      store: this.objects,
+      workspaceRoot: this.options.workspaceRoot,
+      previous: structure.ours,
+      stat: (file) => this.state.stat(file),
+      source: this.disk(input.measure),
+      paths: input.paths,
+      scans: [...input.scans, ...structure.scans],
+      excluded: (file) => this.isMasked(file) || this.isLocalKept(file) || shadowedBy(this.caseShadowed, file),
+      keepEmpty,
+    });
+    if (input.measure) this.measured(input.measure, performance.now() - scanStarted, ours.changes);
+    this.written += ours.stats.size;
+    this.forgetLfsPointers([...ours.stats.keys(), ...ours.oversized]);
+    this.forgetHeld(ours.stats);
+    for (const file of ours.unsettled) this.dirty.mark(file, "scan", performance.now());
+    const changed = ours.root !== structure.ours;
+    if (ours.problems.length) {
+      for (const problem of ours.problems) this.dirty.mark(problem.path, "scan", performance.now());
+      throw await this.stopFor("unsafe_content", ruleRefusals(ours.problems), undefined, ours.problems.map((problem) => problem.path), { save: await savedBeforeMerge(this.unmerged(base, ours, structure)) });
+    }
+    // A directory renamed here by case only onto a directory of its group
+    // that the snapshot holds: two directories claim a name this disk holds
+    // once, and merging them would copy each one's files into the other. A
+    // conflict, as for files: nothing is merged, written or published; the
+    // stop names the group, and the remediation renames the directory back.
+    // The save keeps the base as it was (the renamed-from directory's
+    // version this worker held), so the rename back merges as before it,
+    // and the disk tree too (the rename unrecorded), so a confirmation with
+    // nothing changed stops again.
+    const renamedOnto = await this.caseRenamedDirectories(theirs, structure.base, ours.root);
+    if (renamedOnto.length) {
+      const stats = new Map(ours.stats);
+      for (const file of unshadowed) if (!stats.has(file)) stats.set(file, null);
+      throw await this.stopFor("sync_conflict", [conflictRefusal(renamedOnto.map((file) => ({ path: file, kind: "case_directory" as const })), (file) => this.caseCollisionOf(file))], undefined, renamedOnto, {
+        caseCollisions: this.caseCollisionsOf(renamedOnto),
+        save: await savedBeforeMerge({ ...this.unmerged(base, ours, structure), base: { ...base, root: baseBeforeDrop }, stats }),
+      });
+    }
+    // The three-way merge, with checkout structure that follows the server:
+    // the masked directories (a removal waiting for a process) take no part.
+    const mask = (root: string) => this.maskTree(root, structure.masked);
+    const [maskedBase, maskedOurs, maskedTheirs] = [await mask(structure.base), await mask(ours.root), await mask(theirs)];
+    const merged = await mergeTrees({
+      store: this.objects,
+      base: maskedBase,
+      ours: maskedOurs,
+      theirs: maskedTheirs,
+      keepEmpty,
+      tempDirectory: path.join(this.options.stateDirectory, "merge"),
+      // A worker's first copy keeps an existing file that differs, as a
+      // conflict: also where the base it imported lacks the file (never a
+      // line merge against no base on a first copy). So does the first merge
+      // after a rebase onto no snapshot.
+      firstCopy: !this.state.hydrated() || this.rebasedOntoNothing(),
+    });
+    // What leaves the snapshot without a deletion (`removals.ts`): files a
+    // `.gitignore` change newly excludes, gitfiles, entries beneath new
+    // gitlinks. Their files stay on disk (a foreign gitfile excepted).
+    const gitlinks = await this.gitlinkChanges(structure.masked);
+    const sweepGitfiles = this.state.meta("gitfilesSwept") !== GITFILE_SWEEP;
+    const sweepRoots = [...this.gitfileSweeps].filter((root) => !this.isMasked(root));
+    const scope = await scopeChanges({
+      store: this.objects, workspaceRoot: this.options.workspaceRoot,
+      base: maskedBase, ours: maskedOurs, theirs: maskedTheirs, result: merged.root,
+      isHolder: this.holderTest(S), checkoutOf: (file) => this.options.inclusion.checkoutOf(file), tracking: (file) => this.tracking(file),
+      ownGitDirectories: (root) => {
+        const installed = this.installed.find((checkout) => checkout.root === root);
+        return installed?.gitDir ? [installed.gitDir, ...(installed.commonDir ? [installed.commonDir] : [])] : null;
+      },
+      newGitlinks: gitlinks.fresh, fold: (file) => this.options.inclusion.pathKey(file), sweepGitfiles, sweepRoots,
+    });
+    const merge = await this.withScopeChanges(merged, scope, maskedOurs, keepEmpty);
+    this.logScopeChanges(scope);
+    // A rebase onto the restored head is this merge's: the save that
+    // records its result ends it.
+    const meta: Record<string, string | null> = { gitlinks: gitlinks.save, ...(sweepGitfiles ? { gitfilesSwept: GITFILE_SWEEP } : {}), restoreRebase: null };
+    // A remediation's confirmation of large content carries what its stop
+    // named, and nothing else.
+    const measure = await this.measure(structure.base, ours, merge.root, theirs, input.confirm?.largeContent ? this.confirmedContent() : null, true);
+    // Outside a confirmation, its stop waits for its recheck.
+    if (measure.refusal)
+      throw await this.stopFor("large_diff", [measure.refusal], measure.size, measure.refusal.paths.map((entry) => entry.path), { save: await savedBeforeMerge(this.unmerged(base, ours, structure)), recheck: !input.confirm });
+    // The apply. Never where this worker does not synchronize: a difference
+    // between workers' scopes deletes or overwrites nothing.
+    // A foreign gitfile is the one exception (`scope.remove`). Never real
+    // content at an lfs path where this worker's Git does not run Git LFS,
+    // also in a checkout not installed yet.
+    await this.deliveryLfsPaths(merge.root, Object.keys(S.checkouts), false, merge.ours);
+    // The apply asks each path in turn: the lfs verdicts of what it writes or
+    // deletes, resolved first in one `git check-attr` per checkout.
+    this.useLfsTrees([merge.ours, merge.root, theirs]);
+    await this.resolveLfsPaths(merge.ours, merge.root, Object.keys(S.checkouts)).catch((error: unknown) => {
+      this.applyLfsUnknown.clear();
+      throw error;
+    });
+    const applied = await applyResult({
+      store: this.objects,
+      workspaceRoot: this.options.workspaceRoot,
+      ours: merge.ours,
+      result: merge.root,
+      stat: (file) => (ours.stats.has(file) ? ours.stats.get(file)! : this.state.stat(file)),
+      directories: Object.keys(S.checkouts).filter((directory) => !this.isMasked(directory)),
+      // A submodule's directory stays when emptied, as `git checkout` makes it.
+      keep: (directory) => !directory || keepEmpty(directory) || this.options.inclusion.isSubmoduleLoaded(directory),
+      excluded: (file, isDirectory) => this.outOfScope(file, isDirectory),
+      force: new Set(scope.remove.keys()),
+      staging: path.join(this.options.stateDirectory, "staging"),
+      onWrite: this.ownWrite,
+      onWritten: this.ownWritten,
+    }).finally(() => {
+      this.settleEchoes();
+      this.applyLfsUnknown.clear();
+    });
+    await this.makeAppliedDurable(applied.touched);
+    // A held name of a case group deleted (a file, or a directory the apply
+    // emptied and removed): the next cycle writes the next name (never in
+    // the same cycle).
+    if (this.caseGroupsDecided.length && applied.touched.some((entry) => !entry.stat && entry.directory !== "made" && this.caseGroupsDecided.some((group) => group.directory === parentOf(entry.path) && foldName(entry.path.slice(entry.path.lastIndexOf("/") + 1)) === foldName(group.names[0]!)))) this.trigger();
+    // A gitfile left on disk (changed since this worker wrote it) is dropped all the same.
+    const leftAlone = applied.skipped.filter((skip) => !scope.remove.has(skip.path));
+    for (const skip of leftAlone) if (skip.reason === "changed") this.dirty.mark(skip.path, "scan", performance.now());
+    this.followIgnoreFiles(applied.touched);
+    const skipped = leftAlone.map((skip) => skip.path);
+    // What this worker's own rule change removes is published, but the base
+    // and the disk tree keep their entries until a publication carrying the
+    // removal is accepted (`pendingRemovals`, then they drop them): a cycle
+    // that publishes nothing (a stop, a carry's hold, a refusal) leaves them
+    // as they were, so an abandoned rule brings the snapshot's version in as
+    // an update, never as this worker's deletion or revert. A `.gitignore`
+    // left as it was publishes as the snapshot holds it, so then the
+    // removals are not published either (without their rule they would
+    // delete files elsewhere).
+    const removing = [...scope.forRules];
+    const rulesLeftAlone = skipped.some((file) => file === ".gitignore" || file.endsWith("/.gitignore"));
+    if (rulesLeftAlone) skipped.push(...removing);
+    const pendingRemovals = rulesLeftAlone ? [] : removing;
+    const unchangedState = [...skipped, ...pendingRemovals];
+    const logRemovals = (outcome: "published" | "pending" | "rules_left_alone", why?: string) =>
+      this.logRuleRemovals(scope.counts.removedForRules, scope.counts.keptForRules, outcome, why);
+    if (rulesLeftAlone) logRemovals("rules_left_alone");
+    // A path left alone (changed meanwhile, blocked, or outside this
+    // worker's scope) keeps its older base and ours, so the next cycle merges
+    // it again (and writes it once it comes into scope), and the publication
+    // carries the snapshot's version there: nothing this worker did not
+    // integrate is published. A masked directory keeps base and ours as they
+    // were (it is frozen), and is published as the snapshot holds it.
+    const frozenBase = await this.keepMasked(theirs, structure.base, structure.masked);
+    const newBase = await this.overridden(frozenBase, structure.base, unchangedState);
+    const newOurs = await this.overridden(await this.keepMasked(merge.root, ours.root, structure.masked), ours.root, unchangedState);
+    const stats = new Map([...ours.stats, ...applied.stats]);
+    for (const file of unshadowed) if (!stats.has(file)) stats.set(file, null);
+    // What left the snapshot without a deletion is no longer synchronized
+    // here (a pending removal keeps its row until it is accepted).
+    for (const file of [...scope.drop, ...scope.remove.keys()]) if (!scope.forRules.has(file)) stats.set(file, null);
+    const published = await this.overridden(structure.masked.length ? await this.keepMasked(merge.root, theirs, structure.masked) : merge.root, theirs, skipped);
+    const integrated: BaseRow = { sequence: S.sequence, root: newBase, snapshotRoot: S.root };
+    // The snapshot's files are on disk now: this worker's copy is complete
+    // (with conflicts, too: the remediation works on it).
+    if (structure.delivered.length) this.checkoutsDelivered = true;
+    const unsettled = ours.unsettled.length;
+    if (merge.conflicts.length) {
+      for (const root of sweepRoots) this.gitfileSweeps.delete(root);
+      if (pendingRemovals.length) logRemovals("pending", "this cycle stops for conflicts");
+      // A case-only rename onto a name another worker holds: the saved base
+      // keeps the renamed-from name's version this worker held, so renaming
+      // it back (the remediation) merges as before the rename, not as an
+      // addition against no base. While that name is no
+      // opinion here, each cycle drops it from the base again.
+      const stopBase = await this.withShadowedBases(integrated, { base: baseBeforeDrop, ours: oursBeforeDrop }, keepEmpty);
+      throw await this.stopFor("sync_conflict", [conflictRefusal(merge.conflicts, (file) => this.caseCollisionOf(file))], undefined, merge.conflicts.map((conflict) => conflict.path), {
+        caseCollisions: this.caseCollisionsOf(merge.conflicts.map((conflict) => conflict.path)),
+        save: { base: stopBase, ours: newOurs, stats, structure, delivered: true, conflicts: merge.conflicts.map((conflict) => conflictRow(conflict, S.sequence)), hydrated: true, meta },
+        // Only files another worker's .gitignore change took out: no edit conflicts.
+        ...(merge.conflicts.every((conflict) => conflict.kind === "ignored_tracked")
+          ? { message: `${merge.conflicts.length} file${merge.conflicts.length === 1 ? "" : "s"} this worker's index tracks left the synchronized workspace for another worker's .gitignore change: ${merge.conflicts.slice(0, 3).map((conflict) => JSON.stringify(conflict.path)).join(", ")}${merge.conflicts.length > 3 ? ", …" : ""}` }
+          : {}),
+      });
+    }
+    // A remediation's confirmation answers what it publishes from this
+    // worker: each path its publication changes in the snapshot,
+    // whichever tool changed the disk, ignore files included. Each attempt
+    // answers for its own publication. Best effort: the confirmation never
+    // fails on it.
+    if (input.report)
+      input.report.published = await this.publishedChanges(theirs, published).catch((error: unknown) => {
+        this.log(`the confirmation cannot list what it publishes: ${error instanceof Error ? error.message : String(error)}`);
+        return undefined;
+      });
+    // A carry's uploads wait for the server's `createDirectory`, which a
+    // publication now would consume: this cycle integrates the snapshot and
+    // keeps its own changes for the cycle after (a confirmation publishes).
+    const held = published !== theirs && !input.confirm && this.carryPending();
+    const publishing = published !== theirs && !held;
+    const removalsMeta = publishing && pendingRemovals.length ? JSON.stringify(pendingRemovals) : null;
+    await this.save({ base: integrated, ours: newOurs, stats, structure, delivered: true, pending: publishing ? { expected: S.sequence, root: published } : null, resolved: !!input.confirm, hydrated: true, meta: { ...meta, pendingRemovals: removalsMeta } });
+    for (const root of sweepRoots) this.gitfileSweeps.delete(root);
+    if (!publishing) {
+      if (pendingRemovals.length) logRemovals("pending", held ? "a carry holds this worker's publications" : undefined);
+      return { sequence: S.sequence, published: false, changed, unsettled, held };
+    }
+    // Publishing: an upload storage refuses (its room for this worker's
+    // uploads, a tree it will not take) is a refusal of the publication.
+    let sequence: number;
+    let step: "upload" | "publish" = "upload";
+    try {
+      await this.upload(published, theirs);
+      step = "publish";
+      ({ sequence } = await this.publish(S.sequence, published));
+    } catch (error) {
+      // An answer that did not come: the publication may have been accepted,
+      // so it stays pending and the next cycle repeats it exactly (storage
+      // answers an accepted one with its sequence).
+      if (!isDefinite(error)) throw error;
+      await this.commit((tx) => {
+        tx.setPending(null);
+        tx.setMeta("pendingRemovals", null);
+      });
+      if (pendingRemovals.length) logRemovals("pending", `storage refused the publication carrying it (${error instanceof WorkspaceError ? error.code : "refused"})`);
+      const reason = refusalReason(error);
+      if ((reason?.code === "sequence_moved" || reason?.code === "checkout_changed") && input.attempt < PUBLISH_ATTEMPTS) return "retry";
+      if (error instanceof StorageRefusalError && (error.code === "unsafe_path" || error.code === "unsafe_file")) {
+        const code = error.code;
+        const where = reason?.code === "rule" ? reason : null;
+        // Storage names the first breach and up to 99 more.
+        const named = where?.path ? [{ path: where.path, rule: where.rule }, ...(where.others ?? [])] : [];
+        const problems: RuleProblem[] = named.map((entry) => ({ code, path: entry.path, rule: entry.rule || error.message.slice(0, 300) }));
+        const refusals = problems.length ? ruleRefusals(problems) : [{ code, rule: error.message.slice(0, 600) || "Storage refused a path or file of the publication", paths: [], omitted: 0 }];
+        throw await this.stopFor("unsafe_content", refusals, undefined, problems.map((problem) => problem.path));
+      }
+      // A file rule of storage's own (`workspace_too_large`): the account's
+      // workspace would hold too many files or bytes (measure `tree`), a
+      // directory too many entries (`directory`), or this worker's uploads
+      // waiting for a publication too many bytes on storage's disk
+      // (`uploads`). The evidence carries storage's measurements as it sent
+      // them (`storageDetail`, which the server words with its remedy), its
+      // sentence for them, and what holds most of the measure.
+      if (error instanceof StorageRefusalError && isStorageCapacityCode(error.code)) {
+        const detail = error.detail;
+        const rule = (detail ? capacityMessage(detail, "user") : error.message || "Storage refused the publication: the synchronized workspace is too large").slice(0, 600);
+        const largest = await this.contributors(published, detail?.unit === "bytes" ? "bytes" : "files").catch(() => ({ paths: [], omitted: 0 }));
+        throw await this.stopFor("unsafe_content", [{ code: error.code, rule, paths: largest.paths, omitted: largest.omitted, ...(detail ? { storageDetail: detail } : {}) }], undefined, largest.paths.map((entry) => entry.path.replace(/\/$/, "")), { message: `Storage refused ${step === "upload" ? "this worker's upload" : "the publication"} (${error.code}): ${rule}` });
+      }
+      throw error;
+    }
+    const publishedBase = await this.overridden(await this.keepMasked(published, structure.base, structure.masked), structure.base, skipped);
+    // The removal is accepted: the disk tree and the stat cache drop what it
+    // removed (the files stay on disk), with the base, in one transaction.
+    const accepted = await this.acceptedRemovals(pendingRemovals, newOurs);
+    await this.commit((tx) => {
+      tx.setBase({ sequence, root: publishedBase, snapshotRoot: published });
+      tx.setPending(null);
+      tx.setMeta("lastPublish", JSON.stringify({ sequence, at: new Date().toISOString() }));
+      accepted(tx);
+    });
+    if (pendingRemovals.length) logRemovals("published");
+    this.options.onStateChange?.();
+    return { sequence, published: true, changed, unsettled, held: false };
+  }
+  /** A publication carrying this worker's removals for its own rule change
+   * was accepted: what its transaction also records. The disk tree drops
+   * them (`from`, or the saved one), the stat cache forgets them; they stay
+   * on disk, no opinion from now on. */
+  private async acceptedRemovals(removals: readonly string[], from?: string): Promise<(tx: SyncStateTransaction) => void> {
+    if (!removals.length) return (tx) => tx.setMeta("pendingRemovals", null);
+    const held = new Set(this.state.checkouts().map((row) => row.directory));
+    const keep = (directory: string) => held.has(directory) || !!this.current?.checkouts[directory];
+    const oursRoot = await editTree(this.objects, from ?? this.state.meta("oursRoot") ?? (this.state.base() ?? EMPTY_BASE).root, removals.map((file) => [file, null] as [string, null]), keep);
+    return (tx) => {
+      tx.setMeta("oursRoot", oursRoot);
+      for (const file of removals) tx.deleteStat(file);
+      tx.setMeta("pendingRemovals", null);
+    };
+  }
+  /** The removals the pending publication carries (`pendingRemovals`). */
+  private pendingRemovals(): string[] {
+    try {
+      const value = JSON.parse(this.state.meta("pendingRemovals") ?? "[]");
+      return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
+    } catch {
+      return [];
+    }
+  }
+  /** Paths the apply step leaves alone: outside this worker's scope (its
+   * ignore rules and `info/exclude`, an index not read yet, its case
+   * folding), in a masked directory, or a file this worker has from its own
+   * Git: a tracked file over the file limit (the snapshot's older version
+   * never replaces it), on a worker whose Git does not run Git LFS any lfs
+   * path (it never receives real content there), a Git LFS pointer at an
+   * lfs path (`keptLfsPointer`), and a local file the index stopped listing
+   * (`localKept`). `restoring`: the frozen directory a reset writes again,
+   * whose own mask does not keep its writes out. */
+  private async outOfScope(file: string, isDirectory: boolean, restoring?: string) {
+    if (this.isMasked(file, restoring) || this.isLocalKept(file) || shadowedBy(this.caseShadowed, file) || (await this.options.inclusion.decide(file, isDirectory)) === "excluded") return true;
+    if (await this.spelledOtherwise(file)) return true;
+    if (isDirectory) return false;
+    if (!lfsSetup() && (await this.lfsMentioned(file)) && (await this.isLfsPath(file))) return true;
+    const absolute = path.join(this.options.workspaceRoot, file);
+    const stat = await fs.lstat(absolute).catch(() => null);
+    if (!stat?.isFile()) return false;
+    if (stat.size >= POINTER_BYTES.min && stat.size <= POINTER_BYTES.max) {
+      const data = await fs.readFile(absolute).catch(() => null);
+      if (data && lfsPointerSize(data) !== null && (await this.keptLfsPointer(file, objectId("blob", data), data))) return true;
+    }
+    return stat.size > WORKSPACE_LIMITS.fileBytes && (this.options.inclusion.isTrackedLoaded(file) === true || this.hasProvidedRecord(file));
+  }
+
+  // ---- Scope changes (removals.ts) -----------------------------------------
+
+  /** What holds most of a tree's files or bytes (a `workspace_too_large`
+   * stop's evidence): directories, expanded while one of their entries holds
+   * most of them, and for bytes the largest files; at most 20. */
+  private async contributors(root: string, unit: "files" | "bytes"): Promise<{ paths: PublicationRefusalPath[]; omitted: number }> {
+    type Node = { path: string; directory: boolean; files: number; bytes: number; children: Node[] };
+    const visit = async (tree: string, directory: string): Promise<Node> => {
+      const node: Node = { path: directory, directory: true, files: 0, bytes: 0, children: [] };
+      for (const entry of await this.objects.tree(tree)) {
+        const file = directory ? `${directory}/${entry.name}` : entry.name;
+        if (isDirectoryMode(entry.mode)) {
+          const child = await visit(entry.id, file);
+          node.children.push(child);
+          node.files += child.files;
+          node.bytes += child.bytes;
+          continue;
+        }
+        const bytes = unit === "bytes" ? (this.state.stat(file)?.size ?? (await this.objects.size(entry.id).catch(() => 0))) : 0;
+        node.files++;
+        node.bytes += bytes;
+        if (unit === "bytes") node.children.push({ path: file, directory: false, files: 1, bytes, children: [] });
+      }
+      return node;
+    };
+    const top = await visit(root, "");
+    const measure = (node: Node) => (unit === "bytes" ? node.bytes : node.files);
+    const total = measure(top) || 1;
+    // Expand the largest directory while one entry of it holds most of it.
+    let frontier = top.children.filter((node) => node.directory || measure(node) * 100 >= total);
+    for (let round = 0; round < 40; round++) {
+      frontier.sort((left, right) => measure(right) - measure(left));
+      const index = frontier.findIndex((node) => node.directory && node.children.some((child) => measure(child) * 2 >= measure(node)));
+      if (index < 0 || index >= 20) break;
+      const [expanded] = frontier.splice(index, 1);
+      frontier.push(...expanded!.children.filter((node) => node.directory || measure(node) * 100 >= total));
+    }
+    frontier = frontier.filter((node) => measure(node) > 0).sort((left, right) => measure(right) - measure(left));
+    const listed = frontier.slice(0, 20).map((node): PublicationRefusalPath => {
+      const checkout = this.options.inclusion.checkoutOf(node.path);
+      return {
+        path: (node.directory ? `${node.path}/` : node.path).slice(0, 16_400),
+        rule: (unit === "bytes" ? `${formatBytes(node.bytes)} in ${node.files.toLocaleString("en-US")} file${node.files === 1 ? "" : "s"}` : `${node.files.toLocaleString("en-US")} files`) + ` (${Math.round((measure(node) * 100) / total)}% of the workspace)`,
+        files: node.files,
+        ...(unit === "bytes" ? { bytes: node.bytes } : {}),
+        ...(checkout ? { checkout } : {}),
+      };
+    });
+    return { paths: listed, omitted: Math.max(0, frontier.length - listed.length) };
+  }
+
+  /** Whether a directory is a checkout root of `S` or lies above one. */
+  private holderTest(S: WorkspaceSnapshot) {
+    const holders = new Set<string>();
+    for (const root of Object.keys(S.checkouts)) for (let directory = root; directory && !holders.has(directory); directory = parentOf(directory)) holders.add(directory);
+    return (directory: string) => holders.has(directory);
+  }
+  /** Whether this worker's index tracks a path (`unknown` while the index of
+   * its checkout is not read: no Git metadata yet, or unreadable). */
+  private async tracking(file: string): Promise<Tracking> {
+    const inclusion = this.options.inclusion;
+    const checkout = inclusion.checkoutOf(file);
+    if (!checkout) return "untracked";
+    const tracked = await inclusion.isTracked(file);
+    const state = inclusion.checkoutStatus(checkout)?.state;
+    if (state !== "loaded" && state !== "stale") return "unknown";
+    return tracked ? "tracked" : "untracked";
+  }
+  /** The gitlinks of this worker's indexes that the last saved cycle did not
+   * know (`gitlinks` meta, by checkout), and the meta to save. A checkout
+   * whose index is not read keeps what was known of it. */
+  private async gitlinkChanges(masked: readonly string[]): Promise<{ fresh: string[]; save: string }> {
+    const inclusion = this.options.inclusion;
+    let known: Record<string, string[]> = {};
+    try {
+      known = JSON.parse(this.state.meta("gitlinks") ?? "{}") as Record<string, string[]>;
+    } catch {
+      known = {};
+    }
+    const next: Record<string, string[]> = {};
+    const fresh: string[] = [];
+    for (const root of inclusion.checkoutRoots().sort()) {
+      const before = Array.isArray(known[root]) ? known[root] : [];
+      const links = masked.some((directory) => within(root, directory)) ? undefined : (await inclusion.ensureLoaded(root), inclusion.submodulesOf(root));
+      if (!links) {
+        if (before.length) next[root] = before;
+        continue;
+      }
+      const list = [...links].sort();
+      if (list.length) next[root] = list;
+      const had = new Set(before);
+      for (const link of list) if (!had.has(link)) fresh.push(link);
+    }
+    return { fresh, save: JSON.stringify(next) };
+  }
+  /** The merge's result with the scope changes: dropped paths gone from it
+   * and from the disk tree the apply step compares against (so their files
+   * stay), a foreign gitfile gone from the result only (so it is deleted),
+   * a guarded path kept as ours with an `ignored_tracked` conflict. */
+  private async withScopeChanges(merge: MergeResult, scope: ScopeChanges, ours: string, keepEmpty: (directory: string) => boolean): Promise<{ root: string; conflicts: MergeConflict[]; ours: string }> {
+    const dropped = [...scope.drop, ...scope.remove.keys()];
+    if (!dropped.length && !scope.guarded.length) return { root: merge.root, conflicts: merge.conflicts, ours };
+    const isDirectoryIn = async (root: string, file: string) => {
+      const entry = await entryAt(this.objects, root, file);
+      return !!entry && isDirectoryMode(entry.mode);
+    };
+    const changes: Array<[string, PathEntry | null]> = [];
+    for (const file of dropped) if (!(await isDirectoryIn(merge.root, file))) changes.push([file, null]);
+    for (const guard of scope.guarded) changes.push([guard.path, guard.ours]);
+    const root = await editTree(this.objects, merge.root, changes, keepEmpty);
+    const gone = new Set([...dropped, ...scope.guarded.map((guard) => guard.path)]);
+    const guards: MergeConflict[] = scope.guarded.map((guard) => ({ path: guard.path, kind: "ignored_tracked", base: guard.base, ours: guard.ours, theirs: null, result: guard.ours }));
+    const byPath = (left: MergeConflict, right: MergeConflict) => Buffer.compare(Buffer.from(left.path), Buffer.from(right.path));
+    const conflicts = [...merge.conflicts.filter((conflict) => !gone.has(conflict.path)), ...guards].sort(byPath);
+    const kept: Array<[string, null]> = [];
+    for (const file of scope.drop) if (!(await isDirectoryIn(ours, file))) kept.push([file, null]);
+    return { root, conflicts, ours: kept.length ? await editTree(this.objects, ours, kept, keepEmpty) : ours };
+  }
+  private logScopeChanges(scope: ScopeChanges) {
+    const { keptTracked, acceptedForRules, gitfiles, beneathGitlinks } = scope.counts;
+    const files = (count: number, one: string, many: string) => `${count} file${count === 1 ? "" : "s"} ${count === 1 ? one : many}`;
+    const parts = [
+      keptTracked ? `${files(keptTracked, "a .gitignore change newly excludes stays", "a .gitignore change newly excludes stay")} synchronized: this worker's index tracks them, or is not read` : null,
+      acceptedForRules ? `${files(acceptedForRules, "another worker's .gitignore change took out of the snapshot stays", "another worker's .gitignore change took out of the snapshot stay")} on disk` : null,
+      scope.guarded.length ? `${files(scope.guarded.length, "another worker's .gitignore change took out of the snapshot is", "another worker's .gitignore change took out of the snapshot are")} tracked here and kept for review` : null,
+      gitfiles ? `${gitfiles} gitfile${gitfiles === 1 ? "" : "s"} left the snapshot${scope.remove.size ? ` (${scope.remove.size} of another worker deleted here)` : ""}` : null,
+      beneathGitlinks ? `${files(beneathGitlinks, "beneath a new submodule leaves", "beneath new submodules leave")} the snapshot (kept on disk)` : null,
+    ].filter(Boolean);
+    if (parts.length) this.log(`workspace snapshots: ${parts.join("; ")}`);
+  }
+  /** What became of the removals this worker's own `.gitignore` change
+   * makes (`count` files, `kept` of them on its disk), once the cycle
+   * knows: published with the rule, kept pending (base and disk tree as
+   * they were) until a publication carrying them is accepted, or waiting
+   * with a `.gitignore` the apply step left alone. */
+  private logRuleRemovals(count: number, kept: number, outcome: "published" | "pending" | "rules_left_alone", why?: string) {
+    if (!count) return;
+    const files = `${count} file${count === 1 ? "" : "s"} a .gitignore change newly excludes`;
+    this.log(`workspace snapshots: ${
+      outcome === "published" ? `${files} left the snapshot with this worker's publication${kept ? ` (${kept} of them on its disk, kept there)` : ""}`
+      : outcome === "rules_left_alone" ? `${files} stay${count === 1 ? "s" : ""} synchronized for now: the .gitignore was left alone (changed meanwhile), and the removal waits for it`
+      : `${files} ${count === 1 ? "is" : "are"} kept pending until a publication carrying ${count === 1 ? "its" : "their"} removal is accepted${why ? ` (${why})` : ""}`
+    }`);
+  }
+  /** What a stop before the merge saves: the disk tree as read, and the base
+   * with what the reconciliation did to it (checkouts removed or moved), at
+   * the base's own sequence; the delivered checkouts' files were not
+   * written, so they are not recorded. */
+  private unmerged(base: BaseRow, ours: OursResult, structure: CheckoutStructure): SaveInput {
+    return { base: { ...base, root: structure.base }, ours: ours.root, stats: ours.stats, structure, delivered: false };
+  }
+
+  /** `workspace.get` with this worker's ack: storage keeps the base's
+   * snapshot as this worker's slot, and the answered one until the next ack
+   * or publish. A base the store's history no longer has (`base_restored`:
+   * a restore of the server's database discarded it) is rebased onto the
+   * snapshot the refusal names first (`rebase`), and that one acknowledged:
+   * a caller reads the base again afterwards. */
+  private async readSnapshot(base: BaseRow): Promise<WorkspaceSnapshot> {
+    for (let rebased = false; ; rebased = true) {
+      try {
+        const S = await this.options.store.get(base.sequence);
+        this.current = S;
+        return S;
+      } catch (error) {
+        const reason = refusalReason(error);
+        if (reason?.code !== "base_restored" || rebased) throw error;
+        base = await this.rebase(base, reason);
+      }
+    }
+  }
+  /**
+   * The store's history no longer has this worker's base (`base_restored`):
+   * a restore of the server's database discarded the snapshots after
+   * `reason.sequence`, the newest one both histories hold, and this worker
+   * integrated or published one of them. What it holds since is on its disk,
+   * which the disk tree records; that snapshot becomes the base, so the next
+   * merge publishes this worker's files on top of the current snapshot and
+   * integrates what changed there since the restore, never older content over
+   * newer. Where this worker left paths alone outside its scope, the base
+   * takes the disk tree's entries (`baseOver`). Without such a snapshot
+   * (`root` null: the store keeps none, its restore window passed) the base
+   * is the empty tree, and the next merge works as a first copy does: a file
+   * that differs from the snapshot's is kept as a conflict, nothing is
+   * deleted. Until a cycle merged it (`restoreRebase`), that cycle's checkout
+   * structure keeps the checkouts of branches the restore lost
+   * (`reconcile`). Answers the new base.
+   */
+  private async rebase(base: BaseRow, reason: { sequence: number; root: string | null }): Promise<BaseRow> {
+    const root = reason.root;
+    // What this worker lacks of it: the snapshot it held as its base's shares
+    // most of it.
+    if (root) await this.fetchTree(root, base.snapshotRoot);
+    const next: BaseRow = root
+      ? { sequence: reason.sequence, root: await this.baseOver(root, this.state.meta("oursRoot") ?? base.root), snapshotRoot: root }
+      : { sequence: 0, root: EMPTY_TREE_ID, snapshotRoot: null };
+    const rebase: RestoreRebase = { from: base.sequence, sequence: next.sequence, root, at: new Date().toISOString() };
+    await this.commit((tx) => {
+      tx.setBase(next);
+      tx.setMeta("restoreRebase", JSON.stringify(rebase));
+    });
+    this.fullScan = true;
+    this.log(`workspace snapshots: the server's database was restored to a point before snapshot ${base.sequence}, which this worker integrated: ${root
+      ? `it merges what it holds onto snapshot ${reason.sequence}, the newest one the server still has, and publishes the result on top of the current one`
+      : "the server keeps no snapshot this worker shares, so it merges what it holds as a first copy does (a file that differs from the server's stops for review)"}`);
+    this.options.onStateChange?.();
+    return next;
+  }
+  /** The rebase onto the restored head that no cycle merged yet, or null. */
+  private restoreRebase(): RestoreRebase | null {
+    const value = this.state.meta("restoreRebase");
+    if (!value) return null;
+    try {
+      const parsed = JSON.parse(value) as RestoreRebase;
+      return parsed && typeof parsed === "object" && (parsed.root === null || isObjectId(parsed.root)) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  /** A rebase onto no snapshot waits for its merge: that merge works as a first copy's. */
+  private rebasedOntoNothing() {
+    const rebase = this.restoreRebase();
+    return !!rebase && !rebase.root;
+  }
+  /** The checkouts this worker keeps for a restore of the server's database
+   * that lost their branch (`reconcile`). */
+  private restoreKept(): RestoreKept[] {
+    const value = this.state.meta("restoreKept");
+    if (!value) return [];
+    const text = (field: unknown): field is string => typeof field === "string" && !!field;
+    const nullable = (field: unknown) => field === null || text(field);
+    try {
+      const parsed = JSON.parse(value) as unknown;
+      return Array.isArray(parsed)
+        ? parsed.filter((entry): entry is RestoreKept => !!entry && text(entry.directory) && typeof entry.branchId === "string"
+          && (entry.moving === undefined || (!!entry.moving && text(entry.moving.directory) && text(entry.moving.ref) && nullable(entry.moving.repositoryId)))
+          && (entry.aside === undefined || (!!entry.aside && text(entry.aside.from) && nullable(entry.aside.ref) && nullable(entry.aside.commit) && nullable(entry.aside.repositoryId) && text(entry.aside.at))))
+        : [];
+    } catch {
+      return [];
+    }
+  }
+  /** The checkouts kept for a restore that lost their branch: their
+   * files and commits stay as they are, out of synchronization, in place
+   * (their history step reports them), or moved aside once their branch was
+   * created again under the same name (`aside`). */
+  keptCheckouts(): RestoreKept[] {
+    return this.restoreKept();
+  }
+  /** The fetch: every object of `S` the local store lacks. The base's snapshot
+   * is the `have` only while storage keeps it as this worker's slot (a slot
+   * the size bound dropped, or an ack of a snapshot storage no longer keeps,
+   * answers another slot or none): otherwise the whole snapshot is walked. */
+  private async fetchSnapshot(S: WorkspaceSnapshot, base: BaseRow) {
+    if (!S.root || S.root === base.snapshotRoot) return;
+    let have = S.slot === undefined || S.slot === base.sequence ? base.snapshotRoot : null;
+    for (let after: string | undefined, page = 0; ; page++) {
+      let answer: Awaited<ReturnType<WorkspaceStore["missing"]>>;
+      try {
+        answer = await this.options.store.missing(S.root, have, after);
+      } catch (error) {
+        // A `have` storage no longer stores: walk the whole snapshot instead.
+        // Storage names every root of the read it lacks, so only a
+        // refusal naming `have` is that; one naming `want` stands.
+        const reason = refusalReason(error);
+        if (have && reason?.code === "object_missing" && reason.ids.includes(have)) {
+          have = null;
+          after = undefined;
+          continue;
+        }
+        throw error;
+      }
+      const wanted = [];
+      for (const object of answer.objects) if (!(await this.objects.has(object.id))) wanted.push(object);
+      if (wanted.length) await this.options.store.objects(wanted, async (object) => {
+        await this.objects.putStored(object.id, object.stored);
+        this.written++;
+      }, async (object) => {
+        this.written++;
+        return this.receiveLarge(object);
+      });
+      if (!answer.next) break;
+      after = answer.next;
+    }
+  }
+  /** Every object of the tree `root` the local store lacks, from storage
+   * (a snapshot storage keeps, its objects fetched again); with `have` (a
+   * tree this worker holds whole), only what differs from it path by path. */
+  private async fetchTree(root: string, have: string | null = null) {
+    for (let after: string | undefined; ; ) {
+      let answer: Awaited<ReturnType<WorkspaceStore["missing"]>>;
+      try {
+        answer = await this.options.store.missing(root, have, after);
+      } catch (error) {
+        // A `have` storage no longer stores: the whole tree instead.
+        const reason = refusalReason(error);
+        if (have && reason?.code === "object_missing" && reason.ids.includes(have)) {
+          have = null;
+          after = undefined;
+          continue;
+        }
+        throw error;
+      }
+      const wanted = [];
+      for (const object of answer.objects) if (!(await this.objects.has(object.id))) wanted.push(object);
+      if (wanted.length) await this.options.store.objects(wanted, async (object) => {
+        await this.objects.putStored(object.id, object.stored);
+        this.written++;
+      }, async (object) => {
+        this.written++;
+        return this.receiveLarge(object);
+      });
+      if (!answer.next) break;
+      after = answer.next;
+    }
+  }
+  /** A large object's ranges, written as they arrive and verified as a
+   * stream before the local store keeps it. */
+  private readonly receiveLarge = (object: { id: string }) => this.objects.receiveStored(object.id);
+  /** The objects of `ids` as the store client uploads them: a large stored
+   * form read in slices from its file (verified first), never whole. */
+  private async *uploadable(ids: Iterable<string>): AsyncGenerator<StoredObject | LargeStoredObject> {
+    const store = this.objects;
+    for (const id of ids) {
+      const length = await store.storedLength(id);
+      if (length <= STREAM_BYTES) {
+        const object = await store.stored(id);
+        yield { id, kind: object.kind, stored: object.stored };
+        continue;
+      }
+      const { kind } = await store.header(id);
+      yield { id, kind, length, slice: (offset, bytes) => store.storedSlice(id, offset, bytes), verify: () => store.verify(id) };
+    }
+  }
+  /** Uploads the objects of `root` that `theirs` lacks. */
+  private async upload(root: string, theirs: string | null) {
+    await this.options.store.put(this.uploadable(await newObjects(this.objects, root, theirs)));
+  }
+  /** `workspace.publish`, uploading what storage says it lacks once. */
+  private async publish(expected: number, root: string) {
+    try {
+      return await this.options.store.publish(expected, root);
+    } catch (error) {
+      const reason = refusalReason(error);
+      if (reason?.code !== "object_missing") throw error;
+      await this.options.store.put(this.uploadable(reason.ids));
+      return this.options.store.publish(expected, root);
+    }
+  }
+  /** A publication whose answer was lost: repeated, since an exact repeat of
+   * an accepted publish answers its sequence. Unanswered again, it stays
+   * pending (the cycle fails and is tried again); refused before admission,
+   * it was never accepted and this cycle merges again. Answers whether it
+   * was accepted. */
+  private async settlePending(): Promise<boolean> {
+    const pending = this.state.pending();
+    if (!pending) return false;
+    const base = this.state.base() ?? EMPTY_BASE;
+    let sequence: number;
+    try {
+      ({ sequence } = await this.options.store.publish(pending.expected, pending.root));
+    } catch (error) {
+      if (!isDefinite(error)) throw error;
+      await this.commit((tx) => {
+        tx.setPending(null);
+        tx.setMeta("pendingRemovals", null);
+      });
+      return false;
+    }
+    const overrides: Array<[string, PathEntry | null]> = [];
+    if (base.snapshotRoot) await diffTrees(this.objects, base.snapshotRoot, base.root, async (file) => { overrides.push([file, await entryAt(this.objects, base.root, file)]); });
+    // The removals it carries are accepted: the base drops them (the
+    // publication lacks them), and the disk tree and stat cache too.
+    const removals = this.pendingRemovals();
+    const kept = overrides.filter(([file]) => !removals.includes(file));
+    const root = kept.length ? await editTree(this.objects, pending.root, kept) : pending.root;
+    const accepted = await this.acceptedRemovals(removals);
+    await this.commit((tx) => {
+      tx.setBase({ sequence, root, snapshotRoot: pending.root });
+      tx.setPending(null);
+      tx.setMeta("lastPublish", JSON.stringify({ sequence, at: new Date().toISOString() }));
+      accepted(tx);
+    });
+    this.logRuleRemovals(removals.length, 0, "published");
+    this.options.onStateChange?.();
+    return true;
+  }
+
+  // ---- Carries waiting for the server ----------------------------------------
+
+  /** Whether a carry still waits for the server's `createDirectory` (its
+   * deadline not passed). */
+  private carryPending() {
+    const now = performance.now();
+    for (const [source, carry] of this.carries) if (carry.until <= now) this.carries.delete(source);
+    return this.carries.size > 0;
+  }
+  /** A snapshot with a new checkout whose tree is one a source's carry
+   * prepared: the server created that checkout, and the carry's uploads are
+   * used. The source's own checkout, or another this worker holds, holding
+   * the same tree (nothing to carry, or a branch with the same files) is no
+   * new checkout. */
+  private async releaseCarries(S: WorkspaceSnapshot) {
+    if (!this.carryPending() || !S.root) return;
+    const held = new Set(this.state.checkouts().map((row) => row.directory));
+    for (const directory of Object.keys(S.checkouts)) {
+      if (held.has(directory)) continue;
+      const entry = await entryAt(this.objects, S.root, directory);
+      if (!entry) continue;
+      for (const [source, carry] of this.carries)
+        if (source !== directory && carry.trees.has(entry.id)) {
+          this.carries.delete(source);
+          this.log(`the checkout ${JSON.stringify(directory)} was created with the files carried from ${JSON.stringify(source)}; publications resume`);
+        }
+    }
+  }
+  /** The server gave up creating a branch from `source` (its creation
+   * failed): the hold its carry set ends now, and the cycle it held back runs. */
+  releaseCarry(source: string) {
+    if (!this.carries.delete(source)) return false;
+    this.log(`the carry of ${JSON.stringify(source)} was released: the branch was not created; publications resume`);
+    this.scheduleCarryDeadline();
+    this.trigger();
+    return true;
+  }
+  /** At a carry's deadline, the cycle it held back runs. */
+  private scheduleCarryDeadline() {
+    if (this.carryTimer) clearTimeout(this.carryTimer);
+    this.carryTimer = null;
+    if (!this.carryPending() || this.closed) return;
+    const next = Math.min(...[...this.carries.values()].map((carry) => carry.until));
+    this.carryTimer = setTimeout(() => {
+      this.carryTimer = null;
+      this.trigger();
+      this.scheduleCarryDeadline();
+    }, Math.max(0, next - performance.now()) + 10);
+    this.carryTimer.unref?.();
+  }
+
+  // ---- Checkout structure ----------------------------------------------------
+
+  /**
+   * Checkout structure follows the server. A checkout this worker holds
+   * whose branch the snapshot no longer lists is removed (only that removal
+   * waits for a process still running in it); a branch listed at another
+   * directory is moved; a checkout of the snapshot this worker does not hold
+   * leaves the base there, so the merge writes its files (and merges them
+   * with any that are already on disk, as on a new worker). A checkout the
+   * server makes beside a directory to adopt it (`isAdoptingDirectory`) takes
+   * no part: the server moves it into the directory's place, and the worker
+   * then takes the branch's checkout at the directory itself. One this
+   * worker took all the same (a release before this one, or a snapshot read
+   * mid-adoption) goes once the snapshot no longer lists it there; the
+   * directory itself is never touched for it.
+   */
+  private async reconcile(S: WorkspaceSnapshot, base: BaseRow): Promise<CheckoutStructure> {
+    let baseRoot = base.root, oursRoot = this.state.meta("oursRoot") ?? base.root;
+    const scans: string[] = [], delivered: CheckoutStructure["delivered"] = [], removed: string[] = [], moved: CheckoutStructure["moved"] = [];
+    this.structureWaiting = false;
+    this.installed = await this.options.host.checkouts();
+    this.pruneAttributeState();
+    const unknown = await this.seedCheckouts(S);
+    const held = this.state.checkouts();
+    const byBranch = new Map(Object.entries(S.checkouts).filter(([directory]) => !isAdoptingDirectory(directory)).map(([directory, entry]) => [entry.branchId, { directory, ...entry }]));
+    // A branch the snapshot lists only beside its directory, at an adoption's
+    // checkout, is still being written: a checkout of it this worker holds
+    // waits (masked), never removed for it (as the seeding treats it).
+    const adopting = new Set(Object.entries(S.checkouts).filter(([directory]) => isAdoptingDirectory(directory)).map(([, entry]) => entry.branchId));
+    const exists = (directory: string) => fs.lstat(path.join(this.options.workspaceRoot, directory)).then(() => true, () => false);
+    const remove = async (directory: string) => {
+      baseRoot = await editTree(this.objects, baseRoot, [[directory, null]]);
+      oursRoot = await editTree(this.objects, oursRoot, [[directory, null]]);
+      removed.push(directory);
+    };
+    const previouslyMasked = new Set(this.masked);
+    this.masked.clear();
+    for (const directory of [...this.options.host.frozen(), ...this.freezes.keys()]) this.masked.add(directory);
+    // The checkouts of branches a restore of the server's database lost
+    // stay as they are, out of synchronization, while their directory
+    // does: never removed, moved or written. One whose directory is gone (the
+    // user deleted it) is forgotten, and goes as a deleted branch's does.
+    // Once its branch is created again under the same name, one moves aside
+    // (below) to `projects/<slug>/.kept-after-restore/`, which is never
+    // synchronized (`scope.ts`); deleted from there, it is forgotten with the
+    // ref that kept its commits.
+    const keptEntries: RestoreKept[] = [];
+    const keptNow = new Map<string, RestoreKept>();
+    // The directories kept checkouts moved aside from: the old branch's row
+    // that a move's cycle left (it failed before its save) is only dropped,
+    // never removed as a deleted branch's checkout: the directory is the new
+    // branch's.
+    const keptFrom = new Map<string, RestoreKept>();
+    const keptGone: string[] = [], keptLogs: string[] = [], movedAside = new Set<string>();
+    let keptChanged = false;
+    for (let entry of this.restoreKept()) {
+      if (entry.aside) {
+        if ((await exists(entry.directory)) || !(await this.forgetKeptCopy({ directory: entry.directory, ref: entry.aside.ref, repositoryId: entry.aside.repositoryId, worktree: entry.aside.worktree ?? null }))) {
+          keptEntries.push(entry);
+          keptFrom.set(entry.aside.from, entry);
+        } else {
+          keptChanged = true;
+          keptLogs.push(`the copy at ${JSON.stringify(entry.directory)} of the checkout kept for a restore of the server's database is gone from this worker's disk: it is forgotten, with its commits`);
+          await this.removeEmptiedParents(entry.directory);
+        }
+        continue;
+      }
+      // A move aside an interruption left done on disk is finished below.
+      if ((await exists(entry.directory)) || (entry.moving && (await exists(entry.moving.directory)))) {
+        // The workbench installed there, for a checkout kept before it was recorded.
+        const installed = entry.workbenchId ? undefined : this.installed.find((checkout) => checkout.root === entry.directory);
+        if (installed) {
+          entry = { ...entry, workbenchId: installed.workbenchId };
+          keptChanged = true;
+        }
+        keptEntries.push(entry);
+        keptNow.set(entry.directory, entry);
+        this.masked.add(entry.directory);
+        continue;
+      }
+      // Gone, and so is any ref a move aside begun made.
+      if (entry.moving && !(await this.forgetKeptCopy({ directory: entry.moving.directory, ref: entry.moving.ref, repositoryId: entry.moving.repositoryId, worktree: null }))) {
+        keptEntries.push(entry);
+        continue;
+      }
+      keptChanged = true;
+      keptGone.push(entry.directory);
+    }
+    const keptNew: RestoreKept[] = [];
+    // Until a cycle merged a rebase onto the restored head, a checkout whose
+    // branch the snapshot no longer lists is one the restore lost when the
+    // restored head has nothing at its directory (it was made after the
+    // restore point), or when there is no restored head to tell.
+    const rebase = this.restoreRebase();
+    // An installed checkout whose branch is not known yet takes no part
+    // until it is (the seeding is tried again).
+    for (const directory of unknown) this.masked.add(directory);
+    if (unknown.length) this.retrySeeding();
+    // An adoption's checkout beside its directory is the server's.
+    for (const directory of Object.keys(S.checkouts)) if (isAdoptingDirectory(directory)) this.masked.add(directory);
+    for (const row of held) {
+      if (keptNow.has(row.directory)) continue;
+      if (keptFrom.get(row.directory)?.branchId === row.branchId) {
+        await remove(row.directory);
+        this.dirty.clear(row.directory);
+        this.departures.clear(row.directory);
+        continue;
+      }
+      // One this worker holds of an adoption the snapshot still lists takes
+      // no part (masked above); one it no longer lists there goes, whatever
+      // the snapshot lists for its branch elsewhere: the directory itself.
+      const adoption = isAdoptingDirectory(row.directory);
+      if (adoption && S.checkouts[row.directory]?.branchId === row.branchId) continue;
+      const listed = adoption ? undefined : byBranch.get(row.branchId);
+      if (listed && listed.directory === row.directory) continue;
+      if (!listed && !adoption && adopting.has(row.branchId)) {
+        this.masked.add(row.directory);
+        continue;
+      }
+      if (!listed) {
+        if (rebase && !adoption && (await exists(row.directory)) && (!rebase.root || !(await entryAt(this.objects, rebase.root, row.directory)))) {
+          const installed = this.installed.find((checkout) => checkout.root === row.directory);
+          const entry: RestoreKept = { directory: row.directory, branchId: row.branchId, projectId: row.projectId, since: new Date().toISOString(), ...(installed ? { workbenchId: installed.workbenchId } : {}) };
+          keptNew.push(entry);
+          keptEntries.push(entry);
+          keptNow.set(row.directory, entry);
+          this.masked.add(row.directory);
+          keptChanged = true;
+          continue;
+        }
+        const result = await this.options.host.removeCheckout(row.directory, adoption ? `the server's adoption it was made for has ended` : `the snapshot no longer lists branch ${row.branchId}`);
+        if (result === "busy") {
+          this.masked.add(row.directory);
+          this.structureWaiting = true;
+          continue;
+        }
+        await remove(row.directory);
+        this.dirty.clear(row.directory);
+        this.departures.clear(row.directory);
+        await this.removeEmptiedParents(row.directory);
+        continue;
+      }
+      // Moved: the directory and its entries follow. A move an interruption
+      // left done on disk is only recorded.
+      const target = listed.directory;
+      const [from, to] = [await exists(row.directory), await exists(target)];
+      if (from && to) {
+        this.log(`checkout ${row.directory} moves to ${target}, which exists already; both stay as they are until one of them is gone`);
+        this.masked.add(row.directory);
+        continue;
+      }
+      if ((await this.options.host.moveCheckout(row.directory, target)) === "busy") {
+        // A process still runs in it: the move waits, and the directory takes no part meanwhile.
+        this.masked.add(row.directory);
+        this.structureWaiting = true;
+        continue;
+      }
+      const moveIn = async (root: string) => editTree(this.objects, root, [[row.directory, null], [target, await entryAt(this.objects, root, row.directory)]], (directory) => directory === target);
+      baseRoot = await moveIn(baseRoot);
+      oursRoot = await moveIn(oursRoot);
+      moved.push({ from: row.directory, to: target, branchId: row.branchId, projectId: row.projectId });
+      this.dirty.clear(row.directory);
+      this.departures.clear(row.directory);
+      scans.push(target);
+      this.forgetProvided(row.directory, target);
+      await this.removeEmptiedParents(row.directory);
+    }
+    // A branch created again under the same name where this worker keeps the
+    // checkout of the one a restore lost: the kept checkout moves
+    // aside, with its files and commits, and the new branch's checkout is
+    // delivered in its place below. While the move waits (a process or a Git
+    // operation in it), the directory stays masked and the new checkout
+    // waits too. The same branch listed again (a restore undone) is no new
+    // branch: its kept checkout stays.
+    let keptWaiting = false;
+    for (const entry of [...keptNow.values()]) {
+      const from = entry.directory, listed = S.checkouts[from];
+      if (!entry.moving && (!listed || listed.branchId === entry.branchId)) continue;
+      const result = await this.moveKeptAside(entry, keptEntries, listed?.projectId ?? null);
+      if ("waiting" in result) {
+        keptWaiting = true;
+        this.structureWaiting = true;
+        const target = keptEntries.find((kept) => kept.directory === from)?.moving?.directory;
+        if (this.keptListedLogged.get(from) !== result.waiting) {
+          this.keptListedLogged.set(from, result.waiting);
+          this.log(`workspace snapshots: the server lists a checkout at ${JSON.stringify(from)} again, a branch created again under the name of the one a restore of the server's database lost, whose checkout this worker keeps there: it moves that checkout aside${target ? ` to ${JSON.stringify(target)}` : ""} and takes the new branch's checkout in its place once it can (${result.waiting})`);
+        }
+        continue;
+      }
+      keptNow.delete(from);
+      this.masked.delete(from);
+      this.keptListedLogged.delete(from);
+      movedAside.add(from);
+      // Its files left with it: the base, the disk tree, its stat rows,
+      // conflicts and row drop the directory, its Git is no checkout there
+      // any more, and the watcher looks at the project's directory again.
+      if (!removed.includes(from)) await remove(from);
+      this.dirty.clear(from);
+      this.departures.clear(from);
+      this.forgetProvided(from);
+      this.installed = this.installed.filter((checkout) => checkout.root !== from);
+      void this.watcher?.recheck(parentOf(from)).catch(() => undefined);
+      keptLogs.push(keptAsideText({ worker: "this worker", directory: result.moved.directory, checkout: from, commit: result.moved.aside?.commit ?? null, otherProject: !!result.moved.aside?.otherProject }));
+      keptChanged = true;
+    }
+    if (keptWaiting) this.retryKeptMove();
+    else this.keptRetryMs = KEPT_RETRY_MS;
+    const holding = new Map(this.state.checkouts().map((row) => [row.directory, row]));
+    for (const move of moved) holding.set(move.to, { directory: move.to, branchId: move.branchId, projectId: move.projectId });
+    for (const [directory, entry] of Object.entries(S.checkouts)) {
+      const row = holding.get(directory);
+      if (row?.branchId === entry.branchId && !removed.includes(directory)) continue;
+      if (this.isMasked(directory)) continue;
+      // The base holds nothing of a checkout this worker does not hold: the
+      // merge writes the snapshot's files, merging any already on disk.
+      baseRoot = await editTree(this.objects, baseRoot, [[directory, null]]);
+      scans.push(directory);
+      delivered.push({ directory, branchId: entry.branchId, projectId: entry.projectId });
+    }
+    // A directory masked until now takes part again: the watcher watches it
+    // again, and a scan takes what changed in it meanwhile.
+    for (const directory of previouslyMasked)
+      if (!this.isMasked(directory) && !removed.includes(directory)) {
+        void this.watcher?.recheck(directory).catch(() => undefined);
+        scans.push(directory);
+      }
+    if (keptChanged) {
+      await this.commit((tx) => tx.setMeta("restoreKept", keptEntries.length ? JSON.stringify(keptEntries) : null));
+      for (const entry of keptNew) if (!movedAside.has(entry.directory)) this.log(`workspace snapshots: ${keptNotice(entry.directory)}`);
+      for (const directory of keptGone) this.log(`workspace snapshots: the checkout at ${JSON.stringify(directory)}, kept for a restore of the server's database, is gone from this worker's disk: it is forgotten, with its branch's commits`);
+      for (const line of keptLogs) this.log(`workspace snapshots: ${line}`);
+      // The directories holding the copies moved aside are watched (Linux).
+      this.watchCheckouts();
+      this.options.onStateChange?.();
+    }
+    this.updateCheckouts(S);
+    return { base: baseRoot, ours: oursRoot, scans, masked: [...this.masked], delivered, removed, moved };
+  }
+  /** Moves the kept checkout `entry` aside: its branch was created
+   * again under the same name, by the project `projectId` (the one the
+   * snapshot lists there now). Where it goes is recorded first (`moving`,
+   * saved with `entries`, the kept checkouts, which take each new entry in
+   * the old one's place), so a move an interruption left part done is
+   * finished there, never started again elsewhere. Answers the entry it
+   * became, or what it waits for (it stays where it is meanwhile). Never
+   * fails the cycle: a failure waits and is tried again. */
+  private async moveKeptAside(entry: RestoreKept, entries: RestoreKept[], projectId: string | null): Promise<{ moved: RestoreKept } | { waiting: string }> {
+    let current = entry;
+    const replace = async (next: RestoreKept) => {
+      const index = entries.indexOf(current);
+      if (index >= 0) entries[index] = next;
+      else entries.push(next);
+      current = next;
+      await this.commit((tx) => tx.setMeta("restoreKept", JSON.stringify(entries)));
+    };
+    try {
+      if (!current.moving) await replace({ ...current, moving: await this.options.host.keptAside(current.directory) });
+      const { moving, ...kept } = current;
+      const workbenchId = kept.workbenchId ?? moving!.workbenchId;
+      const result = await this.options.host.keepAside({ from: kept.directory, to: moving!.directory, ref: moving!.ref, ...(workbenchId ? { workbenchId } : {}) });
+      if (result.outcome === "busy") return { waiting: result.reason };
+      if (result.outcome === "gone") {
+        // Deleted meanwhile: the next cycle forgets it.
+        this.trigger();
+        return { waiting: "its directory is gone, and is looked at again" };
+      }
+      const repositoryId = result.repositoryId ?? moving!.repositoryId;
+      const next: RestoreKept = {
+        ...kept, ...(workbenchId ? { workbenchId } : {}), directory: moving!.directory,
+        aside: { from: kept.directory, ref: result.commit ? moving!.ref : null, commit: result.commit, repositoryId, worktree: result.worktree, ...(repositoryId && projectId && projectId !== repositoryId ? { otherProject: true as const } : {}), at: new Date().toISOString() },
+      };
+      await replace(next);
+      return { moved: next };
+    } catch (error) {
+      return { waiting: `it failed: ${error instanceof Error ? error.message : String(error)}` };
+    }
+  }
+  /** Forgets a moved-aside copy of a kept checkout that is gone from disk:
+   * the ref that kept its commits and its worktree registration go
+   * (`host.forgetKept`). False when that failed: logged once, and tried
+   * again at the next cycle. */
+  private async forgetKeptCopy(input: { directory: string; ref: string | null; repositoryId: string | null; worktree: string | null }): Promise<boolean> {
+    try {
+      await this.options.host.forgetKept(input);
+      this.keptListedLogged.delete(input.directory);
+      return true;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (this.keptListedLogged.get(input.directory) !== message) {
+        this.keptListedLogged.set(input.directory, message);
+        this.log(`workspace snapshots: the copy at ${JSON.stringify(input.directory)} of a checkout kept for a restore of the server's database is gone, but its commits${input.ref ? ` (${input.ref})` : ""} are not dropped yet: ${message}`);
+      }
+      return false;
+    }
+  }
+  /** A kept checkout's move aside waits: a cycle tries it again after
+   * KEPT_RETRY_MS, doubling while it keeps waiting (an event or a run's end
+   * starts one sooner). */
+  private retryKeptMove() {
+    if (this.keptRetryTimer || this.closed) return;
+    const delay = this.keptRetryMs;
+    this.keptRetryMs = Math.min(this.keptRetryMs * 2, KEPT_RETRY_MAX_MS);
+    this.keptRetryTimer = setTimeout(() => {
+      this.keptRetryTimer = null;
+      this.trigger();
+    }, delay);
+    this.keptRetryTimer.unref?.();
+  }
+  /** Tells the scope, the dirty paths and the watcher which checkouts there
+   * are, when that changed: tracked paths, scopes and what is watched follow.
+   * A checkout installed meanwhile (its Git directory known now) is scanned:
+   * what its index tracks is synchronized from now on. */
+  private updateCheckouts(S: WorkspaceSnapshot | null) {
+    const info = this.checkoutInfo(S);
+    const key = JSON.stringify(info);
+    if (key === this.checkoutKey) return;
+    const before = new Set(this.options.inclusion.checkoutRoots());
+    const previous = new Map(this.checkoutSpecs.map((checkout) => [checkout.root, checkout]));
+    this.checkoutKey = key;
+    this.checkoutSpecs = info;
+    this.options.inclusion.setCheckouts(info);
+    this.dirty.rescope();
+    const after = new Set(info.map((checkout) => checkout.root));
+    for (const root of new Set([...before, ...after])) if (before.has(root) !== after.has(root)) void this.watcher?.recheck(root).catch(() => undefined);
+    // A checkout gone (removed, or removed while this worker did not run):
+    // what it had from its own Git is forgotten.
+    for (const root of new Set([...before, ...(S ? Object.keys(this.allProvided()) : [])])) if (!after.has(root)) this.forgetProvided(root);
+    let installed = false;
+    for (const checkout of info) {
+      const known = previous.get(checkout.root);
+      if (!known || !checkout.gitDir || known.gitDir === checkout.gitDir) continue;
+      this.dirty.markScan(checkout.root, performance.now());
+      void this.watcher?.recheck(checkout.root).catch(() => undefined);
+      // Its gitfiles are looked at again, its own Git directories known now,
+      // and the files it has from its own Git are brought in line with its
+      // index: a fresh installation (or a reset's) has written none of them.
+      this.gitfileSweeps.add(checkout.root);
+      this.saveProvidedRecords(checkout.root, null);
+      this.lfsAttributes.delete(checkout.root);
+      this.deliveryLfs.delete(checkout.root);
+      this.requestOversized([checkout.root]);
+      installed = true;
+    }
+    this.watchCheckouts();
+    if (installed) this.trigger();
+  }
+  /** The checkouts as `updateCheckouts` last told the scope. */
+  private checkoutSpecs: Array<{ root: string; gitDir?: string; commonDir?: string }> = [];
+  /** After a checkout's removal or move: the parent directories it left
+   * empty go too, up to the workspace's `projects/` (kept). A deleted
+   * project leaves no `projects/<slug>/`, a deleted `feature/x` no
+   * `projects/<slug>/feature/`. A directory holding anything stays
+   * (`rmdir`), and so does everything outside `projects/`. */
+  private async removeEmptiedParents(directory: string) {
+    for (let parent = parentOf(directory); parent.startsWith("projects/"); parent = parentOf(parent)) {
+      try {
+        await fs.rmdir(path.join(this.options.workspaceRoot, parent));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") return;
+      }
+    }
+  }
+  /** Checkouts installed since: their gitfiles are swept at the next cycle. */
+  private readonly gitfileSweeps = new Set<string>();
+  /** The first cycle records the installed checkouts the snapshot does not
+   * list at their directory, as this worker's: their branch moved (the
+   * snapshot lists it at another directory: the reconciliation moves them)
+   * or was deleted (the inventory lists no branch for them: it removes them).
+   * A checkout the snapshot lists there is delivered like any other, its
+   * files merged with what the disk holds (a first copy). An installed
+   * checkout whose branch is not known yet (the inventory not read), or is
+   * live but in the snapshot nowhere yet (the server is still writing the
+   * checkouts of an account whose branches existed before its first
+   * snapshot), or only beside its directory (an adoption's checkout, which
+   * the server is still writing), is not recorded: it takes no part, and
+   * the seeding is tried again, so a checkout renamed meanwhile is moved,
+   * and one of a live branch is never removed. An installed checkout beside
+   * a directory the server adopts (`isAdoptingDirectory`, from an earlier
+   * release) is recorded once the snapshot lists its branch at a directory
+   * of its own, so it goes then (it is never delivered). Returns those
+   * directories. */
+  private async seedCheckouts(S: WorkspaceSnapshot): Promise<string[]> {
+    if (this.state.meta("checkoutsSeeded")) return [];
+    const rows: Array<{ directory: string; branchId: string; projectId: string }> = [];
+    const unknown: string[] = [];
+    const listedBranches = new Set(Object.entries(S.checkouts).filter(([directory]) => !isAdoptingDirectory(directory)).map(([, entry]) => entry.branchId));
+    for (const checkout of this.installed) {
+      if (S.checkouts[checkout.root] && !isAdoptingDirectory(checkout.root)) continue;
+      if (checkout.branchId === undefined || (checkout.branchId !== null && !listedBranches.has(checkout.branchId))) unknown.push(checkout.root);
+      else rows.push({ directory: checkout.root, branchId: checkout.branchId ?? `deleted:${checkout.workbenchId}`, projectId: "" });
+    }
+    this.state.transaction((tx) => {
+      for (const row of rows) tx.putCheckout(row);
+      if (!unknown.length) tx.setMeta("checkoutsSeeded", "true");
+    });
+    if (unknown.length) {
+      const key = unknown.join("\0");
+      if (key !== this.seedWaiting) this.log(`workspace snapshots: ${unknown.length} installed checkout${unknown.length === 1 ? "" : "s"} (${unknown.slice(0, 3).map((directory) => JSON.stringify(directory)).join(", ")}) wait for the checkout inventory to name their branch, or for the snapshot to list it, before they synchronize`);
+      this.seedWaiting = key;
+    } else this.seedWaiting = null;
+    return unknown;
+  }
+  private seedTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The checkouts the seeding last waited for, to log a change once. */
+  private seedWaiting: string | null = null;
+  /** A cycle soon, to record the checkouts whose branch was not known: 10 s,
+   * doubling to 10 minutes while it keeps waiting (an inventory that omits
+   * branches may never name them; a changed inventory revision tries at once). */
+  private retrySeeding() {
+    if (this.seedTimer || this.closed) return;
+    const delay = this.seedRetryMs;
+    this.seedRetryMs = Math.min(this.seedRetryMs * 2, SEED_RETRY_MAX_MS);
+    this.seedTimer = setTimeout(() => {
+      this.seedTimer = null;
+      this.trigger();
+    }, delay);
+    this.seedTimer.unref?.();
+  }
+  /** The checkouts the scope knows: every checkout root of the
+   * snapshot, with the Git directories of those installed here. */
+  private checkoutInfo(S: WorkspaceSnapshot | null) {
+    const installed = new Map(this.installed.map((checkout) => [checkout.root, checkout]));
+    const roots = new Set([...Object.keys(S?.checkouts ?? {}), ...this.state.checkouts().map((row) => row.directory)]);
+    return [...roots].sort().map((root) => {
+      const checkout = installed.get(root);
+      return { root, ...(checkout?.gitDir ? { gitDir: checkout.gitDir } : {}), ...(checkout?.commonDir ? { commonDir: checkout.commonDir } : {}) };
+    });
+  }
+  /** `root` without the masked directories. */
+  private async maskTree(root: string, masked: readonly string[]) {
+    return masked.length ? editTree(this.objects, root, masked.map((directory) => [directory, null] as [string, null])) : root;
+  }
+  /** `target` with each masked directory as `source` holds it. */
+  private async keepMasked(target: string, source: string, masked: readonly string[]) {
+    if (!masked.length) return target;
+    const changes: Array<[string, PathEntry | null]> = [];
+    for (const directory of masked) changes.push([directory, await entryAt(this.objects, source, directory)]);
+    return editTree(this.objects, target, changes, (directory) => masked.includes(directory) || !!this.current?.checkouts[directory]);
+  }
+  /** `target` with each of `paths` set to what `source` holds there. */
+  private async overridden(target: string, source: string, paths: readonly string[]) {
+    if (!paths.length) return target;
+    const changes: Array<[string, PathEntry | null]> = [];
+    for (const file of paths) changes.push([file, await entryAt(this.objects, source, file)]);
+    return editTree(this.objects, target, changes);
+  }
+
+  // ---- The large-content rule ------------------------------------------------
+
+  /** Unexplained content the result would publish: files new to the base
+   * that no checkout tracks, which the result holds as ours does and the
+   * snapshot does not hold yet, and whose content did not move there from
+   * another path (`moves.ts`). `allowed` content (what a remediation
+   * confirmed) is left out. `log`: a cycle's measure says when moved
+   * content would have put a scope over the limit. */
+  private async measure(baseRoot: string, ours: OursResult, result: string, theirs: string, allowed: ((file: string) => boolean) | null, log = false) {
+    // Tracked files count for nothing, but take part in pairing moves.
+    const arrivals: Array<UnexplainedFile & { id: string; ino?: string; tracked: boolean }> = [];
+    const departures: Departure[] = [];
+    await diffTrees(this.objects, baseRoot, ours.root, async (file, before, after) => {
+      // A file of the base leaving its path, where the result publishes
+      // that: its content may arrive at another path (a move).
+      if (before && after?.id !== before.id && (await entryAt(this.objects, result, file))?.id !== before.id) departures.push(this.departureOf(file, before.id));
+      if (before || !after || allowed?.(file)) return;
+      const published = await entryAt(this.objects, result, file);
+      if (!published || published.id !== after.id) return;
+      // What the snapshot carries already is nothing new.
+      const current = await entryAt(this.objects, theirs, file);
+      if (current && current.id === after.id) return;
+      const tracked = await this.options.inclusion.isTracked(file);
+      const size = tracked ? 0 : (ours.files.get(file)?.size ?? ours.stats.get(file)?.size ?? this.state.stat(file)?.size ?? (await this.objects.size(after.id)));
+      arrivals.push({ path: file, bytes: size, scope: this.scopeOf(file), id: after.id, ino: ours.stats.get(file)?.ino ?? this.state.stat(file)?.ino, tracked });
+    });
+    const moved = await this.movedHere(arrivals, departures, baseRoot, ours.root);
+    const counted = arrivals.filter((file) => !file.tracked);
+    if (log) this.logMoved("workspace synchronization", counted, moved);
+    return this.judgeContent(counted.filter((file) => !moved.has(file.path)), baseRoot);
+  }
+  /** A departure of blob `id` from `file`, with the stat data the stat
+   * cache recorded there with that blob (`moves.ts`). */
+  private departureOf(file: string, id: string): Departure {
+    const row = this.state.stat(file);
+    return row?.id === id ? { path: file, id, size: row.size, ino: row.ino, mtime: row.mtime } : { path: file, id };
+  }
+  /** The arrivals (files new at their paths of a measure, with their blobs)
+   * whose content moved there from another path (`moves.ts`): a departure
+   * of their blob in the measured diff (`departures`, remembered from now
+   * on), one earlier measures saw, or (for an untracked arrival) one among
+   * the dirty paths still waiting. Each arrival claims its departure, in
+   * `pairingOrder`. `oursRoot`: the disk tree the measure built. */
+  private async movedHere(arrivals: ReadonlyArray<{ path: string; id: string; ino?: string; tracked?: boolean }>, departures: readonly Departure[], baseRoot: string, oursRoot: string): Promise<Set<string>> {
+    const now = performance.now();
+    const holds = async (root: string, file: string, id: string) => (await entryAt(this.objects, root, file))?.id === id;
+    // A claim past the window is done with once its arrival is published, or gone.
+    await this.departures.prune(now, async (entry) => (await holds(baseRoot, entry.claim!, entry.id)) || !(await holds(oursRoot, entry.claim!, entry.id)));
+    this.departures.observe(departures, now);
+    if (!arrivals.length) return new Set();
+    const checks = {
+      // Still away: the disk tree no longer holds it there, or (a waiting
+      // path the cycle did not take) the disk holds nothing there.
+      departed: async (entry: RememberedDeparture) => !(await holds(oursRoot, entry.path, entry.id)) || !(await this.onDisk(entry.path)),
+      held: (entry: RememberedDeparture) => holds(oursRoot, entry.claim!, entry.id),
+    };
+    const ordered = <T extends { ino?: string; tracked?: boolean }>(files: readonly T[]) => {
+      const inodes = new Set<string>();
+      for (const entry of this.departures.remembered()) if (entry.ino !== undefined) inodes.add(entry.ino);
+      return pairingOrder(files, inodes);
+    };
+    const moved = await this.departures.explain(ordered(arrivals), checks);
+    // A tracked file counts for nothing: only an untracked one needs more.
+    const rest = arrivals.filter((arrival) => !moved.has(arrival.path) && !arrival.tracked);
+    if (!rest.length) return moved;
+    // The old paths of a move whose new paths settled first.
+    const waiting = await this.waitingDepartures(baseRoot, oursRoot, new Set(rest.map((arrival) => arrival.id)));
+    if (!waiting.length) return moved;
+    this.departures.observe(waiting, now);
+    for (const file of await this.departures.explain(ordered(rest), checks)) moved.add(file);
+    return moved;
+  }
+  /** Departures among the dirty paths still waiting (`moves.ts`): a waiting
+   * path whose file (or directory, with its files) the base holds and the
+   * disk no longer has there, where the stat cache recorded the base's blob
+   * (this worker's disk held it). `oursRoot`: a cycle's disk tree (a path
+   * it changed is the measured diff's), null for the burst check. `ids`:
+   * only departures of these blobs (null: every one). */
+  private async waitingDepartures(baseRoot: string, oursRoot: string | null, ids: ReadonlySet<string> | null): Promise<Departure[]> {
+    const found = new Map<string, Departure>();
+    for (const file of this.dirty.waiting()) {
+      const entry = file ? await entryAt(this.objects, baseRoot, file) : null;
+      if (!entry) continue;
+      const directory = isDirectoryMode(entry.mode);
+      // A file of no blob asked for needs no look at the disk.
+      if (!directory && ids && !ids.has(entry.id)) continue;
+      if (oursRoot !== null && !sameEntry(entry, await entryAt(this.objects, oursRoot, file))) continue;
+      const stat = await fs.lstat(path.join(this.options.workspaceRoot, file)).catch(() => null);
+      if (stat && stat.isDirectory() === directory) continue;
+      for await (const leaf of directory ? listFiles(this.objects, entry.id, file) : [{ path: file, id: entry.id }]) {
+        if (found.has(leaf.path) || (ids && !ids.has(leaf.id))) continue;
+        const row = this.state.stat(leaf.path);
+        if (row?.id === leaf.id) found.set(leaf.path, { path: leaf.path, id: leaf.id, size: row.size, ino: row.ino, mtime: row.mtime });
+      }
+    }
+    return [...found.values()];
+  }
+  /** Whether the disk holds anything at `file`. */
+  private onDisk(file: string): Promise<boolean> {
+    return fs.lstat(path.join(this.options.workspaceRoot, file)).then(() => true, () => false);
+  }
+  /** Logs content that moved (`moved`, of `arrivals`) where counting it
+   * would have put its scope over the limit: the moved-content rule
+   * (`moves.ts`) kept it from a stop. */
+  private logMoved(where: string, arrivals: readonly UnexplainedFile[], moved: ReadonlySet<string>) {
+    if (!moved.size) return;
+    const scopes = new Map<string, { bytes: number; movedBytes: number; movedFiles: number }>();
+    for (const file of arrivals) {
+      let scope = scopes.get(file.scope);
+      if (!scope) scopes.set(file.scope, (scope = { bytes: 0, movedBytes: 0, movedFiles: 0 }));
+      scope.bytes += file.bytes;
+      if (!moved.has(file.path)) continue;
+      scope.movedBytes += file.bytes;
+      scope.movedFiles++;
+    }
+    for (const [scope, totals] of scopes)
+      if (totals.movedFiles && totals.bytes > UNEXPLAINED_LIMIT_BYTES)
+        this.log(`${where}: ${totals.movedFiles} file${totals.movedFiles === 1 ? "" : "s"} (${formatBytes(totals.movedBytes)}) ${scope ? `in ${scope}` : "at the workspace root"} hold content that left other paths (moved or renamed): not counted as new content`);
+  }
+  /** The large-content rule over unexplained files, the one
+   * decision a cycle, a burst and a carry make (a different measure of slow
+   * bursts, should one be decided, goes here). A directory is new when the
+   * base holds nothing at it and no checkout tracks anything beneath it. */
+  private judgeContent(files: readonly UnexplainedFile[], baseRoot: string) {
+    return measureLargeContent(files, async (directory) => !(await entryAt(this.objects, baseRoot, directory)) && !(await this.options.inclusion.tracksBeneath(directory)));
+  }
+  /** What a remediation's large-content confirmation lets through: the
+   * groups its stop's evidence names (a new directory whole, or a file),
+   * and when the evidence omitted some, its scopes whole. Nothing without a
+   * large-content stop. */
+  private confirmedContent(): ((file: string) => boolean) | null {
+    const refusal = this.state.stop()?.evidence?.refusals.find((entry) => entry.code === "too_large");
+    if (!refusal) return null;
+    const groups = refusal.paths.map((entry) => entry.path);
+    const scopes = refusal.omitted > 0 ? new Set(refusal.paths.map((entry) => entry.checkout ?? "")) : null;
+    return (file) =>
+      groups.some((group) => (group.endsWith("/") ? within(file, group.slice(0, -1)) : file === group)) || (!!scopes && scopes.has(this.scopeOf(file)));
+  }
+  /** A burst of new content passing 5 MiB before it settles stops the worker. */
+  private scheduleBurstCheck() {
+    if (this.burstTimer || this.closed) return;
+    this.burstTimer = setTimeout(() => {
+      this.burstTimer = null;
+      void this.checkBurst().catch((error) => this.log(`burst check deferred: ${error instanceof Error ? error.message : String(error)}`));
+    }, BURST_CHECK_MS);
+    this.burstTimer.unref?.();
+  }
+  /** Each unsettled scope's new content, summed from sizes kept per path
+   * (looked at again only once its path changed), up to the limit. Over it,
+   * the scope is measured again alone with the cycles, against the base and
+   * stat cache as they are then: a cycle may have integrated those files
+   * meanwhile (an apply step's own writes are no burst). */
+  private async checkBurst() {
+    if (this.state.stop() || this.closed) return;
+    const base = this.state.base() ?? EMPTY_BASE;
+    if (this.burstSizes.root !== base.root) this.burstSizes = { root: base.root, sizes: new Map() };
+    const sizes = this.burstSizes.sizes;
+    const seen = new Set<string>();
+    let complete = true;
+    for (const scope of this.dirty.unsettledScopes()) {
+      let bytes = 0;
+      for (const { path: file, changedAt } of this.dirty.unsettled(scope)) {
+        seen.add(file);
+        let known = sizes.get(file);
+        if (!known || known.changedAt !== changedAt) sizes.set(file, (known = { changedAt, bytes: await this.burstBytes(file, base.root) }));
+        bytes += known.bytes;
+        if (bytes > UNEXPLAINED_LIMIT_BYTES) break;
+      }
+      if (bytes <= UNEXPLAINED_LIMIT_BYTES) continue;
+      complete = false;
+      const stopped = await this.exclusive(async () => {
+        if (this.state.stop() || this.closed) return true;
+        const current = this.state.base() ?? EMPTY_BASE;
+        const files: UnexplainedFile[] = [];
+        const changed = new Map<string, number>();
+        for (const { path: file, changedAt } of this.dirty.unsettled(scope)) {
+          const size = await this.burstBytes(file, current.root);
+          if (!size) continue;
+          files.push({ path: file, bytes: size, scope });
+          changed.set(file, changedAt);
+        }
+        // Files moved or renamed here are no new content; the sums
+        // above count them for nothing until they change again (the cycle
+        // judges them by content, should their old paths fill again).
+        const moved = await this.burstMovedHere(files, current.root);
+        for (const file of moved) sizes.set(file, { changedAt: changed.get(file)!, bytes: 0 });
+        this.logMoved("burst check", files, moved);
+        const measure = await this.judgeContent(files.filter((file) => !moved.has(file.path)), current.root);
+        if (!measure.refusal) return false;
+        await this.stopFor("large_diff", [measure.refusal], measure.size, measure.refusal.paths.map((entry) => entry.path), { recheck: true });
+        return true;
+      });
+      if (stopped) return;
+    }
+    if (complete) for (const file of sizes.keys()) if (!seen.has(file)) sizes.delete(file);
+  }
+  /** The bytes an unsettled path adds to a burst: a file or link that is
+   * new content (not the engine's own write, not known to the stat cache,
+   * tracked by no checkout, absent from the base, synchronized, and within
+   * the file rule), else 0. */
+  private async burstBytes(file: string, baseRoot: string): Promise<number> {
+    if (this.state.hasStat(file)) return 0;
+    if ((await this.options.inclusion.isTracked(file)) || (await entryAt(this.objects, baseRoot, file))) return 0;
+    const stat = await fs.lstat(path.join(this.options.workspaceRoot, file), { bigint: true }).catch(() => null);
+    if (!stat || !(stat.isFile() || stat.isSymbolicLink())) return 0;
+    // The engine's own write, as long as the path still holds it.
+    const own = this.echo.get(file);
+    if (own && (await this.holdsOwnWrite(file, own, stat))) return 0;
+    // A file no publication can carry is the file rule's, once it settles.
+    if (stat.size > BigInt(WORKSPACE_LIMITS.fileBytes)) return 0;
+    if ((await this.options.inclusion.decide(file, false)) === "excluded") return 0;
+    return Number(stat.size);
+  }
+  /** The unsettled files of a burst whose content moved there
+   * (`moves.ts`), judged from the disk (no cycle read them yet): the
+   * departures among the dirty paths still waiting, and those earlier
+   * cycles saw whose old path is still empty and whose claim (a cycle's
+   * arrival that still holds something) does not hold. Only past the
+   * limit: a burst within it stops nothing. */
+  private async burstMovedHere(files: readonly UnexplainedFile[], baseRoot: string): Promise<Set<string>> {
+    if (files.reduce((sum, file) => sum + file.bytes, 0) <= UNEXPLAINED_LIMIT_BYTES) return new Set();
+    const departures = await this.waitingDepartures(baseRoot, null, null);
+    const seen = new Set(departures.map((departure) => `${departure.path}\0${departure.id}`));
+    // A claimant leaving now stands for what it claimed (its own departure).
+    const departing = new Set(departures.map((departure) => departure.path));
+    const burst = new Set(files.map((file) => file.path));
+    for (const entry of [...this.departures.remembered()]) {
+      if (entry.size === undefined || seen.has(`${entry.path}\0${entry.id}`)) continue;
+      if (entry.claim !== null && (departing.has(entry.claim) || (!burst.has(entry.claim) && (await this.onDisk(entry.claim))))) continue;
+      if (await this.onDisk(entry.path)) continue;
+      departures.push(entry);
+    }
+    if (!departures.length) return new Set();
+    const candidates: BurstFile[] = [];
+    for (const file of files) {
+      const stat = await fs.lstat(path.join(this.options.workspaceRoot, file.path), { bigint: true }).catch(() => null);
+      if (stat && (stat.isFile() || stat.isSymbolicLink())) candidates.push({ path: file.path, size: Number(stat.size), ino: String(stat.ino), mtime: String(stat.mtimeNs), regular: stat.isFile() });
+    }
+    return burstMoves(candidates, departures, (file, size) => hashFile(path.join(this.options.workspaceRoot, file), size));
+  }
+  /** Runs `fn` alone: cycles, a reset's restore, a carry, a recheck and a
+   * burst's stop never overlap. Callers never hold an authority queue a
+   * cycle's host callbacks would wait for: those refuse with `busy` instead. */
+  private exclusive<T>(fn: () => Promise<T>): Promise<T> {
+    const previous = this.lockTail;
+    let release!: () => void;
+    this.lockTail = new Promise<void>((resolve) => { release = resolve; });
+    return previous.then(fn).finally(release);
+  }
+  private lockTail: Promise<void> = Promise.resolve();
+
+  // ---- Stops -----------------------------------------------------------------
+
+  /** Records a stop (with what the cycle saves, in the same transaction, so
+   * a crash never leaves the save without its stop), reports it, and
+   * returns the refusal the caller throws. `recheck`: a large-content stop
+   * outside a confirmation, which waits for its recheck before it is
+   * reported when the worker was synchronizing. */
+  private async stopFor(kind: StopKind, refusals: PublicationRefusal[], size: PublicationEvidence["size"] | undefined, paths: string[], options: { save?: SaveInput; also?: (tx: SyncStateTransaction) => void; message?: string; caseCollisions?: ReadonlyArray<{ path: string; held: string }>; recheck?: boolean } = {}): Promise<SyncStoppedError> {
+    const evidence = stopEvidence(refusals, size);
+    const primary = evidence.refusals[0]!;
+    const code = kind === "sync_conflict" ? "sync_conflict" : primary.code;
+    const previous = this.state.stop();
+    // Nobody hears of it unless its content stays, unless it names what an
+    // earlier one still held at its recheck: that content stayed.
+    const fresh = kind === "large_diff" && options.recheck === true && !previous;
+    const stayed = fresh && this.namesStayedContent(paths);
+    if (stayed) this.stayed = null;
+    const recheckAt = fresh && !stayed ? Date.now() + LARGE_CONTENT_RECHECK_MS : null;
+    const message = options.message ?? (kind === "sync_conflict"
+      ? `${paths.length} path${paths.length === 1 ? "" : "s"} both this worker and another one changed conflict: ${paths.slice(0, 3).map((file) => JSON.stringify(file)).join(", ")}${paths.length > 3 ? ", …" : ""}`
+      : `${refusalLine(primary, size)}${recheckAt !== null ? `. This worker reports it for review at ${new Date(recheckAt).toISOString()} unless that content is gone by then` : ""}`);
+    const same = previous && previous.kind === kind && previous.code === code && JSON.stringify(previous.paths) === JSON.stringify(paths.slice(0, 50));
+    const row: StopRow = {
+      kind, code, message: message.slice(0, 2000), evidence, paths: paths.slice(0, 50).map((file) => file.slice(0, 4096)),
+      scopes: [...new Set(paths.map((file) => this.scopeOf(file)))].sort(),
+      attemptId: same ? previous.attemptId : randomUUID(), incidentId: same ? previous.incidentId : null, since: same ? previous.since : new Date().toISOString(),
+    };
+    // The stop's case collisions, every one (its evidence and paths hold 50
+    // at most): the confirmation's `caseRestores` takes them. A stop that
+    // follows another one (a confirmation that stopped again, on any kind)
+    // keeps the earlier one's too.
+    const collisions = new Map<string, { path: string; held: string }>();
+    if (previous) for (const entry of this.stopCaseCollisions(previous)) collisions.set(entry.path, entry);
+    for (const entry of options.caseCollisions ?? []) collisions.set(entry.path, entry);
+    const collisionsValue = collisions.size ? JSON.stringify({ attemptId: row.attemptId, entries: [...collisions.values()] }) : null;
+    const recheck = recheckAt !== null ? JSON.stringify({ attemptId: row.attemptId, at: recheckAt }) : null;
+    if (options.save) await this.save({ ...options.save, stop: row, meta: { ...(options.save.meta ?? {}), stopCaseCollisions: collisionsValue, [LARGE_CONTENT_RECHECK]: recheck } });
+    else
+      await this.commit((tx) => {
+        options.also?.(tx);
+        tx.setStop(row);
+        tx.setMeta("stopCaseCollisions", collisionsValue);
+        tx.setMeta(LARGE_CONTENT_RECHECK, recheck);
+      });
+    if (!same) this.log(`workspace synchronization stopped (${kind}${recheckAt !== null ? ", reported once its content stays" : ""}): ${row.message.slice(0, 300)}`);
+    this.options.onStateChange?.();
+    await this.reportStop();
+    return new SyncStoppedError(row);
+  }
+  /** Reports the open stop until the server answers it: a failed report is
+   * sent again with backoff (5 s doubling to 5 min), also when nothing else
+   * runs a cycle. A large-content stop waiting for its recheck is not
+   * reported yet: its recheck is due instead. */
+  async reportStop() {
+    const stop = this.state.stop();
+    if (!stop || stop.incidentId || this.closed) return;
+    if (this.recheckDue(stop) !== null) return this.scheduleRecheck();
+    if (!this.options.report) return;
+    try {
+      const elected = await this.options.report({
+        protocol: 1, attemptId: stop.attemptId, scope: "workspace",
+        outcome: stop.kind === "sync_conflict" ? "conflict_blocked" : "large_diff_blocked",
+        startingHead: null,
+        diffSizeBytes: stop.kind === "large_diff" ? Math.min(stop.evidence?.size?.unexplainedBytes ?? UNEXPLAINED_LIMIT_BYTES + 1, 128 * 1024 * 1024 + 1) : 0,
+        error: stop.code,
+        ...(stop.paths.length ? { paths: stop.paths.map((file) => file.slice(0, 4096)) } : {}),
+        ...(stop.evidence ? { evidence: stop.evidence } : {}),
+      } as WorkspacePublicationReport);
+      this.reportRetryMs = REPORT_RETRY_MS;
+      this.reportProblem = null;
+      if (elected?.incidentId && this.state.stop()?.attemptId === stop.attemptId) {
+        this.state.transaction((tx) => tx.setIncident(elected.incidentId!));
+        this.log(`workspace remediation ${elected.incidentId} elected for the stop`);
+        this.options.onStateChange?.();
+      }
+    } catch (error) {
+      const problem = error instanceof WorkspaceError ? error.code : error instanceof Error ? error.message : String(error);
+      if (problem !== this.reportProblem) this.log(`stop report deferred, sent again later: ${problem}`);
+      this.reportProblem = problem;
+      if (this.reportTimer || this.closed) return;
+      this.reportTimer = setTimeout(() => {
+        this.reportTimer = null;
+        void this.reportStop().catch((error) => this.log(`stop report deferred: ${error instanceof Error ? error.message : String(error)}`));
+      }, this.reportRetryMs);
+      this.reportTimer.unref?.();
+      this.reportRetryMs = Math.min(this.reportRetryMs * 2, REPORT_RETRY_MAX_MS);
+    }
+  }
+  /** While stopped: read the snapshot (for status), drop problems whose
+   * checkout the snapshot no longer lists, and end the stop when none is left. */
+  private async refreshStop(stop: StopRow) {
+    const S = await this.readSnapshot(this.state.base() ?? EMPTY_BASE);
+    const scopes = stop.scopes.filter((scope) => !scope || !!S.checkouts[scope]);
+    if (scopes.length === stop.scopes.length) {
+      await this.reportStop();
+      return;
+    }
+    const dropped = stop.scopes.filter((scope) => !scopes.includes(scope));
+    this.state.transaction((tx) => {
+      for (const scope of dropped) tx.deleteConflictsUnder(scope);
+      tx.setStop(scopes.length ? { ...stop, scopes, paths: stop.paths.filter((file) => scopes.includes(this.scopeOf(file))) } : null);
+      // A stop that ends without a confirmation takes its case collisions
+      // with it.
+      if (!scopes.length) tx.setMeta("stopCaseCollisions", null);
+    });
+    if (!scopes.length) {
+      this.log("workspace synchronization resumed: the checkouts that held its problems were deleted");
+      this.options.onStateChange?.();
+      this.trigger();
+    }
+  }
+  /**
+   * What a publication changes in the snapshot it is based on: each
+   * file and link `published` adds, modifies or no longer holds against
+   * `theirs`. A path it no longer holds that is still a file or link on
+   * disk is `excluded` (this worker's ignore rule took it out). Paths
+   * the publication leaves as the snapshot holds them (masked directories,
+   * names left to other workers, paths left alone) are no change.
+   */
+  private async publishedChanges(theirs: string, published: string): Promise<PublishedChanges> {
+    const result: PublishedChanges = { total: 0, changes: [], ignoreFiles: [] };
+    await diffTrees(this.objects, theirs, published, async (file, before, after) => {
+      result.total++;
+      const listed = result.changes.length < PUBLISHED_CHANGES_MAX;
+      const ignoreFile = (file === ".gitignore" || file.endsWith("/.gitignore")) && result.ignoreFiles.length < PUBLISHED_IGNORE_FILES_MAX;
+      if (!listed && !ignoreFile) return;
+      let status: PublishedChange["status"] = !before ? "added" : after ? "modified" : "deleted";
+      if (status === "deleted") {
+        const stat = await fs.lstat(path.join(this.options.workspaceRoot, file)).catch(() => null);
+        if (stat && !stat.isDirectory()) status = "excluded";
+      }
+      const entry = { path: file, status };
+      if (listed) result.changes.push(entry);
+      if (ignoreFile) result.ignoreFiles.push(entry);
+    });
+    return result;
+  }
+
+  // ---- A large-content stop's recheck ----------------------------------------
+
+  /** When a large-content stop waiting for its recheck is reported at the
+   * latest (epoch milliseconds, `LARGE_CONTENT_RECHECK`); null for any
+   * other stop, one reported included. */
+  private recheckDue(stop: StopRow | null): number | null {
+    if (!stop || stop.kind !== "large_diff" || stop.incidentId) return null;
+    const value = this.state.meta(LARGE_CONTENT_RECHECK);
+    if (!value) return null;
+    try {
+      const recheck = JSON.parse(value) as { attemptId?: unknown; at?: unknown };
+      return recheck.attemptId === stop.attemptId && typeof recheck.at === "number" && Number.isFinite(recheck.at) ? recheck.at : null;
+    } catch {
+      return null;
+    }
+  }
+  /** The next look at what the waiting stop named: LARGE_CONTENT_POLL_MS
+   * from now, or at its due time when that comes first. */
+  private scheduleRecheck() {
+    if (this.recheckTimer || this.closed) return;
+    const due = this.recheckDue(this.state.stop());
+    if (due === null) return;
+    this.recheckTimer = setTimeout(() => {
+      this.recheckTimer = null;
+      void this.recheckLargeContent().catch((error) => {
+        this.log(`large-content recheck deferred: ${error instanceof Error ? error.message : String(error)}`);
+        this.scheduleRecheck();
+      });
+    }, Math.max(0, Math.min(due - Date.now(), LARGE_CONTENT_POLL_MS)));
+    this.recheckTimer.unref?.();
+  }
+  /** Looks at what the waiting stop named. Once none of it is left where
+   * this worker synchronizes it, or at its due time, the stop ends without a
+   * report, and the cycle that follows (or the burst check) measures what
+   * the disk holds then by the same rule: a stop naming what was still there
+   * (`stayed`) is reported at once, a stop of other content waits for its
+   * own recheck. */
+  private async recheckLargeContent() {
+    if (this.closed) return;
+    const ended = await this.exclusive(async () => {
+      const stop = this.state.stop();
+      const due = this.recheckDue(stop);
+      if (!stop || due === null || this.closed) return null;
+      const held = await this.heldStill(stop.paths);
+      if ((held.length || !stop.paths.length) && Date.now() < due) return "waiting" as const;
+      await this.commit((tx) => {
+        tx.setStop(null);
+        tx.setMeta("stopCaseCollisions", null);
+        tx.setMeta(LARGE_CONTENT_RECHECK, null);
+      });
+      // Before the lock is released: the burst check waiting for it judges
+      // its stop by this.
+      const now = performance.now();
+      this.stayed = held.length ? { paths: held, until: now + LARGE_CONTENT_STAYED_MS } : null;
+      // The stop's save may hold the disk tree as it was then: the cycle
+      // that follows reads what it named again, and takes every dirty path,
+      // settled or not, as a confirmation does.
+      for (const named of stop.paths) {
+        if (named.endsWith("/")) this.dirty.markScan(named.slice(0, -1), now);
+        else if (!workspacePathViolation(named)) this.dirty.mark(named, "tool", now);
+      }
+      this.takeAllRequests.add(this.requests + 1);
+      return { stop, held };
+    });
+    if (ended === "waiting") return this.scheduleRecheck();
+    if (!ended) return;
+    const listed = (paths: readonly string[]) => `${paths.slice(0, 3).map((file) => JSON.stringify(file)).join(", ")}${paths.length > 3 ? ", …" : ""}`;
+    this.log(ended.held.length
+      ? `workspace synchronization resumed: the large content that stopped it is measured again, and its stop reported at once if it is still over the limit (${listed(ended.held)})`
+      : `workspace synchronization resumed: the large content that stopped it is gone (${listed(ended.stop.paths)}); nothing was reported`);
+    this.options.onStateChange?.();
+    this.trigger();
+  }
+  /** Which of a stop's named paths (files, and new directories as `dir/`)
+   * the disk still holds where this worker synchronizes it: not gone, not
+   * excluded and, for a file, not tracked. One that cannot be judged counts
+   * as held. */
+  private async heldStill(paths: readonly string[]): Promise<string[]> {
+    const held: string[] = [];
+    for (const named of paths) {
+      const file = named.endsWith("/") ? named.slice(0, -1) : named;
+      if (!file || workspacePathViolation(file)) continue;
+      try {
+        const stat = await fs.lstat(path.join(this.options.workspaceRoot, file)).catch((error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+          throw error;
+        });
+        if (!stat || (await this.options.inclusion.decide(file, stat.isDirectory())) === "excluded") continue;
+        if (!stat.isDirectory() && (await this.options.inclusion.isTracked(file))) continue;
+      } catch {
+        // Held: the stop waits for its due time.
+      }
+      held.push(named);
+    }
+    return held;
+  }
+  /** Whether a large-content stop naming `paths` names what an earlier one
+   * still held when it ended at its recheck (`stayed`): the same group, or
+   * a path beneath a directory group, either way. */
+  private namesStayedContent(paths: readonly string[]) {
+    const stayed = this.stayed;
+    if (!stayed || stayed.until < performance.now()) return false;
+    const holds = (group: string, other: string) => group === other || (group.endsWith("/") && within(other, group.slice(0, -1)));
+    return paths.some((file) => stayed.paths.some((earlier) => holds(earlier, file) || holds(file, earlier)));
+  }
+
+  // ---- Saving ----------------------------------------------------------------
+
+  /** A cycle's save, in one transaction: the base, the disk tree, the stat
+   * cache, the checkouts held, and the conflicts and stop a cycle recorded. */
+  private async save(input: SaveInput) {
+    await this.commit((tx) => {
+      if (input.base) tx.setBase(input.base);
+      tx.setMeta("oursRoot", input.ours);
+      for (const directory of input.structure.removed) {
+        tx.deleteStatsUnder(directory);
+        tx.deleteConflictsUnder(directory);
+        tx.deleteCheckout(directory);
+      }
+      for (const move of input.structure.moved) {
+        tx.renameStats(move.from, move.to);
+        tx.deleteConflictsUnder(move.from);
+        tx.deleteCheckout(move.from);
+        tx.putCheckout({ directory: move.to, branchId: move.branchId, projectId: move.projectId });
+      }
+      for (const [file, row] of input.stats) if (row) tx.putStat(row); else tx.deleteStat(file);
+      if (input.delivered) for (const entry of input.structure.delivered) tx.putCheckout(entry);
+      if (input.conflicts) tx.setConflicts(input.conflicts);
+      if (input.pending !== undefined) tx.setPending(input.pending ? { ...input.pending, createdAt: new Date().toISOString() } : null);
+      if (input.resolved) {
+        tx.setConflicts([]);
+        tx.setStop(null);
+        tx.setMeta("stopCaseCollisions", null);
+      }
+      if (input.stop) tx.setStop(input.stop);
+      if (input.hydrated) tx.setMeta("hydrated", "true");
+      for (const [key, value] of Object.entries(input.meta ?? {})) tx.setMeta(key, value);
+    });
+    if (input.base || input.resolved) this.options.onStateChange?.();
+  }
+  /** One state transaction, after every object written so far is durable:
+   * the state never names an object a power loss could take. */
+  private async commit<T>(fn: (tx: SyncStateTransaction) => T): Promise<T> {
+    await this.objects.flush();
+    return this.state.transaction(fn);
+  }
+
+  // ---- The first cycle: hydration --------------------------------------------
+
+  /** A worker with no base starts from the empty tree: its first cycle then
+   * fetches every object of the snapshot and writes the files (a first copy:
+   * a file the disk already holds that differs stops as `first_copy`). */
+  private async initialize() {
+    if (this.state.base()) return;
+    this.fullScan = true;
+    await this.commit((tx) => {
+      tx.setBase({ sequence: 0, root: EMPTY_TREE_ID, snapshotRoot: null });
+      tx.setMeta("oursRoot", EMPTY_TREE_ID);
+    });
+    this.log("workspace snapshots: this worker's first copy of the workspace starts");
+  }
+
+  // ---- Collecting local objects ------------------------------------------------
+
+  /** Deletes the local objects nothing retains: the base, its snapshot, the
+   * disk tree, a pending publication and recorded conflicts. Runs between
+   * cycles once enough was written since the last time (and at start). */
+  private async collectIfDue() {
+    if (this.written < COLLECT_AFTER_OBJECTS || !this.state.base()) return;
+    const keep = new Set<string>();
+    const base = this.state.base();
+    try {
+      for (const root of [base?.root, base?.snapshotRoot, this.state.meta("oursRoot"), this.state.pending()?.root]) if (root && isObjectId(root)) await collectObjects(this.objects, root, keep);
+      for (const conflict of this.state.conflicts())
+        for (const entry of [conflict.base, conflict.ours, conflict.theirs, conflict.result])
+          if (entry) {
+            if (isDirectoryMode(entry.mode)) await collectObjects(this.objects, entry.id, keep);
+            else keep.add(entry.id);
+          }
+    } catch (error) {
+      // A retained tree is damaged or gone: delete nothing.
+      if (error instanceof MissingObjectError) return void this.log(`local object collection skipped: ${error.message}`);
+      throw error;
+    }
+    // What a cycle fetched of the snapshot it read before it failed (storage
+    // busy, a lost answer): the next cycle goes on from there, never from
+    // nothing. Its subtrees not fetched yet are passed over.
+    if (this.current?.root) await this.keepFetched(this.current.root, keep);
+    const garbage: string[] = [];
+    for await (const id of this.objects.list()) if (!keep.has(id)) garbage.push(id);
+    const deleted = await this.objects.delete(garbage);
+    this.written = 0;
+    if (deleted) this.log(`workspace snapshots: deleted ${deleted} local object${deleted === 1 ? "" : "s"} nothing references`);
+  }
+  /** Adds the objects of the tree `root` the local store holds to `keep`. */
+  private async keepFetched(root: string, keep: Set<string>) {
+    const visit = async (tree: string): Promise<void> => {
+      if (keep.has(tree)) return;
+      let entries;
+      try {
+        entries = await this.objects.tree(tree);
+      } catch (error) {
+        if (error instanceof MissingObjectError) return;
+        throw error;
+      }
+      keep.add(tree);
+      for (const entry of entries) {
+        if (isDirectoryMode(entry.mode)) await visit(entry.id);
+        else keep.add(entry.id);
+      }
+    };
+    await visit(root);
+  }
+
+  // ---- Resets, carries and rechecks -----------------------------------------
+
+  /** Freezes a checkout directory for a reset: once no cycle runs, the
+   * engine leaves it out until the returned function is called (and while
+   * the host reports it `reset_unfinished`, also after a restart). */
+  async freeze(directory: string): Promise<() => void> {
+    this.freezes.set(directory, (this.freezes.get(directory) ?? 0) + 1);
+    this.masked.add(directory);
+    await this.exclusive(async () => undefined);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const count = (this.freezes.get(directory) ?? 1) - 1;
+      if (count > 0) this.freezes.set(directory, count);
+      else this.freezes.delete(directory);
+      this.dirty.markScan(directory, performance.now());
+      this.trigger();
+    };
+  }
+  /** A reset: the checkout directory, deleted whole by the
+   * caller, is written again from the current snapshot; its stat entries
+   * and conflicts are cleared, and a stop it held is dropped. The base and
+   * the disk tree then hold the snapshot's version there, except where this
+   * worker does not synchronize (neither holds anything there, so it is
+   * written once it comes into scope). */
+  async restoreDirectory(directory: string) {
+    await this.exclusive(async () => {
+      await this.initialize();
+      this.diskListings.clear();
+      this.diskCollisions.clear();
+      const S = await this.readSnapshot(this.state.base() ?? EMPTY_BASE);
+      const base = this.state.base() ?? EMPTY_BASE;
+      await this.fetchSnapshot(S, base);
+      const entry = S.root ? await entryAt(this.objects, S.root, directory) : null;
+      const keep = (path: string) => !!S.checkouts[path];
+      const previous = this.state.meta("oursRoot") ?? base.root;
+      const emptied = await editTree(this.objects, previous, [[directory, null]], keep);
+      const restored = await editTree(this.objects, emptied, [[directory, entry]], keep);
+      // Where this worker's Git does not run Git LFS, the reset never writes
+      // real content at an lfs path: its Git writes the pointers once the
+      // checkout is installed again.
+      await this.deliveryLfsPaths(restored, [directory], true);
+      this.useLfsTrees([restored]);
+      await this.updateCaseShadows(restored, emptied);
+      const applied = await applyResult({
+        store: this.objects,
+        workspaceRoot: this.options.workspaceRoot,
+        ours: emptied,
+        result: restored,
+        stat: (file) => (within(file, directory) ? null : this.state.stat(file)),
+        directories: S.checkouts[directory] ? [directory] : [],
+        keep: (path) => !path || keep(path),
+        // The directory is frozen for the reset (`freeze`): its own mask
+        // never keeps the reset's writes out (else nothing would be written
+        // and the next cycle would bring the files, after the reinstall).
+        excluded: (file, isDirectory) => this.outOfScope(file, isDirectory, directory),
+        staging: path.join(this.options.stateDirectory, "staging"),
+        onWrite: this.ownWrite,
+        onWritten: this.ownWritten,
+      }).finally(() => this.settleEchoes());
+      await this.makeAppliedDurable(applied.touched);
+      this.followIgnoreFiles(applied.touched);
+      const skipped = applied.skipped.map((skip) => skip.path);
+      const outside = applied.skipped.filter((skip) => skip.reason === "excluded").map((skip) => skip.path);
+      const ours = await this.overridden(restored, emptied, skipped);
+      const baseRoot = await this.overridden(await editTree(this.objects, base.root, [[directory, entry]], keep), emptied, outside);
+      const stop = this.state.stop();
+      await this.commit((tx) => {
+        tx.setBase({ ...base, root: baseRoot });
+        tx.setMeta("oursRoot", ours);
+        tx.deleteStatsUnder(directory);
+        for (const [file, row] of applied.stats) if (row) tx.putStat(row); else tx.deleteStat(file);
+        tx.deleteConflictsUnder(directory);
+        if (stop?.scopes.includes(directory)) {
+          const scopes = stop.scopes.filter((scope) => scope !== directory);
+          tx.setStop(scopes.length ? { ...stop, scopes, paths: stop.paths.filter((file) => !within(file, directory)) } : null);
+          if (!scopes.length) tx.setMeta("stopCaseCollisions", null);
+        }
+      });
+      this.dirty.clear(directory);
+      this.departures.clear(directory);
+      this.written += applied.written;
+      this.log(`reset ${directory}: wrote ${applied.written} file${applied.written === 1 ? "" : "s"} of snapshot ${S.sequence}${skipped.length ? `, ${skipped.length} left as they were` : ""}`);
+    });
+    // The snapshot never holds the files a worker has from its own Git: the
+    // reset deleted them with the directory, and they come back from Git
+    // once the checkout is installed again (`updateCheckouts`, its new Git
+    // directory). Until then its lfs paths follow the snapshot's attributes.
+    this.saveProvidedRecords(directory, null);
+  }
+  /**
+   * The blob id of `file` (workspace-relative) as the disk holds it now,
+   * where this engine knows it without reading it: its stat cache's row,
+   * verified and with the stat unchanged (ids in SHA-1, so only for a
+   * repository in SHA-1, `format`), or for a file it has from its own Git
+   * (over the file limit) its record of the index blob it wrote
+   * or found there, while the file is as the record saw it (the
+   * repository's own hash). Null otherwise. The Git page's commit check
+   * builds the checkout's tree from these.
+   */
+  knownBlob(file: string, st: BigIntStats, format: "sha1" | "sha256"): string | null {
+    const row = format === "sha1" ? this.state.stat(file) : null;
+    if (row?.verified && st.isFile() && row.size === Number(st.size) && row.mtime === String(st.mtimeNs) && row.ctime === String(st.ctimeNs) && row.ino === String(st.ino)) return row.id;
+    const root = this.options.inclusion.checkoutOf(file);
+    const gitDir = root ? this.installed.find((checkout) => checkout.root === root)?.gitDir : null;
+    if (!root || !gitDir) return null;
+    const record = this.providedRecords(root, gitDir)[file.slice(root.length + 1)];
+    return record && !record.local && record.unlisted === undefined && sameAsRecord(record, st) ? record.blob : null;
+  }
+  /** The files the base holds beneath a directory, relative to it: what the
+   * workspace already synchronizes there (a checkout snapshot does not
+   * measure them again). */
+  async basePaths(directory: string): Promise<ReadonlySet<string>> {
+    const base = this.state.base();
+    const subtree = base ? await entryAt(this.objects, base.root, directory) : null;
+    const paths = new Set<string>();
+    if (subtree && isDirectoryMode(subtree.mode))
+      for await (const file of listFiles(this.objects, subtree.id, directory)) paths.add(file.path.slice(directory.length + 1));
+    return paths;
+  }
+  /**
+   * `prepareBranch`'s carry: the source directory's tree as this worker's
+   * disk holds it now, under the synchronization rules, with the checks
+   * that stop a publication applied to what its base does not hold; its
+   * objects the current snapshot lacks are uploaded. A refusal is definite
+   * and carries its evidence: the caller can fix it. Until a snapshot holds
+   * the carried tree as a checkout (the server's `createDirectory` used the
+   * uploads), or CARRY_HOLD_MS passed, the worker publishes nothing: a
+   * publication consumes the worker's uploads.
+   */
+  async prepareCarry(directory: string): Promise<{ tree: string; sequence: number }> {
+    return this.exclusive(async () => {
+      await this.initialize();
+      const S = await this.readSnapshot(this.state.base() ?? EMPTY_BASE);
+      const base = this.state.base() ?? EMPTY_BASE;
+      await this.fetchSnapshot(S, base);
+      const keep = (path: string) => !!S.checkouts[path];
+      const ours = await buildOurs({
+      caseInsensitive: this.options.caseInsensitive,
+        store: this.objects, workspaceRoot: this.options.workspaceRoot, previous: this.state.meta("oursRoot") ?? base.root,
+        stat: (file) => this.state.stat(file), source: this.disk(), paths: [], scans: [directory],
+        excluded: (file) => this.isMasked(file) || shadowedBy(this.caseShadowed, file), keepEmpty: keep,
+      });
+      this.written += ours.stats.size;
+      const problems = ours.problems.filter((problem) => within(problem.path, directory));
+      if (problems.length) throw carryRefusal("unsafe_content", stopEvidence(ruleRefusals(problems)));
+      const subtree = await entryAt(this.objects, ours.root, directory);
+      const tree = subtree && isDirectoryMode(subtree.mode) ? subtree.id : EMPTY_TREE_ID;
+      const files: Array<UnexplainedFile & { id: string; ino?: string; tracked: boolean }> = [];
+      const departures: Departure[] = [];
+      const before = await entryAt(this.objects, base.root, directory);
+      await diffTrees(this.objects, before && isDirectoryMode(before.mode) ? before.id : null, tree, async (file, previous, next) => {
+        const full = `${directory}/${file}`;
+        // A file leaving its path in the directory: a move within it is no
+        // new content (`moves.ts`).
+        if (previous && next?.id !== previous.id) departures.push(this.departureOf(full, previous.id));
+        if (previous || !next) return;
+        const tracked = await this.options.inclusion.isTracked(full);
+        files.push({ path: full, id: next.id, bytes: tracked ? 0 : (ours.files.get(full)?.size ?? ours.stats.get(full)?.size ?? (await this.objects.size(next.id))), scope: this.scopeOf(full), ino: ours.stats.get(full)?.ino ?? this.state.stat(full)?.ino, tracked });
+      });
+      const moved = pairMoves(pairingOrder(files, new Set(departures.flatMap((departure) => (departure.ino === undefined ? [] : [departure.ino])))), departures);
+      const measure = await this.judgeContent(files.filter((file) => !file.tracked && !moved.has(file.path)), base.root);
+      if (measure.refusal) throw carryRefusal("large_diff", stopEvidence([measure.refusal], measure.size));
+      // The disk tree is what was just read; a cycle after the carry publishes it.
+      await this.commit((tx) => {
+        tx.setMeta("oursRoot", ours.root);
+        for (const [file, row] of ours.stats) if (row) tx.putStat(row); else tx.deleteStat(file);
+      });
+      const theirs = S.root ? await entryAt(this.objects, S.root, directory) : null;
+      // Names that differ only in case that this worker leaves to the others
+      // are no opinion here: the carry takes the snapshot's version of them,
+      // as a publication does, so the new branch holds both.
+      const carried = await this.withShadowedFromSnapshot(tree, directory, S.root);
+      await this.upload(carried, theirs && isDirectoryMode(theirs.mode) ? theirs.id : null);
+      // The hold's deadline is the first prepareBranch's: a server preparing
+      // again (its creation met object_missing) never extends it.
+      const held = this.carryPending() ? this.carries.get(directory) : undefined;
+      if (held) held.trees.add(carried);
+      else this.carries.set(directory, { trees: new Set([carried]), until: performance.now() + CARRY_HOLD_MS });
+      this.scheduleCarryDeadline();
+      return { tree: carried, sequence: S.sequence };
+    });
+  }
+  /** `tree` (the carried `directory`'s) with the snapshot's entries at the
+   * shadowed names beneath it. */
+  private async withShadowedFromSnapshot(tree: string, directory: string, snapshot: string | null): Promise<string> {
+    if (!snapshot || !this.caseShadowed.size) return tree;
+    const changes: Array<[string, PathEntry]> = [];
+    for (const shadow of [...this.caseShadowed].sort()) {
+      if (!within(shadow, directory) || shadow === directory) continue;
+      const entry = await entryAt(this.objects, snapshot, shadow);
+      if (entry) changes.push([shadow.slice(directory.length + 1), entry]);
+    }
+    return changes.length ? editTree(this.objects, tree, changes) : tree;
+  }
+  /**
+   * `recheck_workspace`: what would stop a publication now,
+   * read-only, with its evidence; the state of the named paths; and for each
+   * recorded conflict, its base and theirs versions copied into the asking
+   * session's artifacts (`artifacts/<session>/conflicts/<path>.base` and
+   * `.theirs`), which are never synchronized. The answer keeps the shape the
+   * remediation tools read (`publication_check`).
+   *
+   * It reads what a confirmation's cycle would: with a working
+   * watcher, the paths it marked since the last cycle (looked at, not taken:
+   * the confirmation takes them) and the subtrees it leaves unwatched; the
+   * whole workspace only without one, or once events were lost. A full scan
+   * of a large workspace took minutes, past the check's deadline. It also
+   * answers what the workspace would hold with the publication
+   * (`publication`: the snapshot's totals and what the merge changes in
+   * them, files and links, bytes by path, as storage counts them; and
+   * `unchanged`, whether this worker's files are as its last cycle took them,
+   * which for a stopped worker is the publication storage refused), and the
+   * stop's storage measurements, so a capacity refusal is checked against
+   * the account's limits.
+   */
+  async recheck(input: { sessionId: string; paths: ReadonlyArray<{ path: string; hex?: string }> }) {
+    return this.exclusive(async () => {
+      await this.initialize();
+      const S = await this.readSnapshot(this.state.base() ?? EMPTY_BASE);
+      const base = this.state.base() ?? EMPTY_BASE;
+      await this.fetchSnapshot(S, base);
+      const theirs = S.root ?? EMPTY_TREE_ID;
+      const keep = (path: string) => !!S.checkouts[path];
+      const masked = [...this.masked];
+      const full = (this.watcher?.state().mode ?? "none") === "none" || this.fullScan;
+      const waiting = full ? { paths: [], scans: [""] } : this.dirty.peekAll();
+      // Checkouts the snapshot lists that this worker does not hold yet: the
+      // confirmation's cycle takes them in and scans them (`reconcile`).
+      const held = new Set(this.state.checkouts().map((row) => row.directory));
+      const arriving = Object.keys(S.checkouts).filter((directory) => !held.has(directory) && !this.isMasked(directory));
+      const scans = full ? [""] : [...waiting.scans, ...(this.watcher?.unwatchedRoots() ?? []), ...arriving];
+      const started = performance.now();
+      const previous = this.state.meta("oursRoot") ?? base.root;
+      const ours = await buildOurs({
+      caseInsensitive: this.options.caseInsensitive,
+        store: this.objects, workspaceRoot: this.options.workspaceRoot, previous,
+        stat: (file) => this.state.stat(file), source: this.disk(), paths: waiting.paths, scans, excluded: (file) => this.isMasked(file) || shadowedBy(this.caseShadowed, file), keepEmpty: keep,
+      });
+      const scanned = performance.now() - started;
+      const mask = (root: string) => this.maskTree(root, masked);
+      const theirsMasked = await mask(theirs);
+      const merge = await mergeTrees({
+        store: this.objects, base: await mask(base.root), ours: await mask(ours.root), theirs: theirsMasked, keepEmpty: keep, tempDirectory: path.join(this.options.stateDirectory, "merge"),
+        // As the cycle merges: a first copy keeps a differing file as a conflict.
+        firstCopy: !this.state.hydrated() || this.rebasedOntoNothing(),
+      });
+      const measure = await this.measure(base.root, ours, merge.root, theirs, null);
+      // A directory renamed by case only onto another worker's directory
+      // stops the confirmation again until it is renamed back.
+      const renamedOnto = await this.caseRenamedDirectories(theirs, base.root, ours.root);
+      const refusals = [
+        ...ruleRefusals(ours.problems),
+        ...(measure.refusal ? [measure.refusal] : []),
+        ...(renamedOnto.length ? [conflictRefusal(renamedOnto.map((file) => ({ path: file, kind: "case_directory" as const })), (file) => this.caseCollisionOf(file))] : []),
+        ...(merge.conflicts.length && !this.state.conflicts().length ? [conflictRefusal(merge.conflicts, (file) => this.caseCollisionOf(file))] : []),
+      ];
+      const conflicts = this.state.conflicts();
+      const withMarkers: string[] = [];
+      for (const conflict of conflicts) {
+        if (conflict.kind !== "text") continue;
+        const bytes = await fs.readFile(path.join(this.options.workspaceRoot, conflict.path)).catch(() => null);
+        if (bytes && hasConflictMarkers(bytes)) withMarkers.push(conflict.path);
+      }
+      const artifacts = conflicts.length ? await this.conflictArtifacts(input.sessionId, conflicts) : null;
+      const stop = this.state.stop();
+      const storageDetail = stop?.evidence?.refusals.find((refusal) => refusal.storageDetail)?.storageDetail;
+      return {
+        type: "publication_check" as const,
+        checkedAt: new Date().toISOString(),
+        engine: "snapshots" as const,
+        publishedHead: null,
+        baseSequence: base.sequence,
+        currentSequence: S.sequence,
+        unpublished: ours.root !== base.root,
+        blocked: stop ? { code: stop.code, message: stop.message.slice(0, 600), ...(storageDetail ? { storageDetail } : {}) } : null,
+        refusals,
+        size: { ...measure.size, largest: measure.groups.slice(0, 20).map(groupEvidence) },
+        publication: { ...(await this.publicationTotals(S, theirsMasked, merge.root)), unchanged: ours.root === previous },
+        scan: { scope: full ? ("workspace" as const) : ("changes" as const), seconds: Math.round(scanned / 100) / 10, ...(full ? {} : { paths: waiting.paths.length, directories: scans.length }) },
+        conflict: conflicts.length ? { total: conflicts.length, paths: conflicts.slice(0, 50).map((conflict) => conflict.path), withMarkers: withMarkers.slice(0, 50) } : null,
+        ...(artifacts ? { conflictArtifacts: artifacts } : {}),
+        paths: await this.pathStates(input.paths, ours.root, theirs),
+      };
+    });
+  }
+  /** What the workspace would hold with a publication of `merged` onto the
+   * snapshot `S` (its tree `theirs`): the snapshot's totals and what the
+   * merge changes in them. Files and links count as files, and their bytes
+   * by path, as storage counts them for its limits. */
+  private async publicationTotals(S: WorkspaceSnapshot, theirs: string, merged: string): Promise<{ files: number; bytes: number }> {
+    let files = S.files, bytes = S.bytes;
+    const size = (id: string) => this.objects.size(id).catch(() => 0);
+    await diffTrees(this.objects, theirs, merged, async (_file, before, after) => {
+      if (before) {
+        files--;
+        bytes -= await size(before.id);
+      }
+      if (after) {
+        files++;
+        bytes += await size(after.id);
+      }
+    });
+    return { files: Math.max(0, files), bytes: Math.max(0, bytes) };
+  }
+  /** Copies each conflict's base and theirs versions beneath the session's
+   * artifacts (never synchronized), for the remediation agent to compare. */
+  private async conflictArtifacts(sessionId: string, conflicts: readonly ConflictRow[]) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(sessionId)) return null;
+    const directory = path.join(this.options.workspaceRoot, "artifacts", sessionId, "conflicts");
+    const written: Array<{ path: string; base: string | null; theirs: string | null }> = [];
+    for (const conflict of conflicts.slice(0, 200)) {
+      const copy = async (entry: ConflictRow["base"], suffix: string) => {
+        if (!entry || isDirectoryMode(entry.mode)) return null;
+        const target = path.join(directory, ...conflict.path.split("/")) + suffix;
+        await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
+        const copied = await this.objects.blobToFile(entry.id, target, { mode: 0o600, flag: "w" }).then(() => true, () => false);
+        return copied ? `artifacts/${sessionId}/conflicts/${conflict.path}${suffix}` : null;
+      };
+      written.push({ path: conflict.path, base: await copy(conflict.base, ".base"), theirs: await copy(conflict.theirs, ".theirs") });
+    }
+    return { directory: `artifacts/${sessionId}/conflicts`, files: written };
+  }
+  /** What the workspace holds at each named path, for a remediation. A
+   * directory group of the evidence comes back as it was recorded, with its
+   * trailing slash ("build/"): it names the directory; "./" names the
+   * workspace root (a directory-limit stop there). */
+  private async pathStates(entries: ReadonlyArray<{ path: string; hex?: string }>, oursRoot: string, theirs: string) {
+    const states = [];
+    for (const { path: named } of entries.slice(0, 50)) {
+      const file = named === "./" ? "" : named.length > 1 && named.endsWith("/") ? named.slice(0, -1) : named;
+      if (file !== "" && workspacePathViolation(file)) {
+        states.push({ path: named, invalid: "not a workspace-relative path" });
+        continue;
+      }
+      const stat = await fs.lstat(path.join(this.options.workspaceRoot, file)).catch(() => null);
+      const held = await entryAt(this.objects, oursRoot, file);
+      const published = await entryAt(this.objects, theirs, file);
+      const count = async (entry: PathEntry | null) => {
+        if (!entry) return 0;
+        if (!isDirectoryMode(entry.mode)) return 1;
+        let total = 0;
+        for await (const _ of listFiles(this.objects, entry.id, file)) total++;
+        return total;
+      };
+      const exclusion = stat && file ? await this.options.inclusion.excludedBy(file, stat.isDirectory()) : null;
+      const checkout = file ? this.options.inclusion.checkoutOf(file) : null;
+      states.push({
+        path: named,
+        exists: !!stat,
+        ...(stat ? { type: stat.isSymbolicLink() ? "symlink" : stat.isDirectory() ? "directory" : stat.isFile() ? "file" : "other" } : {}),
+        ...(stat?.isFile() ? { bytes: stat.size } : {}),
+        ...(stat?.isDirectory() ? { files: await count(held) } : {}),
+        ignoredBy: exclusion?.kind === "ignored" ? { source: exclusion.rule.source, line: exclusion.rule.line, pattern: exclusion.rule.pattern } : null,
+        ...(exclusion && exclusion.kind !== "ignored" ? { excluded: exclusion.kind } : {}),
+        publishedEntries: await count(published),
+        ...(checkout ? { checkout } : {}),
+      });
+    }
+    return states;
+  }
+
+  // ---- Names that differ only in case (case-collisions.ts) -------------------
+
+  /** On a case-insensitive file system: which names of the snapshot and of
+   * this worker's disk tree fold alike, and which of each group this worker
+   * materializes; the others are no opinion (`caseShadowed`). */
+  private async updateCaseShadows(theirs: string, ours: string, restores: ReadonlyMap<string, { held: string; path: string }> = new Map()) {
+    if (!this.options.caseInsensitive) return;
+    const groups = await caseGroups(this.objects, theirs, ours, this.caseMemo);
+    const decided = groups.length
+      ? await caseShadows(this.options.workspaceRoot, groups, this.objects, ours, new Map([...restores].map(([key, restore]) => [key, restore.held])))
+      : { groups: [], shadowed: new Set<string>() };
+    // A renamed name deleted during its stop is no opinion also where
+    // its group is gone (the other name deleted meanwhile).
+    for (const restore of restores.values()) decided.shadowed.add(restore.path);
+    const before = JSON.stringify(this.caseGroupsDecided);
+    this.caseShadowed = decided.shadowed;
+    this.caseGroupsDecided = decided.groups;
+    if (JSON.stringify(decided.groups) !== before && decided.groups.length)
+      this.log(`names that differ only in case cannot coexist on this file system: ${decided.groups.slice(0, 5).map((group) => `${JSON.stringify(group.directory || ".")}: ${group.names.map((name) => JSON.stringify(name)).join(", ")} (${group.held ? `holds ${JSON.stringify(group.held)}` : "none yet"})`).join("; ")}${decided.groups.length > 5 ? "; …" : ""}`);
+  }
+  private caseShadowed = new Set<string>();
+  private caseGroupsDecided: CaseShadows["groups"] = [];
+  private readonly caseMemo = new Map<string, CaseGroup[]>();
+  /** The disk's listings of directories this cycle looked at (read once per
+   * cycle: `updateCaseShadows` clears them), and the names the disk spells
+   * otherwise than a path of the snapshot or of the disk tree. */
+  private readonly diskListings = new Map<string, Promise<{ names: Set<string>; folded: Map<string, string> } | null>>();
+  private readonly diskCollisions = new Map<string, CaseShadows["groups"][number]>();
+  /** On a case-insensitive file system: whether a name of `file`'s path is
+   * spelled otherwise on disk (another spelling of it is there, not this
+   * one), as an entry this worker does not synchronize can be (a directory
+   * holding only ignored files). Writing `file` would go into the other
+   * spelling's entry, so it is no opinion here like a shadowed name,
+   * and listed with the case collisions; it is merged again each cycle and
+   * written once the disk no longer holds the other spelling. */
+  private async spelledOtherwise(file: string): Promise<boolean> {
+    if (!this.options.caseInsensitive || !file) return false;
+    let directory = "";
+    for (const name of file.split("/")) {
+      let listing = this.diskListings.get(directory);
+      if (!listing) {
+        const read = fs.readdir(path.join(this.options.workspaceRoot, directory)).then((names) => ({ names: new Set(names), folded: new Map(names.map((entry) => [foldName(entry), entry] as const)) }), () => null);
+        this.diskListings.set(directory, (listing = read));
+      }
+      const names = await listing;
+      if (!names) return false;
+      if (!names.names.has(name)) {
+        const disk = names.folded.get(foldName(name));
+        if (disk === undefined) return false;
+        const key = `${directory}\0${foldName(name)}`;
+        if (!this.diskCollisions.has(key) && this.diskCollisions.size < 50) this.diskCollisions.set(key, { directory, names: [disk, name].sort((left, right) => Buffer.compare(Buffer.from(left), Buffer.from(right))), theirs: [name], held: disk });
+        return true;
+      }
+      directory = directory ? `${directory}/${name}` : name;
+    }
+    return false;
+  }
+  /** A conflict at `file` from a case-only rename here onto another name of
+   * its group (one another worker holds): the group's paths and the one this
+   * worker held before (`renamedFrom`), for the stop's evidence; else null. */
+  private caseCollisionOf(file: string): { names: string[]; held: string } | null {
+    if (!this.caseGroupsDecided.length) return null;
+    const directory = parentOf(file);
+    const name = file.slice(file.lastIndexOf("/") + 1);
+    const group = this.caseGroupsDecided.find((candidate) => candidate.directory === directory && foldName(candidate.names[0]!) === foldName(name));
+    if (!group?.renamedFrom || group.renamedFrom === name) return null;
+    const join = (entry: string) => (directory ? `${directory}/${entry}` : entry);
+    const names = [...new Set([...group.names, name])].sort((left, right) => Buffer.compare(Buffer.from(left), Buffer.from(right))).slice(0, 20);
+    return { names: names.map(join), held: join(group.renamedFrom) };
+  }
+  /** `root` without the shadowed names it holds (`dropped`: the files that
+   * leave it, for the stat cache). */
+  private async dropShadowed(root: string, keep: (directory: string) => boolean, dropped?: Set<string>): Promise<string> {
+    return this.dropPaths(root, this.caseShadowed, keep, dropped, true);
+  }
+  /** `root` without `paths` (`dropped`: the files that leave it). */
+  private async dropPaths(root: string, paths: ReadonlySet<string>, keep: (directory: string) => boolean, dropped?: Set<string>, logShadows = false): Promise<string> {
+    const changes: Array<[string, null]> = [];
+    for (const shadow of paths) {
+      const entry = await entryAt(this.objects, root, shadow);
+      if (!entry) continue;
+      changes.push([shadow, null]);
+      if (!dropped) continue;
+      if (isDirectoryMode(entry.mode)) for await (const file of listFiles(this.objects, entry.id, shadow)) dropped.add(file.path);
+      else dropped.add(shadow);
+    }
+    if (logShadows && changes.length) this.log(`names that differ only in case: ${changes.slice(0, 5).map(([file]) => JSON.stringify(file)).join(", ")}${changes.length > 5 ? ", …" : ""} left to the other workers again (never published from here)`);
+    return changes.length ? editTree(this.objects, root, changes, keep) : root;
+  }
+  /**
+   * At a remediation's confirmation: the case-only renames here onto
+   * another worker's name (a file's conflict, or a directory's) that the
+   * user resolved by deleting the renamed file or directory, its directory
+   * holding no name of the group. That deletion is no opinion, so nothing
+   * of it is published and the other worker's file or directory stays
+   * everywhere, and this worker gets its own back under the name it held,
+   * as the snapshot holds it. To delete its own, the user deletes it again
+   * once the stop resolved. By `directory\0folded name`: that name and the
+   * renamed path, from the stop's case collisions (`stopCaseCollisions`).
+   * Under a stop of any kind: a confirmation that stopped again on another
+   * kind (unsafe content, a large diff) carries them into its stop, and the
+   * file may be deleted only then.
+   */
+  private async caseRestores(): Promise<Map<string, { held: string; path: string }>> {
+    const restores = new Map<string, { held: string; path: string }>();
+    if (!this.options.caseInsensitive) return restores;
+    const stop = this.state.stop();
+    if (!stop) return restores;
+    for (const entry of this.stopCaseCollisions(stop)) {
+      const held = entry.held;
+      const directory = parentOf(entry.path);
+      if (parentOf(held) !== directory) continue;
+      const name = entry.path.slice(entry.path.lastIndexOf("/") + 1);
+      const listed = (await fs.readdir(path.join(this.options.workspaceRoot, directory)).catch(() => null)) ?? [];
+      if (listed.some((other) => foldName(other) === foldName(name))) continue;
+      restores.set(`${directory}\0${foldName(name)}`, { held: held.slice(held.lastIndexOf("/") + 1), path: entry.path });
+    }
+    return restores;
+  }
+  /** The case collisions of `paths` (`caseCollisionOf`), for a stop's list. */
+  private caseCollisionsOf(paths: readonly string[]): Array<{ path: string; held: string }> {
+    return paths.flatMap((file) => {
+      const collision = this.caseCollisionOf(file);
+      return collision ? [{ path: file, held: collision.held }] : [];
+    });
+  }
+  /** The case collisions recorded with `stop`, every one (meta
+   * `stopCaseCollisions`, written by `stopFor` with that stop's attempt id),
+   * and those its evidence names. */
+  private stopCaseCollisions(stop: StopRow): Array<{ path: string; held: string }> {
+    const found = new Map<string, { path: string; held: string }>();
+    try {
+      const value = JSON.parse(this.state.meta("stopCaseCollisions") ?? "null");
+      if (value?.attemptId === stop.attemptId && Array.isArray(value.entries))
+        for (const entry of value.entries) if (typeof entry?.path === "string" && typeof entry?.held === "string") found.set(entry.path, { path: entry.path, held: entry.held });
+    } catch {
+      // None kept.
+    }
+    for (const refusal of stop.evidence?.refusals ?? [])
+      for (const entry of refusal.paths ?? []) if (entry.caseCollision?.held) found.set(entry.path, { path: entry.path, held: entry.caseCollision.held });
+    return [...found.values()];
+  }
+  /**
+   * The safety net of `caseRestores` at a confirmation: a conflicted file
+   * of a case-only rename here that is gone from disk (its directory holds
+   * no name of its group) while the stop's case collisions do not name it
+   * refuses the confirmation, which would publish its deletion and so
+   * delete the other worker's file everywhere. Such a file is told by what
+   * the stop saved: this worker's disk tree holds it, and the base another
+   * name of its group that the disk tree lacks (the name it was renamed
+   * from). The conflict rows are checked under a stop of any kind that
+   * still has them.
+   */
+  private async assertCaseRestorable() {
+    if (!this.options.caseInsensitive) return;
+    const stop = this.state.stop();
+    if (!stop) return;
+    const base = this.state.base()?.root, ours = this.state.meta("oursRoot");
+    if (!base || !ours) return;
+    const listed = new Set(this.stopCaseCollisions(stop).map((entry) => `${parentOf(entry.path)}\0${foldName(entry.path.slice(entry.path.lastIndexOf("/") + 1))}`));
+    const gone: string[] = [];
+    for (const conflict of this.state.conflicts()) {
+      const directory = parentOf(conflict.path);
+      const name = conflict.path.slice(conflict.path.lastIndexOf("/") + 1);
+      if (listed.has(`${directory}\0${foldName(name)}`)) continue;
+      const disk = (await fs.readdir(path.join(this.options.workspaceRoot, directory)).catch(() => null)) ?? [];
+      if (disk.some((other) => foldName(other) === foldName(name)) || !(await entryAt(this.objects, ours, conflict.path))) continue;
+      const [inBase, inOurs] = await Promise.all([this.namesAt(base, directory), this.namesAt(ours, directory)]);
+      if (inBase.some((other) => other !== name && foldName(other) === foldName(name) && !inOurs.includes(other))) gone.push(conflict.path);
+    }
+    if (!gone.length) return;
+    const refusal: PublicationRefusal = {
+      code: "sync_conflict",
+      rule: "Files of a case-only rename's conflict are gone from disk, and this worker cannot tell their deletion from one of the other worker's files: give each its name back (the name this worker held), then confirm again",
+      paths: gone.slice(0, 50).map((file) => ({ path: file, rule: "gone from disk; its deletion would delete the other worker's file everywhere" })),
+      omitted: Math.max(0, gone.length - 50),
+    };
+    throw Object.assign(new WorkspaceError("sync_conflict", `${gone.length} file${gone.length === 1 ? "" : "s"} of a case-only rename's conflict ${gone.length === 1 ? "is" : "are"} gone from disk and the stop does not list ${gone.length === 1 ? "it" : "them"}: ${gone.slice(0, 3).map((file) => JSON.stringify(file)).join(", ")}`, true), { evidence: stopEvidence([refusal]) });
+  }
+  /** The names of `directory` in the tree `root` (none where it holds no
+   * such directory). */
+  private async namesAt(root: string, directory: string): Promise<string[]> {
+    const id = directory ? await entryAt(this.objects, root, directory).then((entry) => (entry && isDirectoryMode(entry.mode) ? entry.id : null)) : root;
+    if (!id) return [];
+    return (await this.objects.tree(id).catch(() => [])).map((item) => item.name);
+  }
+  /** The held names of case groups that this worker renamed by case only
+   * onto a directory the snapshot holds and it has no version of (`base`,
+   * the cycle's, lacks it: the name was no opinion here), where the two
+   * directories differ. A file renamed so meets the other
+   * worker's file in the merge (an add/add conflict); two directories would
+   * merge silently. */
+  private async caseRenamedDirectories(theirs: string, base: string, ours: string): Promise<string[]> {
+    const found: string[] = [];
+    for (const group of this.caseGroupsDecided) {
+      if (!group.renamedFrom || !group.held || group.held === group.renamedFrom) continue;
+      const file = group.directory ? `${group.directory}/${group.held}` : group.held;
+      const [mine, other, known] = await Promise.all([entryAt(this.objects, ours, file), entryAt(this.objects, theirs, file), entryAt(this.objects, base, file)]);
+      if (mine && other && !known && isDirectoryMode(mine.mode) && isDirectoryMode(other.mode) && mine.id !== other.id) found.push(file);
+    }
+    return found.sort();
+  }
+  /** `row` with the version the base held before this cycle (`before`) of
+   * each renamed-from name, for a stop's save: the name a case-only rename
+   * here onto another worker's name left (no opinion now), so renaming it
+   * back merges as before the rename. This cycle's renames (`renamedFrom`),
+   * and the ones an earlier stop kept: a name no opinion here that the base
+   * holds and the disk tree did not. Every stop keeps it until one
+   * resolves, so the safety net tells the rename under a later stop too;
+   * each cycle drops it from the base again while it is no opinion. A
+   * deletion `caseRestores` restores is not one: the disk tree held the
+   * renamed name. */
+  private async withShadowedBases(row: BaseRow, before: { base: string; ours: string }, keep: (directory: string) => boolean): Promise<BaseRow> {
+    const renamedFrom = new Set(this.caseGroupsDecided.filter((group) => group.renamedFrom && group.held !== group.renamedFrom).map((group) => (group.directory ? `${group.directory}/${group.renamedFrom}` : group.renamedFrom!)));
+    const changes: Array<[string, PathEntry]> = [];
+    for (const file of this.caseShadowed) {
+      const entry = await entryAt(this.objects, before.base, file);
+      if (!entry || (!renamedFrom.has(file) && (await entryAt(this.objects, before.ours, file)))) continue;
+      if (!sameEntry(entry, await entryAt(this.objects, row.root, file))) changes.push([file, entry]);
+    }
+    return changes.length ? { ...row, root: await editTree(this.objects, row.root, changes, keep) } : row;
+  }
+  /**
+   * A stop's save from before the merge was saved (unsafe content, a large
+   * diff, a directory renamed by case only onto another worker's), with
+   * this cycle's case-only renames on this case-insensitive disk left
+   * unrecorded: the base and the disk tree keep both names of each rename
+   * as they were before the cycle (`base`, `ours`: the old name's version,
+   * nothing at the new one), and no stat row of theirs is written. So the
+   * next cycle sees the rename again, as this one did. Recorded as done, a
+   * rename onto another worker's name would make its conflict at the next
+   * confirmation look like any other (no case evidence, no list entry, no
+   * base kept for the renamed-from name), whose deletion deletes the other
+   * worker's file everywhere; a directory renamed so would merge into the
+   * other one without its stop; and a plain case-only rename would leave
+   * its old name no opinion, both names in the snapshot.
+   */
+  private async keepingCaseRenames(save: SaveInput, base: string, ours: string, keep: (directory: string) => boolean): Promise<SaveInput> {
+    if (!this.options.caseInsensitive) return save;
+    const renames = await caseRenames(this.objects, ours, save.ours);
+    if (!renames.length) return save;
+    const files = renames.flatMap((rename) => [rename.from, rename.to]);
+    const entries = (root: string) => Promise.all(files.map(async (file): Promise<[string, PathEntry | null]> => [file, await entryAt(this.objects, root, file)]));
+    const stats = new Map([...save.stats].filter(([file]) => !files.some((name) => within(file, name))));
+    // Both names are read again by the next cycle, however this one came to
+    // read them (a scan of the reconciliation's is not taken again).
+    for (const file of files) this.dirty.mark(file, "scan", performance.now());
+    this.log(`the case-only rename${renames.length === 1 ? "" : "s"} to ${renames.slice(0, 3).map((rename) => JSON.stringify(rename.to)).join(", ")}${renames.length > 3 ? ", …" : ""} ${renames.length === 1 ? "is" : "are"} not recorded: the stop came before ${renames.length === 1 ? "its" : "their"} merge`);
+    return {
+      ...save,
+      ours: await editTree(this.objects, save.ours, await entries(ours), keep),
+      ...(save.base ? { base: { ...save.base, root: await editTree(this.objects, save.base.root, await entries(base), keep) } } : {}),
+      stats,
+    };
+  }
+  /** For status: each group, the name this worker holds and the others. */
+  private caseCollisionReport() {
+    const groups = [...this.caseGroupsDecided];
+    for (const collision of this.diskCollisions.values()) if (!groups.some((group) => group.directory === collision.directory && group.names.some((name) => foldName(name) === foldName(collision.held!)))) groups.push(collision);
+    return groups.slice(0, 50).map((group) => ({ directory: group.directory.slice(0, 4096), names: group.names.slice(0, 10).map((name) => name.slice(0, 255)), held: group.held?.slice(0, 255) ?? null }));
+  }
+
+  // ---- Files each worker has from its own Git (oversized.ts) ------------------
+
+  /** Brings the files each worker has from its own Git (tracked files over
+   * the file limit; on a worker whose Git does not run Git LFS, its Git LFS
+   * pointers) in line with these checkouts' indexes: at start, after an
+   * installation or a reset, and when a checkout's Git data changed (a
+   * history step, a commit). Beside the cycles, never in one: the files it
+   * writes are no opinion to them. */
+  private requestOversized(roots: Iterable<string>) {
+    for (const root of roots) this.oversizedDue.add(root);
+    if (this.oversizedRun || this.closed || !this.oversizedDue.size) return;
+    this.oversizedRun = this.scope.runInAsyncScope(async () => {
+      while (this.oversizedDue.size && !this.closed) {
+        const root = this.oversizedDue.values().next().value!;
+        this.oversizedDue.delete(root);
+        await this.gitProvidedStep(root).catch((error) => {
+          const problem = error instanceof Error ? error.message : String(error);
+          if (this.oversizedProblems.get(root) !== problem) this.log(`the files ${JSON.stringify(root)} has from its own Git were not brought in line with its index: ${problem.slice(0, 300)}`);
+          this.oversizedProblems.set(root, problem);
+        });
+      }
+    }).catch((error) => this.log(`the files the checkouts have from their own Git were not brought in line: ${error instanceof Error ? error.message : String(error)}`)).finally(() => {
+      this.oversizedRun = null;
+      if (this.oversizedDue.size) this.requestOversized([]);
+    });
+  }
+  /** A checkout's Git data changed (an index write: a commit, a history
+   * step, a `git status`): its step runs 5 s after the last change. */
+  private requestOversizedSoon(root: string) {
+    clearTimeout(this.oversizedTimers.get(root));
+    const timer = setTimeout(() => {
+      this.oversizedTimers.delete(root);
+      this.requestOversized([root]);
+    }, 5_000);
+    timer.unref?.();
+    this.oversizedTimers.set(root, timer);
+  }
+  private readonly oversizedTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Each checkout's Git LFS files that hold their pointer because their
+   * download failed for a reason that may pass, tried again a bounded
+   * number of times
+   * (`RESTORE_LIMITS.retryAttempts`), the wait doubling from `retryMs` to
+   * `retryMaxMs`: `due` once the wait (till `at`) passed, so the next run
+   * takes them. Kept in `state.sqlite` (meta `lfsRetries`). */
+  private readonly lfsRetries = new Map<string, LfsRetry>();
+  /** After a run whose downloads of `files` failed and are worth trying
+   * again: the next attempt, or none once they all are used (the pointer
+   * stays, as after an authentication failure). Answers its wait, or null. */
+  private retryLfsDownloads(root: string, files: readonly string[]): number | null {
+    const retry = this.lfsRetries.get(root) ?? { files: new Set<string>(), attempts: 0, due: false, at: 0, timer: null };
+    for (const file of files) retry.files.add(file);
+    if (retry.timer) clearTimeout(retry.timer);
+    retry.timer = null;
+    retry.due = false;
+    if (retry.attempts >= RESTORE_LIMITS.retryAttempts) {
+      this.lfsRetries.delete(root);
+      this.saveLfsRetries();
+      return null;
+    }
+    const delayMs = Math.min(RESTORE_LIMITS.retryMs * 2 ** retry.attempts, RESTORE_LIMITS.retryMaxMs);
+    retry.attempts++;
+    this.lfsRetries.set(root, retry);
+    this.scheduleLfsRetry(root, retry, delayMs);
+    this.saveLfsRetries();
+    return delayMs;
+  }
+  /** The retry `retry` of `root`, due in `delayMs` (a run then). */
+  private scheduleLfsRetry(root: string, retry: LfsRetry, delayMs: number) {
+    if (retry.timer) clearTimeout(retry.timer);
+    retry.timer = null;
+    retry.due = false;
+    retry.at = Date.now() + delayMs;
+    if (this.closed) return;
+    retry.timer = setTimeout(() => {
+      retry.timer = null;
+      retry.due = true;
+      this.requestOversized([root]);
+    }, delayMs);
+    retry.timer.unref?.();
+  }
+  /**
+   * One checkout's files from Git (`oversized.ts`). Each file's record
+   * (`state.sqlite`, meta `gitProvided`) holds the index blob this worker
+   * wrote there or found there unchanged (Git said the file matches the
+   * index), with the file's size, mtime and inode then. The engine writes
+   * or deletes such a file only to carry out the authority's own history
+   * step (`historyStepStarting`, `historyStepDone`: an index-only `read-tree -m`, which never
+   * touches working files), as `git pull` would, and only where the copy
+   * was clean before it; the user's own Git writes and deletes working
+   * files itself:
+   * - missing on disk: written from the index where this worker never had
+   *   it, or where that step brought another version; one the user deleted
+   *   otherwise stays deleted (`git status` and `git commit -a` see the
+   *   deletion, also after a stage and an unstage);
+   * - present and unchanged since its record, the index naming another
+   *   blob: written from the index where that step changed it and the
+   *   record named the blob the index held before the step; any other
+   *   change of the index (the user's `git reset -- <path>`) leaves it;
+   * - present without a record, or changed since: recorded once Git says it
+   *   matches the index, otherwise left alone (this worker's own change);
+   * - no longer listed by the index: deleted where that step deleted it
+   *   and the copy was clean (as `git pull` deletes it), with the
+   *   directories it empties; any other removal (`git rm --cached`, the
+   *   user's own commit of one) keeps the copy as a local file nobody
+   *   synchronizes (status lists it, it never stops anything), and so does
+   *   a copy changed since, over the file limit; a missing one keeps its
+   *   record (bounded) for an unstage. An installation or a reset forgets
+   *   the records.
+   * Each file is checked against what it was decided on again right before
+   * Git writes it, also after its Git LFS download: one the
+   * user changed meanwhile stays the user's. While Git writes, the files
+   * are marked (meta `gitWriting`): a write cut off (the checkout's
+   * deadline, a SIGTERM to the worker) leaves them as Git had got, and the
+   * next run writes again those Git did not finish, missing or a strict
+   * prefix of their version; at a deadline
+   * the mark is narrowed to those right away.
+   */
+  private async gitProvidedStep(root: string) {
+    const checkout = this.installed.find((candidate) => candidate.root === root);
+    if (!checkout?.gitDir) {
+      // Installed without its Git directory (its .git file missing): what
+      // its Git listed last stays (it is part of the floor of `unknownLfs`)
+      // until it is back.
+      if (!checkout) {
+        this.oversized.delete(root);
+        this.lfsPointers.delete(root);
+      }
+      return;
+    }
+    const gitDir = checkout.gitDir;
+    const cwd = path.join(this.options.workspaceRoot, root);
+    const lfs = lfsSetup();
+    const records = this.providedRecords(root, gitDir);
+    // As loaded: a record this run leaves so takes what another writer
+    // saved meanwhile (`refreshProvidedRecords`, before a history step).
+    const loaded = new Map(Object.entries(records).map(([file, record]) => [file, { ...record }]));
+    // What an earlier run was writing from Git when it was cut off
+    // (`saveGitWriting`).
+    const writing = this.gitWriting()[root] ?? null;
+    const listing = await listIndex(cwd, gitDir, this.pointerCache, new Set([...Object.keys(records), ...(writing?.files ?? [])]));
+    if (!listing) return;
+    // A pointer-shaped blob counts as Git LFS content only where the
+    // attributes name the lfs filter: tracked without Git LFS, it is the
+    // file's own content and synchronizes as any file. (Git failing: it is
+    // left to Git, as before.)
+    if (listing.lfsOversized.size) {
+      const named = (await lfsFiltered(cwd, gitDir, [...listing.lfsOversized])) ?? listing.lfsOversized;
+      for (const file of [...listing.lfsOversized])
+        if (!named.has(file)) {
+          listing.lfsOversized.delete(file);
+          listing.oversized.delete(file);
+        }
+    }
+    // Its pointers, where this worker's Git does not run Git LFS (and the
+    // attributes name the lfs filter, likewise). Git failing: judged as
+    // while it fails for `isLfsPath`, so the pointers it last
+    // knew stay its pointers, their records too.
+    const provided = new Map(listing.oversized);
+    const pointers = new Set<string>();
+    if (!lfs && listing.pointers.size) {
+      const candidates = [...listing.pointers.keys()];
+      const named = (await lfsFiltered(cwd, gitDir, candidates)) ?? (await this.unknownLfs(root, candidates)) ?? new Set(candidates);
+      for (const file of candidates)
+        if (named.has(file)) {
+          provided.set(file, listing.pointers.get(file)!);
+          pointers.add(file);
+        }
+    }
+    const stat = (file: string) => fs.lstat(path.join(cwd, file), { bigint: true }).catch(() => null);
+    // The authority's history steps since the last run: each path they
+    // added, changed or deleted, with its index blob before the first one.
+    const stepped = { ...(this.historyChanges()[root] ?? {}) };
+    const byStep = (file: string) => Object.hasOwn(stepped, file);
+    const cleanBefore = (file: string, record: ProvidedRecord) => byStep(file) && stepped[file] === record.blob;
+    const write: string[] = [], verify: string[] = [], remove: string[] = [], forget: string[] = [];
+    let kept = 0;
+    // Files an earlier run was writing from Git when it was cut off (the
+    // checkout's deadline, a SIGTERM to the worker), judged by what they
+    // hold (`gitLeftover`): missing, or a strict
+    // prefix of the index's version, is that write's, never the user's
+    // change, so it is written again, with the stat it is decided on;
+    // holding that version, Git finished it, and it is recorded as written;
+    // anything else (as its record: Git never got to it; another content:
+    // the user's) is judged as any file.
+    const interrupted = new Map<string, BigIntStats | null>();
+    if (writing) {
+      const compare = this.leftoverComparer(cwd, gitDir, lfs);
+      for (const file of writing.files) {
+        const id = provided.get(file) ?? listing.ids.get(file);
+        if (id === undefined) continue;
+        const st = await stat(file);
+        const left = await this.gitLeftover(file, id, records[file], listing.lfsOversized.has(file) || pointers.has(file), st, compare);
+        if (left === "missing" || left === "cut") interrupted.set(file, st);
+        else if (left === "finished" && st && provided.has(file)) records[file] = recordOf(id, st);
+      }
+    }
+    for (const [file, id] of provided) {
+      const st = await stat(file);
+      const record = records[file];
+      if (record) {
+        delete record.unlisted;
+        delete record.local;
+      }
+      if (interrupted.has(file)) write.push(file);
+      else if (!st) {
+        // Missing: `git pull` writes what its step added or changed over a
+        // deleted file (nothing is lost); otherwise a deletion stays.
+        if (!record || byStep(file)) write.push(file);
+      } else if (record && sameAsRecord(record, st)) {
+        if (record.blob !== id && cleanBefore(file, record)) write.push(file);
+      } else verify.push(file);
+    }
+    for (const [file, record] of Object.entries(records)) {
+      if (provided.has(file)) continue;
+      const id = listing.ids.get(file);
+      const st = await stat(file);
+      if (id !== undefined) {
+        // Still tracked, no longer from Git (shrunk under the limit, its
+        // attribute changed, Git LFS runs here now): a new version a history
+        // step brought replaces a clean copy, then the file synchronizes as
+        // any other.
+        if (interrupted.has(file) || (st && sameAsRecord(record, st) && record.blob !== id && cleanBefore(file, record))) write.push(file);
+        forget.push(file);
+      } else if (!st) {
+        record.unlisted ??= Date.now();
+        delete record.local;
+      } else if (sameAsRecord(record, st) && cleanBefore(file, record)) remove.push(file);
+      else if (sameAsRecord(record, st) || Number(st.size) > WORKSPACE_LIMITS.fileBytes) {
+        if (!record.local) kept++;
+        record.local = true;
+        record.unlisted ??= Date.now();
+      } else forget.push(file);
+    }
+    for (const file of interrupted.keys()) {
+      if (!write.includes(file)) write.push(file);
+      // Tracked, but no longer from Git: it synchronizes as any file then.
+      if (!provided.has(file) && !forget.includes(file)) forget.push(file);
+    }
+    if (interrupted.size) this.log(`writing again ${interrupted.size} file${interrupted.size === 1 ? "" : "s"} of ${JSON.stringify(root)} from its own Git that an earlier write was cut off in (Git had not finished ${interrupted.size === 1 ? "it" : "them"}): ${[...interrupted.keys()].slice(0, 5).map((file) => JSON.stringify(file)).join(", ")}${interrupted.size > 5 ? ", …" : ""}`);
+    // Each file again as it was decided, right before Git writes it: one
+    // that appeared, or changed since its record (an interrupted write's
+    // file: since it was decided on), meanwhile is left alone (as the
+    // deletion below does).
+    const writable = async (file: string) => {
+      const st = await stat(file);
+      if (!st) return true;
+      if (interrupted.has(file)) {
+        const seen = interrupted.get(file);
+        return !!seen && sameStatOf(seen, st);
+      }
+      const record = records[file];
+      return !!record && sameAsRecord(record, st);
+    };
+    const decided: string[] = [];
+    for (const file of write) if (await writable(file)) decided.push(file);
+    write.splice(0, write.length, ...decided);
+    // A retry's turn: its files, holding their pointer since
+    // their download failed, still as written and still the index's version.
+    const retrying = this.lfsRetries.get(root);
+    if (retrying) {
+      for (const file of [...retrying.files]) {
+        const st = await stat(file), record = records[file];
+        if (!st || !record || !sameAsRecord(record, st) || record.blob !== provided.get(file) || !listing.lfsOversized.has(file) || !(await holdsLfsPointer(path.join(cwd, file), st))) retrying.files.delete(file);
+        else if (retrying.due && !write.includes(file)) write.push(file);
+      }
+      if (!retrying.files.size) {
+        if (retrying.timer) clearTimeout(retrying.timer);
+        this.lfsRetries.delete(root);
+      }
+      this.saveLfsRetries();
+    }
+    if (write.length) {
+      const lfsPaths = new Map<string, string>();
+      if (lfs) for (const file of write) if (listing.lfsOversized.has(file)) lfsPaths.set(file, provided.get(file)!);
+      const download = lfs && lfsPaths.size ? await downloadLfsContent(cwd, gitDir, write, lfsPaths, lfs) : { absent: [], retry: false, reason: null };
+      // After a download of up to `RESTORE_LIMITS.fetchMs`, each file again:
+      // one the user changed meanwhile is left alone, as `git pull` leaves a
+      // local change.
+      const changed: string[] = [];
+      const still: string[] = [];
+      for (const file of write) (await writable(file) ? still : changed).push(file);
+      write.splice(0, write.length, ...still);
+      if (changed.length)
+        this.log(`left ${changed.length} file${changed.length === 1 ? "" : "s"} of ${JSON.stringify(root)} alone that changed while Git LFS downloaded ${changed.length === 1 ? "its" : "their"} new version (a local change, as git pull leaves it): ${changed.slice(0, 5).map((file) => JSON.stringify(file)).join(", ")}${changed.length > 5 ? ", …" : ""}`);
+      const pointered = new Set(download.absent.filter((file) => still.includes(file)));
+      if (write.length) {
+        // Until Git is done, these files are the engine's write: a run cut
+        // off meanwhile writes them again.
+        this.saveGitWriting(root, write);
+        try {
+          await checkoutFromIndex(cwd, gitDir, write, lfs, lfsPaths, pointered);
+        } catch (error) {
+          // Cut off (its deadline): only what Git did not finish stays marked.
+          await this.narrowGitWriting(root, gitDir, write, (file) => provided.get(file) ?? listing.ids.get(file), (file) => listing.lfsOversized.has(file) || pointers.has(file), (file) => provided.has(file), records, lfs).catch(() => undefined);
+          throw error;
+        }
+      }
+      this.saveGitWriting(root, null);
+      // Downloaded now, or not worth another attempt: no retry left for them.
+      const pending = this.lfsRetries.get(root);
+      if (pending) {
+        for (const file of write) if (!pointered.has(file) || !download.retry) pending.files.delete(file);
+        if (!pending.files.size && !download.retry) {
+          if (pending.timer) clearTimeout(pending.timer);
+          this.lfsRetries.delete(root);
+        }
+        this.saveLfsRetries();
+      }
+      const counts = { oversized: write.filter((file) => listing.oversized.has(file)).length, pointers: write.filter((file) => pointers.has(file)).length };
+      // Git LFS content that did not download: the file holds its pointer,
+      // no opinion like any other.
+      const undownloaded = write.filter((file) => pointered.has(file));
+      if (write.length)
+        this.log(
+          `wrote ${write.length} file${write.length === 1 ? "" : "s"} of ${JSON.stringify(root)} from its own Git${counts.oversized ? ` (${counts.oversized} over the file limit${!lfs && write.some((file) => listing.lfsOversized.has(file)) ? ", Git LFS content as its pointer: this worker's Git does not run Git LFS" : ""})` : ""}${counts.pointers ? ` (${counts.pointers} Git LFS pointer${counts.pointers === 1 ? "" : "s"}: this worker's Git does not run Git LFS)` : ""}; never synchronized` +
+            (undownloaded.length
+              ? `; Git LFS did not download ${undownloaded.length === 1 ? "one of them" : `${undownloaded.length} of them`} (${download.reason ?? "its Git LFS server failed"}${download.retry ? "" : "; not tried again, it would fail the same way"}), so ${undownloaded.length === 1 ? "it holds its" : "they hold their"} pointer until git lfs pull in the checkout: ${undownloaded.slice(0, 5).map((file) => JSON.stringify(file)).join(", ")}${undownloaded.length > 5 ? ", …" : ""}`
+              : ""),
+        );
+      if (download.retry && undownloaded.length) {
+        const waitMs = this.retryLfsDownloads(root, undownloaded);
+        const attempt = this.lfsRetries.get(root)?.attempts ?? RESTORE_LIMITS.retryAttempts;
+        this.log(`the files ${JSON.stringify(root)} has from its own Git were not brought in line with its index: Git LFS did not download the content of ${undownloaded.length === 1 ? "one of them" : `${undownloaded.length} of them`}, which ${undownloaded.length === 1 ? "holds its" : "hold their"} pointer meanwhile; ${waitMs === null ? `no further attempt after ${RESTORE_LIMITS.retryAttempts} (git lfs pull in the checkout brings the content)` : `tried again in ${Math.max(1, Math.round(waitMs / 1000))} s (retry ${attempt} of ${RESTORE_LIMITS.retryAttempts})`}`);
+      }
+      for (const file of write) {
+        const st = await stat(file);
+        const id = provided.get(file) ?? listing.ids.get(file);
+        if (st && id) records[file] = recordOf(id, st);
+      }
+    } else if (writing) this.saveGitWriting(root, null);
+    if (verify.length) {
+      // The stat taken before Git compares (it compares stat data, never
+      // hashes): a write landing meanwhile is never recorded as Git's copy.
+      const seen = new Map<string, BigIntStats | null>();
+      for (const file of verify) seen.set(file, await stat(file));
+      const modified = await modifiedOf(cwd, gitDir, verify, lfs);
+      if (modified)
+        for (const file of verify) {
+          if (modified.has(file)) continue;
+          const before = seen.get(file), after = await stat(file);
+          if (before && after && sameStatOf(before, after)) records[file] = recordOf(provided.get(file)!, before);
+        }
+    }
+    for (const file of remove) {
+      const st = await stat(file);
+      if (!st || !sameAsRecord(records[file]!, st)) continue;
+      await fs.rm(path.join(cwd, file), { force: true });
+      // Its directories go where it emptied them, as Git's checkout does.
+      for (let parent = parentOf(file); parent; parent = parentOf(parent)) if (!(await fs.rmdir(path.join(cwd, parent)).then(() => true, () => false))) break;
+      forget.push(file);
+    }
+    if (remove.length) this.log(`deleted ${remove.length} file${remove.length === 1 ? "" : "s"} of ${JSON.stringify(root)} a history step deleted, unchanged since this worker's Git wrote ${remove.length === 1 ? "it" : "them"}`);
+    if (kept) this.log(`kept ${kept} file${kept === 1 ? "" : "s"} of ${JSON.stringify(root)} its index no longer lists as local file${kept === 1 ? "" : "s"}, never synchronized (no history step deleted ${kept === 1 ? "it" : "them"})`);
+    for (const file of forget) delete records[file];
+    // Unlisted records are kept for an unstage, the oldest dropped first.
+    const unlisted = Object.entries(records).filter(([, record]) => record.unlisted !== undefined && !record.local).sort(([, left], [, right]) => left.unlisted! - right.unlisted!);
+    for (const [file] of unlisted.slice(0, Math.max(0, unlisted.length - UNLISTED_RECORDS))) delete records[file];
+    // A record this run left as it loaded it takes what was saved since (a
+    // history step's refresh of it), which this run never saw.
+    const saved = this.providedRecords(root, gitDir);
+    for (const file of new Set([...Object.keys(saved), ...loaded.keys()]))
+      if (sameRecord(records[file], loaded.get(file))) {
+        if (saved[file]) records[file] = saved[file]!;
+        else delete records[file];
+      }
+    this.saveProvidedRecords(root, { gitDir, files: records });
+    // The history steps' changes this run read are carried out (one that
+    // came meanwhile waits for the next run).
+    if (Object.keys(stepped).length) {
+      const all = this.historyChanges();
+      const left = Object.fromEntries(Object.entries(all[root] ?? {}).filter(([file]) => !byStep(file)));
+      if (Object.keys(left).length) all[root] = left;
+      else delete all[root];
+      this.saveHistoryChanges(all);
+    }
+    const local = Object.entries(records).filter(([, record]) => record.local).map(([file]) => file).sort();
+    if (local.length) this.localKept.set(root, new Set(local));
+    else this.localKept.delete(root);
+    const oversized = [...listing.oversized.keys()].sort();
+    const missing: string[] = [], held: string[] = [];
+    for (const file of oversized) {
+      const st = await stat(file);
+      if (!st) missing.push(file);
+      else if (listing.lfsOversized.has(file) && (await holdsLfsPointer(path.join(cwd, file), st))) held.push(file);
+    }
+    if (oversized.length) this.oversized.set(root, { paths: oversized, missing, lfs: [...listing.lfsOversized].sort(), pointers: held });
+    else this.oversized.delete(root);
+    if (pointers.size) this.lfsPointers.set(root, pointers);
+    else if (!lfs) this.lfsPointers.delete(root);
+    this.oversizedProblems.delete(root);
+  }
+  /** Pointer candidates of every checkout, by blob id (`oversized.ts`). */
+  private readonly pointerCache: PointerCache = new Map();
+  /**
+   * Before the authority's history step moves a checkout's index and branch
+   * from `from` to `to` (`git read-tree -i -m`, never its working files):
+   * the records brought up to date (`refreshProvidedRecords`), then the
+   * index blobs, right then, of the files this worker has from its own
+   * Git there (null where the index does not list one), kept in
+   * `state.sqlite` (meta `historyPending`) with the step. A step that
+   * starts again after a crash keeps what its first start recorded: the
+   * index may already be at `to`.
+   */
+  async historyStepStarting(root: string, from: string, to: string) {
+    const checkout = this.installed.find((candidate) => candidate.root === root);
+    if (!checkout?.gitDir || this.closed) return;
+    const known = this.historyPending()[root];
+    if (known && known.from === from && known.to === to) return;
+    await this.refreshProvidedRecords(root, checkout.gitDir).catch((error) => {
+      this.log(`the records of the files ${JSON.stringify(root)} has from its own Git were not brought up to date before the history step ${from.slice(0, 12)}..${to.slice(0, 12)}: ${error instanceof Error ? error.message : String(error)}`.slice(0, 400));
+    });
+    if (this.closed) return;
+    const paths = Object.keys(this.providedRecords(root, checkout.gitDir));
+    if (!paths.length) {
+      if (known) this.saveHistoryPending({ ...this.historyPending(), [root]: undefined });
+      return;
+    }
+    const blobs = await indexBlobsOf(path.join(this.options.workspaceRoot, root), checkout.gitDir, paths).catch(() => null);
+    if (!blobs) {
+      this.log(`the files ${JSON.stringify(root)} has from its own Git do not follow the history step ${from.slice(0, 12)}..${to.slice(0, 12)}: git ls-files failed (they stay as they are)`);
+      return;
+    }
+    if (this.closed) return;
+    this.saveHistoryPending({ ...this.historyPending(), [root]: { from, to, before: Object.fromEntries(paths.map((file) => [file, blobs.get(file) ?? null])) } });
+  }
+  /**
+   * The records of `root`'s files from Git brought up to date before a
+   * history step: a file the user's own Git wrote back
+   * since its record (`git checkout -- <path>`, `git restore`) is clean
+   * again, but the engine's own run, 5 s after the index changed, may not
+   * have recorded it yet, and the step would leave it at its old version
+   * (which `git commit -a` would then commit over the step's change). Each
+   * file whose stat moved since its record, or that the last run found
+   * without one, gets a current record where Git says it matches the index
+   * (`git diff-files`, the stat taken before it and unchanged after, as the
+   * run's own check). A record saved meanwhile (by a run) stays.
+   */
+  private async refreshProvidedRecords(root: string, gitDir: string) {
+    const cwd = path.join(this.options.workspaceRoot, root);
+    const seen = this.providedRecords(root, gitDir);
+    const before = new Map(Object.entries(seen).map(([file, record]) => [file, { ...record }]));
+    const candidates = new Set([...Object.keys(seen), ...(this.oversized.get(root)?.paths ?? []), ...(this.lfsPointers.get(root) ?? [])]);
+    const stats = new Map<string, BigIntStats>();
+    for (const file of candidates) {
+      const st = await fs.lstat(path.join(cwd, file), { bigint: true }).catch(() => null);
+      const record = seen[file];
+      if (st?.isFile() && !(record && sameAsRecord(record, st))) stats.set(file, st);
+    }
+    if (!stats.size) return;
+    const files = [...stats.keys()];
+    const [modified, blobs] = await Promise.all([modifiedOf(cwd, gitDir, files, lfsSetup()), indexBlobsOf(cwd, gitDir, files).catch(() => null)]);
+    if (!modified || !blobs || this.closed) return;
+    const fresh = new Map<string, ProvidedRecord>();
+    for (const [file, st] of stats) {
+      const blob = blobs.get(file);
+      if (!blob || modified.has(file)) continue;
+      const after = await fs.lstat(path.join(cwd, file), { bigint: true }).catch(() => null);
+      if (after && sameStatOf(st, after)) fresh.set(file, recordOf(blob, st));
+    }
+    if (!fresh.size || this.closed) return;
+    const current = this.providedRecords(root, gitDir);
+    let taken = 0;
+    for (const [file, record] of fresh)
+      if (sameRecord(current[file], before.get(file))) {
+        current[file] = record;
+        taken++;
+      }
+    if (taken) this.saveProvidedRecords(root, { gitDir, files: current });
+  }
+  /**
+   * After that step moved the checkout from `from` to `to` (also found done
+   * after a crash): each of those files the step added, changed or deleted
+   * is its own change, kept with the index blob before the first such step
+   * (meta `historyChanges`) until `gitProvidedStep` carries it out, as `git
+   * pull` would. Nothing else the index does (`git rm --cached`, `git reset
+   * -- <path>`, the user's own commits) makes the engine write or delete a
+   * file from Git.
+   */
+  async historyStepDone(root: string, from: string, to: string) {
+    const pending = this.historyPending();
+    const step = pending[root];
+    if (!step || step.from !== from || step.to !== to) return;
+    const checkout = this.installed.find((candidate) => candidate.root === root);
+    if (!checkout?.gitDir || this.closed) return;
+    const before = new Map(Object.entries(step.before));
+    const cwd = path.join(this.options.workspaceRoot, root);
+    const changed = await changedBetween(cwd, checkout.gitDir, from, to, [...before.keys()]).catch(() => null);
+    // Only what the step did: where the index holds `to`'s version now. A
+    // recovery after a crash before the index moved, the user having
+    // committed since, finds the index as it was there, so nothing of the
+    // step is carried out; a path the user staged otherwise
+    // since is the user's.
+    const [index, target] = changed?.size ? await Promise.all([indexBlobsOf(cwd, checkout.gitDir, [...changed]), blobsAt(cwd, checkout.gitDir, to, [...changed])]) : [new Map<string, string>(), new Map<string, string>()];
+    if (!changed || !index || !target) {
+      this.log(`the files ${JSON.stringify(root)} has from its own Git do not follow the history step ${from.slice(0, 12)}..${to.slice(0, 12)}: git ${!changed ? "diff-tree" : "ls-files or ls-tree"} failed (they stay as they are)`);
+      this.saveHistoryPending({ ...this.historyPending(), [root]: undefined });
+      return;
+    }
+    const notRun = [...changed].filter((file) => (index.get(file) ?? null) !== (target.get(file) ?? null));
+    for (const file of notRun) changed.delete(file);
+    if (notRun.length) this.log(`the history step ${from.slice(0, 12)}..${to.slice(0, 12)} of ${JSON.stringify(root)} did not reach the index for ${notRun.length} file${notRun.length === 1 ? "" : "s"} this worker has from its own Git (${notRun.slice(0, 3).map((file) => JSON.stringify(file)).join(", ")}${notRun.length > 3 ? ", …" : ""}): left as they are`);
+    const all = this.historyChanges();
+    const entries = { ...(all[root] ?? {}) };
+    for (const file of changed) if (!Object.hasOwn(entries, file)) entries[file] = before.get(file) ?? null;
+    const files = Object.keys(entries);
+    for (const file of files.slice(0, Math.max(0, files.length - UNLISTED_RECORDS))) delete entries[file];
+    if (Object.keys(entries).length) all[root] = entries;
+    // The step's changes and the end of its pending record, in one
+    // transaction (other checkouts' pending steps as they are now).
+    const changes = Object.keys(all).length ? JSON.stringify(all) : null;
+    const rest = Object.fromEntries(Object.entries(this.historyPending()).filter(([key]) => key !== root));
+    this.state.transaction((tx) => {
+      tx.setMeta("historyChanges", changes);
+      tx.setMeta("historyPending", Object.keys(rest).length ? JSON.stringify(rest) : null);
+    });
+    if (changed.size) this.requestOversizedSoon(root);
+  }
+  /** Per checkout, the history step started and not yet done: its commits
+   * and the index blobs before it (`historyStepStarting`). */
+  private historyPending(): Record<string, { from: string; to: string; before: Record<string, string | null> }> {
+    try {
+      const value = JSON.parse(this.state.meta("historyPending") ?? "{}");
+      return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+    } catch {
+      return {};
+    }
+  }
+  private saveHistoryPending(all: Record<string, { from: string; to: string; before: Record<string, string | null> } | undefined>) {
+    const kept = Object.fromEntries(Object.entries(all).filter(([, step]) => !!step));
+    const value = Object.keys(kept).length ? JSON.stringify(kept) : null;
+    if (value !== this.state.meta("historyPending")) this.state.transaction((tx) => tx.setMeta("historyPending", value));
+  }
+  /** Per checkout, the history steps' changes not carried out yet: path →
+   * its index blob before the first step that changed it (null: none). */
+  private historyChanges(): Record<string, Record<string, string | null>> {
+    try {
+      const value = JSON.parse(this.state.meta("historyChanges") ?? "{}");
+      return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+    } catch {
+      return {};
+    }
+  }
+  /** Per checkout, the files its run is writing from Git right now, kept
+   * from before Git starts until it is done: a run cut off
+   * meanwhile (the checkout's deadline, a SIGTERM to the worker) left them
+   * as Git had got, and the next run writes again those Git did not finish
+   * (`gitLeftover`). */
+  private gitWriting(): Record<string, { files: string[] }> {
+    let value: unknown;
+    try {
+      value = JSON.parse(this.state.meta("gitWriting") ?? "{}");
+    } catch {
+      return {};
+    }
+    if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+    const all: Record<string, { files: string[] }> = {};
+    for (const [root, entry] of Object.entries(value as Record<string, { files?: unknown } | null>)) {
+      const files = Array.isArray(entry?.files) ? entry.files.filter((file): file is string => typeof file === "string") : [];
+      if (files.length) all[root] = { files };
+    }
+    return all;
+  }
+  private saveGitWriting(root: string, files: readonly string[] | null, movedTo?: string) {
+    const all = this.gitWriting();
+    if (movedTo !== undefined) {
+      if (all[root]) all[movedTo] = all[root]!;
+      delete all[root];
+    } else if (files?.length) all[root] = { files: [...files] };
+    else delete all[root];
+    const value = Object.keys(all).length ? JSON.stringify(all) : null;
+    if (value !== this.state.meta("gitWriting")) this.state.transaction((tx) => tx.setMeta("gitWriting", value));
+  }
+  /** What Git left of `file` (index blob `id`), one of the files a write of
+   * Git's was cut off in, by what it holds rather than when
+   * it changed: `missing`; `untouched`, as its record saw it (Git never got
+   * to it); else by its content against the version Git writes there
+   * (`compare`, an `indexVersionComparer`): `finished` (it holds that
+   * version), `cut` (a strict prefix of it), `other` (anything else: a
+   * change of the user's, or a file it cannot read). */
+  private async gitLeftover(file: string, id: string, record: ProvidedRecord | undefined, lfsPath: boolean, st: BigIntStats | null, compare: ReturnType<typeof indexVersionComparer>): Promise<"missing" | "untouched" | "finished" | "cut" | "other"> {
+    if (!st) return "missing";
+    if (!st.isFile()) return "other";
+    if (record && sameAsRecord(record, st)) return "untouched";
+    const verdict = await compare(file, id, lfsPath).catch(() => null);
+    return verdict === "equal" ? "finished" : verdict === "prefix" ? "cut" : "other";
+  }
+  /** The comparer of one run of `root`'s files from Git (`gitLeftover`). */
+  private leftoverComparer(cwd: string, gitDir: string, lfs: ReturnType<typeof lfsSetup>) {
+    return indexVersionComparer(cwd, gitDir, lfs, path.join(this.options.stateDirectory, "compare"));
+  }
+  /** A checkout cut off at its deadline, the engine still
+   * running: the mark keeps only the files Git did not finish (missing, or
+   * a strict prefix of their version), so one it finished or never got to
+   * is judged as any file from now on, a change of the user's included; one
+   * it finished is recorded as written. */
+  private async narrowGitWriting(
+    root: string,
+    gitDir: string,
+    files: readonly string[],
+    idOf: (file: string) => string | undefined,
+    lfsPathOf: (file: string) => boolean,
+    providedOf: (file: string) => boolean,
+    records: Record<string, ProvidedRecord>,
+    lfs: ReturnType<typeof lfsSetup>,
+  ) {
+    const cwd = path.join(this.options.workspaceRoot, root);
+    const compare = this.leftoverComparer(cwd, gitDir, lfs);
+    const left: string[] = [];
+    const finished = new Map<string, ProvidedRecord>();
+    for (const file of files) {
+      const id = idOf(file);
+      if (!id) continue;
+      const st = await fs.lstat(path.join(cwd, file), { bigint: true }).catch(() => null);
+      const verdict = await this.gitLeftover(file, id, records[file], lfsPathOf(file), st, compare);
+      if (verdict === "missing" || verdict === "cut") left.push(file);
+      else if (verdict === "finished" && st && providedOf(file)) finished.set(file, recordOf(id, st));
+    }
+    if (this.closed) return;
+    if (finished.size) {
+      const current = this.providedRecords(root, gitDir);
+      for (const [file, record] of finished) current[file] = record;
+      this.saveProvidedRecords(root, { gitDir, files: current });
+    }
+    this.saveGitWriting(root, left);
+    const parts = [
+      ...(left.length ? [`${left.length} file${left.length === 1 ? "" : "s"} Git did not finish ${left.length === 1 ? "is" : "are"} written again by the next run`] : []),
+      ...(finished.size ? [`${finished.size} it finished ${finished.size === 1 ? "is" : "are"} recorded as written`] : []),
+    ];
+    if (parts.length) this.log(`the write from its own Git in ${JSON.stringify(root)} was cut off: ${parts.join("; ")}`);
+  }
+  /** The retries of Git LFS downloads, kept across a restart with when
+   * each is due. */
+  private saveLfsRetries() {
+    const all = Object.fromEntries([...this.lfsRetries].map(([root, retry]) => [root, { files: [...retry.files], attempts: retry.attempts, at: retry.at }]));
+    const value = Object.keys(all).length ? JSON.stringify(all) : null;
+    if (value !== this.state.meta("lfsRetries")) this.state.transaction((tx) => tx.setMeta("lfsRetries", value));
+  }
+  /** At start: the retries kept, each due when its wait is over (at once
+   * where it passed while this worker did not run). */
+  private loadLfsRetries() {
+    let stored: Record<string, { files?: unknown; attempts?: unknown; at?: unknown } | null> = {};
+    try {
+      const value = JSON.parse(this.state.meta("lfsRetries") ?? "{}");
+      if (value && typeof value === "object" && !Array.isArray(value)) stored = value;
+    } catch {
+      // None kept.
+    }
+    for (const [root, kept] of Object.entries(stored)) {
+      const files = Array.isArray(kept?.files) ? kept.files.filter((file): file is string => typeof file === "string") : [];
+      if (!files.length || this.lfsRetries.has(root)) continue;
+      const retry: LfsRetry = { files: new Set(files), attempts: typeof kept?.attempts === "number" ? kept.attempts : 0, due: false, at: 0, timer: null };
+      this.lfsRetries.set(root, retry);
+      const waitMs = Math.min(Math.max(0, (typeof kept?.at === "number" ? kept.at : 0) - Date.now()), RESTORE_LIMITS.retryMaxMs);
+      if (waitMs > 0) this.scheduleLfsRetry(root, retry, waitMs);
+      else retry.due = true;
+    }
+  }
+  private saveHistoryChanges(all: Record<string, Record<string, string | null>>) {
+    const value = Object.keys(all).length ? JSON.stringify(all) : null;
+    if (value !== this.state.meta("historyChanges")) this.state.transaction((tx) => tx.setMeta("historyChanges", value));
+  }
+  /** Per checkout, the records of the files it has from its own Git, kept
+   * with the Git directory that wrote them: records of another one (a
+   * reinstallation, also one while this worker was not running) are none. */
+  private providedRecords(root: string, gitDir: string): Record<string, ProvidedRecord> {
+    const stored = this.allProvided()[root];
+    return stored && stored.gitDir === gitDir ? { ...stored.files } : {};
+  }
+  /** Whether `file` has a record: this worker's Git wrote it, so it is no
+   * opinion over the file limit also once its index stopped listing it,
+   * until `gitProvidedStep` deleted or kept it (never a stop). */
+  private hasProvidedRecord(file: string) {
+    const root = this.options.inclusion.checkoutOf(file);
+    return !!root && !!this.allProvided()[root]?.files[file.slice(root.length + 1)];
+  }
+  private providedCache: Record<string, { gitDir: string; files: Record<string, ProvidedRecord> }> | null = null;
+  private allProvided(): Record<string, { gitDir: string; files: Record<string, ProvidedRecord> }> {
+    if (!this.providedCache)
+      try {
+        this.providedCache = JSON.parse(this.state.meta("gitProvided") ?? "{}");
+      } catch {
+        this.providedCache = {};
+      }
+    return this.providedCache!;
+  }
+  private saveProvidedRecords(root: string, records: { gitDir: string; files: Record<string, ProvidedRecord> } | null, rename?: string) {
+    const all = { ...this.allProvided() };
+    const moved = rename !== undefined ? all[root] : undefined;
+    if (records && Object.keys(records.files).length) all[root] = records;
+    else delete all[root];
+    if (rename !== undefined) {
+      delete all[root];
+      if (moved) all[rename] = moved;
+    }
+    // Records forgotten (a reinstallation, a reset, a removal): so are the
+    // history steps' changes waiting there, and a step started there; a move
+    // carries them along.
+    if (!records || rename !== undefined) {
+      const changes = this.historyChanges();
+      if (changes[root]) {
+        if (rename !== undefined) changes[rename] = changes[root]!;
+        delete changes[root];
+        this.saveHistoryChanges(changes);
+      }
+      const pending = this.historyPending();
+      if (pending[root]) this.saveHistoryPending({ ...pending, [root]: undefined, ...(rename !== undefined ? { [rename]: pending[root] } : {}) });
+    }
+    this.providedCache = all;
+    const value = Object.keys(all).length ? JSON.stringify(all) : null;
+    if (value !== this.state.meta("gitProvided") || this.state.meta("oversizedHad") !== null)
+      this.state.transaction((tx) => {
+        tx.setMeta("gitProvided", value);
+        // An older release's record of blobs alone: replaced.
+        tx.setMeta("oversizedHad", null);
+      });
+  }
+  /** A checkout removed (its records go), or moved (they
+   * follow it: its files moved with it, inode and mtime unchanged); so do
+   * the mark of a write Git did not finish there and its Git LFS retries. */
+  private forgetProvided(root: string, movedTo?: string) {
+    this.saveProvidedRecords(root, null, movedTo);
+    this.saveGitWriting(root, null, movedTo);
+    const retry = this.lfsRetries.get(root);
+    if (retry) {
+      this.lfsRetries.delete(root);
+      if (retry.timer) clearTimeout(retry.timer);
+      retry.timer = null;
+      if (movedTo !== undefined) {
+        this.lfsRetries.set(movedTo, retry);
+        if (!retry.due) this.scheduleLfsRetry(movedTo, retry, Math.max(0, retry.at - Date.now()));
+      }
+      this.saveLfsRetries();
+    }
+    for (const map of [this.oversized, this.lfsPointers, this.localKept, this.lfsAttributes, this.deliveryLfs] as Map<string, unknown>[]) {
+      const value = map.get(root);
+      map.delete(root);
+      if (movedTo !== undefined && value !== undefined && map !== this.lfsAttributes && map !== this.deliveryLfs) map.set(movedTo, value);
+    }
+  }
+  /** Per checkout, files the index no longer lists that this worker changed
+   * since its Git wrote them, over the file limit: kept as local files,
+   * never synchronized (no opinion), listed in status. */
+  private readonly localKept = new Map<string, Set<string>>();
+  private isLocalKept(file: string) {
+    const root = this.options.inclusion.checkoutOf(file);
+    return !!root && !!this.localKept.get(root)?.has(file.slice(root.length + 1));
+  }
+  /** For status: each checkout's tracked files over the file limit. */
+  private oversizedReport() {
+    return [...this.oversized].filter(([, files]) => files.paths.length).sort(([left], [right]) => (left < right ? -1 : 1)).slice(0, 50)
+      .map(([checkout, files]) => ({ checkout, files: files.paths.length, paths: files.paths.slice(0, 10).map((file) => `${checkout}/${file}`.slice(0, 4096)), missing: files.missing.length }));
+  }
+  /** For status: each checkout's local files (`localKept`). */
+  private localFilesReport() {
+    return [...this.localKept].sort(([left], [right]) => (left < right ? -1 : 1)).slice(0, 50)
+      .map(([checkout, files]) => ({ checkout, files: files.size, paths: [...files].sort().slice(0, 10).map((file) => `${checkout}/${file}`.slice(0, 4096)) }));
+  }
+
+  // ---- Git LFS pointers -------------------------------------------------------
+
+  /**
+   * Whether `file` (blob `id`, its content when it was read) is a Git LFS
+   * pointer at a path whose `filter` attribute is `lfs` (`git check-attr`).
+   * Such a file is no opinion on any worker: never published as the file's
+   * content (the snapshot keeps the real content a worker with Git LFS
+   * published), and the apply step never writes the real content in its
+   * place. On a worker whose Git runs Git LFS it is one whose download was
+   * skipped; on one whose Git does not, it is what its Git checks out, and
+   * its pointers follow its index (`gitProvidedStep`). The one case given
+   * up: text shaped like a pointer that a repository tracks on purpose,
+   * without Git LFS, is excluded by the attribute condition.
+   */
+  private async keptLfsPointer(file: string, id: string, content?: Uint8Array): Promise<boolean> {
+    const kept = await this.isKeptLfsPointer(file, id, content);
+    const root = this.options.inclusion.checkoutOf(file);
+    if (root && kept) {
+      let paths = this.lfsPointers.get(root);
+      if (!paths) this.lfsPointers.set(root, (paths = new Set()));
+      paths.add(file.slice(root.length + 1));
+    } else if (root && lfsSetup()) this.lfsPointers.get(root)?.delete(file.slice(root.length + 1));
+    return kept;
+  }
+  private async isKeptLfsPointer(file: string, id: string, content?: Uint8Array): Promise<boolean> {
+    if (!(await this.isPointerBlob(id, content))) return false;
+    return this.isLfsPath(file);
+  }
+  /** Whether the blob `id` (`content`, when read already) is a Git LFS
+   * pointer: once per blob id (blobs never change). Null where it cannot
+   * be read. */
+  private async isPointerBlob(id: string, content?: Uint8Array): Promise<boolean | null> {
+    let named = this.pointerCache.get(id);
+    if (named === undefined) {
+      const data = content ?? (await this.objects.blobHead(id, POINTER_BYTES.max + 1).catch(() => null));
+      if (!data) return null;
+      named = lfsPointerSize(data);
+      rememberPointer(this.pointerCache, id, named);
+    }
+    return named !== null;
+  }
+  /** Paths a build of ours read again, removed or found over the file limit
+   * are no kept pointers now (a kept pointer records no stat row; `git lfs
+   * pull` writes content over the limit in a pointer's place). */
+  private forgetLfsPointers(stats: Iterable<string>) {
+    if (!this.lfsPointers.size || !lfsSetup()) return;
+    for (const file of stats) {
+      const root = this.options.inclusion.checkoutOf(file);
+      if (root) this.lfsPointers.get(root)?.delete(file.slice(root.length + 1));
+    }
+  }
+  /** Files a build of ours found gone from the disk leave the held-back
+   * lists of checkouts whose `git check-attr` fails: a
+   * path asked about again is listed again. */
+  private forgetHeld(stats: ReadonlyMap<string, StatRow | null>) {
+    if (!this.attributeFailures.size) return;
+    for (const [file, row] of stats) {
+      if (row) continue;
+      const root = this.options.inclusion.checkoutOf(file);
+      if (root) this.attributeFailures.get(root)?.held.delete(file.slice(root.length + 1));
+    }
+  }
+  /** Per checkout, the paths (relative to it) of its Git LFS pointers, for
+   * status: kept pointers, and where this worker's Git does not run Git LFS
+   * every pointer its index lists at an lfs path. */
+  private readonly lfsPointers = new Map<string, Set<string>>();
+  /** Per checkout, whether each path's `filter` attribute is `lfs`; dropped
+   * when its attributes may have changed (a `.gitattributes` file, its
+   * repository's `info/attributes`, a full scan). */
+  private readonly lfsAttributes = new Map<string, Map<string, Promise<boolean>>>();
+  /** Per checkout not installed yet (or being reset), its lfs paths by the
+   * `.gitattributes` files of the tree it is written from
+   * (`deliveryLfsPaths`), and that tree; `union`: an installed checkout
+   * whose `.gitattributes` the result changes, whose lfs paths are those of
+   * both the disk's attributes and the result's. */
+  private readonly deliveryLfs = new Map<string, { tree: string; paths: Set<string>; forced: boolean; union?: true }>();
+  /** `git check-attr` requests of a moment, one call per checkout. */
+  private readonly lfsQueries = new Map<string, Array<LfsQuery>>();
+  /** Per checkout whose `git check-attr` fails: since when, why, and the
+   * paths held back meanwhile, for the log (once per checkout)
+   * and status, until it works there again. */
+  private readonly attributeFailures = new Map<string, AttributeFailure>();
+  /** Per checkout whose `git check-attr` fails, its next try. */
+  private readonly attributeRechecks = new Map<string, ReturnType<typeof setTimeout>>();
+  /** An apply's lfs verdicts where `git check-attr` failed for its batch
+   * (`resolveLfsPaths`): one scratch judgement of all its paths, held for
+   * that apply only, never in `lfsAttributes`. */
+  private readonly applyLfsUnknown = new Map<string, { paths: Set<string>; matched: Set<string> | null }>();
+  /** Per checkout, its `.gitattributes` files as the disk tree held them,
+   * by that tree's id (`lfsPatternsMatching`). */
+  private readonly attributeFiles = new Map<string, { tree: string; files: Array<{ path: string; data: Uint8Array }> }>();
+  /** Whether the `filter` attribute of `file` is `lfs`: by its installed
+   * checkout's attributes, or for a checkout not installed yet by those of
+   * the tree it is written from. False outside checkouts; true where
+   * `git check-attr` failed (unknown: no opinion until it is known), and so
+   * for an installed checkout without its Git directory (its `.git` file
+   * missing: no Git to ask). */
+  private isLfsPath(file: string): Promise<boolean> {
+    const root = this.options.inclusion.checkoutOf(file);
+    if (!root || file === root) return Promise.resolve(false);
+    const checkout = this.installed.find((candidate) => candidate.root === root);
+    const gitDir = checkout?.gitDir ?? null;
+    const relative = file.slice(root.length + 1);
+    const byTree = this.deliveryLfs.get(root);
+    // A reset, or a checkout not installed yet: the tree it is written from.
+    if (byTree && (byTree.forced || !checkout)) return Promise.resolve(byTree.paths.has(relative));
+    if (!checkout) return Promise.resolve(false);
+    // The result's lfs paths count beside the disk's: a rule and the first
+    // file it covers arriving together, or a checkout without
+    // its Git directory (its delivery judgement).
+    if (byTree && (byTree.union || !gitDir) && byTree.paths.has(relative)) return Promise.resolve(true);
+    let known = this.lfsAttributes.get(root);
+    if (!known) this.lfsAttributes.set(root, (known = new Map()));
+    const cached = known.get(relative);
+    if (cached) return cached;
+    const judged = this.applyLfsUnknown.get(root);
+    if (judged?.paths.has(relative)) return Promise.resolve(judged.matched === null || judged.matched.has(relative));
+    const asked = new Promise<{ lfs: boolean; known: boolean }>((resolve) => {
+      let queue = this.lfsQueries.get(root);
+      if (!queue) {
+        this.lfsQueries.set(root, (queue = []));
+        setTimeout(() => {
+          const batch = this.lfsQueries.get(root) ?? [];
+          this.lfsQueries.delete(root);
+          void this.answerLfsQueries(root, gitDir, batch).catch((error) => {
+            // Never left waiting: unknown, as after a failed `git check-attr`.
+            this.log(`the Git LFS attributes of ${JSON.stringify(root)} were not read: ${error instanceof Error ? error.message : String(error)}`);
+            for (const query of batch) query.resolve({ lfs: true, known: false });
+          });
+        }, 0);
+      }
+      queue.push({ path: relative, resolve });
+    });
+    // An answer `git check-attr` did not give keeps nothing (asked again
+    // next time).
+    const verdict = asked.then(({ lfs, known }) => {
+      if (!known) this.lfsAttributes.get(root)?.delete(relative);
+      return lfs;
+    });
+    known.set(relative, verdict);
+    return verdict;
+  }
+  /**
+   * Answers a checkout's queued lfs queries with one `git check-attr`. Where
+   * that fails, each path's attribute is unknown, asked again next time. A
+   * path an lfs pattern of the checkout's own attributes could match counts
+   * as an lfs path then: no opinion, so nothing of it is written or
+   * published until it is known. Taken as not lfs,
+   * a kept pointer (or every lfs path on a worker whose Git does not run
+   * Git LFS) would come into scope, conflict with the real content, and a
+   * remediation keeping this worker's version would publish the pointer
+   * over it. So does a path this worker last knew as an lfs path. Any
+   * other path is not one: a failing `git check-attr`
+   * never holds back what no lfs pattern names (`unknownLfs`). The failure
+   * is logged once per checkout and shown in status, with what it holds
+   * back, until `git check-attr` works there again.
+   */
+  private async answerLfsQueries(root: string, gitDir: string | null, batch: readonly LfsQuery[]) {
+    const paths = batch.map((query) => query.path);
+    const filtered = gitDir ? await lfsFiltered(path.join(this.options.workspaceRoot, root), gitDir, paths) : null;
+    if (filtered) {
+      this.attributesWork(root);
+      for (const query of batch) query.resolve({ lfs: filtered.has(query.path), known: true });
+      return;
+    }
+    const matched = await this.unknownLfs(root, paths);
+    for (const query of batch) query.resolve({ lfs: matched === null || matched.has(query.path), known: false });
+    await this.attributesFail(root, gitDir, paths, matched);
+  }
+  /** `git check-attr` answered in the checkout `root` again. */
+  private attributesWork(root: string) {
+    if (!this.attributeFailures.delete(root)) return;
+    clearTimeout(this.attributeRechecks.get(root));
+    this.attributeRechecks.delete(root);
+    this.log(`git check-attr works again in ${JSON.stringify(root)}: its paths' Git LFS attributes are known`);
+    // What it held back is judged again: a stat scan of the checkout reads
+    // its kept pointers again (they record no stat row), and the next
+    // cycle's apply asks again for what it left alone.
+    this.dirty.markScan(root, performance.now());
+    this.trigger();
+    this.options.onStateChange?.();
+  }
+  /** While `git check-attr` fails in the checkout `root`, it is tried again
+   * on a bounded backoff, not only with the next change there:
+   * a failure that ends unattended (its Git directory restored, its
+   * configuration repaired) is noticed within the bound, and what it held
+   * back is judged again. */
+  private recheckAttributes(root: string, delay: number = ATTRIBUTE_RECHECK_MS.first) {
+    if (this.closed || this.attributeRechecks.has(root)) return;
+    const timer = setTimeout(() => {
+      this.attributeRechecks.delete(root);
+      void this.attributesAgain(root, delay).catch((error) => this.log(`git check-attr in ${JSON.stringify(root)} was not tried again: ${error instanceof Error ? error.message : String(error)}`));
+    }, delay);
+    timer.unref?.();
+    this.attributeRechecks.set(root, timer);
+  }
+  private async attributesAgain(root: string, delay: number) {
+    const problem = this.attributeFailures.get(root);
+    const known = this.installed.find((checkout) => checkout.root === root);
+    if (this.closed || !problem || !known) return;
+    const next = Math.min(delay * 2, ATTRIBUTE_RECHECK_MS.max);
+    if (!known.gitDir) {
+      // Without its Git directory (its .git file missing): tried again
+      // until it is back. Then a cycle reads the
+      // checkouts again and its asks end the failure, the next try
+      // meanwhile.
+      const now = (await this.options.host.checkouts().catch(() => [])).find((checkout) => checkout.root === root);
+      if (this.closed) return;
+      if (now?.gitDir) {
+        this.dirty.markScan(root, performance.now());
+        this.trigger();
+        this.recheckAttributes(root);
+      } else this.recheckAttributes(root, next);
+      return;
+    }
+    const probe = problem.held.values().next().value ?? ".gitattributes";
+    const answered = await lfsFiltered(path.join(this.options.workspaceRoot, root), known.gitDir, [probe]);
+    // A try that ends after the engine halted says nothing more.
+    if (this.closed) return;
+    if (answered) this.attributesWork(root);
+    else this.recheckAttributes(root, next);
+  }
+  /** `git check-attr` failed in the checkout `root` for `paths`, of which
+   * `matched` (null: all) are held back: logged once per checkout, with why
+   * and what to do about it, and kept for status, tried again on its timer
+   * (one whenever the problem has none). */
+  private async attributesFail(root: string, gitDir: string | null, paths: readonly string[], matched: Set<string> | null) {
+    let problem = this.attributeFailures.get(root);
+    if (!problem) {
+      const error = await this.attributeFailureReason(root, gitDir, paths[0]);
+      if (this.attributeFailures.has(root)) problem = this.attributeFailures.get(root)!;
+      else {
+        this.attributeFailures.set(root, (problem = { since: new Date().toISOString(), error: error.replace(/\s+/g, " ").slice(0, 600), held: new Set(), all: matched === null }));
+        this.log(`git check-attr fails in ${JSON.stringify(root)} (${problem.error.slice(0, 400)}): its paths' Git LFS attributes are unknown, and ${matched === null ? "all of its files are" : "those that may be Git LFS files (an lfs pattern of its attributes could match them, or they were Git LFS files when it last worked) are"} held back (neither published from this worker nor written here) until it works again`);
+        this.options.onStateChange?.();
+      }
+    }
+    this.recheckAttributes(root);
+    // A judgement of some paths after one of all: the list starts afresh
+    // (what is still held back is listed again once it is asked about).
+    if (problem.all && matched !== null) problem.held.clear();
+    problem.all = matched === null;
+    // Each path's latest judgement: held back, or no longer (its attributes
+    // changed); a path asked about again stays listed (still held back).
+    for (const file of paths)
+      if (matched !== null && !matched.has(file)) problem.held.delete(file);
+      else if (problem.held.size < ATTRIBUTE_HELD_MAX) problem.held.add(file);
+  }
+  /** Why `git check-attr` fails in the checkout `root`, with what to do
+   * about it. The private Git's error says only that it
+   * failed, so `git check-attr` runs once more, its stderr kept (a bounded
+   * tail). */
+  private async attributeFailureReason(root: string, gitDir: string | null, file: string | undefined): Promise<string> {
+    if (!gitDir) return "the checkout has no Git directory (its .git file is missing): restore it, or reset the checkout";
+    const missing = await fs.stat(gitDir).then(() => null, (error: NodeJS.ErrnoException) => error.code ?? "unreadable");
+    if (missing) return `the checkout's Git directory cannot be read (${missing}): restore it, or reset the checkout`;
+    const cwd = path.join(this.options.workspaceRoot, root);
+    const result = file ? await gitTransportResult(cwd, ["--git-dir", gitDir, "--work-tree", cwd, "check-attr", "-z", "filter", "--", file], null, { timeoutMs: 30_000 }).catch(() => null) : null;
+    const said = result?.stderr.toString("utf8").split("\n").map((line) => line.trim()).filter(Boolean).slice(-2).join(" ").slice(0, 300);
+    return said
+      ? `${said}: fix what Git names (git check-attr filter -- <file> in the checkout says the same); it is tried again with every change`
+      : "it fails without saying why: run git check-attr filter -- <file> in the checkout to see why; it is tried again with every change";
+  }
+  /** Whether `name` is what Git reads as a `.gitattributes` file: on a
+   * file system that folds case, any spelling of it (its Git opens it by
+   * that name). */
+  private isAttributesName(name: string): boolean {
+    return name === ".gitattributes" || (this.options.caseInsensitive && foldName(name) === ".gitattributes");
+  }
+  /** Of `paths` (relative to the checkout `root`), those an lfs pattern of
+   * the checkout's own attributes could match, judged by `git check-attr`
+   * in a scratch repository: its `.gitattributes` files as the disk tree
+   * holds them, and its repository's `info/attributes` (from the common
+   * directory, as Git reads it for a linked worktree) as the scratch
+   * repository's own, so it takes precedence over every `.gitattributes` as
+   * in Git. Both are read whenever either names the lfs filter (a macro
+   * defined in one may be used in the other). Patterns match as the
+   * checkout's file system does (`core.ignorecase`, and any spelling of a
+   * `.gitattributes` where it folds case). Null, so every path counts,
+   * where the disk tree holds no copy of the checkout yet (a first cycle),
+   * the repository cannot be read, or the scratch check fails too. */
+  private async lfsPatternsMatching(root: string, paths: readonly string[]): Promise<Set<string> | null> {
+    const ours = this.state.meta("oursRoot");
+    const entry = ours ? await entryAt(this.objects, ours, root) : null;
+    if (!entry || !isDirectoryMode(entry.mode)) return null;
+    const tree = entry.id;
+    // A repository that cannot be read may hold an info/attributes naming
+    // anything: every path counts. A missing info/attributes names nothing.
+    const info = await this.repositoryAttributes(root);
+    if (info === undefined) return null;
+    // No lfs filter named anywhere: no path can be an lfs path.
+    if (!(info && NAMES_LFS_FILTER.test(info.toString("utf8"))) && !(await this.attributesNameLfs(tree))) return new Set();
+    const known = this.attributeFiles.get(root);
+    const files = known?.tree === tree ? known.files : await this.attributeFilesOf(tree);
+    if (known?.tree !== tree) this.attributeFiles.set(root, { tree, files });
+    // Where the file system folds case, its Git opens a directory's
+    // .gitattributes by the spelling of the path it is asked about, which
+    // may differ from the disk's: copies under those spellings.
+    let written = files;
+    if (this.options.caseInsensitive && files.length) {
+      const byFold = new Map(files.map((file) => [foldName(file.path), file.data] as const));
+      const spelled = new Set(files.map((file) => file.path));
+      const copies: typeof files = [];
+      for (const file of paths)
+        for (let at = file.indexOf("/"); at !== -1; at = file.indexOf("/", at + 1)) {
+          const name = `${file.slice(0, at)}/.gitattributes`;
+          const data = spelled.has(name) ? undefined : byFold.get(foldName(name));
+          if (!data) continue;
+          spelled.add(name);
+          copies.push({ path: name, data });
+        }
+      if (copies.length) written = [...files, ...copies];
+    }
+    return lfsFilteredByFiles(path.join(this.options.stateDirectory, "attributes"), written, paths, { ...(info ? { info } : {}), ignoreCase: this.options.caseInsensitive });
+  }
+  /** While `git check-attr` fails in the checkout `root`: of `paths`, those
+   * that count as lfs paths (null: every path). Those an lfs pattern of its
+   * attributes could match (`lfsPatternsMatching`), and, whatever that
+   * says, those this worker knows as lfs paths otherwise: its
+   * Git LFS pointers (`lfsPointers`: kept pointers, and where its Git does
+   * not run Git LFS those its index lists at an lfs path), the pointers its
+   * Git wrote (their records, which outlive a restart), and a pointer on
+   * its disk where the snapshot it last merged holds a file that is no
+   * pointer: publishing it would put the pointer in that content's place
+   * (a worker without Git LFS has nothing there in its own base). The
+   * scratch judgement sees neither what only the index holds (a
+   * `.gitattributes` deleted from the disk alone, which Git still reads)
+   * nor a disk tree that lags. */
+  private async unknownLfs(root: string, paths: readonly string[]): Promise<Set<string> | null> {
+    const matched = await this.lfsPatternsMatching(root, paths).catch(() => null);
+    if (!matched) return null;
+    const pointers = this.lfsPointers.get(root);
+    const gitDir = this.installed.find((checkout) => checkout.root === root)?.gitDir;
+    // Without its Git directory, the records it has (made by that checkout's
+    // Git) still count.
+    const stored = this.allProvided()[root];
+    const records = stored && (!gitDir || stored.gitDir === gitDir) ? stored.files : undefined;
+    const base = this.state.base();
+    const snapshot = base?.snapshotRoot ?? base?.root ?? null;
+    for (const file of paths) {
+      if (matched.has(file)) continue;
+      const record = records && Object.hasOwn(records, file) ? records[file] : undefined;
+      if (pointers?.has(file) || (record && !record.local && record.unlisted === undefined && record.size <= POINTER_BYTES.max) || (snapshot && (await this.pointerOverContent(snapshot, `${root}/${file}`)))) matched.add(file);
+    }
+    return matched;
+  }
+  /** Whether the disk holds a Git LFS pointer at `file` where the tree
+   * `snapshot` holds a file that is no pointer, or one that cannot be
+   * read. */
+  private async pointerOverContent(snapshot: string, file: string): Promise<boolean> {
+    const absolute = path.join(this.options.workspaceRoot, file);
+    const st = await fs.lstat(absolute).catch(() => null);
+    if (!st?.isFile() || st.size < POINTER_BYTES.min || st.size > POINTER_BYTES.max) return false;
+    const data = await fs.readFile(absolute).catch(() => null);
+    if (!data || lfsPointerSize(data) === null) return false;
+    const synchronized = await entryAt(this.objects, snapshot, file).catch(() => null);
+    if (!synchronized || isDirectoryMode(synchronized.mode) || synchronized.mode === "120000") return false;
+    return (await this.isPointerBlob(synchronized.id)) !== true;
+  }
+  /** The repository's `info/attributes` of the installed checkout `root`,
+   * from its common directory (where Git reads it for a linked worktree):
+   * null where there is none (or no repository is known: a checkout
+   * without its Git directory), undefined where that cannot be known (a
+   * repository that cannot be read: it may name anything). */
+  private async repositoryAttributes(root: string): Promise<Buffer | null | undefined> {
+    const checkout = this.installed.find((candidate) => candidate.root === root);
+    const repository = checkout?.commonDir ?? checkout?.gitDir;
+    if (!repository) return null;
+    return fs.readFile(path.join(repository, "info", "attributes")).then(
+      (data) => data,
+      async (error: NodeJS.ErrnoException) => ((error.code === "ENOENT" || error.code === "ENOTDIR") && (await fs.stat(repository).then((stat) => stat.isDirectory(), () => false)) ? null : undefined),
+    );
+  }
+  /** The attribute files of a checkout's `tree`, each under the name Git
+   * opens it by (`isAttributesName`); a link is none (Git never follows
+   * one). */
+  private async attributeFilesOf(tree: string): Promise<Array<{ path: string; data: Uint8Array }>> {
+    const files: Array<{ path: string; data: Uint8Array }> = [];
+    for await (const file of listFiles(this.objects, tree, ""))
+      if (file.mode !== "120000" && this.isAttributesName(file.path.slice(file.path.lastIndexOf("/") + 1)))
+        files.push({ path: `${file.path.slice(0, file.path.lastIndexOf("/") + 1)}.gitattributes`, data: await this.objects.blob(file.id) });
+    return files;
+  }
+  /** The failures and file lists of checkouts no longer installed are
+   * forgotten: a checkout installed again starts afresh. */
+  private pruneAttributeState() {
+    for (const root of [...this.attributeFailures.keys(), ...this.attributeFiles.keys()])
+      if (!this.installed.some((checkout) => checkout.root === root)) {
+        this.attributeFailures.delete(root);
+        this.attributeFiles.delete(root);
+        clearTimeout(this.attributeRechecks.get(root));
+        this.attributeRechecks.delete(root);
+      }
+  }
+  /** For status: the checkouts whose `git check-attr` fails, with
+   * the files held back. */
+  private attributeFailureReport() {
+    return [...this.attributeFailures]
+      .filter(([root]) => this.installed.some((checkout) => checkout.root === root))
+      .sort(([left], [right]) => (left < right ? -1 : 1)).slice(0, 50)
+      .map(([checkout, problem]) => ({ checkout, since: problem.since, error: problem.error, allFiles: problem.all, files: problem.held.size, paths: [...problem.held].sort().slice(0, 10).map((file) => `${checkout}/${file}`.slice(0, 4096)) }));
+  }
+  /** The trees an operation judges whether lfs is mentioned by (with the
+   * saved disk tree): the snapshot; in a cycle's apply also the disk tree
+   * and the result; in a reset the rewritten tree. */
+  private useLfsTrees(trees: Array<string | null | undefined>) {
+    this.lfsTrees = trees.filter((tree): tree is string => !!tree);
+    this.lfsMentionedNow.clear();
+  }
+  private lfsTrees: string[] = [];
+  private readonly lfsMentionedNow = new Map<string, Promise<boolean>>();
+  /**
+   * Whether `file`'s checkout can hold lfs paths: some `.gitattributes` of
+   * it in this operation's trees, or its repository's info/attributes,
+   * names the lfs filter. Without, no `git check-attr` runs for it (a
+   * worker without Git LFS would otherwise run one per applied file). A tree
+   * that cannot be read counts as naming it.
+   */
+  private lfsMentioned(file: string): Promise<boolean> {
+    const root = this.options.inclusion.checkoutOf(file);
+    if (!root || file === root) return Promise.resolve(false);
+    let known = this.lfsMentionedNow.get(root);
+    if (!known) {
+      known = (async () => {
+        const saved = this.state.meta("oursRoot");
+        for (const tree of new Set([...this.lfsTrees, ...(saved ? [saved] : [])])) {
+          const entry = await entryAt(this.objects, tree, root);
+          if (entry && isDirectoryMode(entry.mode) && (await this.attributesNameLfs(entry.id))) return true;
+        }
+        const checkout = this.installed.find((candidate) => candidate.root === root);
+        if (!checkout) return false;
+        // A repository that cannot be read may name anything, as a tree that
+        // cannot be read.
+        const info = await this.repositoryAttributes(root);
+        return info === undefined || (!!info && NAMES_LFS_FILTER.test(info.toString("utf8")));
+      })().catch(() => true);
+      this.lfsMentionedNow.set(root, known);
+    }
+    return known;
+  }
+  /** Whether a `.gitattributes` of the tree (beneath it too) names the lfs
+   * filter; memoized by tree and blob id (they never change). */
+  private attributesNameLfs(tree: string): Promise<boolean> {
+    const key = `tree:${tree}`;
+    let known = this.lfsNamed.get(key);
+    if (!known) {
+      known = (async () => {
+        for (const entry of await this.objects.tree(tree)) {
+          if (isDirectoryMode(entry.mode)) {
+            if (await this.attributesNameLfs(entry.id)) return true;
+          } else if (this.isAttributesName(entry.name) && entry.mode !== "120000") {
+            const blob = `blob:${entry.id}`;
+            let named = this.lfsNamed.get(blob);
+            if (!named) this.lfsNamed.set(blob, (named = this.objects.blob(entry.id).then((data) => NAMES_LFS_FILTER.test(Buffer.from(data).toString("utf8")))));
+            if (await named) return true;
+          }
+        }
+        return false;
+      })();
+      if (this.lfsNamed.size >= 200_000) this.lfsNamed.clear();
+      this.lfsNamed.set(key, known);
+    }
+    return known;
+  }
+  private readonly lfsNamed = new Map<string, Promise<boolean>>();
+  /** Before the apply, on a worker whose Git does not run Git LFS: the lfs
+   * verdicts of every file it would write or delete in an installed
+   * checkout where lfs is mentioned, in one `git check-attr --stdin` per
+   * checkout, into the attribute cache (the apply asks each path in turn,
+   * so the batching of `isLfsPath` holds one path at a time). */
+  private async resolveLfsPaths(ours: string, result: string, roots: Iterable<string>) {
+    if (lfsSetup()) return;
+    for (const root of roots) {
+      // Also a checkout installed without its Git directory (no Git to ask:
+      // judged as where it fails).
+      const checkout = this.installed.find((candidate) => candidate.root === root);
+      if (!checkout || this.deliveryLfs.get(root)?.forced || !(await this.lfsMentioned(`${root}/.gitattributes`))) continue;
+      const [before, after] = [await entryAt(this.objects, ours, root), await entryAt(this.objects, result, root)];
+      const left = before && isDirectoryMode(before.mode) ? before.id : null;
+      const right = after && isDirectoryMode(after.mode) ? after.id : null;
+      if (left === right) continue;
+      let known = this.lfsAttributes.get(root);
+      if (!known) this.lfsAttributes.set(root, (known = new Map()));
+      const wanted: string[] = [];
+      await diffTrees(this.objects, left, right, (file) => {
+        if (!known!.has(file)) wanted.push(file);
+      });
+      if (!wanted.length) continue;
+      const filtered = checkout.gitDir ? await lfsFilteredStdin(path.join(this.options.workspaceRoot, root), checkout.gitDir, wanted) : null;
+      if (filtered) {
+        this.attributesWork(root);
+        for (const file of wanted) known.set(file, Promise.resolve(filtered.has(file)));
+        continue;
+      }
+      // Git failing: all of the apply's paths judged by one scratch check,
+      // held for this apply only, never in lfsAttributes.
+      const matched = await this.unknownLfs(root, wanted);
+      this.applyLfsUnknown.set(root, { paths: new Set(wanted), matched });
+      await this.attributesFail(root, checkout.gitDir, wanted, matched);
+    }
+  }
+  /** Before a cycle writes the files of checkouts not installed yet (or a
+   * reset writes its checkout again: `forced`), on a worker whose Git does
+   * not run Git LFS: their lfs paths, by the attribute files of the result
+   * and, for an installed checkout, its repository's `info/attributes`
+   * (`lfsFilteredByFiles`, matching as its file system does), so
+   * the apply step never writes real content there. Their Git writes the
+   * pointers once installed. For an installed checkout whose attribute
+   * files the result changes (`ours`: what the disk holds), the result's lfs
+   * paths count beside the disk's (`union`): a rule and the first file it
+   * covers can arrive together. */
+  private async deliveryLfsPaths(result: string, roots: Iterable<string>, forced = false, ours?: string) {
+    if (lfsSetup()) return;
+    for (const root of roots) {
+      const installed = this.installed.some((checkout) => checkout.root === root && checkout.gitDir);
+      const entry = await entryAt(this.objects, result, root);
+      if (!forced && installed) {
+        const known = this.deliveryLfs.get(root);
+        const before = ours ? await entryAt(this.objects, ours, root) : null;
+        let changes = false;
+        if (entry && isDirectoryMode(entry.mode) && !(before && isDirectoryMode(before.mode))) changes = true;
+        else if (entry && isDirectoryMode(entry.mode) && before && entry.id !== before.id)
+          await diffTrees(this.objects, before.id, entry.id, (file) => {
+            if (this.isAttributesName(file.slice(file.lastIndexOf("/") + 1))) changes = true;
+          });
+        if (!changes) {
+          if (known?.union) this.deliveryLfs.delete(root);
+          continue;
+        }
+        if (known?.union && known.tree === entry!.id) continue;
+      } else if (!entry || !isDirectoryMode(entry.mode)) continue;
+      const known = this.deliveryLfs.get(root);
+      if (known?.tree === entry!.id && !known.union) {
+        known.forced ||= forced;
+        continue;
+      }
+      const attributes: Array<{ path: string; data: Uint8Array }> = [];
+      const files: string[] = [];
+      for await (const file of listFiles(this.objects, entry!.id)) {
+        files.push(file.path);
+        // Under the name its Git opens it by (a link is none).
+        if (file.mode !== "120000" && this.isAttributesName(file.path.slice(file.path.lastIndexOf("/") + 1)))
+          attributes.push({ path: `${file.path.slice(0, file.path.lastIndexOf("/") + 1)}.gitattributes`, data: await this.objects.blob(file.id) });
+      }
+      // An installed checkout's repository's info/attributes counts too
+      // (undefined: it cannot be read, so every file counts).
+      const info = installed ? await this.repositoryAttributes(root) : null;
+      const named = (!!info && NAMES_LFS_FILTER.test(info.toString("utf8"))) || attributes.some((file) => NAMES_LFS_FILTER.test(Buffer.from(file.data).toString("utf8")));
+      const paths = info === undefined ? null : named ? await lfsFilteredByFiles(path.join(this.options.stateDirectory, "attributes"), attributes, files, { ...(info ? { info } : {}), ignoreCase: this.options.caseInsensitive }) : new Set<string>();
+      // Git failing: none of its files is written until it is installed
+      // (an installed checkout: none of the result's files).
+      this.deliveryLfs.set(root, { tree: entry!.id, paths: paths ?? new Set(files), forced, ...(!forced && installed ? { union: true as const } : {}) });
+    }
+  }
+  /** For status: each checkout's Git LFS pointers, those tracked over the
+   * file limit that hold their pointer here too (no Git LFS here, or its
+   * download failed). `gitLfs`: whether this worker's Git runs Git LFS,
+   * which decides the remedy. */
+  private lfsPointerReport() {
+    const gitLfs = !!lfsSetup();
+    const report: Array<{ checkout: string; files: number; paths: string[]; gitLfs: boolean }> = [];
+    const roots = new Set([...this.lfsPointers.keys(), ...[...this.oversized].filter(([, files]) => files.pointers.length).map(([root]) => root)]);
+    for (const checkout of [...roots].sort()) {
+      const listed = [...new Set([...(this.lfsPointers.get(checkout) ?? []), ...(this.oversized.get(checkout)?.pointers ?? [])])].sort();
+      if (listed.length) report.push({ checkout, files: listed.length, paths: listed.slice(0, 10).map((file) => `${checkout}/${file}`.slice(0, 4096)), gitLfs });
+    }
+    return report.slice(0, 50);
+  }
+
+  // ---- Reads for the rest of the worker -------------------------------------------
+
+  /** Resolves once the workspace's files are on this worker: its first copy
+   * is complete, or it stopped (the remediation works on what the disk
+   * holds). Otherwise it waits for a cycle, and a cycle that fails refuses
+   * it with that cycle's reason. */
+  async whenReady(): Promise<void> {
+    for (let attempt = 0; ; attempt++) {
+      if (this.state.hydrated() || this.state.stop()) return;
+      if (this.closed) throw new WorkspaceError("authority_closed", "The workspace synchronization is stopping", true);
+      if (attempt > 0) {
+        const error = this.lastError;
+        throw new WorkspaceError(error?.code ?? "not_initialized", `The workspace has not been copied to this worker yet${error ? `: ${error.message}` : ""}`, true);
+      }
+      await this.nextCycle();
+    }
+  }
+  /** Whether the engine integrated the snapshot's files of a checkout
+   * directory. A kept checkout's directory holds the branch a restore
+   * lost, never the files of a branch listed there again, which come once it
+   * moved aside: its row, or the row its move left, is no delivery. */
+  delivered(directory: string): boolean {
+    const row = this.state.checkouts().find((held) => held.directory === directory);
+    return !!row && !this.restoreKept().some((entry) => entry.branchId === row.branchId && (entry.aside?.from ?? entry.directory) === directory);
+  }
+  /** Whether the workspace's file system ignores letter case (probed when the engine opened). */
+  ignoresCase(): boolean {
+    return this.options.caseInsensitive;
+  }
+  /** Whether the current snapshot, read from storage now (without moving
+   * this worker's slot), lists `directory` as a checkout. A reset writes a
+   * directory's files from that snapshot itself (`restoreDirectory`), so it
+   * needs only this, not the directory's delivery. */
+  async listsCheckout(directory: string): Promise<boolean> {
+    return Object.hasOwn((await this.options.store.get()).checkouts, directory);
+  }
+  /** The worker's report: `workerState.workspace`, with what
+   * `r5dctl workspace status` shows. */
+  report() {
+    const base = this.state.base();
+    const lastPublish = this.state.meta("lastPublish");
+    const watching = this.watcher?.state();
+    const stop = this.state.stop();
+    const lfsPointers = this.lfsPointerReport();
+    const lfsAttributesUnknown = this.attributeFailureReport();
+    const gitTooOld = gitBelowMinimum();
+    // Kept checkouts moved aside: only when there are some, an older
+    // server's strict schema knows no such field.
+    const keptAside = this.restoreKept().flatMap((entry) => (entry.aside && Number.isFinite(Date.parse(entry.aside.at)) && entry.directory.length <= 4096 && entry.aside.from.length <= 4096
+      ? [{ directory: entry.directory, checkout: entry.aside.from, commit: entry.aside.commit && /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(entry.aside.commit) ? entry.aside.commit : null, since: entry.aside.at, ...(entry.aside.otherProject ? { otherProject: true as const } : {}) }]
+      : [])).slice(0, 50);
+    return {
+      baseSequence: base?.sequence ?? 0,
+      hydrated: this.state.hydrated(),
+      stopped: stop?.kind ?? null,
+      // What stopped it, for `r5dctl workspace status`.
+      stop: stop ? { code: stop.code.slice(0, 100), message: stop.message.slice(0, 600), since: stop.since, incidentId: stop.incidentId } : null,
+      currentSequence: Math.max(this.current?.sequence ?? 0, this.observed?.sequence ?? 0, base?.sequence ?? 0),
+      dirty: this.dirty.counts(),
+      lastPublish: lastPublish ? (JSON.parse(lastPublish) as { sequence: number; at: string }) : null,
+      watcher: this.watcherReport(),
+      lastError: this.lastError ? { code: this.lastError.code.slice(0, 100), message: this.lastError.message.slice(0, 600), at: this.lastError.at } : null,
+      ...(this.oversized.size ? { oversized: this.oversizedReport() } : {}),
+      ...(lfsPointers.length ? { lfsPointers } : {}),
+      ...(lfsAttributesUnknown.length ? { lfsAttributesUnknown } : {}),
+      ...(this.localKept.size ? { localFiles: this.localFilesReport() } : {}),
+      ...(this.caseGroupsDecided.length || this.diskCollisions.size ? { caseCollisions: this.caseCollisionReport() } : {}),
+      ...(keptAside.length ? { keptAside } : {}),
+      // Only when this worker's Git is too old: older servers' strict schema
+      // knows no such field.
+      ...(gitTooOld ? { gitTooOld } : {}),
+    };
+  }
+  stopped(): StopRow | null {
+    return this.state.stop();
+  }
+  /** The watcher's part of the report: its mode, what it watches and why it
+   * stopped; past the Linux watcher's limit, the subtrees it leaves
+   * unwatched and that limit; and the scans that stand in for watching.
+   * The last two only where they apply: an older server's strict schema knows
+   * neither. */
+  private watcherReport() {
+    const watching = this.watcher?.state();
+    const limit = watching?.unwatched?.limit;
+    const scans = this.standInReport();
+    return {
+      mode: watching?.mode ?? ("none" as const),
+      directories: watching?.directories ?? 0,
+      error: (watching?.error ?? (this.watcher ? null : "not started"))?.slice(0, 600) ?? null,
+      ...(watching?.unwatched && limit
+        ? { unwatched: { subtrees: watching.unwatched.subtrees, limit: limit.directories, source: limit.source, maxUserWatches: limit.maxUserWatches, ...(limit.code ? { code: limit.code.slice(0, 40) } : {}) } }
+        : {}),
+      ...(scans ? { scans } : {}),
+    };
+  }
+  /** The scans that stand in for watching, while they do: when the next is
+   * due (to the second), and the last one: when it ended, how long it took,
+   * and the directories and files beneath what it scanned. */
+  private standInReport() {
+    if (!this.standInKind() || this.state.stop()) return null;
+    const last = this.standIn.last;
+    const next = this.standIn.nextAt === Infinity ? null : new Date(Math.round((Date.now() + Math.max(0, this.standIn.nextAt - performance.now())) / 1000) * 1000).toISOString();
+    return { next, last: last ? { at: last.at, seconds: Math.round(last.ms / 100) / 10, directories: last.directories, files: last.files } : null };
+  }
+  /** What a scan that stood in for watching found: how long building ours
+   * took, whether it changed anything beneath its roots and in which scopes,
+   * and, where each root was walked on its own, the directories and files
+   * beneath them. */
+  private measured(measure: ScanMeasure, ms: number, changes: ReadonlyArray<{ path: string }>) {
+    measure.ms = ms;
+    const roots = new Set(measure.roots);
+    const beneath = (file: string) => {
+      if (roots.has("")) return true;
+      for (let directory = file; directory; directory = parentOf(directory)) if (roots.has(directory)) return true;
+      return false;
+    };
+    const scopes = new Set<string>();
+    for (const change of changes) if (beneath(change.path)) scopes.add(this.options.inclusion.scopeOf(change.path));
+    measure.changed = scopes.size > 0;
+    measure.changedScopes = [...scopes];
+    // Another scan of the cycle held one of them: not counted apart.
+    if (measure.walked?.size !== roots.size) {
+      measure.directories = null;
+      measure.files = null;
+    }
+  }
+  /** Whether a cycle runs or waits to run. */
+  busy() {
+    return !!this.running;
+  }
+  /** `r5dctl workspace status`. */
+  status() {
+    const base = this.state.base();
+    const stop = this.state.stop();
+    const pending = this.dirty.pending();
+    const lastPublish = this.state.meta("lastPublish");
+    return {
+      engine: "snapshots" as const,
+      baseSequence: base?.sequence ?? 0,
+      // The newest snapshot this worker knows of: read, announced or its own.
+      currentSequence: Math.max(this.current?.sequence ?? 0, this.observed?.sequence ?? 0, base?.sequence ?? 0),
+      hydrated: this.state.hydrated(),
+      dirty: pending,
+      stop: stop ? { kind: stop.kind, code: stop.code, message: stop.message, since: stop.since, incidentId: stop.incidentId, paths: stop.paths, evidence: stop.evidence } : null,
+      conflicts: this.state.conflicts().slice(0, 50).map((conflict) => ({ path: conflict.path, kind: conflict.kind })),
+      lastPublish: lastPublish ? (JSON.parse(lastPublish) as { sequence: number; at: string }) : null,
+      lastCycle: this.lastCycle,
+      lastError: this.lastError,
+      watcher: { ...(this.watcher?.state() ?? { mode: "none" as const, directories: 0, error: "not started", since: null }), scans: this.standInReport() },
+      files: this.state.statCount(),
+      oversized: this.oversizedReport(),
+      lfsPointers: this.lfsPointerReport(),
+      lfsAttributesUnknown: this.attributeFailureReport(),
+      localFiles: this.localFilesReport(),
+      caseCollisions: this.caseCollisionReport(),
+      // Checkouts of branches a restore of the server's database lost, kept
+      // as they are, out of synchronization.
+      restoreKept: this.restoreKept(),
+      // A Git older than the worker supports (MINIMUM_GIT): this worker does
+      // not handle the files it takes from its own Git (tracked files over
+      // the file limit, Git LFS pointers). Null when it will do.
+      gitTooOld: gitBelowMinimum(),
+    };
+  }
+
+  /** The engine's view of the disk for building ours; with `measure`, the
+   * walks of its roots count the directories and files beneath them. */
+  private disk(measure?: ScanMeasure): DiskSource {
+    const inclusion = this.options.inclusion;
+    const counted = measure ? new Set(measure.roots) : null;
+    if (measure) {
+      measure.directories = 0;
+      measure.files = 0;
+      measure.walked = new Set();
+    }
+    return {
+      decide: (file, isDirectory) => inclusion.decide(file, isDirectory),
+      walk: (directory) => (counted?.has(directory) ? countWalk(walkIncluded(inclusion, directory), directory, measure!) : walkIncluded(inclusion, directory)),
+      checkoutOf: (file) => inclusion.checkoutOf(file),
+      isTracked: (file) => inclusion.isTracked(file),
+      gitProvided: (file) => this.hasProvidedRecord(file),
+      keptLfsPointer: (file, id, content) => this.keptLfsPointer(file, id, content),
+    };
+  }
+
+  /** Starts no further cycle (a process handover or update is next). */
+  halt() {
+    this.closed = true;
+    if (this.busyWait) {
+      clearTimeout(this.busyWait.timer);
+      this.busyWait.resolve();
+      this.busyWait = null;
+    }
+    // The store client's own waits for a busy storage end too: a cycle
+    // running finishes with the refusal instead of waiting up to 14 s.
+    this.options.store.halt?.();
+    for (const timer of [this.timer, this.scanTimer, this.burstTimer, this.carryTimer, this.reportTimer, this.recheckTimer, this.seedTimer, this.keptRetryTimer, this.tailTimer, this.adoptTimer, this.watcherTimer, ...this.oversizedTimers.values(), ...this.attributeRechecks.values(), ...[...this.lfsRetries.values()].map((retry) => retry.timer)]) if (timer) clearTimeout(timer);
+    this.oversizedTimers.clear();
+    this.attributeRechecks.clear();
+    // Kept (not due now): a run finishing meanwhile saves them as they are.
+    for (const retry of this.lfsRetries.values()) retry.timer = null;
+    this.timer = this.scanTimer = this.burstTimer = this.carryTimer = this.reportTimer = this.recheckTimer = this.seedTimer = this.keptRetryTimer = this.tailTimer = this.adoptTimer = this.watcherTimer = null;
+  }
+  /** Stops: no further cycle, the watcher closed, the work in progress
+   * finished, the state database closed. Repeatable. */
+  close() {
+    this.closing ??= (async () => {
+      this.halt();
+      this.watcher?.close();
+      await this.running?.catch(() => undefined);
+      await this.lockTail.catch(() => undefined);
+      await this.oversizedRun?.catch(() => undefined);
+      this.state.close();
+    })();
+    return this.closing;
+  }
+}
+
+/** A definite refusal of `prepareBranch`'s carry, with its evidence: the
+ * caller (an agent creating a branch) can fix it. */
+function carryRefusal(kind: "unsafe_content" | "large_diff", evidence: PublicationEvidence) {
+  const primary = evidence.refusals[0]!;
+  return Object.assign(new WorkspaceError(primary.code, refusalLine(primary, evidence.size), true), { evidence, kind });
+}
+/** A conflict as the state keeps it. */
+function conflictRow(conflict: MergeConflict, sequence: number): ConflictRow {
+  return { path: conflict.path, kind: conflict.kind, base: conflict.base, ours: conflict.ours, theirs: conflict.theirs, result: conflict.result, sequence };
+}
+/** A walk of `root` that counts what it yields into `measure`: directories
+ * (`root` included), and files and links as files. */
+async function* countWalk(walk: AsyncIterable<WalkItem>, root: string, measure: ScanMeasure): AsyncGenerator<WalkItem> {
+  measure.walked?.add(root);
+  for await (const item of walk) {
+    if (!("problem" in item)) {
+      if (item.kind === "dir") measure.directories = (measure.directories ?? 0) + 1;
+      else measure.files = (measure.files ?? 0) + 1;
+    }
+    yield item;
+  }
+}
+/** Bytes as a person reads them: "4.1 GiB", "512 KiB". */
+function formatBytes(bytes: number): string {
+  const units = ["bytes", "KiB", "MiB", "GiB", "TiB"];
+  let value = bytes, unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit++;
+  }
+  return unit === 0 ? `${bytes.toLocaleString("en-US")} bytes` : `${value.toFixed(value >= 10 ? 0 : 1)} ${units[unit]}`;
+}
+const CONFLICT_RULES: Record<string, string> = {
+  text: "both this worker and another one changed it since this worker last synchronized; conflict markers were written into it",
+  binary: "both this worker and another one changed this binary file; this worker's version stays on disk",
+  symlink: "both this worker and another one changed this symbolic link; this worker's version stays on disk",
+  file_directory: "is a file on one side and a directory on the other; this worker's version stays on disk",
+  delete_modify: "one side deleted it while the other changed it; this worker's version stays on disk",
+  mode: "both sides set its executable bit differently; this worker's mode stays",
+  too_large: "both sides changed it, and it is too large to merge line by line (over 32 MiB, or a result past the file limit); this worker's version stays on disk",
+  merge_failed: "both sides changed it and the line merge failed; this worker's version stays on disk",
+  first_copy: "this worker held the file before its first copy of the workspace arrived, and it differs from the synchronized one; this worker's version stays on disk",
+  ignored_tracked: "another worker stopped synchronizing it because its .gitignore change excludes it, but this worker's index tracks it; this worker's version stays on disk (confirm to synchronize it again, or delete it here first)",
+};
+/** A conflict from a case-only rename onto a name another worker holds:
+ * what is on disk depends on what conflicted. */
+function caseRenameRule(kind: MergeConflict["kind"] | "case_directory"): string {
+  const what = kind === "case_directory" ? "directory" : "file";
+  const rule = `this worker renamed a ${what} onto another worker's name that differs from it only in case, which this file system cannot hold beside it`;
+  // Deleting it instead deletes nothing elsewhere (`caseRestores`).
+  const resolve = `rename it back, or delete it (nothing is deleted elsewhere: this worker's own ${what} returns under its old name)`;
+  if (kind === "case_directory") return `${rule}; nothing of the two was merged; ${resolve}`;
+  return `${rule}; ${kind === "text" ? "conflict markers were written into it" : "this worker's version stays on disk"}; ${resolve}`;
+}
+/** A synchronization conflict as evidence. `caseCollision`: what a
+ * case-only rename onto another worker's name collided with. */
+function conflictRefusal(conflicts: Array<{ path: string; kind: MergeConflict["kind"] | "case_directory" }>, caseCollision?: (path: string) => { names: string[]; held: string } | null): PublicationRefusal {
+  return {
+    code: "sync_conflict",
+    rule: "Files both this worker and another worker changed since they last synchronized: text files hold conflict markers, other files keep this worker's version, until someone resolves them",
+    paths: conflicts.slice(0, 50).map((conflict) => {
+      const collision = caseCollision?.(conflict.path) ?? null;
+      return {
+        path: conflict.path.slice(0, 16_384),
+        rule: collision || conflict.kind === "case_directory" ? caseRenameRule(conflict.kind) : CONFLICT_RULES[conflict.kind] ?? "both this worker and another one changed it",
+        ...(collision ? { caseCollision: collision } : {}),
+      };
+    }),
+    omitted: Math.max(0, conflicts.length - 50),
+  };
+}

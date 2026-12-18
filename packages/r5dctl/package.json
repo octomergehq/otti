@@ -1,0 +1,40 @@
+{
+  "name": "@ricsam/r5dctl",
+  "version": "0.0.196",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/cjs/cli.cjs",
+  "module": "./dist/mjs/cli.mjs",
+  "types": "./dist/types/cli.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/types/cli.d.ts",
+      "import": "./dist/mjs/cli.mjs",
+      "require": "./dist/cjs/cli.cjs"
+    },
+    "./cli": {
+      "types": "./dist/types/cli.d.ts",
+      "import": "./dist/mjs/cli.mjs",
+      "require": "./dist/cjs/cli.cjs"
+    },
+    "./front-door": {
+      "types": "./dist/types/front-door.d.ts",
+      "import": "./dist/mjs/front-door.mjs",
+      "require": "./dist/cjs/front-door.cjs"
+    }
+  },
+  "bin": {
+    "r5dctl": "dist/cjs/main.cjs"
+  },
+  "scripts": {
+    "build": "bun ../../scripts/build.ts r5dctl",
+    "typecheck": "tsc --noEmit --project tsconfig.json"
+  },
+  "dependencies": {
+    "@ricsam/r5d-api": "workspace:*",
+    "dotenv": "^17",
+    "qrcode": "^1.5.4",
+    "ws": "^8.18.3"
+  }
+}

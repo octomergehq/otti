@@ -1,0 +1,21 @@
+{
+  "name": "@octomerge/otti-worker",
+  "version": "0.0.196",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "main": "./bin/otti-worker.mjs",
+  "exports": {
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "otti-worker": "bin/otti-worker.mjs"
+  },
+  "dependencies": {
+    "@ricsam/r5d-worker": "workspace:*"
+  },
+  "engines": {
+    "bun": ">=1.3.0",
+    "node": ">=18"
+  }
+}

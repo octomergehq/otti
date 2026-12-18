@@ -1,0 +1,52 @@
+#!/bin/zsh
+set -euo pipefail
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+# The commands the installer put on PATH: Octomerge's (otti, otti-worker),
+# or, on a VM whose release or registry has no front doors, the working
+# packages' own (r5dctl, r5d-worker).
+if whence -p otti-worker >/dev/null && whence -p otti >/dev/null; then
+  cli=otti
+  worker=otti-worker
+else
+  cli=r5dctl
+  worker=r5d-worker
+fi
+
+print "Worker __WORKER_LABEL__ for the macOS VM __VM_NAME__"
+print "Keep this Terminal open while the VM is available to agents."
+
+# The VM's r5d sign-in: one account credential, shared by the CLI and the
+# worker. A worker with a workspace needs Full access, so the VM asks for
+# it: `auth login --access full` stops at once when the saved credential allows
+# it, adds it in place to one that signs in but allows less (after approval),
+# and signs in afresh when the VM holds none or r5d refuses the saved one
+# (revoked by auth logout elsewhere or under Settings → CLI & API), so a revoked
+# or narrowed credential asks for a sign-in before the worker starts again.
+# The CLI runs it: the installer's global CLI is of the installed release,
+# while the global worker launcher may predate the worker's own `auth`.
+# A VM created for another r5d environment than Octomerge names it with
+# --base-url on both commands: the sign-in is saved for that server, and the
+# worker connects to it and updates from it.
+sign_in() {
+  "$cli" auth login --access full --no-open --no-qr --device-name "macOS VM (__VM_NAME__)"__BASE_URL_OPTION__
+}
+
+while true; do
+  print
+  until sign_in; do
+    print
+    read -r "?Sign-in did not complete. Press Return to try again, or close this window: " || exit 1
+  done
+  print
+  # Ctrl+C stops the worker; this window stays to report how it ended.
+  trap ':' INT
+  set +e
+  "$worker" start --label "__WORKER_LABEL__"__BASE_URL_OPTION__ --auto-update
+  worker_status=$?
+  set -e
+  trap - INT
+  print
+  print "$worker stopped with status $worker_status."
+  read -r "?Press Return to start the worker again (a refused credential asks for a new sign-in first), or close this window: " || exit "$worker_status"
+done

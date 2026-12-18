@@ -1,0 +1,10 @@
+The worker {{ .Values.label }} starts in {{ .Release.Namespace }}, as the pod {{ include "r5d-worker.fullname" . }}-0: Settings → Workers on {{ .Values.baseUrl }} shows it connected.
+
+  kubectl -n {{ .Release.Namespace }} logs -f statefulset/{{ include "r5d-worker.fullname" . }}
+
+Its home is the claim {{ include "r5d-worker.homeClaim" . }}: its sign-in, its workspace and caches. A restart, an upgrade
+or a new pod keeps them, and needs no new token; a new pod starts only once the old one has ended. helm uninstall keeps
+the claim too; delete it with
+kubectl -n {{ .Release.Namespace }} delete pvc {{ include "r5d-worker.homeClaim" . }} once its changes are published.
+
+A revoked sign-in or a used or expired token without a sign-in stops the worker with exit code 78; the log says what to do.

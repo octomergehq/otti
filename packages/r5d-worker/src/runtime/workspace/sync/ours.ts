@@ -1,0 +1,491 @@
+import fs from "node:fs/promises";
+import { constants } from "node:fs";
+import path from "node:path";
+import { WORKSPACE_LIMITS, workspacePathViolation, type FileMode, type TreeMode } from "./format";
+import { DirectoryEntriesError, STREAM_BYTES, type LocalObjectStore } from "./objects";
+import { directoryEntriesProblem, fileRuleProblem, type RuleProblem } from "./checks";
+import { POINTER_BYTES } from "./oversized";
+import { foldName } from "./case-collisions";
+import type { StatRow } from "./state";
+import { editTree, entryAt, isDirectoryMode, listFiles, parentOf, sameEntry, within, type FileEntry } from "./tree";
+
+/** What the walk reports of one synchronized entry on disk; `tracked`: its
+ * checkout's index tracks it (when known). */
+export type DiskEntry = { path: string; kind: "file" | "link" | "dir"; mode: TreeMode; size: number; mtimeNs: bigint; ctimeNs: bigint; ino: bigint; target?: Uint8Array; tracked?: boolean };
+/** A name the walk could not take (not UTF-8, or breaking the path rules),
+ * or an entry the worker's account cannot read (`unsafe_file`). */
+export type DiskProblem = { problem: true; code: "unsafe_path" | "unsafe_file"; path: string; hex?: string; rule: string };
+/** The engine's view of the disk: the synchronization scope and the walk. */
+export interface DiskSource {
+  decide(path: string, isDirectory: boolean): Promise<"included" | "excluded" | "tracked-only">;
+  /** Everything synchronized beneath a real, included directory. */
+  walk(directory: string): AsyncIterable<DiskEntry | DiskProblem>;
+  checkoutOf(path: string): string | null;
+  /** Whether the checkout's index tracks the file or link. */
+  isTracked(path: string): Promise<boolean>;
+  /** Whether this worker's own Git wrote the file (a tracked file over the
+   * limit it holds a record of): no opinion over the limit, also once the
+   * index no longer lists it (a history step deleted it), never a stop. */
+  gitProvided?(path: string): boolean;
+  /** Whether the file (its blob `id`, and its content when it was read) is
+   * a Git LFS pointer its checkout's Git left in the file's place: its index
+   * blob, a pointer, where the attributes name the `lfs` filter. */
+  keptLfsPointer?(path: string, id: string, content?: Uint8Array): Promise<boolean>;
+}
+
+/** Racy timestamps: an entry recorded within this long of its file's last
+ * change is hashed again the next time it is looked at. */
+const RACY_NS = 2_000_000_000n;
+const STAT_CONCURRENCY = 32;
+
+export type OursInput = {
+  store: LocalObjectStore;
+  workspaceRoot: string;
+  /** Ours as the stat cache knows it: the disk tree the last cycle saved. */
+  previous: string;
+  stat: (path: string) => StatRow | null;
+  source: DiskSource;
+  /** Settled dirty paths, and directories to scan whole (`""`: everything). */
+  paths: Iterable<string>;
+  scans: Iterable<string>;
+  /** Paths left out of this cycle (a checkout whose removal waits for a process). */
+  excluded: (path: string) => boolean;
+  keepEmpty: (directory: string) => boolean;
+  now?: () => bigint;
+  /** A case-insensitive file system: a named path exists only as its
+   * directory spells it (`lstat` of another case would find the file). */
+  caseInsensitive?: boolean;
+};
+export type OursChange = { path: string; before: FileEntry | null; after: FileEntry | null };
+export type OursResult = {
+  root: string;
+  changes: OursChange[];
+  /** The stat cache's new rows (null: remove the row). */
+  stats: Map<string, StatRow | null>;
+  /** What the changed files are, for the large-content measure. */
+  files: Map<string, { kind: "file" | "link"; size: number }>;
+  problems: RuleProblem[];
+  /** Paths that changed while they were read: still dirty. */
+  unsettled: string[];
+  /** Tracked files over the file limit (`WORKSPACE_LIMITS.fileBytes`): no
+   * opinion, never synchronized (each worker has them from Git). */
+  oversized: string[];
+  /** Git LFS pointers in tracked files' places (`keptLfsPointer`): no
+   * opinion, never published as the files' content. */
+  lfsPointers: string[];
+};
+
+const sameStat = (row: StatRow, entry: DiskEntry) =>
+  row.size === entry.size && row.mtime === String(entry.mtimeNs) && row.ctime === String(entry.ctimeNs) && row.ino === String(entry.ino) && row.mode === entry.mode;
+const wallNs = () => BigInt(Date.now()) * 1_000_000n;
+const byPath = (left: string, right: string) => (left < right ? -1 : left > right ? 1 : 0);
+
+/** The directories of the list that no other one of it contains, in path
+ * order. Linear in the list (each path's ancestors are looked up), as the
+ * subtrees a watcher leaves unwatched can be many. */
+function outermost(directories: Iterable<string>): string[] {
+  const sorted = [...new Set(directories)].sort(byPath);
+  if (sorted[0] === "") return [""];
+  const kept = new Set<string>();
+  for (const directory of sorted) {
+    let contained = false;
+    for (let ancestor = parentOf(directory); ancestor && !contained; ancestor = parentOf(ancestor)) contained = kept.has(ancestor);
+    if (!contained) kept.add(directory);
+  }
+  return [...kept];
+}
+
+/**
+ * Builds ours: the previous disk tree with the settled dirty paths read from
+ * disk again. A file whose stat data equals its verified cache entry keeps
+ * its blob; any other file or link is hashed into the local store. A
+ * directory scanned whole loses every entry the walk no longer yields
+ * (deleted, or now excluded). Nothing on disk is changed.
+ */
+export async function buildOurs(input: OursInput): Promise<OursResult> {
+  const { store, source, previous } = input;
+  const now = input.now ?? wallNs;
+  const changes = new Map<string, FileEntry | null>();
+  const stats = new Map<string, StatRow | null>();
+  const files = new Map<string, { kind: "file" | "link"; size: number }>();
+  const problems: RuleProblem[] = [];
+  const unsettled = new Set<string>();
+  const oversized = new Set<string>();
+  const lfsPointers = new Set<string>();
+  const real = new Map<string, boolean>();
+  /** Directories scanned whole in this build: paths beneath them are done. */
+  const scanned: string[] = [];
+  const checkout = (file: string) => {
+    const root = source.checkoutOf(file);
+    return root ? { checkout: root } : {};
+  };
+
+  /** Whether `directory` and each of its ancestors is a real directory. */
+  const realDirectory = async (directory: string) => {
+    let current = "";
+    for (const part of directory ? directory.split("/") : []) {
+      current = current ? `${current}/${part}` : part;
+      let known = real.get(current);
+      if (known === undefined) {
+        known = await fs.lstat(path.join(input.workspaceRoot, current)).then((stat) => stat.isDirectory(), () => false);
+        real.set(current, known);
+      }
+      if (!known) return false;
+    }
+    return true;
+  };
+  /** Whether the disk spells each name of `file` as `file` does (on a
+   * case-insensitive file system, else always): another spelling of an
+   * existing name, also of one of its directories, is no such path (`lstat`
+   * would find the other spelling's entry). Listings read once per build. */
+  const listings = new Map<string, Promise<Set<string> | null>>();
+  const listing = (directory: string) => {
+    let names = listings.get(directory);
+    if (!names) listings.set(directory, (names = fs.readdir(path.join(input.workspaceRoot, directory)).then((found) => new Set(found), () => null)));
+    return names;
+  };
+  const spelled = async (file: string) => {
+    if (!input.caseInsensitive || !file) return true;
+    let directory = "";
+    for (const name of file.split("/")) {
+      if (!(await listing(directory))?.has(name)) return false;
+      directory = directory ? `${directory}/${name}` : name;
+    }
+    return true;
+  };
+  /** The path the disk holds under another spelling of `file` (each name as
+   * its directory spells it), or null: a case-only rename here, or an event
+   * that names the path as it was written rather than as the disk spells it. */
+  const diskSpelling = async (file: string): Promise<string | null> => {
+    let directory = "";
+    for (const name of file.split("/")) {
+      const names = await listing(directory);
+      if (!names) return null;
+      const folded = foldName(name);
+      const found = names.has(name) ? name : [...names].find((other) => foldName(other) === folded);
+      if (!found) return null;
+      directory = directory ? `${directory}/${found}` : found;
+    }
+    return directory === file ? null : directory;
+  };
+  /** The paths ours holds under other spellings of `file`'s names (on a
+   * case-insensitive file system), of the file or of one of its
+   * directories: a case-only rename here that an event named only by its
+   * new spelling (macOS names a renamed path as the disk spells it now).
+   * The disk holds one spelling only, so they are read again: gone, or the
+   * disk's spelling. Trees read once per build. */
+  type Spellings = Map<string, Array<{ name: string; tree: string | null }>>;
+  const byFold = new Map<string, Promise<Spellings>>();
+  const spellingsOf = (tree: string): Promise<Spellings> => {
+    let known = byFold.get(tree);
+    if (!known) {
+      known = store.tree(tree).then((entries) => {
+        const map: Spellings = new Map();
+        for (const entry of entries) map.set(foldName(entry.name), [...(map.get(foldName(entry.name)) ?? []), { name: entry.name, tree: isDirectoryMode(entry.mode) ? entry.id : null }]);
+        return map;
+      });
+      byFold.set(tree, known);
+    }
+    return known;
+  };
+  const otherSpellings = async (file: string): Promise<string[]> => {
+    if (!input.caseInsensitive || !file) return [];
+    const found: string[] = [];
+    let tree: string | null = previous;
+    let directory = "";
+    for (const name of file.split("/")) {
+      if (!tree) break;
+      const names: Spellings = await spellingsOf(tree);
+      let next: string | null = null;
+      for (const entry of names.get(foldName(name)) ?? []) {
+        if (entry.name === name) next = entry.tree;
+        else found.push(directory ? `${directory}/${entry.name}` : entry.name);
+      }
+      tree = next;
+      directory = directory ? `${directory}/${name}` : name;
+    }
+    return found;
+  };
+  /** Reads those other spellings of `file` again (`otherSpellings`). */
+  const respell = async (file: string) => {
+    for (const other of await otherSpellings(file)) {
+      if (scanned.some((directory) => within(other, directory))) continue;
+      const entry = await single(other, false, false);
+      if (entry) await consider(entry);
+    }
+  };
+  /** Paths this worker does not synchronize (its ignore rules, its
+   * `info/exclude`, an index not read yet, its case folding): no opinion. A
+   * scope that differs between workers never deletes anything, so ours keeps
+   * what it held there, and a path that comes into scope later is merged
+   * then. */
+  const outOfScope = async (file: string, isDirectory: boolean) => (await source.decide(file, isDirectory)) === "excluded";
+  /** Removes `file` from ours, and every file beneath it if it was a
+   * directory, where this worker synchronizes it. */
+  const remove = async (file: string) => {
+    const before = await entryAt(store, previous, file);
+    if (before && isDirectoryMode(before.mode)) {
+      if (await outOfScope(file, true)) return;
+      for await (const inner of listFiles(store, before.id, file))
+        if (!input.excluded(inner.path) && !(await outOfScope(inner.path, false))) {
+          changes.set(inner.path, null);
+          stats.set(inner.path, null);
+        }
+      return;
+    }
+    if (before && (await outOfScope(file, false))) return;
+    if (before) changes.set(file, null);
+    stats.set(file, null);
+  };
+  const consider = async (entry: DiskEntry) => {
+    if (entry.kind === "dir") return;
+    // A tracked file over the file limit is never synchronized: no opinion
+    // (ours keeps what it held, the snapshot its last version), and no stop.
+    // So is one this worker's Git wrote that the index no longer lists.
+    if (entry.kind === "file" && entry.size > WORKSPACE_LIMITS.fileBytes && ((entry.tracked ?? (await source.isTracked(entry.path))) || source.gitProvided?.(entry.path))) {
+      oversized.add(entry.path);
+      return;
+    }
+    const cached = input.stat(entry.path);
+    let id: string;
+    let row: StatRow | null = null;
+    let content: Uint8Array | undefined;
+    if (cached && cached.verified && sameStat(cached, entry)) id = cached.id;
+    else {
+      const read = await readEntry(input.workspaceRoot, entry, store);
+      if (read === "changed") return void unsettled.add(entry.path);
+      if (read === "gone") return remove(entry.path);
+      if (read === "unreadable") return void problems.push({ code: "unsafe_file", path: entry.path, rule: "cannot be read by the worker's account (permission denied)", ...checkout(entry.path) });
+      const problem = fileRuleProblem({ path: entry.path, kind: entry.kind, size: read.size, target: entry.kind === "link" ? read.data : undefined }, source.checkoutOf(entry.path));
+      if (problem) return void problems.push(problem);
+      id = read.id ?? (await store.putBlob(read.data!));
+      content = read.data;
+      const changed = entry.mtimeNs > entry.ctimeNs ? entry.mtimeNs : entry.ctimeNs;
+      row = {
+        path: entry.path, size: entry.size, mtime: String(entry.mtimeNs), ctime: String(entry.ctimeNs), ino: String(entry.ino),
+        mode: entry.mode as FileMode, id, verified: now() - changed >= RACY_NS,
+      };
+    }
+    // A Git LFS pointer that this worker's Git checked out in a tracked
+    // file's place (no git-lfs here): no opinion, like a tracked file over
+    // the limit. The snapshot keeps the real content, never the pointer.
+    if (entry.kind === "file" && entry.size >= POINTER_BYTES.min && entry.size <= POINTER_BYTES.max && source.keptLfsPointer && (await source.keptLfsPointer(entry.path, id, content))) {
+      lfsPointers.add(entry.path);
+      return;
+    }
+    if (row) stats.set(entry.path, row);
+    const after: FileEntry = { mode: entry.mode as FileMode, id };
+    const before = await entryAt(store, previous, entry.path);
+    // A directory replaced by a file: the directory's files leave the cache.
+    if (before && isDirectoryMode(before.mode)) for await (const inner of listFiles(store, before.id, entry.path)) stats.set(inner.path, null);
+    if (!sameEntry(before, after)) {
+      changes.set(entry.path, after);
+      files.set(entry.path, { kind: entry.kind, size: entry.size });
+    }
+  };
+  /** One file, link or directory named on its own (a dirty path): a file or
+   * link to consider, or done here (a directory scanned, a path removed). */
+  const single = async (file: string, followed = false, siblings = true): Promise<DiskEntry | null> => {
+    if (input.excluded(file)) return null;
+    // A name the path rules refuse is the walk's to report, with its bytes:
+    // its directory is scanned.
+    if (workspacePathViolation(file)) {
+      let parent = file;
+      do parent = parent.includes("/") ? parent.slice(0, parent.lastIndexOf("/")) : "";
+      while (parent && workspacePathViolation(parent));
+      if (!scanned.some((directory) => within(parent, directory))) {
+        await scan(parent);
+        scanned.push(parent);
+      }
+      return null;
+    }
+    if (siblings) await respell(file);
+    const asSpelled = await spelled(file);
+    const stat = (await realDirectory(file.includes("/") ? file.slice(0, file.lastIndexOf("/")) : "")) && asSpelled
+      ? await fs.lstat(path.join(input.workspaceRoot, file), { bigint: true }).catch(() => null)
+      : null;
+    const kind = !stat ? null : stat.isDirectory() ? "dir" : stat.isFile() ? "file" : stat.isSymbolicLink() ? "link" : null;
+    // Gone, or no longer a type that synchronizes: a deletion where this
+    // worker synchronizes the path (`remove` decides). Spelled otherwise on
+    // disk (a case-insensitive file system): the disk's spelling is read.
+    if (!kind) {
+      await remove(file);
+      const actual = !asSpelled && !followed ? await diskSpelling(file) : null;
+      return actual ? single(actual, true, false) : null;
+    }
+    // Out of this worker's scope: no opinion, ours keeps what it held.
+    if (await outOfScope(file, kind === "dir")) return null;
+    if (kind === "dir") {
+      await scan(file, false, false);
+      return null;
+    }
+    return {
+      path: file, kind, size: Number(stat!.size), mtimeNs: stat!.mtimeNs, ctimeNs: stat!.ctimeNs, ino: stat!.ino,
+      mode: kind === "link" ? "120000" : (Number(stat!.mode) & 0o100) !== 0 ? "100755" : "100644",
+    };
+  };
+  /** A directory whole: every synchronized entry beneath it, then what is
+   * gone (never what this worker only does not synchronize). */
+  const scan = async (directory: string, followed = false, siblings = true): Promise<void> => {
+    if (siblings && directory) await respell(directory);
+    // A directory the disk spells otherwise (case-insensitive): what ours
+    // holds under this spelling is gone, the disk's spelling is scanned.
+    if (directory && !(await spelled(directory))) {
+      await remove(directory);
+      const actual = followed ? null : await diskSpelling(directory);
+      if (actual && !input.excluded(actual)) await scan(actual, true, false);
+      return;
+    }
+    if (directory) {
+      if (await realDirectory(directory)) {
+        if (await outOfScope(directory, true)) return;
+      } else {
+        // A file or link where the directory was is a single entry.
+        const stat = await fs.lstat(path.join(input.workspaceRoot, directory)).catch(() => null);
+        if (stat && !stat.isDirectory() && (await realDirectory(directory.includes("/") ? directory.slice(0, directory.lastIndexOf("/")) : ""))) {
+          await remove(directory);
+          const entry = await single(directory);
+          if (entry) await consider(entry);
+          return;
+        }
+        return remove(directory);
+      }
+    }
+    const seen = new Set<string>();
+    let batch: DiskEntry[] = [];
+    const flush = async () => {
+      await Promise.all(batch.map(consider));
+      batch = [];
+    };
+    for await (const item of source.walk(directory)) {
+      if ("problem" in item) {
+        problems.push({ code: item.code, path: item.path, ...(item.hex ? { hex: item.hex } : {}), rule: item.rule, ...checkout(item.path) });
+        continue;
+      }
+      if (item.kind === "dir" || input.excluded(item.path)) continue;
+      seen.add(item.path);
+      batch.push(item);
+      if (batch.length >= STAT_CONCURRENCY) await flush();
+    }
+    await flush();
+    const subtree = await entryAt(store, previous, directory);
+    if (!subtree) return;
+    if (!isDirectoryMode(subtree.mode)) {
+      // Ours held a file where a directory is now.
+      changes.set(directory, null);
+      stats.set(directory, null);
+      return;
+    }
+    // What the walk did not yield is gone, unless this worker does not
+    // synchronize it (then ours keeps it: no opinion), or it is a tracked
+    // file over the file limit (no opinion either).
+    for await (const file of listFiles(store, subtree.id, directory))
+      if (!seen.has(file.path) && !oversized.has(file.path) && !input.excluded(file.path) && !unsettled.has(file.path) && !(await outOfScope(file.path, false))) {
+        changes.set(file.path, null);
+        stats.set(file.path, null);
+      }
+  };
+
+  const scans = outermost(input.scans);
+  for (const directory of scans) await scan(directory);
+  // In path order, so a directory comes before the paths beneath it, which
+  // its scan already took.
+  scanned.push(...scans);
+  let batch: DiskEntry[] = [];
+  for (const file of [...new Set(input.paths)].filter(Boolean).sort(byPath)) {
+    if (scanned.some((directory) => within(file, directory))) continue;
+    const entry = await single(file);
+    if (!entry) {
+      if (await fs.lstat(path.join(input.workspaceRoot, file)).then((stat) => stat.isDirectory(), () => false)) scanned.push(file);
+      continue;
+    }
+    batch.push(entry);
+    if (batch.length >= STAT_CONCURRENCY) {
+      await Promise.all(batch.map(consider));
+      batch = [];
+    }
+  }
+  await Promise.all(batch.map(consider));
+
+  let ordered = [...changes].sort(([left], [right]) => byPath(left, right));
+  // A directory past the directory limit can never be committed, and no
+  // tree of it can be read back (`TreeDecoder`): its changes stay out (ours
+  // keeps what it held there, and the stat cache too, so its files are read
+  // again once it is back under the limit), and it is a problem that stops
+  // the worker, named as storage names it.
+  let root: string;
+  for (;;) {
+    try {
+      root = await editTree(store, previous, ordered, input.keepEmpty);
+      break;
+    } catch (error) {
+      if (!(error instanceof DirectoryEntriesError)) throw error;
+      const directory = error.directory;
+      problems.push(directoryEntriesProblem(directory, error.entries, error.limit, source.checkoutOf(directory)));
+      ordered = ordered.filter(([file]) => !within(file, directory));
+      for (const file of [...stats.keys()]) if (within(file, directory)) stats.delete(file);
+      for (const file of [...files.keys()]) if (within(file, directory)) files.delete(file);
+    }
+  }
+  const before = new Map<string, FileEntry | null>();
+  for (const [file] of ordered) {
+    const entry = await entryAt(store, previous, file);
+    before.set(file, entry && !isDirectoryMode(entry.mode) ? (entry as FileEntry) : null);
+  }
+  // A path looked at twice (named, then inside a directory scanned for a
+  // refused name) is one problem.
+  const seenProblems = new Set<string>();
+  const unique = problems.filter((problem) => {
+    const key = `${problem.code}\0${problem.hex ?? problem.path}`;
+    if (seenProblems.has(key)) return false;
+    seenProblems.add(key);
+    return true;
+  });
+  return {
+    root,
+    changes: ordered.map(([file, after]) => ({ path: file, before: before.get(file) ?? null, after })).filter((change) => !sameEntry(change.before, change.after)),
+    stats, files, problems: unique, unsettled: [...unsettled].sort(byPath), oversized: [...oversized].sort(byPath), lfsPointers: [...lfsPointers].sort(byPath),
+  };
+}
+
+/** A file's or link's content, read so that a concurrent change is noticed:
+ * the stat data before and after the read must equal the walk's. A file of
+ * `STREAM_BYTES` or more is stored as it is read (its id answered, its
+ * content never whole in memory). */
+async function readEntry(root: string, entry: DiskEntry, store: LocalObjectStore): Promise<{ data?: Buffer; id?: string; size: number } | "changed" | "gone" | "unreadable"> {
+  const absolute = path.join(root, entry.path);
+  try {
+    if (entry.kind === "link") {
+      const data = await fs.readlink(absolute, { encoding: "buffer" });
+      const after = await fs.lstat(absolute, { bigint: true });
+      if (!after.isSymbolicLink() || after.mtimeNs !== entry.mtimeNs || after.ino !== entry.ino) return "changed";
+      return { data, size: data.length };
+    }
+    // Too large to carry: the file rule refuses it by its size.
+    if (entry.size > WORKSPACE_LIMITS.fileBytes) return { data: Buffer.alloc(0), size: entry.size };
+    const handle = await fs.open(absolute, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const before = await handle.stat({ bigint: true });
+      if (!before.isFile() || before.ino !== entry.ino || before.size !== BigInt(entry.size) || before.mtimeNs !== entry.mtimeNs) return "changed";
+      const unchanged = async () => {
+        const after = await handle.stat({ bigint: true });
+        return after.size === before.size && after.mtimeNs === before.mtimeNs && after.ctimeNs === before.ctimeNs;
+      };
+      if (entry.size >= STREAM_BYTES) {
+        const id = await store.putBlobHandle(handle, entry.size, unchanged);
+        return id ? { id, size: entry.size } : "changed";
+      }
+      const data = await handle.readFile();
+      if (BigInt(data.length) !== before.size || !(await unchanged())) return "changed";
+      return { data, size: data.length };
+    } finally {
+      await handle.close();
+    }
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return "gone";
+    if (code === "EACCES" || code === "EPERM") return "unreadable";
+    if (code === "ELOOP" || code === "EISDIR" || code === "ENXIO") return "changed";
+    throw error;
+  }
+}

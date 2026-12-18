@@ -1,0 +1,120 @@
+# An Octomerge worker on Kubernetes: a Secret with its one-time enrollment
+# token, a volume for its home and a StatefulSet of one pod. Settings → Workers
+# makes the token and shows this file with your label, address and version.
+# Replace my-worker, the token and the address, then:
+#
+#   kubectl apply -f kubernetes.yaml
+#   kubectl logs -f statefulset/my-worker
+#
+# latest is the image of Octomerge's current release, which the worker
+# updates from by itself; with it, Kubernetes pulls the image again for each
+# new pod. A version's own tag, such as the one Settings shows, never changes.
+#
+# The token works once, within an hour. The first start saves the worker's
+# sign-in on the volume, so a new pod needs no new token; the Secret can go.
+# A newer image is a new tag of ghcr.io/octomergehq/otti-worker.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: my-worker-enroll
+type: Opaque
+stringData:
+  token: r5de_REPLACE_WITH_YOUR_TOKEN
+---
+# The worker's home, /home/r5d: its sign-in, its workspace and caches.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: my-worker-home
+spec:
+  accessModes:
+    - ReadWriteOnce
+  # storageClassName: your-storage-class
+  resources:
+    requests:
+      storage: 20Gi
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: my-worker
+  labels:
+    # The image's name before otti-worker. It stays: a StatefulSet's selector
+    # never changes.
+    app.kubernetes.io/name: r5d-worker
+    app.kubernetes.io/instance: my-worker
+spec:
+  # One worker on its volume, never two. The pod has a fixed name
+  # (my-worker-0), so its replacement starts only once the old pod has ended:
+  # after an update, kubectl delete pod or a node drain alike. A Deployment
+  # would start the replacement while the old pod still holds the volume.
+  replicas: 1
+  # Parallel: an update or a rollout restart also replaces a pod that isn't
+  # ready, such as one restarting with exit code 78. With one pod and its
+  # fixed name, it still never runs two.
+  podManagementPolicy: Parallel
+  # The pod gets no DNS name: the worker takes no inbound connections, so
+  # there is no Service.
+  serviceName: my-worker
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: r5d-worker
+      app.kubernetes.io/instance: my-worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: r5d-worker
+        app.kubernetes.io/instance: my-worker
+    spec:
+      # Agents run any command here: no Kubernetes API credential, no service variables.
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # Time to end its commands and release its workspace on a stop.
+      terminationGracePeriodSeconds: 90
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        runAsNonRoot: true
+        fsGroup: 1000
+        # Give the volume to the worker's group once, when its root doesn't
+        # match: a recursive change on every start would give the group access
+        # to the worker's private directories, which it then refuses
+        # (insecure_directory).
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: worker
+          image: ghcr.io/octomergehq/otti-worker:latest
+          env:
+            - name: OTTI_BASE_URL
+              value: https://octomerge.dev
+            - name: OTTI_WORKER_LABEL
+              value: my-worker
+            # For a token made for a Remote:
+            # - name: OTTI_WORKER_REMOTE
+            #   value: "1"
+            # - name: OTTI_WORKER_DESCRIPTION
+            #   value: Kubernetes worker in my cluster
+            - name: OTTI_ENROLL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: my-worker-enroll
+                  key: token
+                  optional: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 250m
+              memory: 1Gi
+          volumeMounts:
+            - name: home
+              mountPath: /home/r5d
+      volumes:
+        - name: home
+          persistentVolumeClaim:
+            claimName: my-worker-home

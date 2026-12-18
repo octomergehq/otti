@@ -1,0 +1,54 @@
+# An Octomerge worker. Settings → Workers on your Octomerge makes the
+# enrollment token and shows these values with your environment's address and
+# version.
+
+# The worker's label: the one its enrollment token was made for.
+label: ""
+# Your Octomerge's address.
+baseUrl: https://octomerge.dev
+# The one-time enrollment token (r5de_…), kept in a Secret the chart makes
+# (key `token`). It works once, within an hour of its creation. The first
+# start exchanges it for the worker's sign-in, saved on the volume, so later
+# starts need none. Empty it once the worker is enrolled: that removes the
+# Secret, and the worker's new pod starts without the token.
+#   helm upgrade <release> oci://ghcr.io/octomergehq/charts/otti-worker --version <version> --reuse-values --set enrollToken=
+enrollToken: ""
+# Or the name of a Secret of your own that holds the token under the key `token`.
+existingSecret: ""
+# true when the token was made for a Remote: agents' commands and file tools
+# without a workspace, and none of your secrets.
+remote: false
+# What the machine is for, in one line of at most 200 characters; agents read it.
+description: ""
+
+image:
+  # A `helm upgrade` with --reuse-values or with its values file keeps the
+  # repository a release was installed with.
+  repository: ghcr.io/octomergehq/otti-worker
+  # The chart's appVersion, the CLI version it was released with, when empty.
+  tag: ""
+  pullPolicy: IfNotPresent
+# For an image in a private registry: [{name: SECRET}].
+imagePullSecrets: []
+
+persistence:
+  # The worker's home, /home/r5d: its sign-in, its workspace with your
+  # checkouts, and caches. helm uninstall keeps it (see NOTES.txt).
+  size: 20Gi
+  # The cluster's default storage class when empty. ReadWriteOnce.
+  storageClass: ""
+
+# The agents' commands run in this container: builds and tests need room.
+resources:
+  requests:
+    cpu: 250m
+    memory: 1Gi
+
+# How long a stopping worker gets to end its commands and release its
+# workspace before Kubernetes kills it. A killed worker leaves its workspace
+# locked until its retained state is reviewed.
+terminationGracePeriodSeconds: 90
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

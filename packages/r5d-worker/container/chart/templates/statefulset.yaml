@@ -1,0 +1,104 @@
+{{- $label := required "label: the worker label the enrollment token was made for" .Values.label -}}
+{{- $baseUrl := required "baseUrl: your server's address, such as https://octomerge.dev" .Values.baseUrl -}}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "r5d-worker.fullname" . }}
+  labels:
+    {{- include "r5d-worker.labels" . | nindent 4 }}
+spec:
+  # One worker on its volume, never two. The pod has a fixed name
+  # (<release>-0), so its replacement starts only once the old pod has ended:
+  # after helm upgrade, kubectl delete pod or a node drain alike. A Deployment
+  # would start the replacement while the old pod still holds the volume.
+  replicas: 1
+  # Parallel: an upgrade or a rollout restart also replaces a pod that isn't
+  # ready, such as one restarting with exit code 78. With one pod and its
+  # fixed name, it still never runs two.
+  podManagementPolicy: Parallel
+  # The pod gets no DNS name: the worker takes no inbound connections, so
+  # there is no Service.
+  serviceName: {{ include "r5d-worker.fullname" . }}
+  selector:
+    matchLabels:
+      {{- include "r5d-worker.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "r5d-worker.selectorLabels" . | nindent 8 }}
+    spec:
+      # Agents run any command here: no Kubernetes API credential, no service variables.
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # Time to end its commands and release its workspace on a stop.
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        runAsNonRoot: true
+        fsGroup: 1000
+        # Give the volume to the worker's group once, when its root doesn't
+        # match: a recursive change on every start would give the group access
+        # to the worker's private directories, which it then refuses
+        # (insecure_directory).
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: worker
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - name: OTTI_BASE_URL
+              value: {{ $baseUrl | quote }}
+            - name: OTTI_WORKER_LABEL
+              value: {{ $label | quote }}
+            {{- if .Values.remote }}
+            - name: OTTI_WORKER_REMOTE
+              value: "1"
+            {{- end }}
+            {{- with .Values.description }}
+            - name: OTTI_WORKER_DESCRIPTION
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if or .Values.enrollToken .Values.existingSecret }}
+            # Used at the first start only; the Secret can go once the worker enrolled.
+            - name: OTTI_ENROLL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "r5d-worker.tokenSecret" . }}
+                  key: token
+                  optional: true
+            {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: home
+              mountPath: /home/r5d
+      volumes:
+        - name: home
+          persistentVolumeClaim:
+            claimName: {{ include "r5d-worker.homeClaim" . }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

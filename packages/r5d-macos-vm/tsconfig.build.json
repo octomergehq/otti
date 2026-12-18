@@ -1,0 +1,15 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "rootDir": "src",
+    "outDir": "dist/types",
+    "declaration": true,
+    "emitDeclarationOnly": true,
+    "paths": {
+      "@ricsam/r5d-api/*": [
+        "../r5d-api/dist/types/*"
+      ]
+    }
+  }
+}

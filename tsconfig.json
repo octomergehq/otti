@@ -1,0 +1,34 @@
+{
+  // The options every package's tsconfig.json extends, and this repository's
+  // own scripts. `@ricsam/r5d-api` resolves to its sources, as installs
+  // resolve it to the published package.
+  "compilerOptions": {
+    "lib": ["ESNext", "DOM", "DOM.Iterable"],
+    "target": "ESNext",
+    "module": "Preserve",
+    "moduleDetection": "force",
+    "jsx": "react-jsx",
+    "allowJs": true,
+
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
+    "noEmit": true,
+
+    "strict": true,
+    "skipLibCheck": true,
+    "noFallthroughCasesInSwitch": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+
+    "paths": {
+      "@ricsam/r5d-api": ["./packages/r5d-api/src/index.ts"],
+      "@ricsam/r5d-api/*": ["./packages/r5d-api/src/*"]
+    },
+
+    "noUnusedLocals": false,
+    "noUnusedParameters": false,
+    "noPropertyAccessFromIndexSignature": false
+  },
+  "include": ["scripts/**/*.ts"]
+}

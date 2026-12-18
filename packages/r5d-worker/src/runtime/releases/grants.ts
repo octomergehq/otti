@@ -1,0 +1,159 @@
+import type { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
+import { realpathSync } from "node:fs";
+import { isAbsolute, relative } from "node:path";
+import { canonicalJson, negotiateProtocol, type RuntimeHello } from "@ricsam/r5d-api/runtime-protocol";
+import {
+  AdapterGrant,
+  ExecutorError,
+  EXECUTOR_CAPABILITY,
+  type AdapterRegistration,
+  type Principal,
+  type ResolvedConfig,
+} from "../protocol";
+
+export const digest = (value: unknown): string => createHash("sha256").update(canonicalJson(value)).digest("hex");
+/** Who an adapter is: the identity the server minted for it, the principal it
+ * speaks as and the secret it authenticates with. An upgrade may never change
+ * any of it. Everything else the grant carries moves with a new build: the
+ * attested artifact, and the delegated scope, which the caller's own
+ * `grant_scope_exceeded` check above has already bounded to what the controller
+ * holds. A worker that adopts a different workspace layout between releases
+ * restates its `cwdRoots` exactly this way. */
+const grantIdentity = (grant: AdapterGrant) => ({
+  installationId: grant.installationId,
+  workerId: grant.workerId,
+  hello: grant.hello,
+  id: grant.principal.id,
+  ownerId: grant.principal.ownerId,
+  role: grant.principal.role,
+  tokenHash: grant.principal.tokenHash,
+});
+type Row = { id: string; grant_json: string; digest: string; state: "registered" | "retired" };
+
+/** Keeper-owned registry. Durable tombstones prevent token/owner/release rebinding after retirement. */
+export class AdapterGrantRegistry {
+  constructor(
+    private readonly db: Database,
+    private readonly config: ResolvedConfig,
+  ) {
+    db.exec(`CREATE TABLE IF NOT EXISTS adapter_grants (
+      id TEXT PRIMARY KEY, owner TEXT NOT NULL UNIQUE, release TEXT NOT NULL UNIQUE,
+      grant_json TEXT NOT NULL, digest TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('registered','retired')))`);
+    for (const row of this.rows()) {
+      const written = JSON.parse(row.grant_json),
+        grant = AdapterGrant.parse(written);
+      // The digest covers the JSON as it was written, which for a grant an
+      // older release stored lists a lane that parsing drops.
+      if (
+        digest(written) !== row.digest ||
+        grant.installationId !== config.installationId ||
+        grant.workerId !== config.workerId ||
+        config.principals.some((p) => p.id === grant.principal.id || p.ownerId === grant.principal.ownerId)
+      )
+        throw new ExecutorError("grant_store_conflict");
+    }
+  }
+  private rows(): Row[] {
+    return this.db.query("SELECT * FROM adapter_grants").all() as Row[];
+  }
+  find(id: string): AdapterGrant | undefined {
+    const row = this.rows().find((row) => row.id === id && row.state === "registered");
+    return row ? AdapterGrant.parse(JSON.parse(row.grant_json)) : undefined;
+  }
+  hasOwner(owner: string): boolean {
+    return this.rows().some(
+      (row) => row.state === "registered" && AdapterGrant.parse(JSON.parse(row.grant_json)).principal.ownerId === owner,
+    );
+  }
+  list(): AdapterRegistration[] {
+    return this.rows().map((row) => {
+      const grant = AdapterGrant.parse(JSON.parse(row.grant_json));
+      return {
+        principalId: row.id,
+        ownerId: grant.principal.ownerId,
+        releaseId: grant.hello.releaseId,
+        artifactDigest: grant.artifactDigest,
+        grantDigest: row.digest,
+        state: row.state,
+      };
+    });
+  }
+  register(controller: Principal, input: AdapterGrant, keeperHello: RuntimeHello, authoritativeOwner?: string): AdapterRegistration {
+    if (controller.role !== "controller") throw new ExecutorError("forbidden");
+    const grant = AdapterGrant.parse(input),
+      p = grant.principal;
+    if (grant.installationId !== this.config.installationId || grant.workerId !== this.config.workerId)
+      throw new ExecutorError("wrong_resource");
+    negotiateProtocol(keeperHello, grant.hello, [EXECUTOR_CAPABILITY]);
+    if (grant.hello.role !== "worker-adapter" || grant.hello.instanceId !== p.ownerId) throw new ExecutorError("wrong_principal");
+    // Controller provisioning grants bound the delegation; registering an adapter is not an escalation API.
+    if (
+      p.userIds.some((id) => !controller.userIds.includes(id)) ||
+      p.lanes.some((lane) => !controller.lanes.includes(lane)) ||
+      p.credentialIds.some((id) => !controller.credentialIds.includes(id)) ||
+      p.cwdRoots.some(
+        (root) =>
+          !controller.cwdRoots.some((allowed) => {
+            const rel = relative(realpathSync(allowed), realpathSync(root));
+            return rel === "" || (!isAbsolute(rel) && rel !== ".." && !rel.startsWith("../"));
+          }),
+      )
+    )
+      throw new ExecutorError("grant_scope_exceeded");
+    const hash = digest(grant),
+      rows = this.rows(),
+      old = rows.find((row) => row.id === p.id);
+    if (old) {
+      // A tombstone is final whatever the grant now says.
+      if (old.state === "retired") throw new ExecutorError("adapter_retired");
+      if (old.digest !== hash) {
+        // The personal worker *is* its own adapter: the keeper never launches
+        // it, and `artifactDigest` is the worker hashing its own installed
+        // module, so it moves with every release while the server-minted
+        // identity (which folds only the admission release) stays put. Taking a
+        // new build against a retained root therefore presented a grant that
+        // differed in exactly that one field and was refused, leaving the unit
+        // exiting 1 with no way forward: the principal id is deterministic, the
+        // owner and release columns are UNIQUE and tombstones are permanent, so
+        // neither a fresh identity nor retirement can recover the root
+        // (releases 0.0.139 to 0.0.186).
+        //
+        // Only the adapter that currently holds the executor authority may
+        // restate its own grant, and it may never restate who it is: the
+        // identity below still has to match byte for byte, so a third party
+        // cannot take over a live principal or swap the attested code behind
+        // it. It does not hold the authority, which is fenced by the server.
+        // What may move is the attested artifact and the delegated scope, and
+        // the scope has already been bounded to the controller's own above.
+        const prior = AdapterGrant.parse(JSON.parse(old.grant_json));
+        if (p.ownerId !== authoritativeOwner || canonicalJson(grantIdentity(prior)) !== canonicalJson(grantIdentity(grant)))
+          throw new ExecutorError("grant_identity_conflict");
+        this.db.query("UPDATE adapter_grants SET grant_json=?, digest=? WHERE id=?").run(canonicalJson(grant), hash, p.id);
+      }
+      return this.list().find((r) => r.principalId === p.id)!;
+    }
+    if (
+      this.config.principals.some((s) => s.id === p.id || s.ownerId === p.ownerId) ||
+      rows.some((row) => {
+        const prior = AdapterGrant.parse(JSON.parse(row.grant_json));
+        return prior.principal.ownerId === p.ownerId || prior.hello.releaseId === grant.hello.releaseId;
+      })
+    )
+      throw new ExecutorError("grant_identity_conflict");
+    if (rows.filter((row) => row.state === "registered").length + this.config.principals.filter((p) => p.role === "adapter").length >= 2)
+      throw new ExecutorError("adapter_retention_blocked");
+    this.db
+      .query("INSERT INTO adapter_grants VALUES (?,?,?,?,?,'registered')")
+      .run(p.id, p.ownerId, grant.hello.releaseId, canonicalJson(grant), hash);
+    return this.list().find((r) => r.principalId === p.id)!;
+  }
+  retire(controller: Principal, id: string, authoritativeOwner?: string): AdapterRegistration {
+    if (controller.role !== "controller") throw new ExecutorError("forbidden");
+    const row = this.list().find((row) => row.principalId === id);
+    if (!row) throw new ExecutorError("adapter_not_found");
+    if (row.ownerId === authoritativeOwner) throw new ExecutorError("adapter_is_authority");
+    this.db.query("UPDATE adapter_grants SET state='retired' WHERE id=?").run(id);
+    return { ...row, state: "retired" };
+  }
+}

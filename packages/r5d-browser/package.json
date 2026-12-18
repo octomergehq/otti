@@ -1,0 +1,39 @@
+{
+  "name": "@ricsam/r5d-browser",
+  "version": "0.0.196",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/mjs/main.mjs",
+  "module": "./dist/mjs/main.mjs",
+  "types": "./dist/types/main.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/types/main.d.ts",
+      "import": "./dist/mjs/main.mjs",
+      "default": "./dist/mjs/main.mjs"
+    },
+    "./front-door": {
+      "types": "./dist/types/front-door.d.ts",
+      "import": "./dist/mjs/front-door.mjs",
+      "default": "./dist/mjs/front-door.mjs"
+    }
+  },
+  "bin": {
+    "r5d-browser": "dist/mjs/bin.mjs"
+  },
+  "scripts": {
+    "build": "bun ../../scripts/build.ts r5d-browser",
+    "typecheck": "tsc --noEmit --project tsconfig.json"
+  },
+  "dependencies": {
+    "@ricsam/r5d-api": "workspace:*",
+    "playwright-core": "1.62.1",
+    "zod": "^4.1.13",
+    "ws": "^8.18.3"
+  },
+  "engines": {
+    "bun": ">=1.3.0",
+    "node": ">=18"
+  }
+}
