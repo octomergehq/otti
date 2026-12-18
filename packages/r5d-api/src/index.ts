@@ -920,7 +920,9 @@ export type R5dctlSearchHit = {
 
 export type R5dctlSearchPage = {
   results: R5dctlSearchHit[];
-  /** First page only: sessions whose name holds every word, or whose ID is the query; `parentSessionId` as a hit's. */
+  /** First page only: the session whose ID is the query and, as the search page finds them, sessions whose name holds
+   * every word, each at the start of a word in the name (none with `kinds` or `from`; with `since` or `until`, only
+   * those that changed in that time); `parentSessionId` as a hit's. */
   sessions: Array<{ id: string; name: string | null; projectId: string | null; projectSlug: string | null; branchName: string | null; updatedAt: string; shared: R5dctlSearchShared | null; archived?: boolean; parentSessionId?: string | null }>;
   nextCursor: string | null;
   /** Your conversations whose newest nodes the index does not hold yet. */
