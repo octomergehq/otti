@@ -19,7 +19,7 @@ final class VMManager {
         guard ProcessInfo.processInfo.isOperatingSystemAtLeast(
             OperatingSystemVersion(majorVersion: 14, minorVersion: 0, patchVersion: 0)
         ) else {
-            throw VMError.unsupportedHost("R5DMacOSVM requires macOS 14 or later.")
+            throw VMError.unsupportedHost("\(HostCommand.name) requires macOS 14 or later.")
         }
         guard VZVirtualMachine.isSupported else {
             throw VMError.unsupportedHost("Apple's Virtualization framework is not supported on this Mac.")

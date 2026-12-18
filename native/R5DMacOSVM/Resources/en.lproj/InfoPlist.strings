@@ -1,0 +1,4 @@
+/* The app's name in the menu bar, the Dock and the app switcher. Info.plist's CFBundleDisplayName is the bundle's
+   file name, R5DMacOSVM, which macOS requires before it shows this name instead. */
+"CFBundleDisplayName" = "Otti macOS VM";
+"CFBundleName" = "Otti macOS VM";

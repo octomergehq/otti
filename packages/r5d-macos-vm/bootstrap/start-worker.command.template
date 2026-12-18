@@ -16,16 +16,16 @@ fi
 print "Worker __WORKER_LABEL__ for the macOS VM __VM_NAME__"
 print "Keep this Terminal open while the VM is available to agents."
 
-# The VM's r5d sign-in: one account credential, shared by the CLI and the
+# The VM's sign-in: one account credential, shared by the CLI and the
 # worker. A worker with a workspace needs Full access, so the VM asks for
 # it: `auth login --access full` stops at once when the saved credential allows
 # it, adds it in place to one that signs in but allows less (after approval),
-# and signs in afresh when the VM holds none or r5d refuses the saved one
+# and signs in afresh when the VM holds none or the server refuses the saved one
 # (revoked by auth logout elsewhere or under Settings → CLI & API), so a revoked
 # or narrowed credential asks for a sign-in before the worker starts again.
 # The CLI runs it: the installer's global CLI is of the installed release,
 # while the global worker launcher may predate the worker's own `auth`.
-# A VM created for another r5d environment than Octomerge names it with
+# A VM created for another server than Octomerge names it with
 # --base-url on both commands: the sign-in is saved for that server, and the
 # worker connects to it and updates from it.
 sign_in() {

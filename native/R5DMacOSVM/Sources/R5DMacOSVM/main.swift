@@ -10,7 +10,7 @@ enum R5DMacOSVMMain {
         do {
             let options = try CLIParser.parse(arguments)
             if case .help = options.command {
-                print(CLIParser.help)
+                print(CLIParser.help())
                 return
             }
 

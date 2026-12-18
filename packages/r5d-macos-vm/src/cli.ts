@@ -35,7 +35,7 @@ Commands:
   --version                       Show the package version
 
 The VM's worker serves Octomerge (https://octomerge.dev) unless create names another environment:
-  --base-url <origin>             Its https origin, such as https://r5d.example.com
+  --base-url <origin>             Its https origin, such as https://octomerge.example.com
   --registry <origin>             Its npm registry's https origin (with --base-url)
   --cli-version <version>         The CLI release to install (default: latest)
 
@@ -49,7 +49,9 @@ type CliDependencies = {
   hostInformation?: HostInformation;
   runtime?: RuntimeDependencies;
   ensureRuntime?: (manifest: NativeArtifactManifest, dependencies?: RuntimeDependencies) => Promise<string>;
-  invokeNative?: (executable: string, args: readonly string[]) => Promise<number>;
+  /** Runs the native runner; `env` names the command it was started by for its usage and errors (HostCommand in
+   * native/R5DMacOSVM). */
+  invokeNative?: (executable: string, args: readonly string[], env: NodeJS.ProcessEnv) => Promise<number>;
   pruneRuntimes?: (currentExecutable: string, cacheRoot?: string) => Promise<string[]>;
   stdout?: { write: (value: string) => unknown };
   /** The names its help uses: Octomerge's when its front door `otti-macos-vm`
@@ -84,24 +86,28 @@ function findCommandIndex(args: readonly string[]): number {
   return -1;
 }
 
-/** The r5d environment a new VM's worker serves: r5d's origin, its npm
- * registry and, optionally, the CLI release to install. Without one the guest
- * uses Octomerge, https://octomerge.dev, its registry https://npm.octomerge.dev
- * and their latest CLIs. */
+/** The server a new VM's worker serves: its origin, its npm registry and,
+ * optionally, the CLI release to install. Without one the guest uses
+ * Octomerge, https://octomerge.dev, its registry https://npm.octomerge.dev and
+ * their latest CLIs. */
 export type GuestEnvironment = { baseUrl: string; registry: string; cliVersion?: string };
 
 const ENVIRONMENT_OPTIONS = ["--base-url", "--registry", "--cli-version"] as const;
 type EnvironmentOption = (typeof ENVIRONMENT_OPTIONS)[number];
 
-/** The file in the guest's setup folder that names the environment. */
-export const GUEST_ENVIRONMENT_FILE = ".r5d-environment";
+/** The file in the guest's setup folder that names the server. */
+export const GUEST_ENVIRONMENT_FILE = ".otti-environment";
 
-// The guest's Install r5d.command checks the values again with these patterns.
+/** Tells the native runner the command it was started by, which its usage and
+ * errors name. */
+export const NATIVE_COMMAND_ENV = "OTTI_MACOS_VM_COMMAND";
+
+// The guest's Install Octomerge.command checks the values again with these patterns.
 // An https origin: a DNS name whose last label starts with a letter, and an
 // optional port.
 const ENVIRONMENT_ORIGIN =
   /^https:\/\/(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?(?::[1-9][0-9]{0,4})?$/;
-// A CLI release as r5d publishes it: an environment's build or production's.
+// A CLI release as a server's registry publishes it: an environment's build or production's.
 const CLI_RELEASE =
   /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)-(?:rev\.g[0-9a-f]{40}|prod\.[1-9][0-9]*\.g[0-9a-f]{40})$/;
 
@@ -172,7 +178,7 @@ export function extractGuestEnvironment(args: readonly string[]): { args: string
   };
 }
 
-/** `.r5d-environment`: one key=value line per setting. The guest checks each
+/** `.otti-environment`: one key=value line per setting. The guest checks each
  * line and never sources or evaluates the file. */
 export function guestEnvironmentFile(environment: GuestEnvironment): string {
   const lines = [`base-url=${environment.baseUrl}`, `registry=${environment.registry}`];
@@ -207,20 +213,20 @@ function copyBootstrapDirectory(source: string, destination: string): void {
 }
 
 /** A private temporary copy of the guest bootstrap directory `source` with
- * `.r5d-environment` added, for the native runner to copy into the new VM.
- * `remove` deletes it. */
+ * `.otti-environment` added, for the native runner to copy into the new VM.
+ * `remove` deletes it, and names `command` in its warning when it can't. */
 export function prepareEnvironmentBootstrap(
   source: string,
   environment: GuestEnvironment,
-  temporaryRoot: string = os.tmpdir(),
+  { temporaryRoot = os.tmpdir(), command = R5D_COMMANDS.macosVm }: { temporaryRoot?: string; command?: string } = {},
 ): { directory: string; remove: () => void } {
-  const root = fs.mkdtempSync(path.join(temporaryRoot, "r5d-macos-vm-bootstrap-"));
+  const root = fs.mkdtempSync(path.join(temporaryRoot, "otti-macos-vm-bootstrap-"));
   const remove = () => {
     try {
       fs.rmSync(root, { recursive: true, force: true });
     } catch (error) {
       process.stderr.write(
-        `r5d-macos-vm: could not remove the temporary guest setup copy at ${root}: ${error instanceof Error ? error.message : String(error)}\n`,
+        `${command}: could not remove the temporary guest setup copy at ${root}: ${error instanceof Error ? error.message : String(error)}\n`,
       );
     }
   };
@@ -229,7 +235,7 @@ export function prepareEnvironmentBootstrap(
     copyBootstrapDirectory(path.resolve(source), directory);
     const file = path.join(directory, GUEST_ENVIRONMENT_FILE);
     fs.writeFileSync(file, guestEnvironmentFile(environment), { mode: 0o644 });
-    // Readable in the guest like the native runner's .r5d-worker-label, whatever the umask.
+    // Readable in the guest like the native runner's .otti-worker-label, whatever the umask.
     fs.chmodSync(file, 0o644);
     return { directory, remove };
   } catch (error) {
@@ -240,11 +246,11 @@ export function prepareEnvironmentBootstrap(
 
 /** Points create's `--bootstrap-dir` at a private copy of that directory with
  * the environment added. */
-function useEnvironmentBootstrap(nativeArgs: string[], environment: GuestEnvironment): { remove: () => void } {
+function useEnvironmentBootstrap(nativeArgs: string[], environment: GuestEnvironment, command: string): { remove: () => void } {
   const valueIndex = nativeArgs.indexOf("--bootstrap-dir") + 1;
   const source = nativeArgs[valueIndex];
   if (valueIndex === 0 || !source || source.startsWith("-")) throw new Error("Missing value for --bootstrap-dir.");
-  const copy = prepareEnvironmentBootstrap(source, environment);
+  const copy = prepareEnvironmentBootstrap(source, environment, { command });
   nativeArgs[valueIndex] = copy.directory;
   return copy;
 }
@@ -286,9 +292,9 @@ export function normalizeNativeArguments(args: readonly string[], bootstrapDir: 
 // copy once it has exited.
 const FORWARDED_SIGNALS: readonly NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
 
-export const invokeNativeProcess = (executable: string, args: readonly string[]): Promise<number> =>
+export const invokeNativeProcess = (executable: string, args: readonly string[], env: NodeJS.ProcessEnv): Promise<number> =>
   new Promise((resolve, reject) => {
-    const child = spawn(executable, [...args], { stdio: "inherit", shell: false });
+    const child = spawn(executable, [...args], { stdio: "inherit", shell: false, env });
     // bun-types 1.4.0 shadows every inherited listener-removal overload on
     // Process with a "memoryPressure"-only one; listen via the generic
     // EventEmitter surface instead.
@@ -325,9 +331,10 @@ export async function runCli(args: readonly string[], dependencies: CliDependenc
   const modulePath = dependencies.modulePath ?? defaultModulePath();
   const stdout = dependencies.stdout ?? process.stdout;
   const packageVersion = dependencies.packageVersion ?? findPackageVersion(modulePath);
+  const names = dependencies.names ?? R5D_COMMANDS;
 
   if (args.length === 0 || args[0] === "--help" || args[0] === "-h" || args[0] === "help") {
-    stdout.write(withCommandNames(HELP, dependencies.names ?? R5D_COMMANDS));
+    stdout.write(withCommandNames(HELP, names));
     return 0;
   }
   // Always the package's own name: the front door answers its own (front-door.ts).
@@ -342,10 +349,13 @@ export async function runCli(args: readonly string[], dependencies: CliDependenc
   const executable = await (dependencies.ensureRuntime ?? ensureNativeRuntime)(manifest, dependencies.runtime);
   const bootstrapDir = dependencies.bootstrapDir ?? findBootstrapDirectory(modulePath);
   const nativeArgs = normalizeNativeArguments(request.args, bootstrapDir);
-  const environmentBootstrap = request.environment ? useEnvironmentBootstrap(nativeArgs, request.environment) : null;
+  const environmentBootstrap = request.environment ? useEnvironmentBootstrap(nativeArgs, request.environment, names.macosVm) : null;
   let exitCode: number;
   try {
-    exitCode = await (dependencies.invokeNative ?? invokeNativeProcess)(executable, nativeArgs);
+    exitCode = await (dependencies.invokeNative ?? invokeNativeProcess)(executable, nativeArgs, {
+      ...process.env,
+      [NATIVE_COMMAND_ENV]: names.macosVm,
+    });
   } finally {
     environmentBootstrap?.remove();
   }

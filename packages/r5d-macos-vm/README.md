@@ -1,6 +1,6 @@
 # @ricsam/r5d-macos-vm
 
-`otti-macos-vm` creates and runs macOS virtual machines on an Apple silicon Mac and sets each one up as a worker for Octomerge (https://octomerge.dev) or another server. The npm package holds the CLI and the guest setup scripts, but no Apple software and no prebuilt VM image. The CLI downloads a signed and notarized native runner, `R5DMacOSVM.app`, from `downloads.octomerge.dev`, and the runner downloads the current compatible macOS restore image directly from Apple and installs it locally. Versions released before Octomerge moved from r5d.dev to octomerge.dev download the runner from `downloads.r5d.dev`, which serves the same files.
+`otti-macos-vm` creates and runs macOS virtual machines on an Apple silicon Mac and sets each one up as a worker for Octomerge (https://octomerge.dev) or another server. The npm package holds the CLI and the guest setup scripts, but no Apple software and no prebuilt VM image. The CLI downloads a signed and notarized native runner, the Otti macOS VM app (`R5DMacOSVM.app`), from `downloads.octomerge.dev`, and the runner downloads the current compatible macOS restore image directly from Apple and installs it locally. Versions released before Octomerge moved from r5d.dev to octomerge.dev download the runner from `downloads.r5d.dev`, which serves the same files.
 
 This is the working package behind `otti-macos-vm`. People install its front door, `@octomerge/otti-macos-vm`, whose `otti-macos-vm` command runs this package at exactly the same version. This package's own command, `r5d-macos-vm`, does the same; installs from before the front door use it, and both manage the same VMs.
 
@@ -34,7 +34,7 @@ npx --registry https://npm.octomerge.dev @octomerge/otti-macos-vm doctor
 otti-macos-vm create
 ```
 
-This creates the VM `r5d-macos` with the worker label `macos-vm` and opens it in its own window. To choose the name, the label and the resources:
+This creates the VM `otti-macos` with the worker label `macos-vm` and opens it in its own window. To choose the name, the label and the resources:
 
 ```bash
 otti-macos-vm create build-mac \
@@ -47,7 +47,7 @@ otti-macos-vm create build-mac \
 Then, in the VM:
 
 1. Complete macOS Setup Assistant.
-2. Double-click `/Volumes/My Shared Files/r5d Setup/Install r5d.command`. It installs Apple's Command Line Tools, Homebrew, `gh`, Node.js, Bun and the CLIs (`otti`, `otti-worker` and `otti-browser`), asks whether to give agents full access to the VM (below), and opens the worker's Terminal window.
+2. Double-click `/Volumes/My Shared Files/Octomerge Setup/Install Octomerge.command`. It installs Apple's Command Line Tools, Homebrew, `gh`, Node.js, Bun and the CLIs (`otti`, `otti-worker` and `otti-browser`), asks whether to give agents full access to the VM (below), and opens the worker's Terminal window.
 3. Sign in. The window runs `otti auth login --access full` and shows a code to approve in a browser. The VM's worker has a workspace, which takes Full access, so approve that. One sign-in serves otti, the worker and the browser: a saved sign-in that already has Full access is used as it is, and one with less gets Full access added in place, after approval.
 4. The window then runs `otti-worker start --label <label> --auto-update`, so the worker installs each release by itself. Keep the window open while the VM is available to agents. It opens again at each login to the VM, and when the worker stops, pressing Return in it starts the worker again (after a new sign-in, if the server refused the saved one).
 
@@ -66,7 +66,7 @@ Agents can then read and change everything in the VM, so answer yes only for a V
 
 By default the VM serves Octomerge: the guest installs the latest CLIs from npm.octomerge.dev and signs in to https://octomerge.dev. To set its worker up for another server, such as a self-hosted installation, name the server when you create the VM:
 
-- `--base-url <origin>`: the server's address, an https origin without a path, query, fragment or credentials, such as `https://r5d.example.com`.
+- `--base-url <origin>`: the server's address, an https origin without a path, query, fragment or credentials, such as `https://octomerge.example.com`.
 - `--registry <origin>`: its npm registry, also an https origin. Give `--base-url` and `--registry` together: a server's registry serves only its own CLIs.
 - `--cli-version <version>`: the release of `@octomerge/otti`, `@octomerge/otti-worker` and `@octomerge/otti-browser` to install, as the server's registry publishes it: `<x.y.z>-rev.g<commit>` or `<x.y.z>-prod.<serial>.g<commit>`, with the full 40-character commit hash. Without it the guest installs the registry's `latest`. It needs `--base-url` and `--registry`.
 
@@ -74,12 +74,12 @@ For example:
 
 ```bash
 otti-macos-vm create example-laptop --worker-label example-laptop \
-  --base-url https://r5d.example.com \
-  --registry https://npm.r5d.example.com \
+  --base-url https://octomerge.example.com \
+  --registry https://npm.octomerge.example.com \
   --cli-version 0.0.195-rev.g0123456789abcdef0123456789abcdef01234567
 ```
 
-`create` checks the values, copies the guest setup (`bootstrap/`, or the `--bootstrap-dir` given) into a private temporary directory, adds the hidden file `.r5d-environment` with the checked values to the copy, and hands that copy to the native runner, which copies it into the VM's `r5d Setup` folder. It removes the temporary copy once the native runner has exited; after a create that starts the VM, that is when the VM's window closes. In the VM, `Install r5d.command` reads `.r5d-environment`, checks every value again and stops if one is invalid, then:
+`create` checks the values, copies the guest setup (`bootstrap/`, or the `--bootstrap-dir` given) into a private temporary directory, adds the hidden file `.otti-environment` with the checked values to the copy, and hands that copy to the native runner, which copies it into the VM's `Octomerge Setup` folder. It removes the temporary copy once the native runner has exited; after a create that starts the VM, that is when the VM's window closes. In the VM, `Install Octomerge.command` reads `.otti-environment`, checks every value again and stops if one is invalid, then:
 
 - checks that the server answers;
 - installs the three CLIs from the server's registry, pinned to `--cli-version` when given;
@@ -101,11 +101,13 @@ otti-macos-vm cache prune                     Remove restore images and old nati
 otti-macos-vm --version                       Show the version
 ```
 
-A command without a name uses the VM `r5d-macos`; `delete` needs the name. `otti-macos-vm --help` lists the commands.
+A command without a name uses the VM `otti-macos`; `delete` needs the name. `otti-macos-vm --help` lists the commands.
+
+VMs created by earlier versions keep the names they were created with: the default VM is `r5d-macos`, so name it in commands (`otti-macos-vm start r5d-macos`), and its setup folder in the VM is `r5d Setup`, with `Install r5d.command`.
 
 `create` takes:
 
-- `--name <name>`, or the name as its first argument: the VM's name (default `r5d-macos`), up to 63 letters, digits, dots, underscores and hyphens, starting with a letter or a digit.
+- `--name <name>`, or the name as its first argument: the VM's name (default `otti-macos`), up to 63 letters, digits, dots, underscores and hyphens, starting with a letter or a digit.
 - `--worker-label <label>`: the worker's label (default `macos-vm`), with the same rules.
 - `--cpus <count>`: virtual CPUs (default 4, within what the restore image and the host allow).
 - `--memory-bytes <bytes>`: memory (default half the host's memory, at most 8 GiB, and at least what the restore image requires).
@@ -123,7 +125,7 @@ Without `--json`, `list` prints a table of VM names, states, worker labels and b
 
 - `OTTI_BASE_URL`: the server whose error-reporting settings the CLI reads (below); https://octomerge.dev by default.
 - `SENTRY_DSN`: when set, the CLI sends its error reports there instead of reading the server's settings.
-- `R5D_MACOS_VM_BOOTSTRAP`: the guest setup folder of the native runner when it runs on its own without `--bootstrap-dir`. The CLI always passes `--bootstrap-dir` to `create`.
+- `OTTI_MACOS_VM_BOOTSTRAP`: the guest setup folder of the native runner when it runs on its own without `--bootstrap-dir`. The CLI always passes `--bootstrap-dir` to `create`.
 
 ## Storage and security
 

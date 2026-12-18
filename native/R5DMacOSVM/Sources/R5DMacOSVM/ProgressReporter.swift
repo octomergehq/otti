@@ -80,7 +80,7 @@ final class ProgressReporter: @unchecked Sendable {
                 FileHandle.standardError.write(Data([0x0A]))
             }
         } else {
-            FileHandle.standardError.write(Data("r5d-macos-vm: \(error.localizedDescription)\n".utf8))
+            FileHandle.standardError.write(Data("\(HostCommand.name): \(error.localizedDescription)\n".utf8))
         }
     }
 

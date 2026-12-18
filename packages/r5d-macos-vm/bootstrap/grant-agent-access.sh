@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Gives r5d agents full access to this VM, which should be dedicated to them.
+# Gives agents full access to this VM, which should be dedicated to them.
 # Agents run inside the worker's Terminal window, so Terminal receives each
 # macOS permission. Safe to run again: every step sets its end state.
 set -euo pipefail
@@ -19,7 +19,7 @@ rule="$(mktemp)"
 trap 'rm -f "$rule"' EXIT
 print -r -- "$USER ALL=(ALL) NOPASSWD: ALL" > "$rule"
 sudo visudo -cqf "$rule"
-sudo install -m 0440 -o root -g wheel "$rule" /etc/sudoers.d/r5d-agent
+sudo install -m 0440 -o root -g wheel "$rule" /etc/sudoers.d/otti-agent
 sudo -k
 if ! sudo -n true 2>/dev/null; then
   print -u2 "Passwordless sudo did not take effect: /etc/sudoers must include /etc/sudoers.d."

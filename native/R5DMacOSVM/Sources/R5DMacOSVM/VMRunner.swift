@@ -133,13 +133,11 @@ final class VMRunner: NSObject, NSApplicationDelegate, NSWindowDelegate, @precon
             backing: .buffered,
             defer: false
         )
-        window.title = "r5d macOS VM — \(name)"
+        window.title = "Otti macOS VM — \(name)"
         window.delegate = self
         window.center()
         let rootView = NSView(frame: frame)
-        let banner = VMWindowInputFocus.banner(
-            "Finish macOS Setup Assistant, then open /Volumes/My Shared Files/r5d Setup/Install r5d.command inside the VM."
-        )
+        let banner = VMWindowInputFocus.banner(GuestSetup.instructions(sharedDirectory: paths.sharedDirectory(forBundle: bundle)))
         banner.font = .systemFont(ofSize: 13, weight: .medium)
         banner.alignment = .center
         banner.backgroundColor = .windowBackgroundColor

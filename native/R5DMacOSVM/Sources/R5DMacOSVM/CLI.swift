@@ -14,7 +14,10 @@ enum CLICommand: Equatable {
 }
 
 struct CreateOptions: Equatable {
-    var name = "r5d-macos"
+    /// The VM a command without a name uses.
+    static let defaultName = "otti-macos"
+
+    var name = CreateOptions.defaultName
     var workerLabel: String?
     var cpuCount: Int?
     var memoryBytes: UInt64?
@@ -31,28 +34,43 @@ struct CLIOptions: Equatable {
     var stateRoot: URL?
 }
 
+/// The command a person ran, which the app's usage and errors name: the host CLI passes its own name in
+/// OTTI_MACOS_VM_COMMAND, and the app run on its own answers as `otti-macos-vm`.
+enum HostCommand {
+    static let environmentVariable = "OTTI_MACOS_VM_COMMAND"
+    static let name: String = {
+        guard let value = ProcessInfo.processInfo.environment[environmentVariable],
+              value.range(of: "^[a-z][a-z0-9-]{0,62}$", options: .regularExpression) != nil else {
+            return "otti-macos-vm"
+        }
+        return value
+    }()
+}
+
 enum CLIParser {
-    static let help = """
-    Usage: R5DMacOSVM <command> [options]
+    static func help(command: String = HostCommand.name) -> String {
+        """
+        Usage: \(command) <command> [options]
 
-    Commands:
-      doctor
-      create [--name <name>] [--worker-label <label>] [--cpus <count>]
-             [--memory-bytes <bytes>] [--disk-bytes <bytes>] [--ipsw <path>]
-             [--bootstrap-dir <path>] [--keep-ipsw] [--no-start]
-      run|start [--name <name>]
-      status [--name <name>]
-      stop [--name <name>] [--force]
-      delete-check [--name <name>]
-      delete --name <name> --yes [--purge]
-      list
-      cache prune
+        Commands:
+          doctor
+          create [--name <name>] [--worker-label <label>] [--cpus <count>]
+                 [--memory-bytes <bytes>] [--disk-bytes <bytes>] [--ipsw <path>]
+                 [--bootstrap-dir <path>] [--keep-ipsw] [--no-start]
+          run|start [--name <name>]
+          status [--name <name>]
+          stop [--name <name>] [--force]
+          delete-check [--name <name>]
+          delete --name <name> --yes [--purge]
+          list
+          cache prune
 
-    Global options:
-      --state-root <path>   Override VM storage root (primarily for tests/development).
-      --json                Emit newline-delimited JSON events.
-      -h, --help            Show this help.
-    """
+        Global options:
+          --state-root <path>   Override VM storage root (primarily for tests/development).
+          --json                Emit newline-delimited JSON events.
+          -h, --help            Show this help.
+        """
+    }
 
     static func parse(_ arguments: [String]) throws -> CLIOptions {
         var args = arguments
@@ -85,7 +103,7 @@ enum CLIParser {
         }
 
         let commandName = args.removeFirst()
-        func name(default defaultName: String = "r5d-macos") throws -> String {
+        func name(default defaultName: String = CreateOptions.defaultName) throws -> String {
             try removeValue("--name") ?? defaultName
         }
         let command: CLICommand
@@ -126,10 +144,10 @@ enum CLIParser {
             command = .delete(name: explicitName, confirmed: removeFlag("--yes"), purge: removeFlag("--purge"))
         case "list": command = .list
         case "cache":
-            guard args.first == "prune" else { throw VMError.usage("Usage: R5DMacOSVM cache prune") }
+            guard args.first == "prune" else { throw VMError.usage("Usage: \(HostCommand.name) cache prune") }
             args.removeFirst()
             command = .cachePrune
-        default: throw VMError.usage("Unknown command \(commandName).\n\n\(help)")
+        default: throw VMError.usage("Unknown command \(commandName).\n\n\(help())")
         }
         guard args.isEmpty else {
             throw VMError.usage("Unknown or misplaced arguments: \(args.joined(separator: " ")).")

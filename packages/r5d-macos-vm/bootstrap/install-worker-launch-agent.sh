@@ -7,10 +7,10 @@ usage() {
 }
 
 WORKER_LABEL="${1:-macos-vm}"
-VM_NAME="${2:-r5d-macos}"
+VM_NAME="${2:-otti-macos}"
 START_AFTER_TERMINAL_QUITS=false
-# The r5d environment the worker signs in to and connects to, when the VM was
-# created for another one than Octomerge, https://octomerge.dev (both commands'
+# The server the worker signs in to and connects to, when the VM was created
+# for another one than Octomerge, https://octomerge.dev (both commands'
 # default).
 BASE_URL=""
 if (( $# > 2 )); then
@@ -49,10 +49,10 @@ if [[ -n "$BASE_URL" && ! "$BASE_URL" =~ '^https://([a-z0-9]([a-z0-9-]{0,61}[a-z
   exit 2
 fi
 
-STATE_DIR="$HOME/Library/Application Support/r5d"
+STATE_DIR="$HOME/Library/Application Support/Octomerge"
 LAUNCH_AGENTS_DIR="$HOME/Library/LaunchAgents"
 START_SCRIPT="$STATE_DIR/start-worker.command"
-PLIST="$LAUNCH_AGENTS_DIR/dev.r5d.worker-terminal.plist"
+PLIST="$LAUNCH_AGENTS_DIR/dev.octomerge.worker-terminal.plist"
 
 mkdir -p "$STATE_DIR" "$LAUNCH_AGENTS_DIR"
 chmod 700 "$STATE_DIR"
@@ -62,7 +62,7 @@ escaped_start_script="${escaped_start_script//</&lt;}"
 escaped_start_script="${escaped_start_script//>/&gt;}"
 
 temporary_start="$(mktemp "$STATE_DIR/.start-worker.XXXXXX")"
-temporary_plist="$(mktemp "$LAUNCH_AGENTS_DIR/.dev.r5d.worker-terminal.XXXXXX")"
+temporary_plist="$(mktemp "$LAUNCH_AGENTS_DIR/.dev.octomerge.worker-terminal.XXXXXX")"
 trap 'rm -f "$temporary_start" "$temporary_plist"' EXIT
 
 # Both commands in start-worker.command name the environment: ` --base-url
@@ -81,7 +81,7 @@ chmod 700 "$temporary_start"
 
 sed \
   -e "s|__START_SCRIPT__|$escaped_start_script|g" \
-  "${0:A:h}/dev.r5d.worker-terminal.plist.template" > "$temporary_plist"
+  "${0:A:h}/dev.octomerge.worker-terminal.plist.template" > "$temporary_plist"
 chmod 600 "$temporary_plist"
 
 mv -f "$temporary_start" "$START_SCRIPT"
@@ -92,7 +92,7 @@ launchctl bootout "gui/$(id -u)" "$PLIST" >/dev/null 2>&1 || true
 if [[ "$START_AFTER_TERMINAL_QUITS" == true ]]; then
   # Permissions granted to Terminal apply to a newly started Terminal, so the
   # worker window loads once this one has quit, or after ten minutes anyway.
-  nohup /bin/zsh -c 'for _ in {1..600}; do pgrep -xq Terminal || break; sleep 1; done; launchctl bootstrap "gui/$(id -u)" "$1"' r5d-worker-start "$PLIST" </dev/null >/dev/null 2>&1 &!
+  nohup /bin/zsh -c 'for _ in {1..600}; do pgrep -xq Terminal || break; sleep 1; done; launchctl bootstrap "gui/$(id -u)" "$1"' otti-worker-start "$PLIST" </dev/null >/dev/null 2>&1 &!
 else
   launchctl bootstrap "gui/$(id -u)" "$PLIST"
 fi

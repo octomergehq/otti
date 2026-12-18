@@ -2,22 +2,23 @@
 set -euo pipefail
 
 SCRIPT_DIR="${0:A:h}"
-STATE_DIR="$HOME/Library/Application Support/r5d"
-LOG_DIR="$HOME/Library/Logs/r5d"
+STATE_DIR="$HOME/Library/Application Support/Octomerge"
+LOG_DIR="$HOME/Library/Logs/Octomerge"
 LOG_FILE="$LOG_DIR/bootstrap.log"
 WORKER_LABEL="macos-vm"
-VM_NAME="r5d-macos"
-# The r5d environment this VM's worker serves: Octomerge, with its registry's
-# latest CLIs, unless `r5d-macos-vm create --base-url <origin> --registry
-# <origin> [--cli-version <version>]` named another in .r5d-environment.
-ENVIRONMENT_FILE="$SCRIPT_DIR/.r5d-environment"
+VM_NAME="otti-macos"
+# The server this VM's worker serves: Octomerge, with its registry's latest
+# CLIs, unless `otti-macos-vm create --base-url <origin> --registry <origin>
+# [--cli-version <version>]` named another in .otti-environment.
+ENVIRONMENT_FILE="$SCRIPT_DIR/.otti-environment"
 BASE_URL="https://octomerge.dev"
 REGISTRY="https://npm.octomerge.dev"
 CLI_VERSION=""
 OTHER_ENVIRONMENT=false
 # The values create writes, checked again here: an https origin (a DNS name
 # whose last label starts with a letter, and an optional port), and a CLI
-# release as r5d publishes it (an environment's build or production's).
+# release as the server's registry publishes it (an environment's build or
+# production's).
 ORIGIN_PATTERN='^https://([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?(:[1-9][0-9]{0,4})?$'
 CLI_VERSION_PATTERN='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-(rev\.g[0-9a-f]{40}|prod\.[1-9][0-9]*\.g[0-9a-f]{40})$'
 
@@ -25,14 +26,14 @@ mkdir -p "$STATE_DIR" "$LOG_DIR"
 chmod 700 "$STATE_DIR" "$LOG_DIR"
 exec > >(tee -a "$LOG_FILE") 2>&1
 
-if [[ -f "$SCRIPT_DIR/.r5d-worker-label" ]]; then
-  configured_label="$(tr -d '[:space:]' < "$SCRIPT_DIR/.r5d-worker-label")"
+if [[ -f "$SCRIPT_DIR/.otti-worker-label" ]]; then
+  configured_label="$(tr -d '[:space:]' < "$SCRIPT_DIR/.otti-worker-label")"
   if [[ "$configured_label" =~ '^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$' ]]; then
     WORKER_LABEL="$configured_label"
   fi
 fi
-if [[ -f "$SCRIPT_DIR/.r5d-vm-name" ]]; then
-  configured_name="$(tr -d '[:space:]' < "$SCRIPT_DIR/.r5d-vm-name")"
+if [[ -f "$SCRIPT_DIR/.otti-vm-name" ]]; then
+  configured_name="$(tr -d '[:space:]' < "$SCRIPT_DIR/.otti-vm-name")"
   if [[ "$configured_name" =~ '^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$' ]]; then
     VM_NAME="$configured_name"
   fi
@@ -163,7 +164,7 @@ if [[ "${answer:l}" != n* ]]; then
   if "$SCRIPT_DIR/grant-agent-access.sh"; then
     full_access=true
   else
-    print -u2 "Full access is incomplete. Finish it later with grant-agent-access.sh in the r5d Setup folder."
+    print -u2 "Full access is incomplete. Finish it later with grant-agent-access.sh in the Octomerge Setup folder."
   fi
 fi
 

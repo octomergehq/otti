@@ -70,9 +70,9 @@ final class VMInstaller {
         do {
             try FileManager.default.createDirectory(at: creatingBundle, withIntermediateDirectories: false)
             guard chmod(creatingBundle.path, 0o700) == 0 else { throw POSIXError(.EACCES) }
-            try installBootstrap(
+            try GuestSetup.install(
                 source: options.bootstrapDirectory ?? locateBootstrapDirectory(),
-                bundle: creatingBundle,
+                sharedDirectory: paths.sharedDirectory(forBundle: creatingBundle),
                 vmName: options.name,
                 workerLabel: workerLabel
             )
@@ -181,7 +181,7 @@ final class VMInstaller {
     }
 
     private func locateBootstrapDirectory() throws -> URL {
-        if let override = ProcessInfo.processInfo.environment["R5D_MACOS_VM_BOOTSTRAP"], !override.isEmpty {
+        if let override = ProcessInfo.processInfo.environment["OTTI_MACOS_VM_BOOTSTRAP"], !override.isEmpty {
             return URL(fileURLWithPath: override, isDirectory: true)
         }
         let executable = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
@@ -194,28 +194,8 @@ final class VMInstaller {
             .appendingPathComponent("packages/r5d-macos-vm/bootstrap", isDirectory: true)
         if FileManager.default.fileExists(atPath: development.path) { return development }
         throw VMError.invalidConfiguration(
-            "Guest bootstrap assets were not found. Pass --bootstrap-dir or set R5D_MACOS_VM_BOOTSTRAP."
+            "Guest bootstrap assets were not found. Pass --bootstrap-dir or set OTTI_MACOS_VM_BOOTSTRAP."
         )
-    }
-
-    private func installBootstrap(source: URL, bundle: URL, vmName: String, workerLabel: String) throws {
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: source.path, isDirectory: &isDirectory), isDirectory.boolValue else {
-            throw VMError.invalidConfiguration("Bootstrap directory does not exist at \(source.path).")
-        }
-        let shared = paths.sharedDirectory(forBundle: bundle)
-        try FileManager.default.createDirectory(at: shared, withIntermediateDirectories: true)
-        guard chmod(shared.path, 0o700) == 0 else { throw POSIXError(.EACCES) }
-        let destination = paths.bootstrapShare(forBundle: bundle)
-        try FileManager.default.copyItem(at: source, to: destination)
-        let labelFile = destination.appendingPathComponent(".r5d-worker-label")
-        try AtomicFile.write(Data("\(workerLabel)\n".utf8), to: labelFile, permissions: 0o644)
-        let vmNameFile = destination.appendingPathComponent(".r5d-vm-name")
-        try AtomicFile.write(Data("\(vmName)\n".utf8), to: vmNameFile, permissions: 0o644)
-        let contents = try FileManager.default.contentsOfDirectory(at: destination, includingPropertiesForKeys: nil)
-        for file in contents where file.pathExtension == "command" || file.pathExtension == "sh" {
-            guard chmod(file.path, 0o755) == 0 else { throw POSIXError(.EACCES) }
-        }
     }
 
     private static func versionString(_ version: OperatingSystemVersion) -> String {

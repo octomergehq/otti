@@ -8,7 +8,7 @@ otti-macos-vm doctor
 otti-macos-vm create
 ```
 
-`create` opens the new VM in its own window. Complete macOS Setup Assistant there, then double-click `/Volumes/My Shared Files/r5d Setup/Install r5d.command`: it installs the CLIs and opens a Terminal window that signs the VM in (approve its code with Full access) and starts its worker. `otti-macos-vm --help` lists every command, and `create --base-url <origin> --registry <origin>` sets a VM up for another server. The manual: [Run a worker in a macOS VM](https://docs.octomerge.dev/get-started/macos-worker).
+`create` opens the new VM in its own window. Complete macOS Setup Assistant there, then double-click `/Volumes/My Shared Files/Octomerge Setup/Install Octomerge.command`: it installs the CLIs and opens a Terminal window that signs the VM in (approve its code with Full access) and starts its worker. `otti-macos-vm --help` lists every command, and `create --base-url <origin> --registry <origin>` sets a VM up for another server. The manual: [Run a worker in a macOS VM](https://docs.octomerge.dev/get-started/macos-worker).
 
 The install gets the current release, and running it again updates it; existing VMs stay as they are, and the worker in each VM updates itself.
 

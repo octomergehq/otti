@@ -138,10 +138,8 @@ struct VMPaths: Sendable {
     func machineIdentifier(forBundle bundle: URL) -> URL { bundle.appendingPathComponent("MachineIdentifier") }
     func hardwareModel(forBundle bundle: URL) -> URL { bundle.appendingPathComponent("HardwareModel") }
     func savedState(forBundle bundle: URL) -> URL { bundle.appendingPathComponent("SaveFile.vzvmsave") }
+    /// The directory the guest mounts, which holds the VM's setup folder (GuestSetup).
     func sharedDirectory(forBundle bundle: URL) -> URL { bundle.appendingPathComponent("Shared", isDirectory: true) }
-    func bootstrapShare(forBundle bundle: URL) -> URL {
-        sharedDirectory(forBundle: bundle).appendingPathComponent("r5d Setup", isDirectory: true)
-    }
 
     func restoreCacheFile(remoteURL: URL) -> URL {
         let rawName = remoteURL.lastPathComponent.isEmpty ? "RestoreImage.ipsw" : remoteURL.lastPathComponent
