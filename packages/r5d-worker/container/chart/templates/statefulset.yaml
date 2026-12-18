@@ -3,9 +3,9 @@
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
-  name: {{ include "r5d-worker.fullname" . }}
+  name: {{ include "otti-worker.fullname" . }}
   labels:
-    {{- include "r5d-worker.labels" . | nindent 4 }}
+    {{- include "otti-worker.labels" . | nindent 4 }}
 spec:
   # One worker on its volume, never two. The pod has a fixed name
   # (<release>-0), so its replacement starts only once the old pod has ended:
@@ -18,14 +18,14 @@ spec:
   podManagementPolicy: Parallel
   # The pod gets no DNS name: the worker takes no inbound connections, so
   # there is no Service.
-  serviceName: {{ include "r5d-worker.fullname" . }}
+  serviceName: {{ include "otti-worker.fullname" . }}
   selector:
     matchLabels:
-      {{- include "r5d-worker.selectorLabels" . | nindent 6 }}
+      {{- include "otti-worker.selectorLabels" . | nindent 6 }}
   template:
     metadata:
       labels:
-        {{- include "r5d-worker.selectorLabels" . | nindent 8 }}
+        {{- include "otti-worker.selectorLabels" . | nindent 8 }}
     spec:
       # Agents run any command here: no Kubernetes API credential, no service variables.
       automountServiceAccountToken: false
@@ -70,7 +70,7 @@ spec:
             - name: OTTI_ENROLL_TOKEN
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "r5d-worker.tokenSecret" . }}
+                  name: {{ include "otti-worker.tokenSecret" . }}
                   key: token
                   optional: true
             {{- end }}
@@ -89,7 +89,7 @@ spec:
       volumes:
         - name: home
           persistentVolumeClaim:
-            claimName: {{ include "r5d-worker.homeClaim" . }}
+            claimName: {{ include "otti-worker.homeClaim" . }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

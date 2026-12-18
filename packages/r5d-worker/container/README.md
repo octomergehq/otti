@@ -20,8 +20,8 @@ enrollment token. The image, the entrypoint, the examples and the chart depend o
   `ghcr.io/octomergehq/otti-worker` unless the server names another one (or none, and then no image). The chart is beside it, with `charts/`
   before the last path segment (`oci://ghcr.io/octomergehq/charts/otti-worker`), versioned like the CLI. Settings
   names the server's version; the examples here and the manual name `<repository>:latest`, the image of the version
-  npm's `latest` names. The StatefulSet's `app.kubernetes.io/name` is `r5d-worker` in the chart and the manifest: a
-  selector never changes, so workers installed with an earlier chart can move to this one.
+  npm's `latest` names. The StatefulSet's `app.kubernetes.io/name` is `otti-worker` in the chart and the manifest. A
+  selector never changes, so a StatefulSet that selects another name is deleted before its upgrade (its claim stays).
 - **User:** uid and gid 1000 (`r5d`, the base image's `node` renamed), HOME `/home/r5d`, which is the volume: the
   credential (`~/.config/r5d`), the worker root (`~/.local/share/r5d`) and caches. The CLIs (`/usr/local/lib/r5d`),
   Bun and tini are root's and outside HOME, so a volume never hides a newer image.

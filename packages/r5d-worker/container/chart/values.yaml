@@ -6,7 +6,7 @@
 label: ""
 # Your Octomerge's address.
 baseUrl: https://octomerge.dev
-# The one-time enrollment token (r5de_…), kept in a Secret the chart makes
+# The one-time enrollment token (otti_enroll_…), kept in a Secret the chart makes
 # (key `token`). It works once, within an hour of its creation. The first
 # start exchanges it for the worker's sign-in, saved on the volume, so later
 # starts need none. Empty it once the worker is enrolled: that removes the

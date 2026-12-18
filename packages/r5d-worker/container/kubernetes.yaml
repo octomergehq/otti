@@ -19,7 +19,7 @@ metadata:
   name: my-worker-enroll
 type: Opaque
 stringData:
-  token: r5de_REPLACE_WITH_YOUR_TOKEN
+  token: otti_enroll_REPLACE_WITH_YOUR_TOKEN
 ---
 # The worker's home, /home/r5d: its sign-in, its workspace and caches.
 apiVersion: v1
@@ -39,9 +39,7 @@ kind: StatefulSet
 metadata:
   name: my-worker
   labels:
-    # The image's name before otti-worker. It stays: a StatefulSet's selector
-    # never changes.
-    app.kubernetes.io/name: r5d-worker
+    app.kubernetes.io/name: otti-worker
     app.kubernetes.io/instance: my-worker
 spec:
   # One worker on its volume, never two. The pod has a fixed name
@@ -58,12 +56,12 @@ spec:
   serviceName: my-worker
   selector:
     matchLabels:
-      app.kubernetes.io/name: r5d-worker
+      app.kubernetes.io/name: otti-worker
       app.kubernetes.io/instance: my-worker
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: r5d-worker
+        app.kubernetes.io/name: otti-worker
         app.kubernetes.io/instance: my-worker
     spec:
       # Agents run any command here: no Kubernetes API credential, no service variables.

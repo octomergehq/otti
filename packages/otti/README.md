@@ -27,7 +27,7 @@ Global options: `--base-url <url>`, `--config <path>`, `--token <token>`, `--api
 
 ## Updates
 
-Running the install again updates `otti` to the newest release. `--exact` makes Bun keep exactly the release it installed, so update with the install command rather than `bun update`. A server may stop accepting changes from an `otti` that is too old for it: such an `otti` can still read, and every command that changes something is refused with `r5dctl_update_required` until you update. A worker with automatic updates keeps the `otti` its agents use up to date by itself.
+Running the install again updates `otti` to the newest release. `--exact` makes Bun keep exactly the release it installed, so update with the install command rather than `bun update`. A server may stop accepting changes from an `otti` that is too old for it: such an `otti` can still read, and every command that changes something is refused with `otti_update_required` until you update. A worker with automatic updates keeps the `otti` its agents use up to date by itself.
 
 ## How this package works
 

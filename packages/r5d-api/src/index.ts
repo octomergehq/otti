@@ -2521,7 +2521,7 @@ export type R5dctlAccountStatus = {
 };
 
 /**
- * Team integrations. A team API key (`r5d_team_…`, created by a team
+ * Team integrations. A team API key (`otti_team_…`, created by a team
  * admin in the team's settings) reads exactly what a member of its team
  * reads, through `client.teams.*`, and nothing else; members can use their
  * own credentials too. Every write refuses a team key with 403.

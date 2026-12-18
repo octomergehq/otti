@@ -1,9 +1,9 @@
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: {{ include "r5d-worker.homeClaim" . }}
+  name: {{ include "otti-worker.homeClaim" . }}
   labels:
-    {{- include "r5d-worker.labels" . | nindent 4 }}
+    {{- include "otti-worker.labels" . | nindent 4 }}
   annotations:
     # helm uninstall leaves the worker's home: its sign-in, its workspace and
     # any changes not published yet. Installing the release again uses it.

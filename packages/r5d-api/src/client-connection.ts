@@ -357,12 +357,13 @@ export function describeCredentialSource(source: ClientCredentialSource): string
 export type ClientCredentialKind = "agent" | "team" | "account";
 
 /** What kind of credential a value is, from its documented prefix: an agent
- * conversation credential (`r5da1.`), a team API key (`r5d_team_…`) or an
+ * conversation credential (`r5da1.`), a team API key (`otti_team_…`, or
+ * `r5d_team_…` for one created before the keys took Octomerge's names) or an
  * account credential (`r5d_<public id>_<secret>`: a device sign-in or an API
  * key). */
 export function clientCredentialKind(value: string): ClientCredentialKind | undefined {
   if (value.startsWith("r5da1.")) return "agent";
-  if (value.startsWith("r5d_team_")) return "team";
+  if (value.startsWith("otti_team_") || value.startsWith("r5d_team_")) return "team";
   return /^r5d_[a-f0-9]{20}_[a-f0-9]{64}$/.test(value) ? "account" : undefined;
 }
 

@@ -1,11 +1,18 @@
 # @ricsam/r5d-api
 
-Octomerge's TypeScript client for its API: `R5dctlClient`, with a typed method for each route that `otti` uses, and
+Octomerge's TypeScript client for its API: `OctomergeClient`, with a typed method for each route that `otti` uses, and
 the helpers Octomerge's clients share.
 
 `@ricsam/r5d-api` is the client's working package. People install its front door, `@octomerge/api`, which re-exports
 this package's main entry and its `model-efforts` entry, at exactly the same version. The manual describes the client
 in [TypeScript API client](https://docs.octomerge.dev/cli/api-client).
+
+This package names its client, its errors, types and helpers after r5dctl: `R5dctlClient`, `R5dctlApiError`,
+`R5dctlProject`, `R5DCTL_GROUP_CHOICES`, `r5dctlErrorCode` and so on. `@octomerge/api` exports each of them also under
+Octomerge's name, `OctomergeClient`, `OctomergeApiError`, `OctomergeProject`, `OCTOMERGE_GROUP_CHOICES`,
+`octomergeErrorCode`, the same class, type or value, and this README uses those. A program that imports this package
+itself uses its own names, as the example under [The configuration file](#the-configuration-file-and-otti_-variables)
+does.
 
 ## Install
 
@@ -24,9 +31,9 @@ imports them installs it the same way, `npm install @ricsam/r5d-api --registry h
 ## Usage
 
 ```ts
-import { R5dctlClient } from "@octomerge/api";
+import { OctomergeClient } from "@octomerge/api";
 
-const client = new R5dctlClient({
+const client = new OctomergeClient({
   baseUrl: "https://octomerge.dev",
   apiKey: process.env.OTTI_API_KEY,
 });
@@ -36,12 +43,12 @@ const sessions = await client.projects.sessions.list(projects[0]!.id, { branch: 
 const overview = await client.sessions.conversationOverview(sessions[0]!.id, { view: "skeleton", tail: 12 });
 ```
 
-Each method returns its route's answer, typed, and throws `R5dctlApiError` for a response that isn't a success
+Each method returns its route's answer, typed, and throws `OctomergeApiError` for a response that isn't a success
 ([Errors](#errors)).
 
 ## Authentication
 
-`new R5dctlClient(options)` takes:
+`new OctomergeClient(options)` takes:
 
 - `baseUrl`: the server, `https://octomerge.dev` when omitted. A credential belongs to the server that issued it.
   `https://r5d.dev`, Octomerge's former address, keeps working.
@@ -50,7 +57,7 @@ Each method returns its route's answer, typed, and throws `R5dctlApiError` for a
   and `setBaseUrl(...)` change them later.
 - `headers`: headers sent with every request. With `authMode: "headers"`, a trusted server-side caller that
   authenticates with them, such as with a session cookie, needs no credential. In the default mode, `"bearer"`, a
-  request that needs a credential throws `R5dctlApiError` with status 401 before it is sent when there is none.
+  request that needs a credential throws `OctomergeApiError` with status 401 before it is sent when there is none.
 - `fetch`: the `fetch` that sends the requests; the global one when omitted.
 
 The credentials, by their prefix:
@@ -60,7 +67,7 @@ The credentials, by their prefix:
   on a machine for all three.
 - An agent credential, `r5da1.…`, which an agent's shell receives as `OTTI_TOKEN`. It reaches what the user's own
   credentials reach with Full access, apart from the web app's own chat routes.
-- A team API key, `r5d_team_…`, which reads what is shared with one team and nothing else
+- A team API key, `otti_team_…`, which reads what is shared with one team and nothing else
   ([Team integrations](#team-integrations)).
 
 ### Access
@@ -91,7 +98,7 @@ which remotes become restricted or keep your secrets without Full access.
 
 ### The configuration file and `OTTI_*` variables
 
-`R5dctlClient` reads no file and no environment variable. Octomerge's CLIs choose their server and credential with
+`OctomergeClient` reads no file and no environment variable. Octomerge's CLIs choose their server and credential with
 `resolveClientConnection` (`@ricsam/r5d-api/client-connection`), and a script can do the same:
 
 ```ts
@@ -207,13 +214,13 @@ the approved credential in the configuration file), `clientAuthStatus`, `clientL
 - `operations`: `wait(operationId, { waitMs?, signal? })`, `cancel(operationId)` ([below](#operations-that-wait)).
 - `shares`, `teams` and `public`: [Work items and shares](#work-items-and-shares),
   [Conversations published to the web](#conversations-published-to-the-web) and [Team integrations](#team-integrations).
-- Helpers: `isR5dctlOperationQueued(value)`, `r5dctlAnswerLost(error)`, `r5dctlErrorCode(error)`,
-  `r5dctlChoiceRefusal(error)`, `DEFINITE_SERVER_REFUSAL_CODES`, `describeRequester(requester)`, `sessionLinkTarget(value)`,
+- Helpers: `isOctomergeOperationQueued(value)`, `octomergeAnswerLost(error)`, `octomergeErrorCode(error)`,
+  `octomergeChoiceRefusal(error)`, `DEFINITE_SERVER_REFUSAL_CODES`, `describeRequester(requester)`, `sessionLinkTarget(value)`,
   `sameServerOrigin(left, right)`, `verifyTeamWebhookSignature(body, signatureHeader, secret)`,
   `signTeamWebhookPayload(body, secret)`, `branchNameProblem(name)` (why a branch name is refused, or null),
   `MESSAGE_SENDER_MAX_LENGTH`, `COMPACTION_REFUSAL_CODES`, `AGENT_MESSAGE_KINDS`, the model efforts below, and the stop
-  and continue choices' `R5DCTL_SUBAGENT_CHOICES`, `R5DCTL_PARENT_CHOICES`, `R5DCTL_GROUP_CHOICES`,
-  `R5DCTL_BRANCH_CHOICES`, `R5DCTL_STOP_REASON_MAX_CHARS` and `R5DCTL_CHOICE_REFUSAL_CODES`
+  and continue choices' `OCTOMERGE_SUBAGENT_CHOICES`, `OCTOMERGE_PARENT_CHOICES`, `OCTOMERGE_GROUP_CHOICES`,
+  `OCTOMERGE_BRANCH_CHOICES`, `OCTOMERGE_STOP_REASON_MAX_CHARS` and `OCTOMERGE_CHOICE_REFUSAL_CODES`
   ([below](#stop-and-continue-choices)).
 
 ### Models and efforts
@@ -247,7 +254,7 @@ without a `model` runs on the branch's default model.
   ([Stop and continue choices](#stop-and-continue-choices)). `answerQuestions(...)`, `answerEnvRequest(...)` and a
   `dismissRequest(...)` that tells the agent take it too.
 
-An input reaches the session on the worker it runs on now and never moves it (`R5dctlInputWorker`). `worker` only
+An input reaches the session on the worker it runs on now and never moves it (`OctomergeInputWorker`). `worker` only
 checks: when the session runs on another worker, or on none, the input is refused with 409
 `recipient_on_another_worker` (marked `rejectedBeforeAdmission`) and nothing is delivered or moved. `moveTo` moves an
 idle or stopped session to that worker first, then delivers the input; the session's agent reads that it moved, under
@@ -284,7 +291,7 @@ offline or stopped for remediation, storage restarting), `wait: false` refuses a
 an agent's waits.
 
 A wait that outlasts the request answers `202` `{ status: "queued", operationId, condition: { kind, message }, message }`
-(`isR5dctlOperationQueued`; the branch deletions and archives answer it per branch): the operation runs as soon as the
+(`isOctomergeOperationQueued`; the branch deletions and archives answer it per branch): the operation runs as soon as the
 condition clears. `operations.wait(operationId, { waitMs })` waits up to `waitMs` (at most 60 seconds) for its
 outcome: `waiting`, then `completed` with its `result` or `failed` with its `error` and `code`; a settled outcome is
 handed over once. `operations.cancel(operationId)` cancels one that still waits, and none of it runs; one whose
@@ -338,7 +345,7 @@ could not give its checkout is listed by `workspace.status()` (`accountWorkspace
 
 `projects.sessions.list(...)` returns only top-level sessions: yours, and those your teams share with you on the
 project's repository, each with its `owner` and `shared` (`mine: true` leaves them out). `sessions.children(id)`
-returns a session's direct subagents, across projects, branches and workers. Both answer `R5dctlSessionListEntry[]`
+returns a session's direct subagents, across projects, branches and workers. Both answer `OctomergeSessionListEntry[]`
 with `projectId`, `projectPath`, `branchName` (null for account workspace children), `parentSessionId`, `childCount`,
 the live `runState` and timestamps, sorted by `updatedAt`, newest first, then by ID. Counts leave out hidden, deleted
 and other users' children and ignore the branch filter. A session without children answers `[]`; one that is missing
@@ -349,7 +356,7 @@ and whether it carried uncommitted changes (both null for a run on an existing w
 git in its checkout. While a new worktree is provisioning, `provisioningQueuePosition` and `provisioningQueuedAt` say
 where the worker's branch creation stands in its queue and since when; a worker that sends no receipt leaves them out.
 
-`sessions.status(...)` also answers `model` (`R5dctlSessionModel`; older servers omit it): the model, effort and
+`sessions.status(...)` also answers `model` (`OctomergeSessionModel`; older servers omit it): the model, effort and
 provider the conversation's head runs on. Its next model step runs on it, and a resume, or an input without `model`
 and `effort`, keeps it. It is what the latest input on the path that ends at the selected head chose (a message's
 selection, or a Resume's), else the default model of the project and branch (the account's, for a workspace
@@ -365,7 +372,7 @@ back to an earlier turn changes it.
   runs, and follows that default.
 - `provider` is absent on a teammate's or a published session, whose reader never sees the owner's connections.
 
-A queued input that will change the model carries `model` in `queuedInputs.items[]` (`R5dctlQueuedInputModel`:
+A queued input that will change the model carries `model` in `queuedInputs.items[]` (`OctomergeQueuedInputModel`:
 `id`, `effort`, `provider`): what the conversation runs on once that input is delivered. Inputs are delivered in
 order, each from what the one before it left.
 
@@ -394,50 +401,50 @@ resume, a move of the conversation's head), can mean more than one thing in an o
 does, the request says which: nothing is chosen by default, and a request that leaves a choice open is refused before
 anything happens. A choice that doesn't apply is accepted and ignored.
 
-- `sessions.stop(sessionId, { subagents?, parent?, reason? })`. `subagents` (`R5DCTL_SUBAGENT_CHOICES`) is needed
+- `sessions.stop(sessionId, { subagents?, parent?, reason? })`. `subagents` (`OCTOMERGE_SUBAGENT_CHOICES`) is needed
   when the session has subagents at work (queued, running, waiting or blocked, at any depth): `stop` stops them too;
   `continue` stops only this session and leaves them working, and their reports wait for it until it is continued.
-  `parent` (`R5DCTL_PARENT_CHOICES`) is needed when the session is a subagent and the session that started it isn't
+  `parent` (`OCTOMERGE_PARENT_CHOICES`) is needed when the session is a subagent and the session that started it isn't
   the one stopping it: `tell` tells that session, with `reason` if you give one (the user's words, at most
-  `R5DCTL_STOP_REASON_MAX_CHARS`, 2,000 characters; a person's credential only); `quiet` doesn't tell it and takes no
+  `OCTOMERGE_STOP_REASON_MAX_CHARS`, 2,000 characters; a person's credential only); `quiet` doesn't tell it and takes no
   `reason`, and the stopped session's status says it was paused quietly.
-- `group` (`R5DCTL_GROUP_CHOICES`) is needed to continue a session that was stopped together with other sessions (by
+- `group` (`OCTOMERGE_GROUP_CHOICES`) is needed to continue a session that was stopped together with other sessions (by
   a Stop that reached them all, a database restore's Stop, or a model failure that spread from a subagent to the
   sessions above it): on `sessions.resume(...)`, and while such a Stop holds the session, on `prompt`,
   `answerQuestions`, `answerEnvRequest` and a `dismissRequest` that tells the agent (a quiet one takes no `group`).
   `all` continues every one of them, each resuming, going back to waiting or back to idle, and removes the stop
   notices they left; `this` continues only this one, which reads the notices of those that stay stopped. A resume with
-  `group: "all"` answers what each did as `group` (`R5dctlGroupContinueResult`: `resumedSessionIds`,
+  `group: "all"` answers what each did as `group` (`OctomergeGroupContinueResult`: `resumedSessionIds`,
   `restoredWaitingSessionIds`, `restoredIdleSessionIds` and `removedStopNoticesCount`).
 - `sessions.moveConversationHead(sessionId, nodeId, { subagents?, branch? })` moves the conversation's head to a
   recorded node: only the transcript moves, and with `branch: "switch"` the conversation's branch; files and commits
   never change. `subagents` is needed when subagents the session started after that node are still working or stopped
   (`stop`: the working ones stop quietly and the stopped ones stay stopped; `continue`: they keep working or continue,
-  and report when they finish), and `branch` (`R5DCTL_BRANCH_CHOICES`) when the conversation was on another branch at
+  and report when they finish), and `branch` (`OCTOMERGE_BRANCH_CHOICES`) when the conversation was on another branch at
   that node: `switch` back to it, or `stay`.
 
 `sessions.status(...)` says which choices a Stop and a continuation of the session need, as `choices`
-(`R5dctlSessionChoices`; older servers omit it): `stop` (`R5dctlStopChoicePlan`: the `workingSubagents` a Stop with
+(`OctomergeSessionChoices`; older servers omit it): `stop` (`OctomergeStopChoicePlan`: the `workingSubagents` a Stop with
 `subagents: "stop"` reaches, empty when there is no such choice, and the `parent` a Stop tells unless it is `quiet`,
-null when there is none to ask about), `continue` while the session is stopped (`R5dctlContinueChoicePlan`: the
+null when there is none to ask about), `continue` while the session is stopped (`OctomergeContinueChoicePlan`: the
 `group` stopped together with it, with what continuing them all does to each session and why one can't continue now;
 the `subagents` and the `branch` a move of its head concerns) and `pausedQuietly`.
 
 A request that leaves a choice open answers 409 `stop_choice_required` or `continue_choice_required`, and one whose
-sessions changed since they were seen `continue_choices_changed` (`R5DCTL_CHOICE_REFUSAL_CODES`); nothing was
-recorded. `r5dctlChoiceRefusal(error)` returns such a refusal's body (`R5dctlChoiceRefusal`), else null: `error` says
+sessions changed since they were seen `continue_choices_changed` (`OCTOMERGE_CHOICE_REFUSAL_CODES`); nothing was
+recorded. `octomergeChoiceRefusal(error)` returns such a refusal's body (`OctomergeChoiceRefusal`), else null: `error` says
 what to choose, `required` names the choices left open and `choices` what each concerns. A continuation's `required`
 can also hold `confirmPendingToolReplay`: continuing would run interrupted tool calls again, which only a resume
 confirms, so a prompt or an answer with `group: "all"` is refused there, and `sessions.resume(...)` with
 `group: "all"` continues them.
 
 ```ts
-import { r5dctlChoiceRefusal } from "@octomerge/api";
+import { octomergeChoiceRefusal } from "@octomerge/api";
 
 try {
   await client.sessions.stop(sessionId);
 } catch (error) {
-  const refusal = r5dctlChoiceRefusal(error);
+  const refusal = octomergeChoiceRefusal(error);
   if (refusal?.code !== "stop_choice_required") throw error;
   // refusal.required: the choices left open; refusal.choices: the subagents at work and the parent they concern.
   await client.sessions.stop(sessionId, { subagents: "continue", parent: "tell" });
@@ -495,9 +502,9 @@ web is the user's call in the app.
 sends no credential, so a client without one reads it too:
 
 ```ts
-import { R5dctlClient, sessionLinkTarget } from "@octomerge/api";
+import { OctomergeClient, sessionLinkTarget } from "@octomerge/api";
 
-const anyone = new R5dctlClient({ baseUrl: "https://octomerge.dev" });
+const anyone = new OctomergeClient({ baseUrl: "https://octomerge.dev" });
 const target = sessionLinkTarget("https://octomerge.dev/p/SESSION_ID"); // { sessionId, origin }
 const { session, publication } = await anyone.public.sessions.info(target!.sessionId); // whose it is, what publishes it
 const overview = await anyone.public.sessions.conversationOverview(target!.sessionId, { view: "skeleton" });
@@ -512,7 +519,7 @@ status, agentRunning, agentWaiting, workItems, archived, createdAt, updatedAt, p
 `branchName` null for an account workspace conversation), the publication that covers it (its own, `depth` 0, or that
 of the session `depth` levels above it that started it), its parent and direct subagents a publication covers, how
 many others it has (`unreadableSubagents`) and its branch's `review`. `children` lists its subagents as
-`R5dctlSessionListEntry` with `owner`, their project and branch (`projectPath`, `branchName`) and `published: { path }`;
+`OctomergeSessionListEntry` with `owner`, their project and branch (`projectPath`, `branchName`) and `published: { path }`;
 `files` lists and reads the recorded files anyone may open. `inspectConversationWork` takes a shell run's outcome from
 the conversation only. A conversation that isn't published answers 404 `conversation_not_found`, as one that doesn't
 exist; too many reads from one address answer 429 `rate_limited`.
@@ -527,13 +534,13 @@ legacy host (`r5d.dev` for `octomerge.dev`, `stage.r5d.dev` for `stage.octomerge
 
 ## Team integrations
 
-`client.teams.*` reads what is shared with a team: with a team API key (`r5d_team_…`, which a team admin creates on the
+`client.teams.*` reads what is shared with a team: with a team API key (`otti_team_…`, which a team admin creates on the
 team's Integrations page, `/t/<team>/integrations`), which reads exactly what a member of the team reads and is refused
 (403) on every write and every route outside the team, or with a member's own credentials, an agent's (`OTTI_TOKEN`)
 included. `team` is the team's URL name (`acme` in `/t/acme`) or its ID.
 
 ```ts
-const client = new R5dctlClient({ baseUrl: "https://octomerge.dev", apiKey: process.env.OCTOMERGE_TEAM_KEY });
+const client = new OctomergeClient({ baseUrl: "https://octomerge.dev", apiKey: process.env.OCTOMERGE_TEAM_KEY });
 
 const { sessions, cursor } = await client.teams.sessions.list("acme", {
   workItem: "https://github.com/acme/api/issues/42",
@@ -575,16 +582,16 @@ the team works in no project and on no branch: its `projectSlug`, `branchName` a
 
 `teams.events.list` is the long-poll feed `GET /api/v1/teams/:team/events?after=<cursor>&wait=<seconds>` (at most 30):
 pass the returned `cursor` as the next `after`, ask again at once while `hasMore`, and list the sessions again after
-`truncated` (events are kept 30 days); `teams.events.follow` throws `R5dctlTeamEventsTruncatedError` instead. Delivery
+`truncated` (events are kept 30 days); `teams.events.follow` throws `OctomergeTeamEventsTruncatedError` instead. Delivery
 is at least once: deduplicate by event `id`, and order `session.status` events by `data.version`. `session.updated`
 (`{ sessionId, session }`) reports a session's new work items or name without a new status; ignore it when a newer
 status version than its `session.statusVersion` was applied. `branch.archived` and `branch.unarchived` report a branch
 archived for the team and back, and `session.archived` and `session.unarchived` a conversation; removing a branch from
 the team is a `share.revoked`. Ignore event types you don't know: new ones can be added.
 
-Webhooks get the same event objects, signed in `x-r5d-signature-256` (`R5D_TEAM_WEBHOOK_SIGNATURE_HEADER`):
+Webhooks get the same event objects, signed in `x-octomerge-signature-256` (`TEAM_WEBHOOK_SIGNATURE_HEADER`):
 `sha256=<hex HMAC-SHA256 of the raw body>`. Verify with
-`verifyTeamWebhookSignature(rawBody, request.headers.get("x-r5d-signature-256"), secret)` before parsing.
+`verifyTeamWebhookSignature(rawBody, request.headers.get("x-octomerge-signature-256"), secret)` before parsing.
 
 ## Account instructions and environment
 
@@ -623,7 +630,7 @@ if (entry) {
 
 `instructions.set(content)` saves the account's AGENTS.md over the version it read just before, and answers the saved
 `{ content, updatedAt, exists }`. When the file changed in between, nothing is written; that, and an outcome it can't
-confirm, throw `R5dctlAccountInstructionsError` with the save's `requestId`. Empty content saves an empty file, which
+confirm, throw `OctomergeAccountInstructionsError` with the save's `requestId`. Empty content saves an empty file, which
 gives agents nothing; `instructions.delete()` removes the file. Instruction edits apply to the next model request,
 including later steps of a running agent.
 
@@ -633,9 +640,9 @@ the project receives it, on every branch, beside the account's and the repositor
 agents need but its repository must not hold. It is a file of the account workspace outside every checkout
 (`$OTTI_ROOT/project-instructions/<project ID>/AGENTS.md`), never committed; it is private from the repository, not
 secret. `set` saves at most 32 KiB of UTF-8 (400 `private_instructions_too_large`), and a conflict or an outcome it
-can't confirm throws `R5dctlProjectInstructionsError` with the save's `requestId`.
+can't confirm throws `OctomergeProjectInstructionsError` with the save's `requestId`.
 
-`getSettings()` answers `{ entries }`, each an `R5dctlAccountEnvironmentEntry` with its `kind` (`env` or `file`) and
+`getSettings()` answers `{ entries }`, each an `OctomergeAccountEnvironmentEntry` with its `kind` (`env` or `file`) and
 whether it is a `secret`. A secret's value is never returned; a plain variable's (`secret: false`) comes as `value`,
 unless an administrator set it (`setByAdministrator`). Values and file contents are encrypted at rest. A file entry
 binds its name to the path of a protected file on the worker, rather than exposing its contents in an environment
@@ -665,22 +672,22 @@ issuer when existing use must stop.
 
 ## Errors
 
-A response that isn't a success throws `R5dctlApiError` with `status`, `path` (with its query) and `body`: the
+A response that isn't a success throws `OctomergeApiError` with `status`, `path` (with its query) and `body`: the
 answer's JSON, or `{ raw }` for a body that isn't JSON. Its message is the body's `error`, else
-`Request failed (<status>)`. A refusal carries a stable `code` beside its `error`: `r5dctlErrorCode(error)` returns it,
+`Request failed (<status>)`. A refusal carries a stable `code` beside its `error`: `octomergeErrorCode(error)` returns it,
 or null. Avoid logging credentials, submitted values or error bodies that may hold sensitive data.
 
-Which failures to repeat: `r5dctlAnswerLost(error)` says whether an answer was lost, so the operation may have run or
+Which failures to repeat: `octomergeAnswerLost(error)` says whether an answer was lost, so the operation may have run or
 still runs: a network failure (`fetch` throws a `TypeError`), a 502 or 504, or another 5xx whose `code` does not say
 nothing changed, such as `operation_continues`. Repeat such a request with the same identity (its `requestId`). A
 4xx, a 5xx with a code of `DEFINITE_SERVER_REFUSAL_CODES` (`storage_unavailable`, `storage_busy`, `server_handover`,
 `storage_upgrade_required`: nothing was recorded or changed) and one with `rejectedBeforeAdmission: true` are definite
 refusals: report them, don't repeat them.
 
-Other errors: `teams.events.follow` throws `R5dctlTeamEventsTruncatedError` (`team`, `after`) when the events after its
-cursor are gone; `account.instructions.set` and `delete` throw `R5dctlAccountInstructionsError`, and
-`projects.instructions.set` and `delete` `R5dctlProjectInstructionsError` (`requestId`, above). A refusal for a stop or
-continue choice left open is an `R5dctlApiError` that `r5dctlChoiceRefusal(error)` reads
+Other errors: `teams.events.follow` throws `OctomergeTeamEventsTruncatedError` (`team`, `after`) when the events after its
+cursor are gone; `account.instructions.set` and `delete` throw `OctomergeAccountInstructionsError`, and
+`projects.instructions.set` and `delete` `OctomergeProjectInstructionsError` (`requestId`, above). A refusal for a stop or
+continue choice left open is an `OctomergeApiError` that `octomergeChoiceRefusal(error)` reads
 ([Stop and continue choices](#stop-and-continue-choices)).
 
 ## Other modules

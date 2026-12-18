@@ -26,7 +26,7 @@ const REPLY_DRAIN_MS = 1_000;
 // No credentials, configuration values, environment or user output in keeper logs.
 function log(line: string) {
   try {
-    process.stderr.write(`[r5d-keeper ${process.pid}] ${line}\n`);
+    process.stderr.write(`[otti-keeper ${process.pid}] ${line}\n`);
   } catch {
     /* The worker whose stderr this was may be gone. */
   }

@@ -12,7 +12,7 @@ otti-macos-vm create
 
 The install gets the current release, and running it again updates it; existing VMs stay as they are, and the worker in each VM updates itself.
 
-This package holds the `otti-macos-vm` command. It runs `@ricsam/r5d-macos-vm`, its working package, at exactly the same version; that package does the work and keeps its name and its own command, `r5d-macos-vm`. VMs made with `r5d-macos-vm` are the same VMs: their state stays where it is.
+This package holds the `otti-macos-vm` command. It runs `@ricsam/r5d-macos-vm`, its working package, at exactly the same version; that package does the work and keeps its name.
 
 ## License
 

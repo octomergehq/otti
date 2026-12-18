@@ -206,7 +206,7 @@ otti auth login
 
 `otti` doesn't update itself: run the install command again for the current release. A server may stop accepting
 changes from an `otti` older than its minimum. Such an `otti` still reads, but every command that changes something is
-refused before anything happens, with HTTP 426 and the code `r5dctl_update_required`: `otti <version> is older than
+refused before anything happens, with HTTP 426 and the code `otti_update_required`: `otti <version> is older than
 <minimum>, the oldest release this server accepts changes from`.
 
 Agents' shells on a worker have an `otti` of their own: the worker's copy, which a worker with automatic updates keeps
@@ -533,7 +533,7 @@ way.
   reaches the agent's session as a wake.
 - A refusal is final: the command exits 1 with the reason and its code, and never repeats the request. That includes an
   answer that nothing was recorded or changed (`storage_unavailable`, `storage_busy`, `server_handover`,
-  `storage_upgrade_required`: run it again later) and a 426 `r5dctl_update_required`.
+  `storage_upgrade_required`: run it again later) and a 426 `otti_update_required`.
 - An answer that leaves the outcome open (another 503, such as `operation_continues`, `creation_in_progress` or
   `operation_in_progress`; a 502 or 504 from the edge; a network error) makes the command ask again with the same
   request, which continues the same operation and never runs it twice; stderr says so.

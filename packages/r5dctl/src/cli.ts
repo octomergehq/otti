@@ -372,7 +372,7 @@ const CLI_ONLY_HELP_ENTRIES: readonly R5dctlExtraHelpEntry[] = [
     section: "auth",
     usage: "auth login [--access <list>] [--read-only] [--pair <token>] [--no-open] [--no-qr] [--device-name <name>]",
     description:
-      `Sign this machine in by approving a code in the browser. It asks for r5dctl (read and write); --read-only asks for reading only, and --access names what to ask for instead (browser, remote, remote:secrets, r5dctl, r5dctl:read, full). The person approving may change it. The credential is saved for the server it signs in to, beside the sign-ins of other servers, and shared by r5dctl, r5d-worker and r5d-browser here: when it already allows what is asked, auth login says so and stops; when it allows less, approving adds the access to it in place. r5d-worker auth login and r5d-browser auth login are the same sign-in. ${PAIR_FLAG_HELP}`,
+      `Sign this machine in by approving a code in the browser. It asks for r5dctl (read and write); --read-only asks for reading only, and --access names what to ask for instead (browser, remote, remote:secrets, r5dctl, otti:read, full). The person approving may change it. The credential is saved for the server it signs in to, beside the sign-ins of other servers, and shared by r5dctl, r5d-worker and r5d-browser here: when it already allows what is asked, auth login says so and stops; when it allows less, approving adds the access to it in place. r5d-worker auth login and r5d-browser auth login are the same sign-in. ${PAIR_FLAG_HELP}`,
   },
   {
     section: "shell",
@@ -393,7 +393,7 @@ const CLI_ONLY_COMMAND_HELP = [
       "  --read-only      r5dctl (read only): reads, no changes",
       "  --access <list>  what to ask for instead, comma-separated or repeated: browser (r5d-browser start), remote (r5d-worker start --remote),",
       "                   remote:secrets (a remote whose commands get your secrets, never the agent credential),",
-      "                   r5dctl, r5dctl:read, full (everything: a worker with a workspace, approving sign-ins, managing API keys)",
+      "                   r5dctl, otti:read, full (everything: a worker with a workspace, approving sign-ins, managing API keys)",
       "One credential per server serves r5dctl, r5d-worker and r5d-browser on the machine. When it already allows what is asked, auth login says so and stops;",
       "when it allows less, approving adds the access to it in place, so the other clients there keep working. auth status shows what it allows.",
       "--no-open does not open the approval page, --no-qr prints no QR code, and --device-name names the device in Settings → CLI & API (the host name by default).",
@@ -560,7 +560,7 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
     section: "auth",
     usage: "auth api-key create --name <name> [--access <list>] [--save]",
     description:
-      "Create an API key for automation or local scripts. It allows r5dctl (read and write) unless --access names what it allows instead (browser, remote, remote:secrets, r5dctl, r5dctl:read, full; comma-separated or repeated). Creating one takes a sign-in with Full access, which an agent shell's credential has. --save saves it to the --config file in place of the credential saved there.",
+      "Create an API key for automation or local scripts. It allows r5dctl (read and write) unless --access names what it allows instead (browser, remote, remote:secrets, r5dctl, otti:read, full; comma-separated or repeated). Creating one takes a sign-in with Full access, which an agent shell's credential has. --save saves it to the --config file in place of the credential saved there.",
   },
   { section: "auth", usage: "auth api-key list", description: "List API keys for the current account, with what each allows and the browsers, workers and remotes using it." },
   { section: "auth", usage: "auth api-key revoke <key-id>", description: "Revoke an API key." },

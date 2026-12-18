@@ -152,7 +152,7 @@ function wasRunning(previous: ReadonlyMap<number, UserProcess>, entry: UserProce
 }
 
 export async function runLifeVest(options: LifeVestOptions): Promise<"restart" | number> {
-  const log = options.log ?? ((line: string) => process.stderr.write(`[r5d-life-vest] ${line}\n`));
+  const log = options.log ?? ((line: string) => process.stderr.write(`[otti-life-vest] ${line}\n`));
   const role = options.role;
   const directory = lifeVestDirectory(options.stateDirectory);
   privateDirectory(directory);

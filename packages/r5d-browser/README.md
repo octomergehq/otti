@@ -110,7 +110,7 @@ receipts of browser actions stay on the machine through server deployments and c
 | `OTTI_BASE_URL` | The server, when neither `--base-url` nor a `--config` file names one. |
 | `OTTI_TOKEN`, `OTTI_API_KEY` | A credential, sent only to the server it was issued for: `OTTI_BASE_URL`'s, or `https://octomerge.dev` when that is unset. |
 | `OTTI_BROWSER_CHROME_PATH` | The Chrome executable, when `--chrome-path` isn't given. |
-| `OTTI_BROWSER_DIAGNOSTICS` | `1` writes connection diagnostics to stderr as `[r5d-browser-diagnostic]` lines: counts, codes and categories, never requests, page data or error text. |
+| `OTTI_BROWSER_DIAGNOSTICS` | `1` writes connection diagnostics to stderr as `[otti-browser-diagnostic]` lines: counts, codes and categories, never requests, page data or error text. |
 | `DEBUG` | Playwright's debug logging. While it includes `pw:protocol`, `pw:*` or `*`, the client refuses secret fills, since that log would print the value. |
 | `DISPLAY`, `WAYLAND_DISPLAY` | On Linux, the display Chrome draws on; one of them is required. |
 | `R5D_BROWSER_CONTAINER` | Set to `1` by the container image, so that the client's notices about Chrome updates speak of the image. |

@@ -16,8 +16,7 @@ Each package's README says how to install, sign in and run it, with its options.
 `packages/otti`, `packages/otti-worker`, `packages/otti-browser`, `packages/octomerge-api` and
 `packages/otti-macos-vm` are the front doors: the packages people install. Each holds the command and starts its
 working package (`@ricsam/r5dctl`, `@ricsam/r5d-worker`, …) at exactly its own version. The working packages keep their
-original names and identifiers (`@ricsam/r5d-*`, the `R5D_*` environment variables, `~/.config/r5d`), which installed
-clients and the server read.
+original names (`@ricsam/r5d-*`), by which installed clients update themselves.
 
 ## Building
 

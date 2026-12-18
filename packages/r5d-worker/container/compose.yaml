@@ -32,7 +32,7 @@ services:
     environment:
       OTTI_BASE_URL: https://octomerge.dev
       OTTI_WORKER_LABEL: my-worker
-      OTTI_ENROLL_TOKEN: r5de_REPLACE_WITH_YOUR_TOKEN
+      OTTI_ENROLL_TOKEN: otti_enroll_REPLACE_WITH_YOUR_TOKEN
       # OTTI_WORKER_REMOTE: "1"   # for a token made for a Remote
       # OTTI_WORKER_DESCRIPTION: Compose worker on my server
     volumes:

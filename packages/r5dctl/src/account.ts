@@ -425,7 +425,7 @@ async function accountRequest<T>(request: () => Promise<T>): Promise<T> {
     if (refusal) throw new Error(refusal);
     // Error bodies can reflect submitted content. Never print them for these
     // commands; the refusal's stable code (a server-defined identifier, such
-    // as storage_unavailable or r5dctl_update_required) says what refused it.
+    // as storage_unavailable or otti_update_required) says what refused it.
     const code = error instanceof R5dctlApiError ? (error.body as { code?: unknown } | null)?.code : undefined;
     const named = typeof code === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(code) ? `, ${code}` : "";
     throw new Error(

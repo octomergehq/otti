@@ -587,7 +587,7 @@ export async function startPersonalBrowser(
           credential: token,
           version,
           // Its reconnects are diagnostics: connections carry on over HTTP meanwhile.
-          log: (line) => { if (process.env.OTTI_BROWSER_DIAGNOSTICS === "1") process.stderr.write(`[r5d-browser-diagnostic] ${line}\n`); },
+          log: (line) => { if (process.env.OTTI_BROWSER_DIAGNOSTICS === "1") process.stderr.write(`[otti-browser-diagnostic] ${line}\n`); },
         }),
       );
       forwards.useStream(forwardStream);

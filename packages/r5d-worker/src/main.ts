@@ -96,7 +96,7 @@ if (args.includes("--version")) {
     });
   } catch (error) {
     if (!(error instanceof LifeVestBusy)) throw error;
-    console.error(`[r5d-life-vest] ${error.message}`);
+    console.error(`[otti-life-vest] ${error.message}`);
     process.exitCode = 1;
   }
 } else {

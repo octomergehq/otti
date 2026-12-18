@@ -27,7 +27,7 @@ export function personalBrowserDiagnosticObserver(
     const { phase, method, bytes, status, category } = event;
     const code = event.code && /^[a-z_]{1,100}$/.test(event.code) ? event.code : undefined;
     const action = event.action && /^[a-z_]{1,32}$/.test(event.action) ? event.action : undefined;
-    try { write(`[r5d-browser-diagnostic] ${JSON.stringify({ phase, method, bytes, status, code, action, category })}\n`); }
+    try { write(`[otti-browser-diagnostic] ${JSON.stringify({ phase, method, bytes, status, code, action, category })}\n`); }
     catch { /* Diagnostics must never change admission or receipt handling. */ }
   };
 }

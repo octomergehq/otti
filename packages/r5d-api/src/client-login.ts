@@ -185,22 +185,24 @@ export const PAIR_FLAG_HELP =
   "--pair <token> comes with the sign-in command a page in the app shows: the sign-in is approved on that page, where you pick the code this command prints, and it opens no browser.";
 export const ENROLL_FLAG_HELP =
   "--enroll <token> signs this machine in with a one-time enrollment token from Settings → Workers or the onboarding's Worker step: for the one worker label it was made for, with no approval, and it prints the start command for that label.";
-/** A page's pairing token as `--pair` takes it; the server decides what it pairs. */
-const PAIRING_TOKEN = /^r5dp_[A-Za-z0-9_-]{16,128}$/;
-/** An enrollment token as `--enroll` takes it; the server decides what it enrolls. */
-const ENROLLMENT_TOKEN = /^r5de_[A-Za-z0-9_-]{16,160}$/;
+/** A page's pairing token as `--pair` takes it, `otti_pair_…` (`r5dp_…` from a server from before the tokens took
+ * Octomerge's names); the server decides what it pairs. */
+const PAIRING_TOKEN = /^(?:otti_pair_|r5dp_)[A-Za-z0-9_-]{16,128}$/;
+/** An enrollment token as `--enroll` takes it, `otti_enroll_…` (`r5de_…` from a server from before); the server
+ * decides what it enrolls. */
+const ENROLLMENT_TOKEN = /^(?:otti_enroll_|r5de_)[A-Za-z0-9_-]{16,160}$/;
 /** Another client's `auth login` flag, and what asks for the same here. */
 const OTHER_CLIENT_FLAGS: Record<string, { client: ClientName; instead: string }> = {
   "--remote": { client: "r5d-worker", instead: "--access remote" },
   "--secrets": { client: "r5d-worker", instead: "--access remote:secrets" },
-  "--read-only": { client: "r5dctl", instead: "--access r5dctl:read" },
+  "--read-only": { client: "r5dctl", instead: "--access otti:read" },
 };
 
 /** The `auth login` options. Every client takes `--no-open` (do not open the
  * approval page in a browser), `--no-qr` (no QR code), `--device-name <name>`
  * (how Settings → CLI & API lists the credential; the host name by default),
  * `--access <list>` (what to ask for instead of what the client needs:
- * browser, remote, remote:secrets, r5dctl, r5dctl:read or full,
+ * browser, remote, remote:secrets, otti, otti:read or full,
  * comma-separated or repeated) and `--pair <token>` (the one-time token
  * in the sign-in command an r5d page shows, Settings → Workers or Browser or
  * the onboarding; the page then shows this sign-in's code among two others and
@@ -243,7 +245,7 @@ export function parseClientLoginArgs(args: readonly string[], client: ClientName
     if (match[1] === "--pair") {
       if (flags.pair !== undefined) throw new CliValidationError("Use --pair only once");
       if (!PAIRING_TOKEN.test(value))
-        throw new CliValidationError("--pair takes the token in the sign-in command a page in the app shows (r5dp_…): copy that command from the page again");
+        throw new CliValidationError("--pair takes the token in the sign-in command a page in the app shows (otti_pair_…): copy that command from the page again");
       flags.pair = value;
       continue;
     }
@@ -252,7 +254,7 @@ export function parseClientLoginArgs(args: readonly string[], client: ClientName
         throw new CliValidationError(`${client} auth takes no --enroll: an enrollment token connects a worker. Run r5d-worker auth --enroll <token> on the machine, then r5d-worker start with its label.`);
       if (flags.enroll !== undefined) throw new CliValidationError("Use --enroll only once");
       if (!ENROLLMENT_TOKEN.test(value))
-        throw new CliValidationError("--enroll takes an enrollment token (r5de_…) from Settings → Workers or the onboarding's Worker step: copy the enroll command from there again");
+        throw new CliValidationError("--enroll takes an enrollment token (otti_enroll_…) from Settings → Workers or the onboarding's Worker step: copy the enroll command from there again");
       flags.enroll = value;
       continue;
     }
@@ -272,7 +274,7 @@ export function parseClientLoginArgs(args: readonly string[], client: ClientName
     throw new CliValidationError("--secrets goes with --remote: run auth --remote --secrets to ask for Remote with secrets");
   if (flags.access && (flags.remote || flags.secrets || flags.readOnly))
     throw new CliValidationError(
-      `--access names everything the sign-in asks for: use it instead of ${flags.secrets ? "--remote --secrets, with remote:secrets in its list" : flags.remote ? "--remote, with remote in its list" : "--read-only, with r5dctl:read in its list"}`,
+      `--access names everything the sign-in asks for: use it instead of ${flags.secrets ? "--remote --secrets, with remote:secrets in its list" : flags.remote ? "--remote, with remote in its list" : "--read-only, with otti:read in its list"}`,
     );
   if (flags.access && flags.pair)
     throw new CliValidationError("--pair asks for what the page's command asks for: run that command as the page shows it, without --access");
@@ -287,7 +289,7 @@ export function requestedLoginScopes(client: ClientName, flags: Pick<ClientLogin
 
 /** The `auth login` flags that ask for the same again, for messages. */
 function loginFlagWords(flags: Pick<ClientLoginFlags, "access" | "remote" | "secrets" | "readOnly">): string[] {
-  if (flags.access) return ["--access", flags.access.map((scope) => (scope === "r5dctl:write" ? "r5dctl" : scope)).join(",")];
+  if (flags.access) return ["--access", flags.access.map((scope) => (scope === "r5dctl:write" ? "otti" : scope === "r5dctl:read" ? "otti:read" : scope)).join(",")];
   if (flags.remote) return flags.secrets ? ["--remote", "--secrets"] : ["--remote"];
   if (flags.readOnly) return ["--read-only"];
   return [];
