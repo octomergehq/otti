@@ -135,9 +135,10 @@ export function shellCommandProblem(shell: ShellName | null, command: string): s
   if (index < 0) return null;
   return `Line ${index + 1} of the command has ${lines[index]!.length} characters, and cmd reads at most ${CMD_LINE_MAX} of a line: split it, or put the work in a file the command runs.`;
 }
-/** A shell's executable: absolute on its host, `/…` or, on a native Windows
- * remote, a Windows path such as Git Bash's `C:\Program Files\Git\bin\bash.exe`. */
-const ShellPath = z.string().min(2).max(4096).refine((value) => isHostAbsolutePath(value) && !value.includes("\0"), "Absolute path required");
+/** An executable on a worker's host, a shell's or the worker's Bun's:
+ * absolute, `/…` or, on a native Windows remote, a Windows path such as Git
+ * Bash's `C:\Program Files\Git\bin\bash.exe`. */
+const ExecutablePath = z.string().min(2).max(4096).refine((value) => isHostAbsolutePath(value) && !value.includes("\0"), "Absolute path required");
 
 /** Which supported shell an executable is, from its file name:
  * `/opt/homebrew/bin/bash` is bash, `/usr/bin/fish` none. A Windows path
@@ -159,7 +160,7 @@ export function shellName(file: string): ShellName | null {
 export const WorkerShell = z.object({
   /** The shell terminals and agent commands use unless a request names another. */
   name: ShellName,
-  path: ShellPath,
+  path: ExecutablePath,
   /** What chose it: `r5d-worker start --shell`, the user's login shell
    * (`$SHELL`, else the passwd entry), or nothing (no login shell known; on
    * Windows, Git Bash unless `--shell` names another). */
@@ -173,12 +174,12 @@ export const WorkerShell = z.object({
    * pwsh, powershell and cmd only on a native Windows remote, and only from
    * a release that runs them: an earlier one reports none of them. */
   available: z.object({
-    bash: ShellPath.optional(),
-    zsh: ShellPath.optional(),
-    sh: ShellPath.optional(),
-    pwsh: ShellPath.optional(),
-    powershell: ShellPath.optional(),
-    cmd: ShellPath.optional(),
+    bash: ExecutablePath.optional(),
+    zsh: ExecutablePath.optional(),
+    sh: ExecutablePath.optional(),
+    pwsh: ExecutablePath.optional(),
+    powershell: ExecutablePath.optional(),
+    cmd: ExecutablePath.optional(),
   }),
 }).refine((shell) => shellName(shell.path) === shell.name, "The shell's name must match its path");
 export type WorkerShell = z.infer<typeof WorkerShell>;
@@ -221,6 +222,17 @@ export const WorkerTools = z.object({
   checkedAt: z.string().max(64),
 });
 export type WorkerTools = z.infer<typeof WorkerTools>;
+
+/** The Bun a worker process runs on: its version (`process.versions.bun`)
+ * and its executable (`process.execPath`), the Bun that ran its command or
+ * the one its launcher found (`findBun`), with which its life vest and its
+ * updater start it again. It need not be the Bun agents' commands find
+ * (`WorkerTools.bun`): their PATH is not the worker's. */
+export const WorkerRuntime = z.object({
+  bun: ToolVersion,
+  path: ExecutablePath,
+});
+export type WorkerRuntime = z.infer<typeof WorkerRuntime>;
 
 /** What a worker's life vest did to revive it:
  * `stopped`, it found the worker or its keeper stopped by a signal and resumed
@@ -348,6 +360,9 @@ export const WorkerClientIdentity = z.object({
    * not missing. A report that fails its schema is dropped alone, so it never
    * costs the rest of the identity. */
   tools: WorkerTools.optional().catch(undefined),
+  /** The Bun it runs on. Absent from workers that predate it. A report that
+   * fails its schema is dropped alone, like `tools`. */
+  runtime: WorkerRuntime.optional().catch(undefined),
   /** The life vest it runs under: every `r5d-worker start` runs its
    * worker under one. Absent from workers that predate it, and until the
    * worker has read what its life vest wrote. A report that fails its schema

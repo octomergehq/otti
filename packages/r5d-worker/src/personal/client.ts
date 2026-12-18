@@ -38,7 +38,7 @@ import { TCP_FORWARD_FLOW_CAPABILITY, TCP_FORWARD_STREAM_CAPABILITY } from "@ric
 import { RUN_OUTPUT_ORDER_CAPABILITY, RUN_RELEASE_CAPABILITY, RUN_REQUESTS_CAPABILITY } from "./run-protocol";
 import { parseShellOption, resolveWorkerShell, shellFallbackNotice, WindowsShellMissing, windowsShellsNotice } from "./shell";
 import { startWorkerToolsCheck } from "./tools";
-import { bunStartupRefusal } from "./bun-version";
+import { bunStartupRefusal, runningBun } from "./bun-version";
 import { prepareHostLoad, sampleHostLoad } from "./host-load";
 import { CLIENT_CUTOVER_CAPABILITY, CLIENT_REGISTRY_CAPABILITY, clientPackageRegistry, GIT_BRANCH_NAMES_CAPABILITY, GIT_REMOTES_CAPABILITY, HTTPS_REMOTES_CAPABILITY, PROJECT_RENAMES_CAPABILITY, PROJECT_SLUGS_CAPABILITY, SSH_HOST_ALIASES_CAPABILITY, type ClientUpdater } from "@ricsam/r5d-api/client-update";
 import { ClientConnectionError, ClientCredentialError, PERSONAL_LABEL_HELD, PERSONAL_RESOURCE_ALREADY_LIVE, clientConfigValues, defaultClientConfigPath, missingClientCredentialMessage, refusedClientCredentialMessage, resolveClientConnection, type ClientCredential } from "@ricsam/r5d-api/client-connection";
@@ -582,9 +582,9 @@ export function personalWorkerStateDirectory(options: Pick<PersonalWorkerOptions
  * before the keeper is open), the hello its executor adapter speaks, its
  * update policy, its shells, the description it was started with,
  * how it was started and installed, the tools agents'
- * commands find on it (none until its first check finishes), the life
- * vest it runs under (none until its report is read), its host and its
- * capability flags. */
+ * commands find on it (none until its first check finishes), the Bun it
+ * runs on (bun-version.ts), the life vest it runs under (none until its
+ * report is read), its host and its capability flags. */
 export function personalWorkerIdentity(input: {
   version: string;
   keeper: KeeperIdentity | null;
@@ -597,6 +597,7 @@ export function personalWorkerIdentity(input: {
   lifeVest?: LifeVestIdentity | null;
   capabilities: Record<string, unknown>;
 }): WorkerClientIdentity {
+  const runtime = runningBun();
   return {
     kind: "worker",
     package: clientPackageIdentity("@ricsam/r5d-worker", input.version),
@@ -609,6 +610,7 @@ export function personalWorkerIdentity(input: {
     // With who installed the r5d-worker its PATH runs, for Settings' manual update.
     launch: reportedClientLaunch("r5d-worker"),
     ...(input.tools ? { tools: input.tools } : {}),
+    ...(runtime ? { runtime } : {}),
     ...(input.lifeVest ? { lifeVest: input.lifeVest } : {}),
     platform: process.platform,
     arch: process.arch,

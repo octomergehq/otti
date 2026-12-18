@@ -21,8 +21,15 @@
  * that Bun and starts it again. Its life vest used to start it again every
  * few seconds to 5 minutes, for a Bun upgraded in place, and a terminal
  * scrolled on with failed starts instead of ending with the reason.
+ *
+ * The worker reports the Bun it runs on in its identity (`runtime`), so that
+ * Settings → Workers shows it apart from the Bun agents' commands find
+ * (`tools.bun`, tools.ts), which can be another: a worker started on Bun
+ * 1.3.2 from `~/.bun/bin` lists the Bun 1.4.5 in `/usr/local/bin` under
+ * Tools.
  */
 import { WORKER_MINIMUM_BUN } from "@ricsam/r5d-api/worker-state";
+import { WorkerRuntime } from "@ricsam/r5d-api/client-identity";
 import { WorkspaceError } from "../runtime/workspace/contracts";
 import { WORKER_COMMAND } from "../log-prefix";
 
@@ -46,6 +53,14 @@ export function bunAtLeast(version: BunVersion, minimum: BunVersion): boolean {
 }
 
 const shown = ({ major, minor, patch }: BunVersion) => `${major}.${minor}${patch ? `.${patch}` : ""}`;
+
+/** The Bun this process runs on, as the worker's identity reports it
+ * (`runtime`); undefined when the runtime names no Bun version or the
+ * identity's schema would not take it, so that the rest of the identity is
+ * reported without it. */
+export function runningBun(version: string | undefined = process.versions.bun, executable: string = process.execPath): WorkerRuntime | undefined {
+  return WorkerRuntime.safeParse({ bun: version, path: executable }).data;
+}
 
 /** Why this worker does not start on the Bun it runs on; null when that Bun
  * will do. A runtime that names no Bun version is not refused here: the
