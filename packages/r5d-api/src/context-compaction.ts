@@ -14,14 +14,14 @@ export const COMPACTION_INSTRUCTIONS_MAX_CHARS = 2_000;
  * What a request did:
  * - `requested`: recorded. A working session compacts at its next settled
  *   tool boundary and works on (`when: "next_boundary"`); a stopped one that
- *   can't compact before it continues (a model failure stopped it, its tool
- *   calls wait for the user's confirmation or for Resume to settle them, or
- *   its worker is not connected) compacts when it continues, before its next
- *   model step (`on_continue`).
+ *   can't compact before it continues (a model failure stopped it, or its tool
+ *   calls wait for the user's confirmation or for Resume to settle them)
+ *   compacts when it continues, before its next model step (`on_continue`).
  * - `started`: an idle, waiting or stopped session compacts now, without a
  *   model step of its own, and stays idle, keeps waiting or stays stopped
  *   (`now`; `stopped` for one a Stop holds, which Resume then continues from
- *   the fresh context).
+ *   the fresh context). A compaction needs no worker: this holds also while
+ *   the session's worker is offline or gone.
  * - `already_compacting`: a compaction is in progress: nothing was recorded,
  *   and the instructions were not used.
  * A refused request answers HTTP 409 with one of `COMPACTION_REFUSAL_CODES`
