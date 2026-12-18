@@ -13,6 +13,9 @@ appVersion: "0.0.0"
 # fsGroupChangePolicy (OnRootMismatch) is part of Kubernetes from 1.23.
 kubeVersion: ">=1.23.0-0"
 home: https://octomerge.dev
+# The public source of the chart, its image and the worker: the clients' repository.
+sources:
+  - https://github.com/octomergehq/otti
 keywords:
   - octomerge
   - worker

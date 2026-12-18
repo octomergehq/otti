@@ -8,10 +8,15 @@
  *
  *   bun scripts/build.ts [--version <semver>] [<package>...]
  *
- * Without --version the clients report the version `development`, which keeps
- * their automatic updates off, so a server's release never replaces what you
- * built. --version stamps a version, as a release does. Packages are named by
- * their folder (`r5dctl`, `r5d-worker`, …); none builds them all.
+ * Without --version the worker and the browser report the version
+ * `development`, which keeps their automatic updates off, so a server's
+ * release never replaces what you built. The CLI and the macOS VM command,
+ * which don't update themselves, report their package.json's version, as they
+ * do when run from source, and so does the copy of the CLI the worker bundles
+ * for its agents: a server accepts changes only from a CLI whose version names
+ * a release it supports. --version stamps a version into the build, which the
+ * worker, the browser and the CLI report, as a release does. Packages are
+ * named by their folder (`r5dctl`, `r5d-worker`, …); none builds them all.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -60,6 +65,13 @@ function ensureShebang(file: string, shebang = "#!/usr/bin/env node"): void {
   fs.chmodSync(file, 0o755);
 }
 
+/** The CLI's version in its package.json, which it reports when no version is stamped. */
+function cliPackageVersion(): string {
+  const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, "packages", "r5dctl", "package.json"), "utf-8")) as Manifest;
+  if (!SEMVER.test(manifest.version)) throw new Error(`packages/r5dctl/package.json's version ${manifest.version} is not a semantic version`);
+  return manifest.version;
+}
+
 async function buildPackage(id: string, stampedVersion: string | undefined): Promise<void> {
   const packageDir = path.join(ROOT, "packages", id);
   const manifest = JSON.parse(fs.readFileSync(path.join(packageDir, "package.json"), "utf-8")) as Manifest;
@@ -81,11 +93,15 @@ async function buildPackage(id: string, stampedVersion: string | undefined): Pro
     fs.writeFileSync(launcher, fs.readFileSync(launcher, "utf-8").replace('require("./cli")', 'require("./cli.cjs")'), "utf-8");
   }
   if (id === "r5d-worker") {
-    // The worker carries the CLI its agents run, bundled into one file.
+    // The worker carries the CLI its agents run, bundled into one file. Without --version it reports the CLI's own
+    // version, as the CLI's package does: the bundle has no package.json of the CLI's to read it from, and a CLI whose
+    // version names no release can't make changes on a server.
     const internalCli = path.join(distDir, "mjs", "internal-r5dctl.cjs");
+    const cliVersion = stampedVersion ?? cliPackageVersion();
     await build({
       entryPoints: [path.join(ROOT, "packages", "r5dctl", "src", "main.ts")], outfile: internalCli,
-      platform: "node", target: "node18", format: "cjs", define, bundle: true, sourcemap: false, logLevel: "silent",
+      platform: "node", target: "node18", format: "cjs", define: { __R5D_PACKAGE_VERSION__: JSON.stringify(cliVersion) },
+      bundle: true, sourcemap: false, logLevel: "silent",
     });
     ensureShebang(internalCli);
     // The PTY host is started as a Node child process, not imported.
@@ -122,7 +138,7 @@ async function main(): Promise<void> {
   // The others' declarations read @ricsam/r5d-api's.
   const selected = requested.some((id) => id !== "r5d-api") && present.includes("r5d-api") && !requested.includes("r5d-api") ? ["r5d-api", ...requested] : requested;
   for (const id of selected) await buildPackage(id, values.version);
-  process.stdout.write(`Built ${selected.join(", ")}${values.version ? ` at ${values.version}` : " (version development)"}\n`);
+  process.stdout.write(`Built ${selected.join(", ")}${values.version ? ` at ${values.version}` : " without a version (the worker and the browser report development, the CLI and the macOS VM command their package.json's)"}\n`);
 }
 
 main().catch((error) => {

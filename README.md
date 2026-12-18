@@ -34,9 +34,12 @@ by file, ES modules and CommonJS (ES modules only for the worker and the browser
 declarations, and the worker's bundled copy of the CLI. `bun scripts/build.ts r5dctl` builds one package and what it
 needs.
 
-A build without a version reports the version `development`, which keeps the clients' automatic updates off, so a
-server's release doesn't replace what you built. `bun scripts/build.ts --version <version>` stamps a version, as a
-release does.
+A build without a version is a development build. The worker and the browser report the version `development`, which
+keeps their automatic updates off, so a server's release doesn't replace what you built. The CLI and the macOS VM
+command don't update themselves: they report the version in their `package.json`, and so does the copy of the CLI
+that the worker bundles for its agents, because a server accepts changes only from a CLI whose version names a
+release it supports. Run from source, the clients report the same. `bun scripts/build.ts --version <version>` stamps
+a version into the build, as a release does: the worker, the browser and the CLI report it.
 
 To run a client from source without building it:
 
