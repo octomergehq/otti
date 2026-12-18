@@ -34,6 +34,10 @@ const MAX_HTTP_AUTH_REALM = 200;
  * and so its origin: Playwright's Dialog does not say, and Chrome tells that
  * session just after Playwright's own. */
 const DIALOG_ORIGIN_WAIT_MS = 1_000;
+/** Longest wait, after the dialogs that held an action were answered, for the
+ * page to finish the script that opened them, as Playwright's own ref actions
+ * wait for a busy page. */
+const DIALOG_SCRIPT_WAIT_MS = 5_000;
 /** How to answer an open HTTP sign-in. */
 export const HTTP_AUTH_RECOVERY =
   'Answer it with browser_handle_dialog and its dialogId: decision "accept" with usernameEnvName and passwordEnvName (the names of the project or account secrets that hold the username and the password, never the values) and expectedOrigin (the exact origin the user authorized them for) signs in; "dismiss" cancels the sign-in, and the tab shows the site\'s 401 response. Without such secrets, link the tab so that the user signs in: in a remote takeover, the app shows the sign-in. Other actions on this tab are refused until the sign-in is answered.';
@@ -143,6 +147,11 @@ export class BrowserPageEvents {
   /** A JavaScript dialog Playwright reported before the events session said
    * where it opened: reported once it does, or after DIALOG_ORIGIN_WAIT_MS. */
   private dialogArriving?: { value: Dialog; timer: ReturnType<typeof setTimeout> };
+  /** When Playwright reported the tab's latest JavaScript dialog, and that
+   * dialog's event once it is reported: its type, and how it was answered. */
+  private dialogOpenedAt = 0;
+  private lastDialog?: Event;
+  private closed = false;
   private cdp?: CDPSession;
   readonly ready: Promise<void>;
   /** This page's events session, attached when the page is tracked. Only a
@@ -255,6 +264,7 @@ export class BrowserPageEvents {
             actionId: current.event.actionId,
           });
           this.dialog = undefined;
+          this.notify();
         });
         // A modal can itself delay Page.enable. Do not prevent the dialog tools
         // from connecting while waiting for its acknowledgement.
@@ -314,10 +324,12 @@ export class BrowserPageEvents {
     // session's Page.javascriptDialogOpening, usually just after this event:
     // the dialog is reported once it came, so that results and events name it.
     page.on("dialog", (value) => {
+      this.dialogOpenedAt = Date.now();
       this.reportArrivingDialog(); // one before it that was never placed
       // It came first, or there is no events session to wait for.
       if (this.dialogOrigin !== undefined || !this.cdp) return this.reportDialog(value);
       this.dialogArriving = { value, timer: setTimeout(() => this.reportArrivingDialog(), DIALOG_ORIGIN_WAIT_MS) };
+      this.notify();
     });
     page.on("filechooser", (chooser) => {
       const event = this.record("chooser", { multiple: chooser.isMultiple(), state: "open", document: this.document });
@@ -342,6 +354,7 @@ export class BrowserPageEvents {
       if (url) this.wake?.({ kind: "navigation", eventId: event.eventId, url });
     });
     page.once("close", () => {
+      this.closed = true;
       this.clearChoosers();
       this.assets.clear();
       this.downloads.clear();
@@ -357,6 +370,7 @@ export class BrowserPageEvents {
       this.httpAuth.clear();
       for (const wait of this.httpAuthWaits.values()) wait.resolve({ kind: "failed" });
       this.httpAuthWaits.clear();
+      this.notify();
     });
   }
   private origin(url: string) {
@@ -388,7 +402,9 @@ export class BrowserPageEvents {
           }
         : undefined,
     };
+    this.lastDialog = event;
     for (const listener of this.listeners) listener();
+    this.notify();
   }
   /** Reports the dialog that waits for its origin, if one does. */
   private reportArrivingDialog() {
@@ -934,8 +950,26 @@ export class BrowserPageEvents {
     };
     this.entries.push(event);
     this.prune();
-    for (const changed of this.changes) changed();
+    this.notify();
     return event;
+  }
+  private notify() {
+    for (const changed of this.changes) changed();
+  }
+  /** Resolves once `holds()` is true, checked at each change of this tab's
+   * events and dialogs, until `stop()`. */
+  private until(holds: () => boolean): { reached: Promise<void>; stop: () => void } {
+    let check = () => {};
+    const reached = new Promise<void>((resolve) => {
+      check = () => {
+        if (!holds()) return;
+        this.changes.delete(check);
+        resolve();
+      };
+    });
+    this.changes.add(check);
+    check();
+    return { reached, stop: () => this.changes.delete(check) };
   }
   private prune() {
     const cutoff = Date.now() - RETENTION_MS;
@@ -1031,6 +1065,69 @@ export class BrowserPageEvents {
   pendingAction() {
     return this.pending ? { actionId: this.pending.actionId, status: "pending" } : null;
   }
+  /** Whether Playwright reported a JavaScript dialog in this tab at or after `since`. */
+  dialogOpenedSince(since: number): boolean {
+    return this.dialogOpenedAt >= since;
+  }
+  /** Waits for the JavaScript dialogs that hold this tab to be answered,
+   * however long that takes: by the agent, by the user in a takeover
+   * or in Chrome, or by the tab closing. A dialog holds what DevTools sends
+   * its page, so `read`, sent at once, comes back once the page has finished
+   * the script that opened the dialog; a dialog that script opens next holds
+   * it as well, and is waited for in turn. Returns what `read` found, or
+   * undefined when it failed (the page, its document or the connection to
+   * Chrome is gone) or the page stayed busy for `busyMs` after the answer. */
+  async afterDialogs<T>(read: () => Promise<T>, busyMs = DIALOG_SCRIPT_WAIT_MS): Promise<T | undefined> {
+    const reading = Promise.resolve()
+      .then(read)
+      .then(
+        (value) => ({ value }),
+        () => ({ value: undefined }),
+      );
+    const open = () => !!this.dialog || !!this.dialogArriving;
+    for (;;) {
+      const answered = this.until(() => !open());
+      const first = await Promise.race([answered.reached, reading]);
+      answered.stop();
+      // The read came back first: the page has finished, or is gone.
+      if (first) return first.value;
+      const opened = this.until(open);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const next = await Promise.race([
+        reading,
+        opened.reached.then(() => "dialog" as const),
+        new Promise<"busy">((resolve) => (timer = setTimeout(() => resolve("busy"), busyMs))),
+      ]);
+      opened.stop();
+      clearTimeout(timer);
+      if (next === "busy") return undefined;
+      if (next !== "dialog") return next.value;
+    }
+  }
+  /** Whether the tab's latest JavaScript dialog opened at or after `since`
+   * and was a beforeunload prompt that was dismissed, which cancels the
+   * navigation it held. */
+  dismissedBeforeunloadSince(since: number): boolean {
+    return this.dialogOpenedAt >= since && this.lastDialog?.type === "beforeunload" && this.lastDialog.state === "dismissed";
+  }
+  /** The pending navigation was cancelled: the beforeunload prompt that held it
+   * was dismissed after the navigation's own wait ran out. */
+  cancelPendingNavigation() {
+    this.pending?.cancel();
+  }
+  /** Whether the main frame has a document newer than `document` (a count of
+   * this.document) within `ms`. */
+  async documentAfter(document: number, ms: number): Promise<boolean> {
+    const next = this.until(() => this.document > document || this.closed);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([next.reached, new Promise<void>((resolve) => (timer = setTimeout(resolve, ms)))]);
+      return this.document > document;
+    } finally {
+      next.stop();
+      clearTimeout(timer);
+    }
+  }
   /** `handledBy`: the agent's handle_dialog, or the user answering it in a
    * remote takeover. A passkey prompt's dialogId
    * can only be dismissed: that cancels the prompt. An HTTP sign-in's
@@ -1095,6 +1192,7 @@ export class BrowserPageEvents {
       await this.cdp?.send("Page.getFrameTree").catch(() => undefined);
     current.event.state = input.decision === "accept" ? "accepted" : "dismissed";
     if (this.dialog === current) this.dialog = undefined;
+    this.notify();
     const loading = current.loading;
     if (current.value.type() === "beforeunload" && input.decision === "dismiss" && loading?.wasLoading) {
       await this.waitForStoppedFrame(loading.frame, loading.stoppedAt);
@@ -1172,6 +1270,8 @@ export class BrowserPageEvents {
     const cancelled = new Promise<Record<string, unknown>>((resolve) => {
       cancel = () => {
         if (pending.settled || !navigationOnly) return;
+        // Decided: the navigation's own settlement, which may follow, records nothing.
+        pending.settled = true;
         this.record("action", { actionId, status: "cancelled", code: "beforeunload_dismissed", outcomeVerified: false });
         resolve({ actionId, status: "cancelled", code: "beforeunload_dismissed" });
       };

@@ -268,6 +268,13 @@ that runs out is a `browser_target_not_actionable` failure whose message says wh
 reports the element the text went to, and `inspect` reports what input an element takes and what a pointer reaches
 there.
 
+An action that opens a JavaScript dialog returns `blocked` at once, and stays pending until the dialog is answered,
+however late: Chrome holds what the client sends the page while the dialog is open, so the action settles once the
+answer comes, not when Playwright's own timeout runs out. A ref click or hover then reports `completed`; `form_input`,
+`edit_text` replace and `upload_attach` report `completed` when the field or input holds what was set; a navigation
+reports `cancelled` after a dismissed beforeunload prompt, else `completed` once its document has loaded.
+`browser_handle_dialog` returns that outcome as `originalAction`, and `browser_events` records it as an `action` event.
+
 An agent's right-click, ContextMenu key or Shift+F10 opens the page's own menu but never Chrome's, which agents can
 neither see nor close: while it runs, a listener on each frame's window prevents the `contextmenu` event's default
 unless the page did, and the result's `contextMenu` says when only Chrome's menu would have opened.

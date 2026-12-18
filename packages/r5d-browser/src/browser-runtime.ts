@@ -150,6 +150,10 @@ const WAIT_FOR_NAVIGATION =
   'Wait for it with browser_events, kind "download" or "navigation" and a timeoutMs: a download it starts is listed there, with the downloadId browser_get_download takes once it completes, and a completed download also wakes you from wait. browser_wait_for waits for a url or loadState. Do not close this tab or navigate it elsewhere meanwhile: that cancels the navigation and the download it may start.';
 export const NAVIGATING_TAB_RECOVERY = `${NAVIGATION_WAITS} ${WAIT_FOR_NAVIGATION} Then repeat the action if it is still needed.`;
 
+/** Whether the main frame's navigation that a JavaScript dialog held was
+ * cancelled, or still waits for its response, once the dialog was answered. */
+type HeldNavigation = { cancelled?: true; pendingNavigation?: NavigationWait };
+
 const duration = (ms: number) => {
   const seconds = Math.round(ms / 100) / 10;
   return seconds === 1 ? "1 second" : `${seconds} seconds`;
@@ -165,9 +169,11 @@ const plainMessage = (error: Error) => error.message.replace(/\u001b\[[0-9;]*m/g
 /** Playwright's click was made: its call log goes on to its wait for the
  * navigations the click started. */
 const clickMade = (error: unknown) => error instanceof Error && /^\s*- click action done\s*$/m.test(plainMessage(error));
-/** Playwright's click dispatched its mouse events, which may not have
- * returned yet: a navigation that started since shows they reached the page. */
-const clickDispatched = (error: unknown) => error instanceof Error && /^\s*- performing click action\s*$/m.test(plainMessage(error));
+/** Playwright's click or hover sent its mouse events, which may not have
+ * returned yet: the page holds them while a script, a JavaScript dialog or a
+ * navigation keeps it busy. */
+const performed = (error: unknown, action: "click" | "hover") =>
+  error instanceof Error && new RegExp(`^\\s*- performing ${action} action\\s*$`, "m").test(plainMessage(error));
 
 function withTimeout<T>(operation: Promise<T>, ms: number, message = "Timed out"): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -273,6 +279,15 @@ function refActionError(error: unknown, ref: string, verb: string): Error {
 /** Playwright's own wait for an element ran out, as opposed to the action's
  * deadline, which ends the whole action. */
 const playwrightTimeout = (error: unknown) => error instanceof Error && error.name === "TimeoutError" && !(error instanceof BrowserActionTimeout);
+
+/** What a form field holds, as form_input and edit_text set it (runs in the
+ * page): a select's selected option values, a text field's value, an
+ * editable element's text. */
+function fieldValue(element: Element): string | string[] | null {
+  if (element instanceof HTMLSelectElement) return [...element.selectedOptions].map((option) => option.value);
+  if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) return element.value;
+  return element instanceof HTMLElement && element.isContentEditable ? element.innerText : null;
+}
 
 /** A ref the page no longer has. Waiting cannot bring it back. */
 const staleRef = (ref: string, verb: string) =>
@@ -960,8 +975,22 @@ export class BrowserRuntime {
             // holds what it sends to the page meanwhile. A click it made, or
             // whose mouse events a navigation started since answered, has not
             // failed when that wait runs out.
-            if (action === "click" && playwrightTimeout(error) && (clickMade(error) || (clickDispatched(error) && this.navigatingSince(page, clicking))))
+            if (action === "click" && playwrightTimeout(error) && (clickMade(error) || (performed(error, "click") && this.navigatingSince(page, clicking))))
               return { cursorKnown: false, ...this.clickedIntoNavigation(page) };
+            // A JavaScript dialog that the click or hover opened holds it
+            // until the dialog is answered, which may come long after its
+            // timeout ran out: the dialog shows it was made.
+            const events = this.events.get(page);
+            if (playwrightTimeout(error) && performed(error, action) && events?.dialogOpenedSince(clicking)) {
+              await events.afterDialogs(() => handle.evaluate(() => 0));
+              // Playwright's hover lets go of its modifiers once it is done.
+              if (action === "hover")
+                for (const modifier of modifiers.toReversed())
+                  await page.keyboard.up(modifier).catch((failure) => {
+                    if (failure instanceof BrowserActionTimeout) throw failure;
+                  });
+              return { cursorKnown: false };
+            }
             throw await this.pointerFailure(page, error, handle, ref, verb, action);
           }
           return { cursorKnown: false };
@@ -1073,9 +1102,24 @@ export class BrowserRuntime {
       return;
     }
     this.cursor.delete(tabId); // setChecked dispatches a locator click.
+    const clicking = Date.now();
     try {
       await locator.setChecked(checked, { timeout: REF_ACTION_TIMEOUT_MS });
     } catch (error) {
+      // A JavaScript dialog that the click opened held it past its timeout:
+      // once the dialog is answered, the box shows whether it took.
+      const events = this.events.get(page);
+      if (playwrightTimeout(error) && performed(error, "click") && events?.dialogOpenedSince(clicking)) {
+        const after = await events.afterDialogs(() =>
+          locator.evaluate((element) => (element as HTMLInputElement).checked, undefined, { timeout: 0 }),
+        );
+        if (after === checked) return;
+        if (after !== undefined)
+          throw new BrowserFailure(
+            "browser_check_state_unchanged",
+            `Clicking ref ${ref} opened a dialog, and once it was answered the page had left it ${checked ? "unchecked" : "checked"}. Take a screenshot to see its state before trying again.`,
+          );
+      }
       throw await this.pointerFailure(page, error, locator, ref, checked ? "checked" : "unchecked", "form_input");
     }
   }
@@ -1143,12 +1187,16 @@ export class BrowserRuntime {
    * and an address that is a download says so: the tab keeps its
    * document, and the download goes on. */
   private async gotoSettled(page: Page, url: string): Promise<{ pendingNavigation?: NavigationWait; download?: true }> {
+    const started = Date.now(),
+      document = this.events.get(page)?.document ?? 0;
     try {
       await page.goto(url, { waitUntil: "domcontentloaded", timeout: NAVIGATION_TIMEOUT_MS });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       const waiting = playwrightTimeout(error) ? this.events.get(page)?.navigationState().wait : undefined;
       if (waiting) return { pendingNavigation: waiting };
+      const held = playwrightTimeout(error) ? await this.navigationAfterDialogs(page, started, document) : undefined;
+      if (held) return held.pendingNavigation ? { pendingNavigation: held.pendingNavigation } : {};
       if (/Download is starting/i.test(message)) return { download: true };
       // A sign-in Chrome answers itself: a proxy's, another scheme's, or one
       // in a tab r5d does not answer for. Chrome shows its prompt over a blank page.
@@ -1165,6 +1213,43 @@ export class BrowserRuntime {
       await page.waitForLoadState("domcontentloaded", { timeout: 5_000 }).catch(() => undefined);
     }
     return {};
+  }
+
+  /** A navigation that a JavaScript dialog held past its own wait: a
+   * beforeunload prompt, or a dialog its new page opened while it loaded.
+   * Once the dialogs are answered, however long that takes, a dismissed
+   * beforeunload prompt has cancelled it, and its pending action says so;
+   * otherwise it goes on, and this waits for its document as page.goto does.
+   * Undefined when no dialog opened since `since`. The action's result went
+   * out as blocked when the dialog opened: this settles the outcome that
+   * browser_handle_dialog and browser_events report. */
+  private async navigationAfterDialogs(page: Page, since: number, document: number): Promise<HeldNavigation | undefined> {
+    const events = this.events.get(page);
+    if (!events?.dialogOpenedSince(since)) return undefined;
+    await events.afterDialogs(() => page.evaluate(() => 0));
+    if (events.dismissedBeforeunloadSince(since)) {
+      events.cancelPendingNavigation();
+      return { cancelled: true };
+    }
+    const deadline = Date.now() + NAVIGATION_TIMEOUT_MS;
+    if (await events.documentAfter(document, NAVIGATION_TIMEOUT_MS))
+      await page.waitForLoadState("domcontentloaded", { timeout: Math.max(1, deadline - Date.now()) }).catch((error) => {
+        if (error instanceof BrowserActionTimeout) throw error;
+      });
+    const wait = events.navigationState().wait;
+    return wait ? { pendingNavigation: wait } : {};
+  }
+
+  /** After form_input's or edit_text's Playwright call ran out its timeout:
+   * whether a JavaScript dialog that the change opened held it, and
+   * the field, once the dialog is answered, holds `expected`. */
+  private async changedPastDialogs(page: Page, since: number, target: Locator, expected: string | string[]): Promise<boolean> {
+    const events = this.events.get(page);
+    if (!events?.dialogOpenedSince(since)) return false;
+    const value = await events.afterDialogs(() => target.evaluate(fieldValue, undefined, { timeout: 0 }));
+    return Array.isArray(expected)
+      ? Array.isArray(value) && value.length === new Set(expected).size && expected.every((entry) => value.includes(entry))
+      : value === expected;
   }
 
   /** What navigate and open_tab report beside the tab when the navigation
@@ -2254,10 +2339,12 @@ export class BrowserRuntime {
         if (input.mode === "replace") {
           if (info.kind !== "text" && info.kind !== "contenteditable") throw notAFormField(ref, info, "edit_text replace");
           if (await this.coveredStandIn(target)) throw notAFormField(ref, info, "edit_text replace", true);
+          const replacing = Date.now();
           try {
             await target.fill(text, { timeout: REF_ACTION_TIMEOUT_MS });
           } catch (error) {
-            throw await this.pointerFailure(page, error, target, ref, "edited", "edit_text");
+            if (!(playwrightTimeout(error) && (await this.changedPastDialogs(page, replacing, target, text))))
+              throw await this.pointerFailure(page, error, target, ref, "edited", "edit_text");
           }
           return { tabId, mode: input.mode, characters: text.length, dispatched: true };
         }
@@ -2285,11 +2372,20 @@ export class BrowserRuntime {
       }
       case "history": {
         const before = page.url();
-        const response = await (input.direction === "back"
-          ? page.goBack({ timeout: NAVIGATION_TIMEOUT_MS, waitUntil: "domcontentloaded" })
-          : input.direction === "forward"
-            ? page.goForward({ timeout: NAVIGATION_TIMEOUT_MS, waitUntil: "domcontentloaded" })
-            : page.reload({ timeout: NAVIGATION_TIMEOUT_MS, waitUntil: "domcontentloaded" }));
+        const started = Date.now(),
+          document = this.events.get(page)?.document ?? 0;
+        let response: Awaited<ReturnType<Page["reload"]>> = null,
+          held: HeldNavigation | undefined;
+        try {
+          response = await (input.direction === "back"
+            ? page.goBack({ timeout: NAVIGATION_TIMEOUT_MS, waitUntil: "domcontentloaded" })
+            : input.direction === "forward"
+              ? page.goForward({ timeout: NAVIGATION_TIMEOUT_MS, waitUntil: "domcontentloaded" })
+              : page.reload({ timeout: NAVIGATION_TIMEOUT_MS, waitUntil: "domcontentloaded" }));
+        } catch (error) {
+          held = playwrightTimeout(error) ? await this.navigationAfterDialogs(page, started, document) : undefined;
+          if (!held) throw error;
+        }
         return {
           tab: await this.tabInfo(page),
           navigation: {
@@ -2299,6 +2395,7 @@ export class BrowserRuntime {
             urlChanged: before !== page.url(),
             responseStatus: response?.status() ?? null,
           },
+          ...(held?.pendingNavigation ? { pendingNavigation: pendingNavigation(held.pendingNavigation) } : {}),
           outcomeVerified: false,
         };
       }
@@ -2616,7 +2713,22 @@ export class BrowserRuntime {
           throw uploadTargetRefusal("attach", problem, !!upload.target.chooser, upload.files.length);
         }
         this.uploads.assertLiveTarget(input.uploadId, tabId, upload.target, execution.sessionId);
-        await upload.target.element.setInputFiles(upload.paths, { timeout: REF_ACTION_TIMEOUT_MS });
+        const attaching = Date.now();
+        try {
+          await upload.target.element.setInputFiles(upload.paths, { timeout: REF_ACTION_TIMEOUT_MS });
+        } catch (error) {
+          // A JavaScript dialog that the input's change handler opened held it
+          // past its timeout: once the dialog is answered, the input
+          // shows whether it holds the files.
+          const events = this.events.get(page);
+          const held =
+            playwrightTimeout(error) && events?.dialogOpenedSince(attaching)
+              ? await events.afterDialogs(() =>
+                  upload.target.element.evaluate((element) => [...((element as HTMLInputElement).files ?? [])].map((file) => file.name)),
+                )
+              : undefined;
+          if (held?.join("/") !== upload.files.map((file) => file.filename).join("/")) throw error;
+        }
         assertBrowserActionLive();
         this.uploads.attached(input.uploadId as string, tabId, execution.sessionId);
         return { tabId, files: upload.files };
@@ -2650,12 +2762,16 @@ export class BrowserRuntime {
           }
           return match.value;
         };
+        // What the field holds once the change took, and when it was sent.
+        let set: { value: string | string[]; at: number } | undefined;
         try {
           switch (info.kind) {
             case "select": {
               if (!info.multiple) {
                 expectField("value");
-                await locator.selectOption(matchOption(info.options, input.value as string), { timeout: REF_ACTION_TIMEOUT_MS });
+                const value = matchOption(info.options, input.value as string);
+                set = { value: [value], at: Date.now() };
+                await locator.selectOption(value, { timeout: REF_ACTION_TIMEOUT_MS });
                 break;
               }
               expectField("values");
@@ -2663,10 +2779,9 @@ export class BrowserRuntime {
               if (!Array.isArray(entries) || entries.some((entry) => typeof entry !== "string"))
                 throw new BrowserDispatchRefusal("invalid_browser_input", "form_input values must be an array of strings. Nothing was changed.");
               const options = info.options;
-              await locator.selectOption(
-                entries.map((entry) => matchOption(options, entry as string)),
-                { timeout: REF_ACTION_TIMEOUT_MS },
-              );
+              const values = entries.map((entry) => matchOption(options, entry as string));
+              set = { value: values, at: Date.now() };
+              await locator.selectOption(values, { timeout: REF_ACTION_TIMEOUT_MS });
               break;
             }
             case "checkable":
@@ -2677,6 +2792,7 @@ export class BrowserRuntime {
             case "contenteditable":
               expectField("value");
               if (await this.coveredStandIn(locator)) throw notAFormField(ref, info, "form_input", true);
+              set = { value: input.value as string, at: Date.now() };
               await locator.fill(input.value as string, { timeout: REF_ACTION_TIMEOUT_MS });
               break;
             default:
@@ -2684,7 +2800,11 @@ export class BrowserRuntime {
           }
         } catch (error) {
           if (error instanceof BrowserDispatchRefusal || error instanceof BrowserFailure || error instanceof BrowserActionTimeout) throw error;
-          throw await this.pointerFailure(page, error, locator, ref, "changed", "form_input");
+          // A JavaScript dialog that the change opened held it past its
+          // timeout: once the dialog is answered, the field shows
+          // whether it took.
+          if (!(set && playwrightTimeout(error) && (await this.changedPastDialogs(page, set.at, locator, set.value))))
+            throw await this.pointerFailure(page, error, locator, ref, "changed", "form_input");
         }
         return { tabId, ref, kind };
       }
