@@ -865,6 +865,9 @@ export type R5dctlArchivedTeammateSession = {
  * model failure; `output`, a tool's output (when the index holds outputs). */
 export type R5dctlSearchKind = "message" | "tool" | "error" | "output";
 
+/** Whose messages a search keeps: `me`, only your own. */
+export type R5dctlSearchFrom = "me";
+
 export type R5dctlSearchInput = {
   q: string;
   /** A project's slug or ID. */
@@ -877,6 +880,10 @@ export type R5dctlSearchInput = {
   kinds?: R5dctlSearchKind[];
   /** Only your own conversations, not those your teams share with you. */
   mine?: boolean;
+  /** `me`: only your own messages, what you typed or answered a question with in your own conversations (the search page's From me). */
+  from?: R5dctlSearchFrom;
+  /** False leaves sub-agents out: sessions another session started, while they keep their parent (the search page's Without sub-agents). */
+  subagents?: boolean;
   limit?: number;
   cursor?: string;
 };
@@ -907,15 +914,20 @@ export type R5dctlSearchHit = {
   shared: R5dctlSearchShared | null;
   /** Its conversation is archived: search still finds it. Older servers omit it. */
   archived?: boolean;
+  /** The session its conversation is a sub-agent of, when you read that one too. Older servers omit it. */
+  parentSessionId?: string | null;
 };
 
 export type R5dctlSearchPage = {
   results: R5dctlSearchHit[];
-  /** First page only: sessions whose name holds every word, or whose ID is the query. */
-  sessions: Array<{ id: string; name: string | null; projectId: string | null; projectSlug: string | null; branchName: string | null; updatedAt: string; shared: R5dctlSearchShared | null; archived?: boolean }>;
+  /** First page only: sessions whose name holds every word, or whose ID is the query; `parentSessionId` as a hit's. */
+  sessions: Array<{ id: string; name: string | null; projectId: string | null; projectSlug: string | null; branchName: string | null; updatedAt: string; shared: R5dctlSearchShared | null; archived?: boolean; parentSessionId?: string | null }>;
   nextCursor: string | null;
   /** Your conversations whose newest nodes the index does not hold yet. */
   pendingSessions: number;
+  /** The filters the server applied: `me` for only your own messages, else null; false when it left sub-agents out. Older servers omit them. */
+  from?: R5dctlSearchFrom | null;
+  subagents?: boolean;
 };
 
 export type R5dctlBranchDescription = {
@@ -3935,6 +3947,8 @@ export class R5dctlClient {
         until: input.until,
         kind: input.kinds?.length ? input.kinds.join(",") : undefined,
         mine: input.mine ? "true" : undefined,
+        from: input.from,
+        subagents: input.subagents === false ? "false" : undefined,
         limit: input.limit?.toString(),
         cursor: input.cursor,
       },

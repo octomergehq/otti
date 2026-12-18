@@ -302,12 +302,17 @@ const SEARCH_HELP_DESCRIPTION = [
   "prompts and agents' replies (message), tool calls with their input (tool), and tool errors and model failures (error).",
   "Every word must match, in any order, and the last word of each matches as a prefix (fail finds failed, a short commit hash its full one).",
   "Punctuation separates words, so a path, a UUID, a run ID or a branch name matches as a phrase; quote words to match them as a phrase.",
+  "A sign before a word must be there too: !4 finds !4, not every 4, and a number after a sign matches whole (#12 doesn't find #123).",
   "-p (a project's slug or ID), -b and -s narrow it to a project, a branch or one session; --kind to some kinds (comma-separated);",
   "--since and --until take an ISO time or a duration back from now (30m, 12h, 7d, 2w); --mine leaves out what teams share with you;",
-  "--query <text> searches a text that starts with a dash. Each hit names its session, project, branch and node: open it with",
-  "r5dctl conversation inspect-node <session-id> <node-id>, also for a session a team shares with you, whose owner and team page it names",
+  "--from me keeps only your own messages, what you typed or answered a question with in your sessions (the Search page's From me);",
+  "--no-subagents leaves out sub-agents, the sessions another session started, as the Search page's Without sub-agents does",
+  "(a detached sub-agent is a session of its own); --query <text> searches a text that starts with a dash.",
+  "Each hit names its session, project, branch and node, and for a sub-agent the session that started it (when you read that one too):",
+  "open it with r5dctl conversation inspect-node <session-id> <node-id>, also for a session a team shares with you, whose owner and team page it names",
   "(read such a session with conversation, its overview, inspect-node and inspect-work, as your own). The first page",
-  "also lists sessions whose name holds every word, or whose ID you searched for. --cursor <token> reads the next page. Tool outputs",
+  "also lists sessions whose name holds every word, or whose ID you searched for. --cursor <token> reads the next page.",
+  "--json names the filters the search applied (from, subagents) and each sub-agent's parent (parentSessionId). Tool outputs",
   "(shell output, file and page reads) are not searched, secret-looking text is redacted from the index, and deleted conversations are",
   "never found. A conversation's newest messages reach the index within seconds.",
 ].join(" ");
@@ -782,7 +787,7 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
   {
     section: "sessions",
     usage:
-      '[-p <project>] [-b <branch>] [-s <session-id>] search "<text>" [--kind message,tool,error] [--since <time>] [--until <time>] [--mine] [--limit <n>] [--cursor <token>]',
+      '[-p <project>] [-b <branch>] [-s <session-id>] search "<text>" [--kind message,tool,error] [--since <time>] [--until <time>] [--mine] [--from me] [--no-subagents] [--limit <n>] [--cursor <token>]',
     description: SEARCH_HELP_DESCRIPTION,
   },
   {
@@ -5349,9 +5354,16 @@ function renderRecentSessionList(sessions: R5dctlSessionDescription[]): string {
 const SEARCH_KIND_VALUES: readonly R5dctlSearchKind[] = ["message", "tool", "error", "output"];
 
 /** `r5dctl search`: the words, from operands or `--query`, the global
- * -p, -b and -s as filters, and the command's own flags. */
+ * -p, -b and -s as filters, and the command's own flags. `--from me` and
+ * `--no-subagents` are the search page's From me and Without sub-agents. */
 export function parseSearchArgs(args: string[], options: Pick<GlobalOptions, "project" | "branch" | "session">): R5dctlSearchInput {
-  const parsed = parseCommandOperands(args, new Set(["--kind", "--since", "--until", "--limit", "--cursor", "--query"]), new Map([["--mine", "--mine"]]), "search", 1);
+  const parsed = parseCommandOperands(
+    args,
+    new Set(["--kind", "--since", "--until", "--from", "--limit", "--cursor", "--query"]),
+    new Map([["--mine", "--mine"], ["--no-subagents", "--no-subagents"]]),
+    "search",
+    1,
+  );
   const query = parsed.values.get("--query");
   if (query !== undefined && parsed.positionals.length) throw new CliValidationError("Give the search text as words or with --query, not both");
   const q = (query ?? parsed.positionals.join(" ")).trim();
@@ -5359,6 +5371,11 @@ export function parseSearchArgs(args: string[], options: Pick<GlobalOptions, "pr
   const kinds = parsed.values.get("--kind")?.split(",").map((kind) => kind.trim()).filter(Boolean);
   for (const kind of kinds ?? [])
     if (!SEARCH_KIND_VALUES.includes(kind as R5dctlSearchKind)) throw new CliValidationError(`Unknown --kind: ${kind}. Kinds: message, tool, error`);
+  const from = parsed.values.get("--from");
+  if (from !== undefined && from !== "me") throw new CliValidationError(`Unknown --from: ${from}. --from me keeps only your own messages`);
+  // Only a message is ever yours: the search page drops From me on its Tool calls and Errors tabs.
+  if (from && kinds?.length && !kinds.includes("message"))
+    throw new CliValidationError("--from me finds only your own messages: leave out --kind, or include message in it");
   const limit = parsed.values.get("--limit");
   if (limit !== undefined && !/^(?:[1-9]\d?|100)$/.test(limit)) throw new CliValidationError("--limit takes a number from 1 to 100");
   return {
@@ -5370,6 +5387,8 @@ export function parseSearchArgs(args: string[], options: Pick<GlobalOptions, "pr
     ...(parsed.values.has("--until") ? { until: parsed.values.get("--until")! } : {}),
     ...(kinds?.length ? { kinds: kinds as R5dctlSearchKind[] } : {}),
     ...(parsed.booleans.has("--mine") ? { mine: true } : {}),
+    ...(from ? { from: "me" as const } : {}),
+    ...(parsed.booleans.has("--no-subagents") ? { subagents: false } : {}),
     ...(limit !== undefined ? { limit: Number(limit) } : {}),
     ...(parsed.values.has("--cursor") ? { cursor: parsed.values.get("--cursor")! } : {}),
   };
@@ -5379,7 +5398,7 @@ export function parseSearchArgs(args: string[], options: Pick<GlobalOptions, "pr
 function searchCommand(input: R5dctlSearchInput, cursor: string): string {
   const quote = (value: string) => (/^[A-Za-z0-9_./:@%+=,-]+$/.test(value) ? value : `'${value.replaceAll("'", `'\\''`)}'`);
   return [
-    "r5dctl",
+    cli(),
     ...(input.project ? ["-p", quote(input.project)] : []),
     ...(input.branch ? ["-b", quote(input.branch)] : []),
     ...(input.session ? ["-s", quote(input.session)] : []),
@@ -5389,6 +5408,8 @@ function searchCommand(input: R5dctlSearchInput, cursor: string): string {
     ...(input.since ? ["--since", quote(input.since)] : []),
     ...(input.until ? ["--until", quote(input.until)] : []),
     ...(input.mine ? ["--mine"] : []),
+    ...(input.from ? ["--from", input.from] : []),
+    ...(input.subagents === false ? ["--no-subagents"] : []),
     ...(input.limit ? ["--limit", String(input.limit)] : []),
     "--cursor",
     cursor,
@@ -5398,7 +5419,8 @@ function searchCommand(input: R5dctlSearchInput, cursor: string): string {
 const SEARCH_KIND_LABELS: Record<R5dctlSearchKind, string> = { message: "message", tool: "tool call", error: "error", output: "output" };
 
 /** A search's page for people and agents: each hit with when and where it
- * was, what it is, its snippet on one line, and how to open it. */
+ * was, what it is, its snippet on one line, and how to open it. A hit or a
+ * session in a sub-agent names its parent, as the search page does. */
 export function renderSearchPage(page: R5dctlSearchPage, input: R5dctlSearchInput, origin?: string): string {
   const lines: string[] = [];
   const where = (hit: { projectSlug: string | null; branchName: string | null }) =>
@@ -5406,12 +5428,13 @@ export function renderSearchPage(page: R5dctlSearchPage, input: R5dctlSearchInpu
   const name = (value: string | null) => (value ? JSON.stringify(value) : "(unnamed)");
   // A conversation its owner archived is still found, marked so.
   const archived = (hit: { archived?: boolean }) => (hit.archived ? "  [archived]" : "");
+  const subagentOf = (hit: { parentSessionId?: string | null }) => (hit.parentSessionId ? `  (sub-agent of ${hit.parentSessionId})` : "");
   const sharedLine = (shared: NonNullable<R5dctlSearchPage["results"][number]["shared"]>) =>
     `shared by ${shared.ownerHandle ? `@${shared.ownerHandle}` : "its owner"} with team ${shared.teamSlug}: ${origin ? `${origin.replace(/\/$/, "")}${shared.path}` : shared.path}`;
   if (page.sessions.length) {
     lines.push("Sessions:");
     for (const session of page.sessions)
-      lines.push(`  ${session.id}  ${where(session)}  ${name(session.name)}${archived(session)}${session.shared ? `  (${sharedLine(session.shared)})` : ""}`);
+      lines.push(`  ${session.id}  ${where(session)}  ${name(session.name)}${archived(session)}${subagentOf(session)}${session.shared ? `  (${sharedLine(session.shared)})` : ""}`);
     lines.push("");
   }
   if (!page.results.length) lines.push(input.cursor ? "No more matches." : "No matches.");
@@ -5422,7 +5445,7 @@ export function renderSearchPage(page: R5dctlSearchPage, input: R5dctlSearchInpu
       hit.kind === "message" && hit.author ? `from ${hit.author === "agent" && hit.authorSessionId ? `agent ${hit.authorSessionId}` : hit.author}` : "",
     ].filter(Boolean).join(" ");
     lines.push(`${utcTime(hit.createdAt)}  ${what}`);
-    lines.push(`  ${where(hit)}  ${name(hit.sessionName)}  ${hit.sessionId}${archived(hit)}`);
+    lines.push(`  ${where(hit)}  ${name(hit.sessionName)}  ${hit.sessionId}${archived(hit)}${subagentOf(hit)}`);
     lines.push(`  ${hit.snippet}`);
     lines.push(`  ${cli()} conversation inspect-node ${hit.sessionId} ${hit.nodeId}`);
     if (hit.shared) lines.push(`  ${sharedLine(hit.shared)}`);
