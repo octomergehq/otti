@@ -110,8 +110,9 @@ async function deleteMarkerLast(target: string): Promise<unknown> {
 
 /**
  * Deletes a worker's data directory and what an earlier removal left of it
- * (its renamed copies), and on Windows the keeper's socket beside it
- * (`<key>.sock`, `personalExecutorSocketPath`), which belongs to no other
+ * (its renamed copies), and on Windows the keepers' sockets beside it
+ * (`<key>.sock` and a later generation's `<key>-<n>.sock`,
+ * `keeperSocketPath`), which belong to no other
  * worker. `personal/` and the root above it go too when nothing else is left
  * in them: other workers on the same root (another label, another server)
  * keep theirs, and nothing outside them is touched. Never throws: what could
@@ -134,7 +135,12 @@ export async function deleteWorkerData(directory: string): Promise<DataDeletion>
     const failure = await deleteMarkerLast(target);
     if (failure && !leftover) leftover = { path: target, detail: failureLine(failure) };
   }
-  if (process.platform === "win32") await fs.rm(path.join(parent, `${name}.sock`), { force: true }).catch(() => undefined);
+  if (process.platform === "win32") {
+    // Every keeper generation's socket (`keeperSocketPath`): `<key>.sock`, `<key>-<n>.sock`.
+    const sockets = await fs.readdir(parent).catch(() => [] as string[]);
+    for (const socket of sockets.filter((entry) => entry.startsWith(name) && /^(?:-[1-9][0-9]{0,5})?\.sock$/.test(entry.slice(name.length))))
+      await fs.rm(path.join(parent, socket), { force: true }).catch(() => undefined);
+  }
   // Only empty directories: rmdir deletes nothing else, and the first one
   // that holds something keeps the one above it too.
   for (const empty of [parent, path.dirname(parent)]) {

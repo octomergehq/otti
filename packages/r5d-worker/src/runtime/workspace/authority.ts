@@ -189,7 +189,7 @@ const DEFINITE_CONTROL_REFUSALS: Record<string, string> = {
   not_a_pty: "The process has no terminal to resize; nothing changed.",
   action_payload_mismatch: "This action ID already belongs to a different input; nothing was sent, and the original action keeps its own outcome.",
   run_not_found: "The executor has no record of this run; nothing was sent to it.",
-  executor_unavailable: "The executor is shutting down; nothing was sent to the process.",
+  executor_unavailable: "The executor is shutting down, or an earlier keeper of this worker that holds the run does not answer yet; nothing was sent to the process. Try again.",
   stale_fence: "The worker's executor authority changed before the control was accepted; nothing was sent to the process.",
   unauthenticated: "The executor refused the worker's credential before accepting the control; nothing was sent to the process.",
   wrong_principal: "The executor refused the worker's identity before accepting the control; nothing was sent to the process.",
@@ -214,7 +214,7 @@ const RELEASE_REFUSALS: Record<string, string> = {
   release_unsupported: RELEASE_UNSUPPORTED_MESSAGE,
   run_not_found: "The executor has no record of this run; nothing was released.",
   stale_fence: "The worker's executor authority changed before the release was accepted; nothing was released. Try again.",
-  executor_unavailable: "The executor is shutting down; nothing was released.",
+  executor_unavailable: "The executor is shutting down, or an earlier keeper of this worker that holds the run does not answer yet; nothing was released. Try again.",
 };
 /** `reconcileAction`'s request: the blocked control and, for a write, a
  * receipt of its run recorded before the write was issued. The run itself is

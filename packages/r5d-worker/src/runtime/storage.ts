@@ -5,14 +5,15 @@ import {
   constants,
   existsSync,
   fstatSync,
-  fsyncSync,
   lstatSync,
   mkdirSync,
   openSync,
+  promises as fsp,
   readFileSync,
   readSync,
   renameSync,
   rmSync,
+  statSync,
   writeSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -123,6 +124,15 @@ type Stream = "stdout" | "stderr";
 /** Where a stream's bytes are: the current file holds logical offsets from
  * `base`, and after a rotation the previous file holds `[prevBase, base)`. */
 type Rotation = { prevBase: number | null; base: number };
+/** Output a run's pipes or terminal delivered, in the order it arrived. */
+export type OutputChunk = { stream: Stream; data: Buffer };
+/** What a `writeOutput` changed on disk, for the background sync
+ * (`syncOutputFiles`): the files it wrote or renamed, and whether the output
+ * directory's entries changed (a file created or rotated). */
+export type OutputWrite = { files: string[]; directory: boolean };
+/** The most bytes `writeOutput` writes to a file at once: consecutive chunks
+ * of one stream are joined up to it. */
+const OUTPUT_WRITE_MAX_BYTES = 1024 * 1024;
 /** A stream as the order records it. */
 type StreamCode = 0 | 1;
 const STREAMS: readonly [Stream, Stream] = ["stdout", "stderr"];
@@ -177,7 +187,11 @@ export class ExecutorStore {
         CREATE TABLE IF NOT EXISTS run_hosts (run_id TEXT PRIMARY KEY, epoch TEXT, start_ticks INTEGER);
         CREATE TABLE IF NOT EXISTS output_rotation (run_id TEXT NOT NULL, stream TEXT NOT NULL, prev_base INTEGER, base INTEGER NOT NULL, PRIMARY KEY(run_id,stream));
         CREATE TABLE IF NOT EXISTS output_order (run_id TEXT NOT NULL, seq INTEGER NOT NULL, stream INTEGER NOT NULL, start INTEGER NOT NULL, length INTEGER NOT NULL, PRIMARY KEY(run_id,seq)) WITHOUT ROWID;
-        CREATE INDEX IF NOT EXISTS output_order_stream ON output_order(run_id,stream,start);`);
+        CREATE INDEX IF NOT EXISTS output_order_stream ON output_order(run_id,stream,start);
+        CREATE INDEX IF NOT EXISTS runs_unknown ON runs(id) WHERE json_extract(receipt,'$.state')='unknown';`);
+      // `runs_unknown` serves `unresolved()`, which every status and start
+      // reads: without it each read scans every receipt the store ever kept
+      // (half a second for 400 000 of them).
       const identity = this.db.query("SELECT * FROM identity WHERE id=1").get() as {
         installation: string;
         worker: string;
@@ -199,6 +213,9 @@ export class ExecutorStore {
             receipt.state = "cancelled";
             receipt.reason = "host_restarted";
             receipt.stdinClosed = true;
+            // A crash of the host can take the last moments of output its
+            // files had not made durable yet (`writeOutput`).
+            this.clampToFiles(receipt);
           } else if (receipt.state !== "unknown") {
             receipt.state = "unknown";
             receipt.reason = "executor_restarted_reconciliation_required";
@@ -266,31 +283,53 @@ export class ExecutorStore {
     const rotation = this.rotation(id, stream);
     return rotation.prevBase ?? rotation.base;
   }
-  private syncOutputDirectory(): void {
-    // Windows opens no directory for an fsync (EPERM), and NTFS journals its
-    // directories (`syncDirectory` in private-access.ts).
-    if (windows) return;
-    const directory = openSync(join(this.root, "output"), constants.O_RDONLY | constants.O_DIRECTORY);
+  /** Runs `write` (statements or a transaction) without making its commit
+   * wait for the disk: the store syncs on every commit (`synchronous=FULL`)
+   * except these, which reach the disk with the next commit that syncs or
+   * the next checkpoint. Only for records the keeper can afford to lose to a
+   * crash of the host, never to a crash of the keeper: output progress, which
+   * the files themselves bound after such a crash (`clampToFiles`), and the
+   * authority's lease, which every start of the store expires anyway. */
+  relaxed<T>(write: () => T): T {
+    // SQLite changes the setting only outside a transaction, so a relaxed
+    // write inside another one (a savepoint) commits with the outer one, as
+    // that one is set. Reentrant: the outermost relaxed write sets it.
+    const set = this.relaxing === 0 && !this.db.inTransaction;
+    if (set) this.db.exec("PRAGMA synchronous=NORMAL");
+    this.relaxing++;
     try {
-      fsyncSync(directory);
+      return write();
     } finally {
-      closeSync(directory);
+      this.relaxing--;
+      if (set) this.db.exec("PRAGMA synchronous=FULL");
     }
   }
+  private relaxing = 0;
   /**
    * Appends output whose first byte has logical offset `total`. A stream keeps
    * at most two files of `segmentBytes`: once the current one would grow
    * past it, it becomes the previous one (replacing the oldest) and a new one
    * starts, so a run that prints forever keeps its latest output instead of
-   * ending at the budget. Answers the oldest byte still kept.
+   * ending at the budget. Answers the oldest byte still kept, the files it
+   * wrote or renamed and whether the directory's entries changed.
+   *
+   * Nothing here waits for the disk: the bytes are in the file (the page
+   * cache) when it returns, which is all a reader and a restarted keeper
+   * need. The keeper makes them durable in the background
+   * (`syncOutputFiles`): an fsync for every write held a keeper on the
+   * file system's journal, behind every other writer of the disk.
    */
-  append(id: string, stream: Stream, data: Buffer, total: number, segmentBytes: number): number {
+  private append(id: string, stream: Stream, data: Buffer, total: number, segmentBytes: number): { kept: number; files: string[]; directory: boolean } {
     let rotation = this.rotation(id, stream);
     const current = total - rotation.base;
+    const files = [this.outputPath(id, stream)];
+    // A file's first bytes create it.
+    let directory = current === 0;
     if (current > 0 && current + data.length > segmentBytes) {
       // The rename replaces the oldest segment atomically; the row follows.
       renamePatiently(this.outputPath(id, stream), this.previousPath(id, stream));
-      this.syncOutputDirectory();
+      files.push(this.previousPath(id, stream));
+      directory = true;
       const kept = rotation.base;
       rotation = { prevBase: kept, base: total };
       this.db.transaction(() => {
@@ -309,12 +348,91 @@ export class ExecutorStore {
     try {
       let offset = 0;
       while (offset < data.length) offset += writeSync(fd, data, offset);
-      fsyncSync(fd); // Data before publishing its durable byte offset.
-      this.syncOutputDirectory(); // Persist first-create directory entry too.
     } finally {
       closeSync(fd);
     }
-    return rotation.prevBase ?? rotation.base;
+    return { kept: rotation.prevBase ?? rotation.base, files, directory };
+  }
+  /**
+   * Writes the output a run delivered since its last write, `chunks` in the
+   * order they arrived, and publishes it in one transaction: the receipt's
+   * byte counts (`receipt` is updated in place), the oldest byte each stream
+   * still keeps and, for a pipe run, the order of its streams
+   * (`host-output-order-v1`). The receipt never counts a byte its file or its
+   * order lacks, so a reader that reads up to its counts never meets a torn
+   * tail. Consecutive chunks of one stream are written together. Commits
+   * without waiting for the disk (`relaxed`), inside the caller's transaction
+   * when there is one, as a savepoint: a failure rolls back this run's rows
+   * alone.
+   */
+  writeOutput(receipt: RunReceipt, chunks: readonly OutputChunk[], segmentBytes: number): OutputWrite {
+    const id = receipt.operationId, files = new Set<string>();
+    let directory = false;
+    this.relaxed(() => this.db.transaction(() => {
+      for (let index = 0; index < chunks.length; ) {
+        const stream = chunks[index]!.stream, parts: Buffer[] = [];
+        let length = 0;
+        while (index < chunks.length && chunks[index]!.stream === stream && (length === 0 || length + chunks[index]!.data.length <= OUTPUT_WRITE_MAX_BYTES)) {
+          parts.push(chunks[index]!.data);
+          length += chunks[index]!.data.length;
+          index++;
+        }
+        if (!length) continue;
+        const data = parts.length === 1 ? parts[0]! : Buffer.concat(parts, length);
+        const bytes = stream === "stdout" ? "stdoutBytes" : "stderrBytes";
+        const start = receipt[bytes];
+        const written = this.append(id, stream, data, start, segmentBytes);
+        for (const file of written.files) files.add(file);
+        directory ||= written.directory;
+        receipt[bytes] += length;
+        if (written.kept > 0) receipt[stream === "stdout" ? "stdoutDroppedBytes" : "stderrDroppedBytes"] = written.kept;
+        // A PTY has stdout alone and records no order.
+        if (!receipt.pty) this.recordOrder(id, stream, start, length);
+      }
+      this.put(receipt);
+    })());
+    return { files: [...files], directory };
+  }
+  /**
+   * Makes the files `writeOutput` wrote durable: an fsync of each, and of the
+   * output directory when its entries changed. Asynchronous file system
+   * calls, which run on a thread of their own, so the keeper answers its
+   * worker meanwhile however long the disk takes. A file that is gone (a
+   * later rotation replaced it) needs nothing. Windows opens no directory for
+   * an fsync (EPERM), and NTFS journals its directories (`syncDirectory` in
+   * private-access.ts).
+   */
+  async syncOutputFiles(files: Iterable<string>, directory: boolean): Promise<void> {
+    const sync = async (path: string) => {
+      let handle: Awaited<ReturnType<typeof fsp.open>> | undefined;
+      try {
+        handle = await fsp.open(path, constants.O_RDONLY | (windows ? 0 : constants.O_NOFOLLOW));
+        await handle.sync();
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      } finally {
+        await handle?.close();
+      }
+    };
+    for (const file of files) await sync(file);
+    if (directory && !windows) await sync(join(this.root, "output"));
+  }
+  /** A run's byte counts cut back to what its files hold: after a crash of
+   * the host, bytes the keeper had published before they reached the disk may
+   * be gone (`writeOutput`). A read never meets a count its file cannot
+   * answer then. */
+  private clampToFiles(receipt: RunReceipt): void {
+    for (const stream of STREAMS) {
+      const bytes = stream === "stdout" ? "stdoutBytes" : "stderrBytes";
+      const { base } = this.rotation(receipt.operationId, stream);
+      let size = 0;
+      try {
+        size = statSync(this.outputPath(receipt.operationId, stream)).size;
+      } catch {
+        // No file: nothing of the current segment reached the disk.
+      }
+      if (receipt[bytes] > base + size) receipt[bytes] = Math.max(base, base + size);
+    }
   }
   /** Bytes of a stream from `offset` up to `end` (at most `max`). A read
    * from before the oldest byte still kept starts at that byte and says so
@@ -357,27 +475,23 @@ export class ExecutorStore {
   /**
    * Records that `length` bytes of a pipe run's `stream`, from its byte
    * `start`, arrived after everything recorded of the run before them
-   * (`host-output-order-v1`), and writes the run's receipt as `put` does, in
-   * one transaction: the receipt never counts a byte its order lacks. A row
-   * grows while the same stream goes on writing; a change of stream starts
-   * the next one. Past OUTPUT_ORDER_MAX_ROWS rows the oldest go. A PTY has
-   * stdout alone and records no order.
+   * (`host-output-order-v1`), within `writeOutput`'s transaction: the receipt
+   * it writes never counts a byte its order lacks. A row grows while the same
+   * stream goes on writing; a change of stream starts the next one. Past
+   * OUTPUT_ORDER_MAX_ROWS rows the oldest go. A PTY has stdout alone and
+   * records no order.
    */
-  recordOutput(receipt: RunReceipt, stream: Stream, start: number, length: number): void {
-    const id = receipt.operationId, code = streamCode(stream);
-    this.db.transaction(() => {
-      if (length > 0) {
-        const last = this.db.query("SELECT seq,stream,start,length FROM output_order WHERE run_id=? ORDER BY seq DESC LIMIT 1").get(id) as OrderRow | null;
-        if (last && last.stream === code && last.start + last.length === start)
-          this.db.query("UPDATE output_order SET length=length+? WHERE run_id=? AND seq=?").run(length, id, last.seq);
-        else {
-          const seq = last ? last.seq + 1 : 0;
-          this.db.query("INSERT INTO output_order VALUES (?,?,?,?,?)").run(id, seq, code, start, length);
-          if (seq >= OUTPUT_ORDER_MAX_ROWS) this.db.query("DELETE FROM output_order WHERE run_id=? AND seq<=?").run(id, seq - OUTPUT_ORDER_MAX_ROWS);
-        }
-      }
-      this.put(receipt);
-    }).immediate();
+  private recordOrder(id: string, stream: Stream, start: number, length: number): void {
+    if (length <= 0) return;
+    const code = streamCode(stream);
+    const last = this.db.query("SELECT seq,stream,start,length FROM output_order WHERE run_id=? ORDER BY seq DESC LIMIT 1").get(id) as OrderRow | null;
+    if (last && last.stream === code && last.start + last.length === start)
+      this.db.query("UPDATE output_order SET length=length+? WHERE run_id=? AND seq=?").run(length, id, last.seq);
+    else {
+      const seq = last ? last.seq + 1 : 0;
+      this.db.query("INSERT INTO output_order VALUES (?,?,?,?,?)").run(id, seq, code, start, length);
+      if (seq >= OUTPUT_ORDER_MAX_ROWS) this.db.query("DELETE FROM output_order WHERE run_id=? AND seq<=?").run(id, seq - OUTPUT_ORDER_MAX_ROWS);
+    }
   }
   /** Whether the keeper recorded the order of a run's output: a pipe run
    * that wrote something, started by a keeper with `host-output-order-v1`. */

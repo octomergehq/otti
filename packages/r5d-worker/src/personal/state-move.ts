@@ -12,6 +12,7 @@ import { describeLockHolder, inspectWorkspaceLock } from "../runtime/workspace/l
 import { workerNamed } from "../log-prefix";
 import { canonicalPath, DEFAULT_WORKER_ROOT, EARLIER_DEFAULT_WORKER_ROOT, INSTALLATION_PARENTS, installationDirectory, isRealDirectory, isWorkerRoot, MOVE_JOURNAL, moveEntryBeside, occupied, realPathOrNull, within } from "./state-paths";
 import { describeRecords, describeStateRepair, inspectMovedState, repairMovedState, type LeftRecord, type StateRecordKind, type StateRepair } from "./state-repair";
+import { isKeeperCommand } from "./keeper-generations";
 
 /**
  * `r5d-worker move --to <dir>`: moves a stopped worker's root, with every
@@ -325,15 +326,16 @@ async function running(state: string): Promise<string[]> {
     if (remote) found.push(`its remote runs (PID ${remote.pid}, remote-state/${name}/process.lock)`);
   }
   // A keeper runs with its configuration's path in its command line, which
-  // is how the life vest knows it too.
-  const keeperConfig = path.join(state, "executor", "keeper.json");
+  // is how the life vest knows it too: each generation's (keeper-generations.ts).
   for (const [pid, { command }] of userProcesses())
-    if (command.includes(keeperConfig) && /keeper-main\.(?:mjs|ts)/.test(command)) found.push(`its keeper runs (PID ${pid})`);
-  const answers = await socketAnswers(path.join(state, "executor", "executor.sock"));
-  const locked = storeLocked(path.join(state, "executor", "authority.lock.sqlite"));
-  if (answers === "yes") found.push("its keeper answers on executor/executor.sock");
-  else if (locked) found.push("its keeper holds executor/authority.lock.sqlite");
-  else if (answers === "unknown" && locked === null) found.push("nothing tells whether its keeper runs (executor/executor.sock and executor/authority.lock.sqlite cannot be checked)");
+    if (isKeeperCommand(command, state)) found.push(`its keeper runs (PID ${pid})`);
+  for (const generation of directories(state).filter((name) => /^executor(?:-[1-9][0-9]{0,5})?$/.test(name)).sort()) {
+    const answers = await socketAnswers(path.join(state, generation, "executor.sock"));
+    const locked = storeLocked(path.join(state, generation, "authority.lock.sqlite"));
+    if (answers === "yes") found.push(`its keeper answers on ${generation}/executor.sock`);
+    else if (locked) found.push(`its keeper holds ${generation}/authority.lock.sqlite`);
+    else if (answers === "unknown" && locked === null) found.push(`nothing tells whether its keeper runs (${generation}/executor.sock and ${generation}/authority.lock.sqlite cannot be checked)`);
+  }
   return found;
 }
 

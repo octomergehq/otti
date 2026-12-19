@@ -87,11 +87,30 @@ export const KeeperIdentity = z.object({
    * whether commands still end after an hour and on a lost server.
    * Absent from workers that predate reporting it. */
   capabilities: z.array(z.string().max(100)).max(64).optional(),
+  /** Keepers of earlier generations beside it, newest first: a worker that
+   * adopted a keeper without what its release requires of one (such as
+   * `host-output-batched-v1`) while that keeper still ran processes started
+   * this one beside it for every new command, and keeps the earlier one for
+   * the processes it runs and then for their finished output. Each with its
+   * release, its start, its live processes (null when unknown) and whether it
+   * renews its authority. Absent while there is none, and from workers that
+   * predate it. */
+  predecessors: z
+    .array(z.object({ version: Version, startedAt: z.string().max(64), liveRuns: z.number().int().min(0).max(100_000).nullable(), renewing: z.boolean() }))
+    .max(64)
+    .optional(),
 });
 export type KeeperIdentity = z.infer<typeof KeeperIdentity>;
 /** A keeper whose commands last as long as they run: no runtime limit
  * of its own, and a lost server ends none of them. */
 export const KEEPER_LIFETIME_CAPABILITY = "host-lifetime-v1";
+/** A keeper that a command's output never holds up: it writes output in
+ * batches without waiting for the disk, makes it durable in the background,
+ * and slows down a command whose output it cannot keep up with instead of
+ * falling behind. A keeper without it waits for the disk on every write of
+ * every command, so one command that prints without pause can keep it from
+ * answering its worker, and the worker from taking any work. */
+export const KEEPER_OUTPUT_CAPABILITY = "host-output-batched-v1";
 
 const Host = {
   platform: label(64),

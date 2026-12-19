@@ -534,6 +534,8 @@ export async function openPersonalRemoteRuntime(options: {
   return {
     grant,
     renew: host.renew,
+    /** An earlier keeper generation needs a new epoch (`needsNewEpoch` of the executor host). */
+    needsNewEpoch: () => host.needsNewEpoch(),
     dispatch,
     subscribeTerminal,
     terminalInput,

@@ -33,6 +33,7 @@ import {
   EXECUTOR_CAPACITY_CAPABILITY,
   EXECUTOR_LIFETIME_CAPABILITY,
   EXECUTOR_NUL_INPUT_CAPABILITY,
+  EXECUTOR_OUTPUT_BATCHED_CAPABILITY,
   EXECUTOR_OUTPUT_ORDER_CAPABILITY,
   EXECUTOR_PIPE_TERMINAL_CAPABILITY,
   EXECUTOR_PTY_CAPABILITY,
@@ -56,7 +57,7 @@ import {
   type StreamSink,
   type SubscribeResult,
 } from "./protocol";
-import { ExecutorStore, openPrivateFile, privateDirectory } from "./storage";
+import { ExecutorStore, openPrivateFile, privateDirectory, type OutputChunk, type OutputWrite } from "./storage";
 import { AdapterGrantRegistry, digest } from "./releases/grants";
 import { hostEnvironment, mergeEnvironment } from "./host-environment";
 
@@ -101,6 +102,13 @@ type ActiveRun = {
    * whether the processes it left after its leader exited are gone. */
   cleanupTriedAt?: number;
   cleanupCheckedAt?: number;
+  /** Output its pipes or terminal delivered that is not written yet
+   * (`flushOutput`), in the order it arrived, and its size. */
+  pending: OutputChunk[];
+  pendingBytes: number;
+  /** Its pipes are not read until its pending output is written: a command
+   * that prints faster than the keeper writes waits for it. */
+  paused?: boolean;
 };
 type Lane = RunReceipt["lane"];
 /** How long a cancellation's reply waits for its run to settle, outside the
@@ -119,6 +127,25 @@ const LATE_CLEANUP_CHECK_MS = 1_000;
  * executor itself was suspended (a sleeping machine, a stop signal): its
  * worker gets a fresh `workerGoneMs` to reach it again. */
 const SUSPENDED_GAP_MS = 5_000;
+/**
+ * Output is written in batches (`flushOutput`): what every run delivered
+ * since the last batch, at most this often while output keeps coming, in one
+ * transaction. A run that prints in a burst costs a few writes, never one
+ * per chunk.
+ */
+const OUTPUT_FLUSH_INTERVAL_MS = 20;
+/** The most bytes one batch writes; the rest waits for the next. */
+const OUTPUT_FLUSH_MAX_BYTES = 8 * 1024 * 1024;
+/** A run's pipes stop being read once this much of its output waits to be
+ * written, and are read again once less than `OUTPUT_RESUME_BYTES` does: the
+ * command waits for the keeper, as for a slow terminal. */
+const OUTPUT_PAUSE_BYTES = 4 * 1024 * 1024;
+const OUTPUT_RESUME_BYTES = 1024 * 1024;
+/** How often written output is made durable (`syncOutput`), off the keeper's
+ * thread. */
+const OUTPUT_SYNC_MS = 2_000;
+/** How long a run's final receipt waits for its output to be durable. */
+const OUTPUT_FINAL_SYNC_WAIT_MS = 5_000;
 /** One live observer of a PTY's durable stdout, pumped from the store so a
  * replay and the live tail are the same bytes at the same offsets. */
 type Subscriber = { operationId: string; offset: number; sink: StreamSink; pumping: boolean; dirty: boolean; closed: boolean };
@@ -171,6 +198,20 @@ export class HostExecutor {
   private orphanPass?: Promise<void>;
   private readonly orphanChecks = new Map<string, Promise<void>>();
   private orphansCheckedAt = performance.now();
+  /** Runs whose output waits to be written, the next batch's timer and when
+   * the last batch was written (monotonic). */
+  private readonly outputQueue = new Set<ActiveRun>();
+  private flushTimer?: ReturnType<typeof setTimeout>;
+  private lastFlushAt = 0;
+  /** Output files written since they were last made durable, with the run
+   * that wrote each, and whether the output directory's entries changed. */
+  private readonly unsynced = new Map<string, string>();
+  private directoryUnsynced = false;
+  /** The pass that makes them durable, in flight, and its timer. */
+  private syncing?: Promise<void>;
+  private readonly syncTimer: ReturnType<typeof setInterval>;
+  /** The store is closed: nothing is written any more. */
+  private storeClosed = false;
 
   constructor(
     config: ExecutorConfig,
@@ -204,6 +245,7 @@ export class HostExecutor {
         EXECUTOR_NUL_INPUT_CAPABILITY,
         EXECUTOR_RELEASE_CAPABILITY,
         EXECUTOR_OUTPUT_ORDER_CAPABILITY,
+        EXECUTOR_OUTPUT_BATCHED_CAPABILITY,
         ...(windows ? [EXECUTOR_WINDOWS_SHELLS_CAPABILITY] : []),
         ...(nativePty ? [EXECUTOR_PTY_CAPABILITY] : []),
       ],
@@ -232,6 +274,8 @@ export class HostExecutor {
         for (const run of this.active.values()) void this.finish(run, true, "worker_gone").catch(() => {});
     }, 100);
     this.leaseTimer.unref();
+    this.syncTimer = setInterval(() => void this.syncOutput(), OUTPUT_SYNC_MS);
+    this.syncTimer.unref();
     this.reconciled = this.reconcileOrphans();
   }
   /** A run whose process cleanup was uncertain settles once its processes
@@ -483,8 +527,9 @@ export class HostExecutor {
       while (subscriber.dirty && !subscriber.closed) {
         subscriber.dirty = false;
         for (;;) {
-          // The receipt's byte count only advances after the bytes are durable,
-          // so reading the store up to it never observes a torn tail.
+          // The receipt's byte count only advances once the bytes are in the
+          // file (`flushOutput`), so reading the store up to it never
+          // observes a torn tail.
           const receipt = this.active.get(subscriber.operationId)?.receipt ?? this.store.get(subscriber.operationId);
           if (!receipt) throw new ExecutorError("run_not_found");
           if (subscriber.offset < receipt.stdoutBytes) {
@@ -629,9 +674,13 @@ export class HostExecutor {
         throw new ExecutorError("stale_fence");
       if (command.validUntil <= Date.now() || command.validUntil > Date.now() + this.config.maxLeaseMs)
         throw new ExecutorError("invalid_lease");
-      this.store.db
-        .query("INSERT INTO authority VALUES (1,?,?) ON CONFLICT(id) DO UPDATE SET fence=excluded.fence,valid_until=excluded.valid_until")
-        .run(canonicalJson(command.fence), command.validUntil);
+      // A renewal never waits for the disk: every start of the store expires
+      // the lease anyway (`relaxed`).
+      this.store.relaxed(() =>
+        this.store.db
+          .query("INSERT INTO authority VALUES (1,?,?) ON CONFLICT(id) DO UPDATE SET fence=excluded.fence,valid_until=excluded.valid_until")
+          .run(canonicalJson(command.fence), command.validUntil),
+      );
       return this.authority();
     }
     if (command.method === "start") {
@@ -781,6 +830,8 @@ export class HostExecutor {
           cancelled: false,
           exited: false,
           outputClosed,
+          pending: [],
+          pendingBytes: 0,
           process: {
             pid: receipt.pid ?? 0,
             exited,
@@ -1027,10 +1078,13 @@ export class HostExecutor {
     const live = this.active.get(receipt.operationId);
     const released = live?.receipt ?? receipt;
     if (live) {
+      // What it delivered so far is kept; nothing more is read from it.
+      this.flushOutput(live);
       // No further attempt or check settles it, and nothing more is read from it.
       live.cleanupPending = false;
       live.finishing ??= Promise.resolve();
       live.outputSealed = true;
+      this.dropPendingOutput(live);
       clearTimeout(live.timer);
       live.child?.stdout.destroy();
       live.child?.stderr.destroy();
@@ -1045,26 +1099,170 @@ export class HostExecutor {
     this.notify(released.operationId);
     return { receipt: { ...released }, released: true };
   }
+  /**
+   * Takes output a run delivered: it waits in the run's queue for the next
+   * batch (`flushOutput`), so a burst of chunks costs one write and one
+   * transaction, and the keeper's thread stays free to answer its worker. A
+   * command whose output piles up faster than it is written stops being read
+   * (`OUTPUT_PAUSE_BYTES`) until the batch caught up.
+   */
   private output(run: ActiveRun, stream: "stdout" | "stderr", data: Buffer): void {
-    if (run.outputSealed) return;
-    try {
-      // A run that prints forever keeps its latest output within the log
-      // budget, two files of a quarter of it per stream, and keeps running:
-      // the oldest bytes are dropped instead.
-      const bytes = stream === "stdout" ? "stdoutBytes" : "stderrBytes";
-      const start = run.receipt[bytes];
-      const dropped = this.store.append(run.receipt.operationId, stream, data, start, Math.floor(this.config.maxLogBytes / 4));
-      run.receipt[bytes] += data.length;
-      if (dropped > 0) run.receipt[stream === "stdout" ? "stdoutDroppedBytes" : "stderrDroppedBytes"] = dropped;
-      // A pipe run's streams: in what order they arrived is recorded with
-      // the receipt (`host-output-order-v1`). A PTY has stdout alone.
-      if (run.pty) this.store.put(run.receipt);
-      else this.store.recordOutput(run.receipt, stream, start, data.length);
-      if (stream === "stdout") this.notify(run.receipt.operationId);
-    } catch {
-      this.poisoned = true;
-      void this.finish(run, true, "output_persistence_failed").catch(() => {});
+    if (run.outputSealed || !data.length) return;
+    run.pending.push({ stream, data });
+    run.pendingBytes += data.length;
+    this.outputQueue.add(run);
+    if (!run.paused && run.child && run.pendingBytes >= OUTPUT_PAUSE_BYTES) {
+      run.paused = true;
+      run.child.stdout.pause();
+      run.child.stderr.pause();
     }
+    this.scheduleOutputFlush();
+  }
+  /** The next batch: at once (on a later turn) after a quiet moment, else
+   * `OUTPUT_FLUSH_INTERVAL_MS` after the previous one. */
+  private scheduleOutputFlush(): void {
+    if (this.flushTimer || this.storeClosed) return;
+    const wait = Math.max(0, this.lastFlushAt + OUTPUT_FLUSH_INTERVAL_MS - performance.now());
+    this.flushTimer = setTimeout(() => {
+      this.flushTimer = undefined;
+      this.flushOutput();
+    }, wait);
+  }
+  /**
+   * Writes the output that waits, of every run (or of `only`, all of it, as
+   * a run settles or is released), and publishes it in one transaction that
+   * does not wait for the disk (`ExecutorStore.writeOutput`): a run that
+   * prints without pause costs a few writes a second instead of an fsync per
+   * chunk, which held the keeper on the file system's journal so that it
+   * answered nothing else. The files are made durable in the background
+   * (`syncOutput`). A run whose output cannot be recorded ends
+   * (`output_persistence_failed`) and the keeper refuses new starts
+   * (`degraded`), as before.
+   */
+  private flushOutput(only?: ActiveRun): void {
+    if (this.storeClosed) return;
+    if (!only) this.lastFlushAt = performance.now();
+    const runs = only ? (this.outputQueue.has(only) ? [only] : []) : [...this.outputQueue];
+    if (!runs.length) return;
+    const segmentBytes = Math.floor(this.config.maxLogBytes / 4);
+    const written: Array<{ run: ActiveRun; write: OutputWrite }> = [];
+    const failed: ActiveRun[] = [];
+    let budget = only ? Number.POSITIVE_INFINITY : OUTPUT_FLUSH_MAX_BYTES;
+    try {
+      this.store.relaxed(() =>
+        this.store.db.transaction(() => {
+          for (const run of runs) {
+            if (budget <= 0) break;
+            let count = 0, bytes = 0;
+            while (count < run.pending.length && (count === 0 || bytes + run.pending[count]!.data.length <= budget)) bytes += run.pending[count++]!.data.length;
+            const chunks = run.pending.splice(0, count);
+            run.pendingBytes -= bytes;
+            budget -= bytes;
+            if (!run.pending.length) this.outputQueue.delete(run);
+            // Each run's rows are a savepoint of their own: one that fails
+            // takes no other run's output with it.
+            try {
+              written.push({ run, write: this.store.writeOutput(run.receipt, chunks, segmentBytes) });
+            } catch {
+              failed.push(run);
+            }
+          }
+        })(),
+      );
+    } catch {
+      // The batch did not commit: none of its output is recorded.
+      failed.push(...written.splice(0).map((item) => item.run));
+    }
+    for (const { run, write } of written) {
+      for (const file of write.files) this.unsynced.set(file, run.receipt.operationId);
+      if (write.directory) this.directoryUnsynced = true;
+      this.resumeOutput(run);
+      this.notify(run.receipt.operationId);
+    }
+    for (const run of failed) this.outputFailed(run);
+    if (this.outputQueue.size && !only) this.scheduleOutputFlush();
+  }
+  /** Reads a paused run's pipes again once little of its output waits. */
+  private resumeOutput(run: ActiveRun, force = false): void {
+    if (!run.paused || (!force && run.pendingBytes >= OUTPUT_RESUME_BYTES)) return;
+    run.paused = false;
+    run.child?.stdout.resume();
+    run.child?.stderr.resume();
+  }
+  /** Forgets the output a run delivered that is not written: it ended or
+   * was released, or its output cannot be recorded. */
+  private dropPendingOutput(run: ActiveRun): void {
+    run.pending = [];
+    run.pendingBytes = 0;
+    this.outputQueue.delete(run);
+    this.resumeOutput(run, true);
+  }
+  /** A run whose output could not be written, or made durable: it ends, and
+   * the keeper starts nothing new until it is replaced (`degraded`). */
+  private outputFailed(run: ActiveRun): void {
+    this.poisoned = true;
+    this.dropPendingOutput(run);
+    void this.finish(run, true, "output_persistence_failed").catch(() => {});
+  }
+  /**
+   * Makes the output written since the last pass durable, off the keeper's
+   * thread (`ExecutorStore.syncOutputFiles`): every `OUTPUT_SYNC_MS`, one pass
+   * at a time. A file whose sync fails ends its run as a failed write does.
+   */
+  private syncOutput(): Promise<void> {
+    if (this.syncing) return this.syncing;
+    if (this.storeClosed || (!this.unsynced.size && !this.directoryUnsynced)) return Promise.resolve();
+    const files = [...this.unsynced];
+    this.unsynced.clear();
+    const directory = this.directoryUnsynced;
+    this.directoryUnsynced = false;
+    this.syncing = (async () => {
+      for (const [file, operationId] of files) {
+        try {
+          await this.store.syncOutputFiles([file], false);
+        } catch {
+          const run = this.active.get(operationId);
+          if (run) this.outputFailed(run);
+          else this.poisoned = true;
+        }
+      }
+      if (directory)
+        await this.store.syncOutputFiles([], true).catch(() => {
+          this.poisoned = true;
+        });
+    })().finally(() => {
+      this.syncing = undefined;
+    });
+    return this.syncing;
+  }
+  /** Makes a settling run's output durable before its final receipt: its
+   * files, the directory when its entries changed, after a pass already in
+   * flight. Waits at most `OUTPUT_FINAL_SYNC_WAIT_MS`: a disk that takes
+   * longer delays no run's end. */
+  private async syncRunOutput(run: ActiveRun): Promise<void> {
+    const files: string[] = [];
+    for (const [file, operationId] of this.unsynced)
+      if (operationId === run.receipt.operationId) {
+        files.push(file);
+        this.unsynced.delete(file);
+      }
+    const directory = this.directoryUnsynced;
+    this.directoryUnsynced = false;
+    if (!files.length && !directory && !this.syncing) return;
+    const inFlight = this.syncing;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      (async () => {
+        await inFlight?.catch(() => {});
+        await this.store.syncOutputFiles(files, directory);
+      })().catch(() => {
+        this.poisoned = true;
+      }),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, OUTPUT_FINAL_SYNC_WAIT_MS);
+      }),
+    ]);
+    clearTimeout(timer);
   }
   private finish(run: ActiveRun, cancelled: boolean, reason?: string): Promise<void> {
     if (run.finishing) return run.finishing;
@@ -1143,6 +1341,8 @@ export class HostExecutor {
     ]);
   }
   private async settleFinishedRun(run: ActiveRun): Promise<void> {
+    // A paused command's pipes are read again: whatever it printed drains.
+    this.resumeOutput(run, true);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const drained = await Promise.race([
       run.outputClosed.then(() => true),
@@ -1158,6 +1358,11 @@ export class HostExecutor {
       run.child?.stdout.destroy();
       run.child?.stderr.destroy();
     }
+    // Everything it delivered is written, and durable, before the final
+    // receipt counts it.
+    this.flushOutput(run);
+    this.dropPendingOutput(run);
+    await this.syncRunOutput(run);
     rmSync(run.secrets, { recursive: true, force: true });
     this.closeWindowsHandles(run);
     run.receipt.state = run.cancelled ? "cancelled" : "completed";
@@ -1181,12 +1386,22 @@ export class HostExecutor {
   async close(): Promise<void> {
     this.closing = true;
     clearInterval(this.leaseTimer);
+    clearInterval(this.syncTimer);
     for (const [sink] of this.subscribers) {
       this.unsubscribe(sink);
       sink.end();
     }
     await this.serial;
     await Promise.allSettled([...this.active.values()].map((run) => this.finish(run, true, "executor_shutdown")));
+    // What a run without a final receipt (an unresolved one) delivered is
+    // written, and the last written output made durable.
+    clearTimeout(this.flushTimer);
+    this.flushTimer = undefined;
+    this.flushOutput();
+    // A pass in flight, then whatever it did not cover.
+    await this.syncOutput().catch(() => {});
+    await this.syncOutput().catch(() => {});
+    this.storeClosed = true;
     this.store.close();
   }
 }

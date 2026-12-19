@@ -261,9 +261,12 @@ export async function openPersonalKeeper(options: PersonalKeeperOptions) {
     capabilities: readonly string[] = [],
     // Its lanes as its latest status reported them.
     lanes: KeeperLanes | null = null,
+    // When it last answered a status (this process's clock).
+    answeredAt = Date.now(),
     adopted = false,
     detached = false;
   const observe = (status: ExecutorStatus) => {
+    answeredAt = Date.now();
     lanes = {
       capacity: { ...status.capacity },
       active: { ...status.active },
@@ -411,6 +414,17 @@ export async function openPersonalKeeper(options: PersonalKeeperOptions) {
      * them: at most a heartbeat old. Null while a dead keeper is being replaced. */
     get lanes(): KeeperLanes | null {
       return lanes;
+    },
+    /** Its live runs, by its latest status; null while a dead one is being
+     * replaced. */
+    get liveRuns(): number | null {
+      return lanes ? Object.values(lanes.active ?? {}).reduce((sum, count) => sum + count, 0) : null;
+    },
+    /** When the keeper last answered its heartbeat (`Date.now()` of this
+     * process): a keeper that stops answering for minutes is stalled
+     * (executor-host.ts, keeper generations). */
+    get answeredAt(): number {
+      return answeredAt;
     },
     /** Sets lane slots for every keeper this worker starts from now on
      * and, when it can change them (`host-capacity-v1`), for the keeper in

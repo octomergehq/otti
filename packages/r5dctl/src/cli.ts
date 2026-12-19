@@ -191,7 +191,7 @@ import {
   type R5dctlConversationFilesCommand,
   type ReceivedFile,
 } from "./conversation-files";
-import { ACCOUNT_HELP_ENTRIES, executeAccountCommand, getAccountHelp, parseAccountCommand, type AccountCommand } from "./account";
+import { ACCOUNT_HELP_ENTRIES, executeAccountCommand, getAccountHelp, parseAccountCommand, workerNotTakingWorkText, type AccountCommand } from "./account";
 import { executeGitIdentityCommand, formatGitIdentity, GIT_IDENTITY_HELP_NOTES, parseGitIdentityCommand, PROJECT_GIT_IDENTITY_HELP_ENTRIES, type GitIdentityCommand } from "./git-identity";
 import { executeProjectInstructionsCommand, parseProjectInstructionsCommand, PROJECT_INSTRUCTIONS_HELP_ENTRIES, PROJECT_INSTRUCTIONS_HELP_NOTES, type ProjectInstructionsCommand } from "./project-instructions";
 import { LIFETIME_HELP, LIFETIME_USAGE, LIFETIME_VALUE_FLAGS, lifetimeFlag, NO_LIFETIME_FLAG, storedLifetimeProblem } from "./lifetime-flags";
@@ -4042,7 +4042,7 @@ export function renderSessionClaimResponse(
     fenceExtended?: false;
     fenceDetail?: string;
     nativeHolders?: R5dctlSessionClaim[];
-    waiter?: { registered: true; expiresAt: string; worker?: { label: string | null; state: "offline" | "missing" } };
+    waiter?: { registered: true; expiresAt: string; worker?: { label: string | null; state: "offline" | "not_taking_work" | "missing" } };
   },
   nowMs = Date.now(),
   options: { notify?: boolean } = {},
@@ -4077,7 +4077,9 @@ export function renderSessionClaimResponse(
       lines.push(
         worker.state === "offline"
           ? `Worker: this session's worker ${worker.label} is offline; the wake waits for it, and the agent continues once the worker reconnects`
-          : `Worker: this session has no usable worker${worker.label ? ` (${worker.label} is no longer connected)` : ""}; the wake is recorded in its transcript, but its agent does not run until a worker is selected (${cli()} session set-worker ${response.actorSessionId} --worker WORKER)`,
+          : worker.state === "not_taking_work"
+            ? `Worker: this session's worker ${worker.label} is connected but takes no work (${cli()} account workers list says since when and why); the wake waits for it, and the agent continues once the worker takes work again`
+            : `Worker: this session has no usable worker${worker.label ? ` (${worker.label} is no longer connected)` : ""}; the wake is recorded in its transcript, but its agent does not run until a worker is selected (${cli()} session set-worker ${response.actorSessionId} --worker WORKER)`,
       );
   }
   return `${lines.join("\n")}\n`;
@@ -5702,7 +5704,9 @@ function failedSyncClause(sync: R5dctlWorkspaceWorkerStatus["latestSync"]): stri
 }
 
 function renderWorkerHeadline(worker: R5dctlWorkspaceWorkerStatus): string {
-  const connection = worker.connection === "stale" ? "connected, not heard from recently" : worker.connection;
+  // Connected but taking no work reads as such: nothing it is sent starts, checkouts and publications included.
+  const connection = worker.notTakingWork && worker.connection !== "disconnected" ? `connected but ${workerNotTakingWorkText(worker.notTakingWork)}`
+    : worker.connection === "stale" ? "connected, not heard from recently" : worker.connection;
   if (worker.remote) return `Worker ${worker.workerLabel}: ${connection}; a remote, it holds no workspace.`;
   const counts = worker.checkouts;
   const checkouts = [
@@ -7071,7 +7075,7 @@ export function renderSessionRunStatus(session: R5dctlCommandResponse): string {
   const summary = responseString(session, "summary");
   if (summary) lines.push("", summary);
   const sessionId = responseString(session, "sessionId");
-  if (sessionId && ["provisioning", "queued", "running", "waiting"].includes(status)) {
+  if (sessionId && ["provisioning", "queued", "running", "recovering", "waiting"].includes(status)) {
     lines.push("", "Next:", `  ${cli()} session status ${sessionId}`, `  ${cli()} session stop ${sessionId}`);
   }
   return `${lines.join("\n")}\n`;

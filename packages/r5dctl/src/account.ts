@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { R5dctlApiError, R5dctlAccountInstructionsError, type R5dctlClient, type R5dctlAccountEnvironmentEntry, type R5dctlAccountStatus, type R5dctlBrowserSummary, type R5dctlWorkerRemoval, type R5dctlWorkerSummary } from "@ricsam/r5d-api";
+import { R5dctlApiError, R5dctlAccountInstructionsError, type R5dctlClient, type R5dctlAccountEnvironmentEntry, type R5dctlAccountStatus, type R5dctlBrowserSummary, type R5dctlWorkerRemoval, type R5dctlWorkerSummary, type WorkerNotTakingWorkStatus } from "@ricsam/r5d-api";
 import { parseWorkerDescription } from "@ricsam/r5d-api/client-identity";
 import { OTTI_COMMANDS } from "@ricsam/r5d-api/command-names";
 import { CREDENTIAL_SCOPES, describeCredentialScopes, normalizeCredentialScopes, REMOTE_ROLES, type CredentialScope } from "@ricsam/r5d-api/credential-scopes";
@@ -22,7 +22,7 @@ export const ACCOUNT_HELP_ENTRIES = [
   {
     usage: "account workers list",
     description:
-      "List every worker with its role (workspace, or a remote by what its commands get: remote (full), signed in with Full access, gets your secrets and the agent credential; remote (secrets) gets your secrets without the agent credential; remote (restricted) gets none of your secrets), connection state, platform, running version, shell, agent command slots in use, host load and description.",
+      "List every worker with its role (workspace, or a remote by what its commands get: remote (full), signed in with Full access, gets your secrets and the agent credential; remote (secrets) gets your secrets without the agent credential; remote (restricted) gets none of your secrets), connection state, platform, running version, shell, agent command slots in use, host load and description. A worker that is connected but takes no work (its keeper doesn't answer) reads as not taking work, with since when and why: its requests are refused and its conversations wait until it takes work again; --json gives it as notTakingWork.",
   },
   {
     usage: "account workers set <label> [--description <text>] [--command-slots <n|default>]",
@@ -383,7 +383,8 @@ function workerLine(worker: R5dctlWorkerSummary): string {
     // sign-in: full, secrets or restricted. A server that predates
     // the access, or names one this client doesn't know, says only remote.
     worker.remote ? ((worker.remote.access && REMOTE_ROLES[worker.remote.access]) || "remote") : "workspace",
-    worker.liveness ?? (worker.live ? "connected" : "disconnected"),
+    // Connected but taking no work reads as such, never as plain "connected".
+    worker.notTakingWork && worker.live ? workerNotTakingWorkText(worker.notTakingWork) : worker.liveness ?? (worker.live ? "connected" : "disconnected"),
     identity?.platform && identity.arch ? `${identity.platform}/${identity.arch}` : "platform unknown",
     worker.runningWorkerVersion ?? identity?.packageVersion ?? "version unknown",
     identity?.shell ? `shell ${identity.shell.name}` : "shell unknown",
@@ -391,6 +392,19 @@ function workerLine(worker: R5dctlWorkerSummary): string {
     hostLoadText(worker),
     worker.description ? JSON.stringify(worker.description) : "-",
   ].join("\t");
+}
+
+/** "not taking work since 04:00 UTC (32 min; its keeper doesn't answer)": a worker that is connected but whose
+ * keeper doesn't renew its authority, so its requests are refused and its conversations wait. The time is the
+ * worker's report, in UTC, with its date when it is not today's. */
+export function workerNotTakingWorkText(stall: WorkerNotTakingWorkStatus, nowMs = Date.now()): string {
+  const since = Date.parse(stall.since);
+  if (!Number.isFinite(since)) return `not taking work (${stall.reasonText || stall.reason})`;
+  const iso = new Date(since).toISOString();
+  const at = iso.slice(0, 10) === new Date(nowMs).toISOString().slice(0, 10) ? `${iso.slice(11, 16)} UTC` : `${iso.slice(0, 16).replace("T", " ")} UTC`;
+  const minutes = Math.max(0, Math.floor((nowMs - since) / 60_000));
+  const lasted = minutes < 1 ? "under a minute" : minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h${minutes % 60 ? ` ${minutes % 60} min` : ""}`;
+  return `not taking work since ${at} (${lasted}; ${stall.reasonText || stall.reason})`;
 }
 
 /** "commands 3/16": agent commands running of the slots the worker applies. */
@@ -827,14 +841,14 @@ function renderAccountStatus(status: R5dctlAccountStatus): string {
 
   // Workers
   if (status.workers.ready) {
-    const workerParts = status.workers.workspaceWorkers.map((worker) => `${worker.label} (${worker.liveness})`);
+    const workerParts = status.workers.workspaceWorkers.map((worker) => `${worker.label} (${worker.notTakingWork && worker.live ? workerNotTakingWorkText(worker.notTakingWork) : worker.liveness})`);
     const defaultSuffix = status.workers.defaultWorkerLabel ? ` · default: ${status.workers.defaultWorkerLabel}` : "";
     lines.push(`  ✓ Workers: ${workerParts.join(", ")}${defaultSuffix}`);
   } else {
     lines.push(`  ○ Workers: no workspace worker registered — ${status.urls.workers}`);
   }
   if (status.workers.remotes.length) {
-    const remoteParts = status.workers.remotes.map((remote) => `${remote.label} (${remote.liveness}, ${remote.access})`);
+    const remoteParts = status.workers.remotes.map((remote) => `${remote.label} (${remote.notTakingWork && remote.live ? workerNotTakingWorkText(remote.notTakingWork) : remote.liveness}, ${remote.access})`);
     lines.push(`    Remotes: ${remoteParts.join(", ")}`);
   }
 

@@ -631,8 +631,9 @@ export type R5dctlBranchDeletionStatus = {
   remaining?: R5dctlBranchDeletionRemains[];
 };
 
-/** Durable execution state shared by CLI listings and status. */
-export type R5dctlSessionRunState = "waiting" | "failed" | "completed" | "running" | "stopping" | "paused" | "stopped" | "provisioning" | "queued" | "idle";
+/** Durable execution state shared by CLI listings and status. `recovering`: a run interrupted by a platform failure
+ * is checked and continued automatically; `paused` once that recovery stopped and needs the user. */
+export type R5dctlSessionRunState = "waiting" | "failed" | "completed" | "running" | "recovering" | "stopping" | "paused" | "stopped" | "provisioning" | "queued" | "idle";
 
 /** Atomic coordination ownership of a topic within a project branch: the acting session's own, or a sibling checkout named by scope. */
 export type R5dctlSessionClaim = {
@@ -657,7 +658,8 @@ export type R5dctlSessionClaim = {
   expired: boolean;
   /** A synthetic record for a busy native session (running, queued or waiting); nothing is stored for it. */
   implicit?: boolean;
-  /** What an implicit holder is doing: `running`, `queued`, `waiting` or `paused` (for recovery). Older servers omit it; their implicit holders were running. */
+  /** What an implicit holder is doing: `running`, `queued`, `waiting`, `recovering` (an interrupted run recovering
+   * automatically) or `paused` (its recovery stopped). Older servers omit it; their implicit holders were running. */
   holderRunState?: R5dctlSessionRunState;
   /** Whether the acting session of the request holds it. */
   heldByActor: boolean;
@@ -704,8 +706,8 @@ export type R5dctlSessionClaimAcquireResponse = R5dctlSessionClaimFence & {
   outcome: "acquired" | "renewed" | "held_by_other";
   actorSessionId: string;
   claim: R5dctlSessionClaim;
-  /** Present when `notify` registered the acting session as a waiter: a `claim_released` wake follows when the claim frees up. Older servers omit it. `worker` says the acting session has no usable worker: its agent runs the wake only once it has one. */
-  waiter?: { registered: true; expiresAt: string; worker?: { label: string | null; state: "offline" | "missing" } };
+  /** Present when `notify` registered the acting session as a waiter: a `claim_released` wake follows when the claim frees up. Older servers omit it. `worker` says the acting session has no usable worker: its agent runs the wake only once it has one (`offline`, or `not_taking_work`: connected but taking no work) or once the user selects one (`missing`). */
+  waiter?: { registered: true; expiresAt: string; worker?: { label: string | null; state: "offline" | "not_taking_work" | "missing" } };
 };
 export type R5dctlSessionClaimRenewResponse = R5dctlSessionClaimFence & {
   outcome: "renewed" | "not_holder" | "stale_generation" | "expired" | "missing";
@@ -1115,7 +1117,8 @@ export type R5dctlConversationForkResponse = {
   copiedNodeCount: number;
 };
 
-export type R5dctlSessionRunStatus = "stopping" | "idle" | "provisioning" | "queued" | "running" | "waiting" | "paused" | "completed" | "failed" | "stopped";
+/** A session's execution status, as `session status` reports it; `recovering` as in `R5dctlSessionRunState`. */
+export type R5dctlSessionRunStatus = "stopping" | "idle" | "provisioning" | "queued" | "running" | "recovering" | "waiting" | "paused" | "completed" | "failed" | "stopped";
 
 /**
  * The model, effort and provider a conversation's head runs on: what
@@ -1184,6 +1187,9 @@ export type R5dctlSessionObservation = {
       | "maintenance"
       /** The session's worker is offline; it continues once the worker reconnects. */
       | "worker_offline"
+      /** The session's worker is connected but takes no work (its keeper doesn't renew its authority): its requests
+       * are refused, and the session continues once the worker takes work again. */
+      | "worker_not_taking_work"
       /** The session stopped without a usable worker; selecting one continues it. */
       | "worker_required"
       | "receipt_reconciliation"
@@ -1193,11 +1199,13 @@ export type R5dctlSessionObservation = {
     incidentId?: string;
     remediationSessionId?: string;
     incidentKind?: string;
-    /** `maintenance`: the pause, since when, and its announced end (null when none was announced). */
+    /** `maintenance`: the pause, since when, and its announced end (null when none was announced).
+     * `worker_not_taking_work`: since when the worker has taken no work, on its clock. */
     pauseId?: string;
     since?: string;
     until?: string | null;
-    /** `worker_offline` and `worker_required`: the worker the session is bound to, null when none is selected. */
+    /** `worker_offline`, `worker_not_taking_work` and `worker_required`: the worker the session is bound to, null when
+     * none is selected. */
     workerLabel?: string | null;
   }[];
   queuedInputs: {
@@ -1849,6 +1857,13 @@ export type R5dctlWorkerSummary = {
   status: "connected" | "disconnected";
   live: boolean;
   liveness?: "connected" | "stale" | "disconnected";
+  /** Connected but taking no work: its keeper (the process that runs its commands) has not renewed the worker's
+   * authority since `since` (ISO time, the worker's clock), so its requests are refused and the conversations on it
+   * wait until it takes work again. `reason` is the worker's short code (`transport_outcome_unknown`: the keeper did
+   * not answer in time), `attempts` the renewals that failed, `keeperPid` the keeper's process when known,
+   * `reasonText` the reason in words and `message` the state in words. Null while it takes work and for a worker
+   * that doesn't report it; absent from servers that predate it. */
+  notTakingWork?: WorkerNotTakingWorkStatus | null;
   lastSeenAt: string | null;
   runningWorkerVersion: string | null;
   targetWorkerVersion: string;
@@ -1882,6 +1897,20 @@ export type R5dctlWorkerSummary = {
   filesDeletable?: boolean;
   /** Its removal in progress, or one that ended without removing it in the last 10 minutes. */
   removal?: R5dctlWorkerRemoval | null;
+};
+
+/** A worker that is connected but takes no work, as `account workers list` and `workspace status` report it. */
+export type WorkerNotTakingWorkStatus = {
+  /** Since when (ISO, the worker's clock). */
+  since: string;
+  /** The worker's short reason, such as `transport_outcome_unknown`. */
+  reason: string;
+  attempts: number;
+  keeperPid: number | null;
+  /** The reason in words, such as "its keeper doesn't answer". */
+  reasonText: string;
+  /** The state in one sentence, with the time in UTC. */
+  message: string;
 };
 
 /** A client of a sign-in, by kind and label. */
@@ -1968,6 +1997,9 @@ export type R5dctlWorkerPublication = {
 export type R5dctlWorkspaceWorkerStatus = {
   workerLabel: string;
   connection: "connected" | "stale" | "disconnected";
+  /** Connected but taking no work: since when and why, as the workers list reports it; null while it takes work,
+   * absent from servers that predate it. */
+  notTakingWork?: WorkerNotTakingWorkStatus | null;
   /** A remote holds no workspace. */
   remote: boolean;
   observedAt: string | null;
@@ -2474,6 +2506,8 @@ export type R5dctlAccountStatus = {
       label: string;
       live: boolean;
       liveness: "connected" | "stale" | "disconnected";
+      /** Connected but taking no work, as the workers list says it; absent from servers that predate it. */
+      notTakingWork?: WorkerNotTakingWorkStatus | null;
       platform: string | null;
       description: string | null;
     }>;
@@ -2481,6 +2515,7 @@ export type R5dctlAccountStatus = {
       label: string;
       live: boolean;
       liveness: "connected" | "stale" | "disconnected";
+      notTakingWork?: WorkerNotTakingWorkStatus | null;
       access: RemoteAccess;
     }>;
   };

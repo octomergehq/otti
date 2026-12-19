@@ -3,18 +3,57 @@ import { createHash, randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { z } from "zod";
 import { RuntimeHello, RuntimeId, OwnershipFence, canonicalJson } from "@ricsam/r5d-api/runtime-protocol";
-import { AGENT_COMMAND_DIRECTORIES } from "@ricsam/r5d-api/client-identity";
+import { AGENT_COMMAND_DIRECTORIES, type KeeperIdentity } from "@ricsam/r5d-api/client-identity";
 import { CommandSlots, DEFAULT_COMMAND_SLOTS } from "@ricsam/r5d-api/worker-capacity";
 import { HostExecutorClient } from "../runtime/client";
 import { tokenHash } from "../runtime/executor";
-import { EXECUTOR_CAPABILITY, EXECUTOR_PIPE_TERMINAL_CAPABILITY, EXECUTOR_RELEASE_CAPABILITY, ExecutorCredential, ExecutorError, WINDOWS_SOCKET_PATH_MAX, type AdapterGrant, type ExecutorStatus } from "../runtime/protocol";
+import { EXECUTOR_CAPABILITY, EXECUTOR_CAPACITY_CAPABILITY, EXECUTOR_PIPE_TERMINAL_CAPABILITY, EXECUTOR_RELEASE_CAPABILITY, ExecutorCredential, ExecutorError, type AdapterGrant, type ExecutorStatus } from "../runtime/protocol";
 import { privateDirectory, readPrivateJson, renamePatiently } from "../runtime/storage";
 import { environmentName } from "../runtime/host-environment";
 import { othersMayChange } from "@ricsam/r5d-api/private-access";
 import { GitIdentity, ProjectGitAttribution } from "../runtime/workspace/git-identity";
 import { openPersonalKeeper, type PersonalKeeper } from "./keeper";
+import {
+  keeperSocketPath,
+  missingKeeperCapabilities,
+  nextKeeperGeneration,
+  readKeeperGenerations,
+  RoutedExecutorClient,
+  writeKeeperGenerations,
+  type KeeperGenerations,
+} from "./keeper-generations";
 import { untrustedPackageFile } from "./cli-entrypoint";
 import { WORKER_LOG } from "../log-prefix";
+
+/** How often the earlier keeper generations are looked after: one whose
+ * processes ended is replaced by a keeper of this release, one that is not
+ * open is opened again. */
+const KEEPER_MAINTENANCE_MS = 30_000;
+/** At most this often an earlier generation's lapsed authority asks for a new
+ * epoch (`needsNewEpoch`). */
+const KEEPER_EPOCH_RETRY_MS = 5 * 60_000;
+/** How long a request about a run waits for an earlier generation's keeper to
+ * take this process's authority (just after a start). */
+const EARLIER_KEEPER_READY_WAIT_MS = 10_000;
+const isStaleFence = (error: unknown) => (error as { code?: unknown } | null)?.code === "stale_fence";
+/** One keeper generation this worker process holds open
+ * (keeper-generations.ts): its keeper, its controller, the adapter client of
+ * the authority it renewed last and that authority's hello, and the renewal
+ * of an earlier generation, which runs beside the poll loop. */
+type Generation = {
+  name: string;
+  socketPath: string;
+  controller: HostExecutorClient;
+  keeper: PersonalKeeper;
+  client: HostExecutorClient | null;
+  hello: string | null;
+  renewal: Promise<void> | null;
+  nextGrant: PersonalWorkerGrant | null;
+  /** Why its keeper last refused its renewal, since when, whether as a
+   * stale fence (its authority lapsed) and whether the log said so; null while
+   * it renews. */
+  refused: { reason: string; since: number; stale: boolean; logged: boolean } | null;
+};
 
 export const PersonalWorkerGrant = z
   .object({
@@ -196,19 +235,11 @@ export function msysPath(windowsPath: string): string {
   return windowsPath.replace(/\\/g, "/");
 }
 
-/** Where a personal keeper listens. On macOS and Linux, `<state>/executor/
- * executor.sock`. On Windows AF_UNIX takes at most 107 bytes of path, which
- * that layout exceeds for many roots (117 for a root in `%LOCALAPPDATA%\…`),
- * so the socket is `<root>\personal\<worker key>.sock` beside the worker's
- * state directory, in the root's private directory as well. */
+/** Where a personal keeper listens: the first generation's socket
+ * (`keeperSocketPath` in keeper-generations.ts, which names every
+ * generation's). */
 export function personalExecutorSocketPath(stateRoot: string): string {
-  if (process.platform !== "win32") return path.join(stateRoot, "executor", "executor.sock");
-  const socketPath = path.join(path.dirname(stateRoot), `${path.basename(stateRoot)}.sock`);
-  if (Buffer.byteLength(socketPath) > WINDOWS_SOCKET_PATH_MAX)
-    throw new Error(
-      `The keeper's socket ${socketPath} is ${Buffer.byteLength(socketPath)} bytes long, and Windows takes at most ${WINDOWS_SOCKET_PATH_MAX}: start the remote with a shorter --root (at most ${WINDOWS_SOCKET_PATH_MAX - (Buffer.byteLength(socketPath) - Buffer.byteLength(path.dirname(path.dirname(stateRoot))))} bytes).`,
-    );
-  return socketPath;
+  return keeperSocketPath(stateRoot);
 }
 
 /** The search path of agents' commands: r5d's own directory first, then
@@ -260,53 +291,135 @@ export async function openPersonalExecutorHost(options: {
   privateDirectory(credentialsRoot);
   const token = await personalExecutorToken(root, grant),
     controllerId = `controller-${createHash("sha256").update(grant.instanceId).digest("hex").slice(0, 24)}`,
-    stateDir = path.join(root, "executor"),
-    socketPath = personalExecutorSocketPath(root);
-  // The Windows socket sits beside the state directory, in the root's own private directory.
-  if (process.platform === "win32") privateDirectory(path.dirname(socketPath));
-  const controller = new HostExecutorClient({
-    socketPath,
-    principalId: controllerId,
-    token,
-    hello: { ...grant.workerHello, instanceId: controllerId, role: "scheduler", capabilities: [EXECUTOR_CAPABILITY] },
-    timeoutMs: 10000,
-  });
-  const keeper: PersonalKeeper = await openPersonalKeeper({
-    version: options.version ?? "development",
-    controller,
-    executor: {
-      installationId: grant.installationId,
-      workerId: grant.workerFence.resourceId,
-      instanceId: `keeper-${grant.resourceId}`,
-      releaseId: "personal-keeper-v1",
-      stateDir,
-      ...(process.platform === "win32" ? { socketPath } : {}),
-      productCredentialDirectory: credentialsRoot,
-      capacity: { ...PERSONAL_KEEPER_CAPACITY, general: commandSlots },
-      principals: [
-        {
-          id: controllerId,
-          role: "controller",
-          ownerId: controllerId,
-          tokenHash: tokenHash(token),
-          userIds: [grant.userId],
-          cwdRoots,
-          lanes: ["general", "utility"],
-          credentialIds: [],
-        },
-      ],
-    },
-  });
+    version = options.version ?? "development";
+  const log = (line: string) => process.stderr.write(`${WORKER_LOG} ${line}\n`);
+  // Fields an older adopted keeper would refuse are sent only once its
+  // hello advertises them: each generation's clients ask its own keeper.
+  const adapterClient = (generation: Generation, hello: RuntimeHello) =>
+    new HostExecutorClient({ socketPath: generation.socketPath, principalId: hello.instanceId, token, hello, timeoutMs: 10000 }, () => generation.keeper.capabilities);
+  /** Starts or adopts the keeper of one generation (keeper-generations.ts):
+   * the same identity, principals and credentials in its own state directory
+   * and socket. A keeper of another release with live runs is adopted, an
+   * idle one replaced, a missing one started (keeper.ts). */
+  async function openGeneration(name: string): Promise<Generation> {
+    const socketPath = keeperSocketPath(root, name);
+    // The Windows socket sits beside the state directory, in the root's own private directory.
+    if (process.platform === "win32") privateDirectory(path.dirname(socketPath));
+    const controller = new HostExecutorClient({
+      socketPath,
+      principalId: controllerId,
+      token,
+      hello: { ...grant.workerHello, instanceId: controllerId, role: "scheduler", capabilities: [EXECUTOR_CAPABILITY] },
+      timeoutMs: 10000,
+    });
+    const keeper: PersonalKeeper = await openPersonalKeeper({
+      version,
+      controller,
+      executor: {
+        installationId: grant.installationId,
+        workerId: grant.workerFence.resourceId,
+        instanceId: `keeper-${grant.resourceId}`,
+        releaseId: "personal-keeper-v1",
+        stateDir: path.join(root, name),
+        ...(process.platform === "win32" ? { socketPath } : {}),
+        productCredentialDirectory: credentialsRoot,
+        capacity: { ...PERSONAL_KEEPER_CAPACITY, general: commandSlots },
+        principals: [
+          {
+            id: controllerId,
+            role: "controller",
+            ownerId: controllerId,
+            tokenHash: tokenHash(token),
+            userIds: [grant.userId],
+            cwdRoots,
+            lanes: ["general", "utility"],
+            credentialIds: [],
+          },
+        ],
+      },
+    });
+    return { name, socketPath, controller, keeper, client: null, hello: null, renewal: null, nextGrant: null, refused: null };
+  }
+
+  let generations = readKeeperGenerations(root);
+  // The generation new runs start in, and the earlier ones the worker keeps
+  // (newest first): their keepers run the processes they had, and then
+  // answer for their finished runs.
+  let current = await openGeneration(generations.current);
+  const previous: Generation[] = [];
+  /** Earlier generations whose keeper is not open in this process: it could
+   * not be opened at this start (it listens but does not answer), or it is
+   * replaced by a keeper of this release. The maintenance pass opens them. */
+  const unopened = new Set<string>();
+  /** The maintenance pass's timer, set once the host is open, and whether
+   * the host stopped (detached, shut down or released). */
+  let maintenance: ReturnType<typeof setInterval> | undefined, stopped = false;
+  function stopMaintenance() {
+    stopped = true;
+    clearInterval(maintenance);
+  }
+  /** When this process last asked for a new epoch for an earlier
+   * generation (`needsNewEpoch`). */
+  let lastEpochRequest = 0;
   /** A keeper this call started has no runs; an adopted one keeps its
    * predecessor's processes and is left running for the next attempt. */
   async function release() {
-    if (keeper.adopted) keeper.detach();
-    else
-      await keeper.shutdown().catch((stop: unknown) => {
-        process.stderr.write(`${WORKER_LOG} personal keeper stop after a failed start: ${stop instanceof Error ? stop.message : String(stop)}\n`);
-      });
+    stopMaintenance();
+    for (const generation of [current, ...previous]) {
+      if (generation.keeper.adopted) generation.keeper.detach();
+      else
+        await generation.keeper.shutdown().catch((stop: unknown) => {
+          log(`personal keeper stop after a failed start: ${stop instanceof Error ? stop.message : String(stop)}`);
+        });
+    }
+  }
+  /**
+   * Starts a successor generation: a new keeper in a state directory of its
+   * own, which every new run starts with from now on, while the keeper of
+   * `current` keeps its processes (keeper-generations.ts). Recorded before the
+   * worker relies on it. Answers whether it started one: a socket path that
+   * Windows cannot take is the only reason it does not.
+   */
+  async function succeed(reason: string): Promise<boolean> {
+    const name = nextKeeperGeneration(generations);
+    try {
+      keeperSocketPath(root, name);
+    } catch (error) {
+      log(`${reason}, but no successor can start beside it: ${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
+    const successor = await openGeneration(name);
+    const next: KeeperGenerations = { version: 1, current: name, previous: [current.name, ...generations.previous] };
+    try {
+      writeKeeperGenerations(root, next);
+    } catch (error) {
+      // Not recorded: the successor has no runs yet, and this worker goes on
+      // with the keeper it had.
+      await successor.keeper.shutdown().catch(() => undefined);
+      throw error;
+    }
+    generations = next;
+    log(`${reason}: started keeper ${successor.keeper.pid} (release ${version}) in ${name} for every new command; keeper ${current.keeper.pid ?? "(not answering)"} keeps the ${current.keeper.liveRuns ?? "unknown number of"} process(es) it runs, which are not interrupted, and then answers for its finished commands`);
+    previous.unshift(current);
+    current = successor;
+    return true;
   }
   try {
+    // An adopted keeper that lacks what this release requires of a keeper
+    // still runs processes (an idle one was replaced): it gets a successor.
+    const missing = missingKeeperCapabilities(current.keeper.capabilities);
+    if (current.keeper.adopted && missing.length)
+      await succeed(`keeper ${current.keeper.pid} of release ${current.keeper.version} lacks ${missing.join(", ")}`);
+    for (const name of generations.previous) {
+      if (previous.some((generation) => generation.name === name)) continue;
+      try {
+        previous.push(await openGeneration(name));
+      } catch (error) {
+        // Its processes keep running; they are reached again once it answers.
+        unopened.add(name);
+        log(`the keeper of ${name} (an earlier generation) could not be opened (${error instanceof Error ? error.message : String(error)}); new commands are unaffected, and it is tried again every ${KEEPER_MAINTENANCE_MS / 1000} s`);
+      }
+    }
     let cliDirectory: string | undefined;
     if (options.cliEntrypoint) {
       const cli = await fs.realpath(options.cliEntrypoint),
@@ -338,24 +451,14 @@ export async function openPersonalExecutorHost(options: {
         }
       };
       // Git Bash runs the sh wrapper (by its shebang), cmd and PowerShell `otti.cmd`.
-      await install("otti", agentOttiWrapper(quote(process.platform === "win32" ? msysPath(executable) : executable), quote(cli), quote(options.version ?? "development")));
-      if (process.platform === "win32") await install("otti.cmd", agentOttiCmdWrapper(executable, cli, options.version ?? "development"));
+      await install("otti", agentOttiWrapper(quote(process.platform === "win32" ? msysPath(executable) : executable), quote(cli), quote(version)));
+      if (process.platform === "win32") await install("otti.cmd", agentOttiCmdWrapper(executable, cli, version));
       // Releases of the transition from r5dctl to otti also wrote
       // `bin/r5dctl`, which agents' shells no longer get: every start
       // removes it.
       await fs.rm(path.join(cliDirectory, "r5dctl"), { force: true });
     }
-    // Fields an older adopted keeper would refuse are sent only once its
-    // hello advertises them.
-    const capabilities = () => keeper.capabilities;
-    let client = new HostExecutorClient({
-      socketPath,
-      principalId: grant.workerHello.instanceId,
-      token,
-      hello: grant.workerHello,
-      timeoutMs: 10000,
-    }, capabilities);
-    let current = grant, installed = false;
+    let current_grant = grant;
     const artifactDigest = createHash("sha256")
       .update(await fs.readFile(new URL(import.meta.url)))
       .digest("hex");
@@ -378,7 +481,7 @@ export async function openPersonalExecutorHost(options: {
         credentialIds: [],
       },
     });
-    /** Gives the keeper's authority to the adapter `next` names.
+    /** Gives a generation's keeper the authority of the adapter `next` names.
      *
      * The server mints a worker's adapter from the admitted release, and the
      * keeper binds each release to its one adapter for good: a retired adapter
@@ -400,7 +503,8 @@ export async function openPersonalExecutorHost(options: {
      * adapter it knows. Registration, retirement and the authority never stop
      * a run, and each step may be repeated, so a renewal that failed part way
      * is finished by the next one. */
-    async function authorize(next: PersonalWorkerGrant) {
+    async function authorize(generation: Generation, next: PersonalWorkerGrant) {
+      const { controller } = generation;
       const requested = next.workerHello.instanceId, releaseId = next.workerHello.releaseId;
       const status = (await controller.status()) as ExecutorStatus;
       const adapters = status.adapters ?? [];
@@ -420,6 +524,51 @@ export async function openPersonalExecutorHost(options: {
       await controller.registerAdapter(adapterGrant(next));
       await controller.setAuthority(next.workerFence, next.leaseExpiresAt);
     }
+    /** Renews one generation's authority with `next`: the adapter's grant
+     * when its hello changed (or the keeper is new to this process), else the
+     * lease alone. */
+    async function renewGeneration(generation: Generation, next: PersonalWorkerGrant) {
+      const hello = canonicalJson(next.workerHello);
+      if (!generation.client || generation.hello !== hello) {
+        await authorize(generation, next);
+        generation.client = adapterClient(generation, next.workerHello);
+        generation.hello = hello;
+      } else await generation.controller.setAuthority(next.workerFence, next.leaseExpiresAt);
+    }
+    /** An earlier generation's renewal runs beside the poll loop, one at a
+     * time, with the latest grant: a keeper that is slow to answer delays
+     * nothing of the worker's. One that refuses the lease as stale (its
+     * authority lapsed while it did not answer) needs a new epoch, which a
+     * rotation gives every keeper (`needsNewEpoch`). */
+    function renewPrevious(generation: Generation, next: PersonalWorkerGrant) {
+      generation.nextGrant = next;
+      if (generation.renewal || stopped) return;
+      generation.renewal = (async () => {
+        while (generation.nextGrant) {
+          const grantToApply = generation.nextGrant;
+          generation.nextGrant = null;
+          try {
+            await renewGeneration(generation, grantToApply);
+            if (generation.refused?.logged) log(`the keeper of ${generation.name} (an earlier generation) renews its authority again`);
+            generation.refused = null;
+          } catch (error) {
+            // A host that stops (or detaches) ends its renewals: nothing to say.
+            if (stopped) return;
+            const reason = error instanceof ExecutorError ? error.code : error instanceof Error ? error.message : String(error);
+            // A keeper this process started on an existing store refuses the
+            // epoch of the store's lapsed authority until it gets the next one,
+            // which `needsNewEpoch` asks for: expected, so not logged.
+            const expected = isStaleFence(error) && !generation.keeper.adopted;
+            const logged = generation.refused?.reason === reason ? generation.refused.logged : !expected;
+            if (generation.refused?.reason !== reason && !expected)
+              log(`the keeper of ${generation.name} (an earlier generation) did not renew its authority (${reason}); its processes keep running, new commands are unaffected, and it is tried again with every poll`);
+            generation.refused = { reason, since: generation.refused?.since ?? Date.now(), stale: isStaleFence(error), logged };
+          }
+        }
+      })().finally(() => {
+        generation.renewal = null;
+      });
+    }
     async function renew(value: unknown) {
       const next = PersonalWorkerGrant.parse(value);
       if (
@@ -434,40 +583,50 @@ export async function openPersonalExecutorHost(options: {
         next.workerHello.instanceId !== next.workerFence.ownerId
       )
         throw new Error("Personal worker resource identity changed; inspect retained keeper before rebinding");
-      let successor = client;
-      if (!installed || canonicalJson(next.workerHello) !== canonicalJson(current.workerHello)) {
-        await authorize(next);
-        successor = new HostExecutorClient({
-          socketPath,
-          principalId: next.workerHello.instanceId,
-          token,
-          hello: next.workerHello,
-          timeoutMs: 10000,
-        }, capabilities);
-      } else await controller.setAuthority(next.workerFence, next.leaseExpiresAt);
-      client = successor;
-      current = next;
-      installed = true;
+      // Only the current generation's renewal decides whether this worker
+      // takes work: the keeper new commands start with.
+      await renewGeneration(current, next);
+      current_grant = next;
+      for (const generation of previous) renewPrevious(generation, next);
       await applyCommandSlots(value);
     }
     let slotsNote = "";
+    /** The slots the current keeper admits commands against: the owner's
+     * setting less what earlier generations' processes hold. */
+    const effectiveSlots = () => {
+      let general = commandSlots, terminals: number = TERMINAL_CAPACITY;
+      for (const generation of previous) {
+        const used = generation.keeper.lanes?.held ?? generation.keeper.lanes?.active;
+        general -= used?.general ?? 0;
+        terminals -= used?.[TERMINAL_LANE] ?? 0;
+      }
+      return { general: Math.max(1, general), [TERMINAL_LANE]: Math.max(0, terminals) };
+    };
     /** Applies the command slots a register or poll reply asks for to
      * the keeper, which admits the next command against them. Never fails the
      * renewal that carries them: the lease must not depend on it. */
     async function applyCommandSlots(value: unknown) {
       const requested = requestedCommandSlots(value);
       if (requested !== undefined) commandSlots = requested ?? DEFAULT_COMMAND_SLOTS;
-      const applied = keeper.lanes?.capacity.general;
-      if (applied === undefined || applied === commandSlots) return;
+      const lanes = current.keeper.lanes?.capacity;
+      if (!lanes) return;
+      const target = effectiveSlots();
+      const changed = (Object.keys(target) as Array<keyof typeof target>).filter((lane) => lanes[lane] !== target[lane]);
+      if (!changed.length) return;
+      // A keeper that cannot take new slots (an earlier release) keeps its own
+      // terminal slots: only the command slots are worth a note.
+      if (!changed.includes("general") && !current.keeper.capabilities.includes(EXECUTOR_CAPACITY_CAPABILITY)) return;
       let note: string;
       try {
-        note = (await keeper.setCapacity({ general: commandSlots }))
-          ? `agent commands now run ${commandSlots} at once`
-          : `${commandSlots} agent command slots apply once the keeper of release ${keeper.version ?? "unknown"} is replaced: it keeps its ${applied} until a later start finds it idle`;
+        note = (await current.keeper.setCapacity(Object.fromEntries(changed.map((lane) => [lane, target[lane]]))))
+          ? previous.length && target.general !== commandSlots
+            ? `agent commands now run ${target.general} at once: ${commandSlots} less the ${commandSlots - target.general} processes earlier keepers still run`
+            : `agent commands now run ${target.general} at once`
+          : `${commandSlots} agent command slots apply once the keeper of release ${current.keeper.version ?? "unknown"} is replaced: it keeps its ${lanes.general} until a later start finds it idle`;
       } catch (error) {
         note = `${commandSlots} agent command slots not applied yet (${error instanceof ExecutorError ? error.code : error instanceof Error ? error.message : String(error)}); the next poll retries`;
       }
-      if (note !== slotsNote) process.stderr.write(`${WORKER_LOG} ${note}\n`);
+      if (note !== slotsNote) log(note);
       slotsNote = note;
     }
     /** Stages a conversation's credential snapshot for the keeper, which hands
@@ -478,7 +637,8 @@ export async function openPersonalExecutorHost(options: {
      * search path is restaged with this one: on Windows that path holds the
      * host's own Path, which differs when the remote starts from another
      * console (PowerShell 7 puts its own directory first) or after an install
-     * changed it. Any other difference is refused. */
+     * changed it. Any other difference is refused. Every generation's keeper
+     * reads the same directory. */
     async function installCredentials(values: z.infer<typeof ExecutorCredential>[]) {
       const searchNames = cliDirectory ? Object.keys(agentSearchPath(cliDirectory)).map((name) => name.toLowerCase()) : [];
       const withoutSearchPath = (value: unknown) => {
@@ -522,32 +682,191 @@ export async function openPersonalExecutorHost(options: {
         }
       }
     }
+    /**
+     * Every KEEPER_MAINTENANCE_MS, for the earlier generations: a keeper of
+     * another release whose processes have all ended is replaced by one of
+     * this release in the same state directory, which answers for its
+     * finished commands (and reads its store without the older release's
+     * costs); a generation whose keeper is not open is opened again. New
+     * commands never wait for it.
+     */
+    let maintaining = false;
+    const order = (name: string) => generations.previous.indexOf(name);
+    maintenance = setInterval(() => {
+      if (maintaining || stopped) return;
+      maintaining = true;
+      void (async () => {
+        for (const generation of [...previous]) {
+          if (stopped) return;
+          if (generation.keeper.version === version || generation.keeper.liveRuns !== 0 || !(await generation.keeper.idle())) continue;
+          // Nothing new ever starts there: an idle one stays idle. It is
+          // opened again below, where an idle keeper of another release is
+          // replaced (keeper.ts).
+          log(`keeper ${generation.keeper.pid} of release ${generation.keeper.version} (${generation.name}) has no process left; replacing it with a keeper of this release, which answers for its finished commands`);
+          generation.keeper.detach();
+          previous.splice(previous.indexOf(generation), 1);
+          unopened.add(generation.name);
+        }
+        for (const name of [...unopened]) {
+          if (stopped) return;
+          try {
+            const opened = await openGeneration(name);
+            if (stopped) {
+              opened.keeper.detach();
+              return;
+            }
+            unopened.delete(name);
+            previous.push(opened);
+            previous.sort((left, right) => order(left.name) - order(right.name));
+            renewPrevious(opened, current_grant);
+            log(`keeper ${opened.keeper.pid} (release ${opened.keeper.version}) answers for ${name}, an earlier generation`);
+          } catch {
+            // Logged when it was found; tried again next time.
+          }
+        }
+      })().finally(() => {
+        maintaining = false;
+      });
+    }, KEEPER_MAINTENANCE_MS);
+    maintenance.unref?.();
     await renew(grant);
+    /** An earlier generation's client once its keeper took this process's
+     * authority: right after a start its renewal is still in flight, and a
+     * request about one of its runs waits for it, at most
+     * EARLIER_KEEPER_READY_WAIT_MS. */
+    async function readyClient(generation: Generation): Promise<HostExecutorClient | null> {
+      if (generation.client) return generation.client;
+      if (!generation.renewal) renewPrevious(generation, current_grant);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        generation.renewal?.catch(() => undefined),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, EARLIER_KEEPER_READY_WAIT_MS);
+        }),
+      ]);
+      clearTimeout(timer);
+      return generation.client;
+    }
+    const routed = new RoutedExecutorClient(() => ({
+      current: current.client!,
+      previous: previous.map((generation) => ({ client: () => generation.client, ready: () => readyClient(generation) })),
+      complete: unopened.size === 0,
+    }));
+    /** What the runtime and a remote treat as the keeper: the current
+     * generation's, while detaching, stopping and the idle gate cover every
+     * generation's. */
+    const keeper = {
+      get socketPath() {
+        return current.keeper.socketPath;
+      },
+      get pid() {
+        return current.keeper.pid;
+      },
+      get version() {
+        return current.keeper.version;
+      },
+      get startedAt() {
+        return current.keeper.startedAt;
+      },
+      get adopted() {
+        return current.keeper.adopted;
+      },
+      get identity(): KeeperIdentity | null {
+        const identity = current.keeper.identity;
+        if (!identity) return null;
+        const predecessors = previous.flatMap((generation) => {
+          const facts = generation.keeper;
+          return facts.version && facts.startedAt
+            ? [{ version: facts.version, startedAt: facts.startedAt, liveRuns: facts.liveRuns ?? null, renewing: generation.refused === null }]
+            : [];
+        });
+        return predecessors.length ? { ...identity, predecessors } : identity;
+      },
+      get capabilities() {
+        return current.keeper.capabilities;
+      },
+      get lanes() {
+        return current.keeper.lanes;
+      },
+      get liveRuns() {
+        return current.keeper.liveRuns;
+      },
+      get answeredAt() {
+        return current.keeper.answeredAt;
+      },
+      setCapacity: (capacity: Parameters<PersonalKeeper["setCapacity"]>[0]) => current.keeper.setCapacity(capacity),
+      status: () => current.keeper.status(),
+      /** No run is live in any generation's keeper. */
+      async idle() {
+        return (await Promise.all([current, ...previous].map((generation) => generation.keeper.idle()))).every(Boolean);
+      },
+      detach() {
+        stopMaintenance();
+        for (const generation of [current, ...previous]) generation.keeper.detach();
+      },
+      /** Stops every generation's keeper, the earlier ones first. */
+      async shutdown(timeoutMs?: number) {
+        stopMaintenance();
+        const failures: unknown[] = [];
+        for (const generation of [...previous, current]) await generation.keeper.shutdown(timeoutMs).catch((error: unknown) => failures.push(error));
+        if (failures.length) throw failures[0];
+      },
+    } satisfies PersonalKeeper;
     return {
       grant,
       keeper,
-      controller,
+      get controller() {
+        return current.controller;
+      },
       hostRoot,
       cliDirectory,
-      /** The executor client of the current authority. */
-      get client() { return client; },
+      /** The executor client of the current authority: new runs start with the
+       * current generation's keeper, and a run an earlier generation's keeper
+       * has is reached there (`RoutedExecutorClient`). */
+      get client() {
+        return routed;
+      },
       /** The current lease's grant, renewed by every answered poll. */
-      get current() { return current; },
-      /** What the keeper runs, for the worker's load report: agent
-       * command slots in use, the slots it applies and the slots the server
+      get current() {
+        return current_grant;
+      },
+      /** What the keepers run, for the worker's load report: agent
+       * command slots in use, the slots they apply and the slots the server
        * asks for (they differ while an adopted older keeper cannot change
-       * them), and terminals. A run whose processes could not be confirmed
-       * stopped keeps its slot in use. Null while a dead keeper is
-       * being replaced. */
+       * them), and terminals. Earlier generations' processes count as theirs.
+       * A run whose processes could not be confirmed stopped keeps its slot in
+       * use. Null while a dead keeper is being replaced. */
       get slots() {
-        const lanes = keeper.lanes;
+        const lanes = current.keeper.lanes;
         const used = lanes?.held ?? lanes?.active;
-        return lanes && used
-          ? {
-              commands: { used: used.general, total: lanes.capacity.general, target: commandSlots },
-              terminals: { used: used[TERMINAL_LANE], total: lanes.capacity[TERMINAL_LANE] },
-            }
-          : null;
+        if (!lanes || !used) return null;
+        let commands = used.general, commandTotal = lanes.capacity.general, terminals = used[TERMINAL_LANE], terminalTotal = lanes.capacity[TERMINAL_LANE];
+        for (const generation of previous) {
+          const earlier = generation.keeper.lanes?.held ?? generation.keeper.lanes?.active;
+          commands += earlier?.general ?? 0;
+          commandTotal += earlier?.general ?? 0;
+          terminals += earlier?.[TERMINAL_LANE] ?? 0;
+          terminalTotal += earlier?.[TERMINAL_LANE] ?? 0;
+        }
+        return {
+          commands: { used: commands, total: commandTotal, target: commandSlots },
+          terminals: { used: terminals, total: terminalTotal },
+        };
+      },
+      /** Why the worker should register a new boot id, whose higher epoch
+       * every keeper takes, or null: an earlier generation's keeper refuses
+       * its lease as stale. A keeper this process started on an existing
+       * store (one it replaced, or one that had died) always does once, since
+       * the store's lapsed authority has the current epoch; an adopted one
+       * does when its authority lapsed while it did not answer. At most once
+       * every KEEPER_EPOCH_RETRY_MS. */
+      needsNewEpoch(): string | null {
+        const stale = previous.filter((generation) => generation.refused?.stale);
+        if (!stale.length || Date.now() - lastEpochRequest < KEEPER_EPOCH_RETRY_MS) return null;
+        lastEpochRequest = Date.now();
+        return stale.every((generation) => !generation.keeper.adopted)
+          ? `the keeper of ${stale.map((generation) => generation.name).join(", ")} (an earlier generation) started anew on its store and takes the next epoch`
+          : `the executor authority of the keeper of ${stale.map((generation) => generation.name).join(", ")} (an earlier generation) lapsed while it did not answer`;
       },
       renew,
       installCredentials,

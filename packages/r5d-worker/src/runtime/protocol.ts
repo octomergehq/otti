@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { KEEPER_LIFETIME_CAPABILITY } from "@ricsam/r5d-api/client-identity";
+import { KEEPER_LIFETIME_CAPABILITY, KEEPER_OUTPUT_CAPABILITY } from "@ricsam/r5d-api/client-identity";
 import { isWindowsAbsolutePath } from "@ricsam/r5d-api/host-paths";
 import { OperationEnvelope, OwnershipFence, RUNTIME_PROTOCOL, RuntimeHello, RuntimeId } from "@ricsam/r5d-api/runtime-protocol";
 
@@ -69,6 +69,14 @@ export const RELEASE_UNSUPPORTED_MESSAGE =
  * ends a command after an hour, ends every run when its authority lapses,
  * stops only the process group, and cancels at the budget. */
 export const EXECUTOR_LIFETIME_CAPABILITY = KEEPER_LIFETIME_CAPABILITY;
+/** Output that never holds up the keeper: it is written in batches, without
+ * waiting for the disk, made durable in the background, and a command whose
+ * output the keeper cannot keep up with waits for it instead (its pipes
+ * stop being read for a moment). A keeper without it fsyncs every write of
+ * every command on its one thread: a command that prints without pause
+ * keeps it from answering its worker, which then takes no work. A worker
+ * starts a successor beside an adopted keeper without it (personal/keeper.ts). */
+export const EXECUTOR_OUTPUT_BATCHED_CAPABILITY = KEEPER_OUTPUT_CAPABILITY;
 /** Why a caller stops a run, recorded as the receipt's `reason` and shown
  * where a terminal reports its end. `requested` is a person's or an agent's
  * stop; the others are the worker's own maintenance. */

@@ -13,6 +13,7 @@ import { BUN_TOO_OLD_EXIT_CODE, LIFE_VEST_VARIABLE, LOCK_FILE, LifeVestState, ST
 import { listUserProcesses, processCommandLine, type UserProcess } from "./processes";
 import type { SelfResume } from "./self-resume";
 import { stopSignalOrigin } from "./stop-origin";
+import { isKeeperCommand } from "../personal/keeper-generations";
 
 /**
  * The life vest: every `r5d-worker start` is one. It runs `start` again
@@ -157,7 +158,6 @@ export async function runLifeVest(options: LifeVestOptions): Promise<"restart" |
   const directory = lifeVestDirectory(options.stateDirectory);
   privateDirectory(directory);
   const releaseLock = takeLock(directory);
-  const keeperConfig = path.join(options.stateDirectory, "executor", "keeper.json");
   const stateFile = path.join(directory, STATE_FILE);
 
   // What the worker reports (LifeVestIdentity): revivals outlive the restarts
@@ -246,15 +246,16 @@ export async function runLifeVest(options: LifeVestOptions): Promise<"restart" |
     }
   };
 
-  // The keeper is the process whose command line runs keeper-main with this
-  // worker's executor configuration; cached per process.
+  // A keeper is a process whose command line runs keeper-main with the
+  // configuration of one of this worker's keeper generations
+  // (keeper-generations.ts); cached per process.
   const keepers = new Map<string, boolean>();
   const isKeeper = async (entry: UserProcess) => {
     const key = `${entry.pid}:${entry.startTime}`;
     let known = keepers.get(key);
     if (known === undefined) {
       const command = await processCommandLine(entry.pid);
-      known = !!command && command.includes(keeperConfig) && /keeper-main\.(?:mjs|ts)/.test(command);
+      known = !!command && isKeeperCommand(command, options.stateDirectory);
       if (keepers.size > 4096) keepers.clear();
       keepers.set(key, known);
     }
@@ -322,18 +323,16 @@ export async function runLifeVest(options: LifeVestOptions): Promise<"restart" |
       const current = run && !run.exited ? run : null;
       const heartbeat = current ? readHeartbeat(directory) : null;
       const beat = heartbeat && current && heartbeat.pid === current.pid ? heartbeat : null;
-      let keeperGroup: number | null = null;
+      // The keepers' process groups: the one the heartbeat names, and every
+      // stopped keeper of this worker's generations (an earlier generation's
+      // keeper still runs the processes it had).
+      const keeperGroups = new Set<number>();
       const named = beat?.keeperPid ? processes.get(beat.keeperPid) : undefined;
-      if (named && (await isKeeper(named))) keeperGroup = named.pgid;
+      if (named && (await isKeeper(named))) keeperGroups.add(named.pgid);
       const stopped = [...processes.values()].filter((entry) => entry.state === "stopped");
-      if (keeperGroup === null)
-        for (const entry of stopped)
-          if (await isKeeper(entry)) {
-            keeperGroup = entry.pgid;
-            break;
-          }
+      for (const entry of stopped) if (!keeperGroups.has(entry.pgid) && (await isKeeper(entry))) keeperGroups.add(entry.pgid);
       const inOwnGroup = (entry: UserProcess) => own !== undefined && entry.pgid === own.pgid;
-      const inKeeperGroup = (entry: UserProcess) => keeperGroup !== null && entry.pgid === keeperGroup;
+      const inKeeperGroup = (entry: UserProcess) => keeperGroups.has(entry.pgid);
       const frozen = stopped.filter((entry) => inOwnGroup(entry) || inKeeperGroup(entry));
       if (frozen.length) {
         // Each by its PID, not by its group: where the launcher is a

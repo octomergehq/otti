@@ -4,6 +4,7 @@ import { reportCliError, createWorkerTelemetryQueue, personalActionTelemetry } f
 import path from "node:path";
 import { RESET_UNFINISHED_CODE, WORKER_BOOT_REPLACED_CODE, WORKER_CHECKOUT_INVENTORY_CAPABILITY, WORKER_RESTORE_LABEL_CAPABILITY, WORKER_HISTORY_PUBLICATION_CAPABILITY, WORKER_PUBLICATION_CAPABILITY, WORKER_PUBLICATION_METADATA_KEY, WORKER_REMEDIATION_EVIDENCE_CAPABILITY, WORKER_REPLACES_BOOT_METADATA_KEY, WORKER_STATE_INTERVAL_MS, WORKER_WORKSPACE_SNAPSHOTS_CAPABILITY, WORKER_WORKSPACE_SNAPSHOTS_ONLY_CAPABILITY, WorkerWorkspaceAnnouncement, type WorkerPublicationState, type WorkerStateReport } from "@ricsam/r5d-api/worker-state";
 import { WORKER_COMMAND_SLOTS_CAPABILITY, WORKER_LOAD_METADATA_KEY, type WorkerLoadReport } from "@ricsam/r5d-api/worker-capacity";
+import { WORKER_EXECUTION_METADATA_KEY, WORKER_EXECUTION_REPORT_CAPABILITY, WORKER_NOT_TAKING_WORK_AFTER_MS, type WorkerExecutionReport } from "@ricsam/r5d-api/worker-execution";
 import { WORKER_DATA_DIRECTORY_METADATA_KEY, WORKER_REMOVAL_CAPABILITY, WORKER_REMOVAL_PROBLEMS_SHOWN, WorkerRemovalRequest, WorkerRemovalResult, type WorkerRemovalReport } from "@ricsam/r5d-api/worker-removal";
 import { REMOTE_ACCESS, type RemoteAccess } from "@ricsam/r5d-api/credential-scopes";
 import os from "node:os";
@@ -752,6 +753,10 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
   let credentialRefusals = 0;
   let startup: { state: "initializing" | "ready" | "failed"; code?: string; detail?: string } = { state: "initializing" };
   let runtime: PersonalWorkerRuntime | PersonalRemoteRuntime | undefined;
+  /** Set once the keeper has not renewed the executor authority the polls
+   * grant for WORKER_NOT_TAKING_WORK_AFTER_MS: the worker takes no work
+   * meanwhile, and reports it (`WORKER_EXECUTION_METADATA_KEY`). */
+  let notTakingWork: WorkerExecutionReport["notTakingWork"] = null;
   // A remote reports none of the workspace capabilities: it takes
   // commands, terminals, file tools and artifact transfers only.
   const capabilities = options.remote ? {
@@ -760,6 +765,8 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     [ARTIFACT_DELETE_CAPABILITY]: true,
     // Applies the command slots its owner chooses and reports its load.
     [WORKER_COMMAND_SLOTS_CAPABILITY]: true,
+    // Reports whether it takes work: its keeper renews the executor authority.
+    [WORKER_EXECUTION_REPORT_CAPABILITY]: true,
     // Terminal commands without a PTY.
     [TERMINAL_PIPES_CAPABILITY]: true,
     // Input with NUL is delivered, or refused definitely.
@@ -774,6 +781,8 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
   } as Record<string, boolean> : { [ARTIFACT_TRANSFER_FAST_CHUNKS_CAPABILITY]: true, [ARTIFACT_TRANSFER_LARGE_CHUNKS_CAPABILITY]: true, transientReads: true, workerState: true, updateClis: true, durableWorkspace: true, fileWalk: true, fileSearch: true, agentFileReads: true, gitReceipts: true, publishReceipts: true, workerDrain: true, [CLIENT_CUTOVER_CAPABILITY]: true, [CLIENT_REGISTRY_CAPABILITY]: true, [TERMINAL_STREAM_CAPABILITY]: true, artifactTransfers: true, ownedArtifacts: true, artifactSource: true, artifactSync: true, artifactZstd: ARTIFACT_ZSTD_SUPPORTED,
     // Applies the command slots its owner chooses and reports its load.
     [WORKER_COMMAND_SLOTS_CAPABILITY]: true,
+    // Reports whether it takes work: its keeper renews the executor authority.
+    [WORKER_EXECUTION_REPORT_CAPABILITY]: true,
     // Terminal commands without a PTY.
     [TERMINAL_PIPES_CAPABILITY]: true,
     // Input with NUL is delivered, or refused definitely without blocking the checkout.
@@ -868,6 +877,8 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     ...(options.remote ? { remote: { cwd: runtime?.remote?.cwd ?? options.cwd ?? os.homedir(), home: os.homedir() } } : {}),
     // What it runs and the load of its host: measured now.
     [WORKER_LOAD_METADATA_KEY]: { sampledAt: new Date().toISOString(), slots: runtime?.keeper.slots ?? null, ...sampleHostLoad(root) } satisfies WorkerLoadReport,
+    // Whether it takes work: the server holds its work and says why while it does not.
+    [WORKER_EXECUTION_METADATA_KEY]: { notTakingWork } satisfies WorkerExecutionReport,
     [CLIENT_IDENTITY_METADATA_KEY]: personalWorkerIdentity({ version, keeper: runtime?.keeper.identity ?? null, updatePolicy: updates?.policy ?? null, shell, description: options.description, workspace: !options.remote, tools: tools.current(), lifeVest: lifeVest?.report() ?? null, capabilities }),
   });
   /** Tells the server that this process stopped in order, as its last
@@ -1477,7 +1488,9 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     // and in the tools a check found; the cycle time and host load
     // alone refresh with the regular metadata.
     const publication = publicationState();
-    const status = JSON.stringify([updates?.status ?? null, drain, activeRuntime.keeper.identity, publication && { ...publication, checkedAt: null }, activeRuntime.keeper.slots, tools.current() ?? null, lifeVest?.revision ?? null]);
+    const status = JSON.stringify([updates?.status ?? null, drain, activeRuntime.keeper.identity, publication && { ...publication, checkedAt: null }, activeRuntime.keeper.slots, tools.current() ?? null, lifeVest?.revision ?? null,
+      // A change of whether it takes work is reported at once; its count of attempts goes with the next report.
+      notTakingWork && { since: notTakingWork.since, reason: notTakingWork.reason }]);
     const sendMetadata = Date.now() - metadataAt > 60000 || status !== reportedStatus;
     // A stop cancels it: a poll delivers nothing that is lost when its
     // answer is not read, because the server offers every pending action and
@@ -1513,12 +1526,14 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
    * retry after an answer that was lost only confirms what the server holds,
    * and names the boot id it replaces: the server refuses it once another
    * process holds the worker, which this process then never takes back. */
-  let rotation: { bootId: string; replaces: string; startedAt: number; attempts: number; logged: { code: string; at: number } | null } | null = null;
-  function startRotation() {
+  let rotation: { bootId: string; replaces: string; startedAt: number; attempts: number; logged: { code: string; at: number } | null; cause: string } | null = null;
+  /** `cause` says why, in the log lines of its attempts: by default the
+   * keeper let the executor authority lapse. */
+  function startRotation(cause = "executor authority lapsed locally") {
     bootId = randomUUID();
     // A state report belongs to its boot id.
     stateDirty = true; stateReport = undefined;
-    rotation = { bootId, replaces: registeredBootId, startedAt: Date.now(), attempts: 0, logged: null };
+    rotation = { bootId, replaces: registeredBootId, startedAt: Date.now(), attempts: 0, logged: null, cause };
   }
   /** One attempt to register the rotation's boot id: `rotated` once the server
    * holds it, `superseded` (with the server's reason) when another process
@@ -1542,7 +1557,7 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
         const reason = `${code}${error instanceof PersonalResponseError && error.detail ? ` (${error.detail})` : ""}`;
         log(current.logged
           ? `still registering a new boot id after ${current.attempts} attempts in ${duration(now - current.startedAt)}: ${reason}; retrying at least every ${duration(ROTATION_RETRY_MAX_DELAY_MS)}, and taking no work until it is registered`
-          : `executor authority lapsed locally; registering a new boot id failed: ${reason}; retrying in ${duration(delayMs)}, and taking no work until it is registered`);
+          : `${current.cause}; registering a new boot id failed: ${reason}; retrying in ${duration(delayMs)}, and taking no work until it is registered`);
         current.logged = { code, at: now };
       }
       return { outcome: "retry", delayMs };
@@ -1551,7 +1566,7 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     rotation = null;
     credentialRefusals = 0;
     metadataAt = Date.now();
-    log(`executor authority lapsed locally; re-registered with a new boot id (epoch ${rotated.workerFence.epoch})${current.attempts > 1 ? ` after ${current.attempts} attempts in ${duration(Date.now() - current.startedAt)}` : ""}`);
+    log(`${current.cause}; re-registered with a new boot id (epoch ${rotated.workerFence.epoch})${current.attempts > 1 ? ` after ${current.attempts} attempts in ${duration(Date.now() - current.startedAt)}` : ""}`);
     tools.recheck();
     // The server holds the new boot id whatever the keeper answers now: a
     // renewal that fails here is tried again with the next poll's grant.
@@ -1687,6 +1702,11 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
           if (refusedRenewals) refusedRenewals.count += 1;
           else refusedRenewals = { count: 1, since: now, logged: null };
           const refused = refusedRenewals;
+          // Reported with the next poll once it has lasted a while: the server
+          // holds this worker's work and says why, instead of waiting for each
+          // request to time out. A shorter failure is a passing moment.
+          if (now - refused.since >= WORKER_NOT_TAKING_WORK_AFTER_MS)
+            notTakingWork = { since: new Date(refused.since).toISOString(), reason, attempts: refused.count, keeperPid: activeRuntime.keeper.pid ?? null };
           const delay = Math.min(RENEWAL_RETRY_MAX_DELAY_MS, 250 * 2 ** Math.min(refused.count - 1, 6));
           if (!refused.logged || refused.logged.reason !== reason || now - refused.logged.at >= ROTATION_LOG_INTERVAL_MS) {
             log(refused.logged?.reason === reason
@@ -1711,6 +1731,16 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
       if (refusedRenewals) {
         log(`renewed the executor authority after ${refusedRenewals.count} failed attempt(s) in ${duration(Date.now() - refusedRenewals.since)}`);
         refusedRenewals = null;
+      }
+      notTakingWork = null;
+      // A keeper of an earlier generation, which still runs processes, let
+      // its authority lapse and refuses this epoch: a new boot id gives every
+      // keeper a higher one (keeper-generations.ts). This worker's own work
+      // goes on with the current keeper meanwhile.
+      const epochWanted = activeRuntime.needsNewEpoch();
+      if (epochWanted) {
+        startRotation(epochWanted);
+        continue;
       }
       // An operator-led cutover first: stage its build, and activate it
       // only when the new server generation says so. While it holds this

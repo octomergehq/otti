@@ -1446,6 +1446,8 @@ export async function openPersonalWorkerRuntime(options: {
     return {
       grant,
       renew,
+      /** An earlier keeper generation needs a new epoch (`needsNewEpoch` of the executor host). */
+      needsNewEpoch: () => host.needsNewEpoch(),
       dispatch,
       authority,
       subscribeTerminal,

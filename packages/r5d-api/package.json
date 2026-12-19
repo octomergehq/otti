@@ -218,6 +218,11 @@
       "import": "./dist/mjs/worker-capacity.mjs",
       "require": "./dist/cjs/worker-capacity.cjs"
     },
+    "./worker-execution": {
+      "types": "./dist/types/worker-execution.d.ts",
+      "import": "./dist/mjs/worker-execution.mjs",
+      "require": "./dist/cjs/worker-execution.cjs"
+    },
     "./worker-removal": {
       "types": "./dist/types/worker-removal.d.ts",
       "import": "./dist/mjs/worker-removal.mjs",
