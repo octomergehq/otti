@@ -419,7 +419,7 @@ export async function runLifeVest(options: LifeVestOptions): Promise<"restart" |
         continue;
       }
       if (ended.code === CLIENT_CREDENTIAL_EXIT_CODE) {
-        log(`the ${role} stopped for good (the server refused its sign-in, a setting of its start needs changing, or it was removed from your account: its own last lines say which); the life vest stops too, until it is started again`);
+        log(`the ${role} stopped for good (the server refused its sign-in, a setting of its start needs changing, or it was shut down or removed from your account: its own last lines say which); the life vest stops too, until it is started again`);
         return CLIENT_CREDENTIAL_EXIT_CODE;
       }
       if (ended.code === START_DECLINED_EXIT_CODE) {

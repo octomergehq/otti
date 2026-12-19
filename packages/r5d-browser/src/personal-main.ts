@@ -48,7 +48,9 @@ import { CLIENT_CUTOVER_CAPABILITY, CLIENT_REGISTRY_CAPABILITY, onStopSignals, t
 import { syncDirectory } from "@ricsam/r5d-api/private-access";
 import { OTTI_NAMES_CAPABILITY } from "@ricsam/r5d-api/command-names";
 import { CLIENT_IDENTITY_METADATA_KEY, clientCapabilityNames, clientPackageIdentity, type BrowserClientIdentity, type ClientUpdatePolicy } from "@ricsam/r5d-api/client-identity";
+import { CLIENT_SHUTDOWN_CAPABILITY, ClientShutdownRequest } from "@ricsam/r5d-api/client-shutdown";
 import {
+  CLIENT_CREDENTIAL_EXIT_CODE,
   ClientConnectionError,
   ClientCredentialError,
   DEFAULT_CLIENT_ORIGIN,
@@ -380,6 +382,8 @@ const BROWSER_CAPABILITIES = [
   // Octomerge's names: browser_run_js's ottiCreateArtifact and the secret
   // names reserved as OTTI_. The client contract requires it.
   OTTI_NAMES_CAPABILITY,
+  // It stops when its settings shut it down (client-shutdown.ts).
+  CLIENT_SHUTDOWN_CAPABILITY,
 ];
 /** Feature flags of the browser runtime, announced in `hostInfo`. */
 const BROWSER_HOST_CAPABILITIES = {
@@ -555,6 +559,8 @@ export async function startPersonalBrowser(
   let restartForUpdate = false,
     userStopped = false,
     closingChrome = false;
+  // The shutdown its settings asked of this process, once a poll's answer named it.
+  let shutdownRequested: string | null = null;
   try {
     // Survives a CDP reconnect: events already seen stay reported until they age out.
     const wakeEvents = new BrowserWakeEvents();
@@ -742,6 +748,15 @@ export async function startPersonalBrowser(
         result.resourceId !== resourceId
       )
         throw new Error("Browser relay identity mismatch");
+      // Its settings shut it down (client-shutdown.ts): it stops as Ctrl+C stops it, Chrome left as that leaves it,
+      // and reports the stop last. The server gives it no new work meanwhile.
+      const asked = ClientShutdownRequest.safeParse(result.shutdown);
+      if (asked.success && !shutdownRequested) {
+        shutdownRequested = asked.data.id;
+        userStopped = true;
+        log("Shut down from your account's settings: this browser stops after the current browser action finishes.");
+        shutdown.stop();
+      }
       if (!shutdown.stopping && sequence > appliedPollSequence) {
         appliedPollSequence = sequence;
         await forwards.reconcile(result.forwards ?? []);
@@ -962,6 +977,26 @@ export async function startPersonalBrowser(
     // without destroying an already retained browser session.
     await launch.detach().catch(() => undefined);
     throw error;
+  }
+  if (shutdownRequested) {
+    // Its last request: the server ends its lease at once, so that its settings go on (they may forget it or
+    // change its sign-in). Without an answer the lease runs out within a minute all the same.
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        await request(`/browser/${resourceId}/stopped`, { instanceId, shutdownId: shutdownRequested }, undefined, 10_000);
+        break;
+      } catch (error) {
+        if (error instanceof PersonalForwardResponseError || attempt === 3) {
+          process.stderr.write(`${BROWSER_LOG} Could not report the shutdown (${error instanceof Error ? error.message : String(error)}); the server notices within a minute.\n`);
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 1000 * attempt));
+      }
+    }
+    process.stdout.write(`${BROWSER_LOG} ${browserNamed(`Shut down: this browser stays stopped. Run ${BROWSER_COMMAND} start to connect it again; it connects if its sign-in still allows it.`)}\n`);
+    // The code of a refused sign-in: a service manager set up to honour it doesn't start it again.
+    process.exitCode = CLIENT_CREDENTIAL_EXIT_CODE;
+    return;
   }
   if (restartForUpdate && !userStopped) {
     updates!.activate();

@@ -29,9 +29,14 @@ export const ACCOUNT_HELP_ENTRIES = [
     description: `Describe what a worker is for, in one line of at most 200 characters (agents read it when they choose a worker; an empty text clears it), or choose how many agent commands it runs at once (${MIN_COMMAND_SLOTS} to ${MAX_COMMAND_SLOTS}, or default).`,
   },
   {
+    usage: "account workers shutdown <label> [--sign-out|--sign-out-machine]",
+    description:
+      "Shut a connected worker or remote down, as its settings' Shut down does: it publishes what it can, stops (its commands and terminals end) and exits with code 78, and it stays on your lists, disconnected, until it starts again on its machine. Its files stay there. By default its sign-in stays as it is, so it connects again when it starts; --sign-out takes away only that machine's access (otti and anything else on the machine stay signed in, and a sign-in nothing else uses is revoked), and --sign-out-machine revokes the sign-in, signing out everything on the machine. A revoked sign-in takes it off your lists too, until it signs in again. A release that can't be asked to stop needs --sign-out or --sign-out-machine: it stops once its sign-in changes. Changing the sign-in takes Full access.",
+  },
+  {
     usage: "account workers remove <label> [--keep-files] [--sign-out-machine|--keep-sign-in] [--force]",
     description:
-      "Remove a worker or remote from your account, as its settings' Remove does: its sign-in loses what the machine needs, it leaves your lists, and its registration and update history is deleted (chats keep what ran there). A connected one first publishes what it can, then stops for good (its commands and terminals end) and deletes its data directory on its machine: its copy of your workspace, its logs and downloaded updates, and files that exist only there, such as ignored files and artifacts. --keep-files leaves its files there. When it can't publish everything, nothing changes and the command lists what; --force removes it anyway and deletes them. An offline one's files stay on its machine: the command says where. By default only that machine's access goes, so otti and anything else on the machine stay signed in; a sign-in nothing else uses, or an enrollment's, is revoked. --sign-out-machine revokes the sign-in, signing out everything on the machine; --keep-sign-in leaves it as it is, for a worker or remote that is offline only. Changing the sign-in takes Full access.",
+      "Remove a worker or remote from your account, as its settings' Remove does: its sign-in loses what the machine needs, it leaves your lists, and its registration and update history is deleted (chats keep what ran there). A connected one first publishes what it can, then stops for good (its commands and terminals end) and deletes its data directory on its machine: its copy of your workspace, its logs and downloaded updates, and files that exist only there, such as ignored files and artifacts. --keep-files leaves its files there. When it can't publish everything, nothing changes and the command lists what; --force removes it anyway and deletes them. An offline one's files stay on its machine: the command says where. By default only that machine's access goes, so otti and anything else on the machine stay signed in; a sign-in nothing else uses, or an enrollment's, is revoked. --sign-out-machine revokes the sign-in, signing out everything on the machine; --keep-sign-in leaves it as it is, so the machine stays signed in (a connected one stops all the same; one whose release can't be asked to stop needs another choice). Changing the sign-in takes Full access.",
   },
   {
     usage: "account browsers list",
@@ -80,6 +85,7 @@ export type AccountCommand =
   | { group: "workers"; action: "list" }
   | { group: "workers"; action: "set"; label: string; description?: string; commandSlots?: number | null }
   | { group: "workers"; action: "remove"; label: string; signIn: ForgetSignIn; keepFiles: boolean; force: boolean }
+  | { group: "workers"; action: "shutdown"; label: string; signIn: ForgetSignIn }
   | { group: "browsers"; action: "list" }
   | { group: "browsers"; action: "default"; browser: string }
   | { group: "browsers"; action: "forget"; browser: string; defaultBrowser?: string; signIn: ForgetSignIn }
@@ -224,14 +230,19 @@ function parseBrowserForget(operands: string[]): AccountCommand {
   return { group: "browsers", action: "forget", browser: browser.trim(), signIn: signIn ?? "only", ...(defaultBrowser ? { defaultBrowser } : {}) };
 }
 
-/** `account workers list`, `account workers set <label> [--description <text>] [--command-slots <n|default>]` and `account workers remove <label> [--keep-files] [--sign-out-machine|--keep-sign-in] [--force]`. */
+/** `account workers list`, `account workers set <label> [--description <text>] [--command-slots <n|default>]`, `account workers shutdown <label> [--sign-out|--sign-out-machine]` and `account workers remove <label> [--keep-files] [--sign-out-machine|--keep-sign-in] [--force]`. */
 function parseWorkersCommand(action: string | undefined, operands: string[]): AccountCommand {
   const usage =
-    "Use account workers list, account workers set <label> [--description <text>] [--command-slots <n|default>] or account workers remove <label> [--keep-files] [--sign-out-machine|--keep-sign-in] [--force]";
+    "Use account workers list, account workers set <label> [--description <text>] [--command-slots <n|default>], account workers shutdown <label> [--sign-out|--sign-out-machine] or account workers remove <label> [--keep-files] [--sign-out-machine|--keep-sign-in] [--force]";
   if (action === "list" && !operands.length) return { group: "workers", action };
-  if (action !== "set" && action !== "remove") throw new CliValidationError(usage);
+  if (action !== "set" && action !== "remove" && action !== "shutdown") throw new CliValidationError(usage);
   const [label, ...flags] = operands;
   if (!label || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/.test(label)) throw new CliValidationError("A worker label is letters, numbers, dots, underscores or hyphens");
+  if (action === "shutdown") {
+    if (flags.some((flag) => flag !== "--sign-out" && flag !== "--sign-out-machine")) throw new CliValidationError("account workers shutdown takes the worker's label and one of --sign-out or --sign-out-machine");
+    if (flags.length > 1) throw new CliValidationError("Choose one of --sign-out or --sign-out-machine");
+    return { group: "workers", action, label, signIn: flags[0] === "--sign-out-machine" ? "whole" : flags[0] === "--sign-out" ? "only" : "keep" };
+  }
   if (action === "remove") {
     const known = new Set(["--keep-files", "--sign-out-machine", "--keep-sign-in", "--force"]);
     if (flags.some((flag) => !known.has(flag)))
@@ -291,7 +302,7 @@ export function getAccountHelp(args: string[]): string {
     ] : args[0] === "workers" ? [
       "A worker's description is shown to agents choosing a worker and in every worker list. r5d-worker start --description sets it too; a later start with a different --description replaces an edit made here.",
       "Agent commands of every conversation on a worker share its command slots (terminals have their own); a command that finds them all in use is refused before it starts. The worker applies a new number at its next poll.",
-      "Remove waits for the removal to end: a connected worker publishes and stops within seconds, and deleting a large workspace takes longer. Ctrl+C stops waiting, not the removal, which Settings → Workers shows. A worker it removed exits with code 78 and doesn't start again by itself; remove a service that starts it (systemd, launchd), or it keeps trying and its sign-in refuses it. Signing otti itself out is said as a warning.",
+      "Shutdown and remove wait for the end: a connected worker publishes and stops within seconds, and deleting a large workspace takes longer. Ctrl+C stops waiting, not the shutdown or removal, which Settings → Workers shows. A worker they stop exits with code 78 and doesn't start again by itself, and a systemd unit set up as documented leaves it stopped; a service that restarts it whatever its exit code (launchd, a container's restart policy) starts it again, and it connects if its sign-in still allows it. Signing otti itself out is said as a warning.",
     ] : args[0] === "git-identity" ? [
       ...GIT_IDENTITY_HELP_NOTES,
       "A project chooses its own with r5dctl -p <project> git-identity set.",
@@ -691,8 +702,6 @@ async function removeWorker(client: R5dctlClient, command: Extract<AccountComman
   const listed = workers.find((worker) => worker.label === label);
   if (!listed) throw new Error(`No worker or remote named ${label} is listed for your account`);
   const windows = listed.identity?.platform === "win32";
-  if (listed.live && command.signIn === "keep")
-    throw new Error(`${label} is connected, so removing it takes away its sign-in's access: otherwise a service could start it again. To keep its sign-in, stop ${label} on its machine first, then remove it with --keep-sign-in once it is offline. Nothing changed.`);
   // A connected worker whose release can delete its files does, unless --keep-files; one that can't keeps them, and says so below.
   const deleteFiles = listed.live && !command.keepFiles && listed.filesDeletable === true;
   if (listed.live && !command.keepFiles && listed.filesDeletable !== true && !json)
@@ -711,19 +720,7 @@ async function removeWorker(client: R5dctlClient, command: Extract<AccountComman
     throw new Error(`Could not remove ${label}${error instanceof R5dctlApiError ? ` (HTTP ${error.status})` : ""}: run ${cli} account workers list to see whether it is still listed before trying again.`);
   }
 
-  // Followed to its end: the server carries it out whatever this process does.
-  let said = "", failures = 0;
-  while (removal.status === "pending" || removal.status === "running") {
-    if (!json && removal.message !== said) process.stderr.write(`${(said = removal.message)}…\n`);
-    await new Promise((resolve) => setTimeout(resolve, REMOVAL_POLL_MS));
-    try {
-      removal = (await client.account.workers.removal(removal.id)).removal;
-      failures = 0;
-    } catch (error) {
-      if (++failures >= REMOVAL_READ_FAILURES)
-        throw new Error(`Lost track of ${label}'s removal (${error instanceof R5dctlApiError ? `HTTP ${error.status}` : "no answer"}): it goes on by itself, and Settings → Workers shows it.`);
-    }
-  }
+  removal = await followRemoval(client, removal, label, json);
   const result = { worker: { label, kind: listed.remote ? "remote" : "worker" }, removal };
   if (removal.phase === "paused") {
     // Nothing changed: what it couldn't publish, and how to remove it anyway.
@@ -748,16 +745,86 @@ async function removeWorker(client: R5dctlClient, command: Extract<AccountComman
     ...filesLines(removal, windows),
     ...signInChangeLines(removal.signInChange, label),
   ];
-  if (removal.connected) lines.push(`If a service starts ${label} on its machine (systemd, launchd), remove it too: otherwise it keeps trying to start, and its sign-in refuses it.`);
+  if (removal.connected)
+    lines.push(
+      removal.signIn === "keep"
+        ? `If a service starts ${label} on its machine (systemd, launchd, a container's restart policy), remove it too: otherwise it starts again, connects with the sign-in it kept and is back on your lists.`
+        : `If a service starts ${label} on its machine (systemd, launchd), remove it too: otherwise it keeps trying to start, and its sign-in refuses it.`,
+    );
   process.stdout.write(json ? `${JSON.stringify(result, null, 2)}\n` : `${lines.join("\n")}\n`);
-  // This CLI ran on the sign-in the removal changed.
-  const change = removal.signInChange;
-  if (change && status?.credentialId && change.id === status.credentialId && (change.change === "revoked" || change.change === "narrowed"))
+  warnOwnSignIn(removal.signInChange, status?.credentialId ?? null);
+}
+
+/** Follows a removal or shutdown to its end, saying each new step on stderr (unless `json`): the server carries it
+ * out whatever this process does, so Ctrl+C or lost reads stop only the following. */
+async function followRemoval(client: R5dctlClient, started: R5dctlWorkerRemoval, label: string, json: boolean): Promise<R5dctlWorkerRemoval> {
+  let removal = started, said = "", failures = 0;
+  const what = removal.action === "shutdown" ? "shutdown" : "removal";
+  while (removal.status === "pending" || removal.status === "running") {
+    if (!json && removal.message !== said) process.stderr.write(`${(said = removal.message)}…\n`);
+    await new Promise((resolve) => setTimeout(resolve, REMOVAL_POLL_MS));
+    try {
+      removal = (await client.account.workers.removal(removal.id)).removal;
+      failures = 0;
+    } catch (error) {
+      if (++failures >= REMOVAL_READ_FAILURES)
+        throw new Error(`Lost track of ${label}'s ${what} (${error instanceof R5dctlApiError ? `HTTP ${error.status}` : "no answer"}): it goes on by itself, and Settings → Workers shows it.`);
+    }
+  }
+  return removal;
+}
+
+/** Warns when this CLI ran on the sign-in a removal or shutdown changed (`ownCredentialId`, its own sign-in's id). */
+function warnOwnSignIn(change: R5dctlWorkerRemoval["signInChange"], ownCredentialId: string | null) {
+  const cli = OTTI_COMMANDS.cli;
+  if (change && ownCredentialId && change.id === ownCredentialId && (change.change === "revoked" || change.change === "narrowed"))
     process.stderr.write(
       change.change === "revoked" || change.otti === "signed_out"
         ? `Warning: this ${cli} ran on the sign-in “${change.name}”, which no longer lets it in: sign in again with ${cli} auth login.\n`
         : `Warning: this ${cli} runs on the sign-in “${change.name}”, which now allows ${describeCredentialScopes(normalizeCredentialScopes(change.keeps ?? []))}.\n`,
     );
+}
+
+/**
+ * `account workers shutdown`: starts the shutdown, as the machine settings'
+ * Shut down does, and follows it to its end. A connected worker whose release
+ * takes it publishes what it can and stops for good (exit code 78); it stays
+ * listed, its files kept. Its sign-in then changes as asked, by default not at
+ * all. A release that can't be asked to stop stops once its sign-in changes,
+ * so it needs --sign-out or --sign-out-machine (the server refuses keeping it).
+ * Ctrl+C stops following it, not the shutdown.
+ */
+async function shutdownWorker(client: R5dctlClient, command: Extract<AccountCommand, { group: "workers"; action: "shutdown" }>, json: boolean): Promise<void> {
+  const { label } = command;
+  const cli = OTTI_COMMANDS.cli;
+  // The sign-in this CLI runs on: signing a machine out may sign it out too.
+  const status = command.signIn === "keep" ? null : await client.auth.status().catch(() => null);
+  let removal: R5dctlWorkerRemoval;
+  try {
+    removal = (await client.account.workers.shutdown(label, { requestId: randomUUID(), signIn: command.signIn })).removal;
+  } catch (error) {
+    // The server's own text: no such machine, a refusal and why, or the access changing a sign-in takes.
+    if (error instanceof R5dctlApiError && [403, 404, 409].includes(error.status)) {
+      const message = (error.body as { error?: unknown } | null)?.error;
+      throw new Error(typeof message === "string" ? `${plain(message).slice(0, 1000)} Nothing changed.` : `Could not shut down ${label} (HTTP ${error.status}). Nothing changed.`);
+    }
+    throw new Error(`Could not shut down ${label}${error instanceof R5dctlApiError ? ` (HTTP ${error.status})` : ""}: run ${cli} account workers list to see whether it still runs before trying again.`);
+  }
+  removal = await followRemoval(client, removal, label, json);
+  const result = { worker: { label, kind: removal.kind }, removal };
+  if (removal.status === "failed") throw new Error(removal.error?.message ?? removal.message);
+  const directory = removal.files?.directory ?? null;
+  const kept = removal.signIn === "keep";
+  const lines = [
+    removal.signInChange?.change === "revoked"
+      ? `Shut down ${label}: it stopped, and with its sign-in revoked it is off your lists until it signs in again and starts.`
+      : `Shut down ${label}: it stopped and stays on your lists, disconnected. Start it again on its machine with its start command (Settings → Workers shows it).`,
+    `Its files stay on its machine${directory ? ` in ${directory}` : ""}.`,
+    ...signInChangeLines(removal.signInChange, label),
+    `If a service keeps ${label} running on its machine (launchd, a container's restart policy), it starts again and ${kept ? "connects" : "is refused"}: stop that service too. A systemd unit set up as documented stays stopped.`,
+  ];
+  process.stdout.write(json ? `${JSON.stringify(result, null, 2)}\n` : `${lines.join("\n")}\n`);
+  warnOwnSignIn(removal.signInChange, status?.credentialId ?? null);
 }
 
 /**
@@ -903,6 +970,10 @@ export async function executeAccountCommand(client: R5dctlClient, command: Accou
     }
     if (command.action === "remove") {
       await removeWorker(client, command, json);
+      return;
+    }
+    if (command.action === "shutdown") {
+      await shutdownWorker(client, command, json);
       return;
     }
     try {

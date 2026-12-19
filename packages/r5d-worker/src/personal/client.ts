@@ -5,7 +5,7 @@ import path from "node:path";
 import { RESET_UNFINISHED_CODE, WORKER_BOOT_REPLACED_CODE, WORKER_CHECKOUT_INVENTORY_CAPABILITY, WORKER_RESTORE_LABEL_CAPABILITY, WORKER_HISTORY_PUBLICATION_CAPABILITY, WORKER_PUBLICATION_CAPABILITY, WORKER_PUBLICATION_METADATA_KEY, WORKER_REMEDIATION_EVIDENCE_CAPABILITY, WORKER_REPLACES_BOOT_METADATA_KEY, WORKER_STATE_INTERVAL_MS, WORKER_WORKSPACE_SNAPSHOTS_CAPABILITY, WORKER_WORKSPACE_SNAPSHOTS_ONLY_CAPABILITY, WorkerWorkspaceAnnouncement, type WorkerPublicationState, type WorkerStateReport } from "@ricsam/r5d-api/worker-state";
 import { WORKER_COMMAND_SLOTS_CAPABILITY, WORKER_LOAD_METADATA_KEY, type WorkerLoadReport } from "@ricsam/r5d-api/worker-capacity";
 import { WORKER_EXECUTION_METADATA_KEY, WORKER_EXECUTION_REPORT_CAPABILITY, WORKER_NOT_TAKING_WORK_AFTER_MS, type WorkerExecutionReport } from "@ricsam/r5d-api/worker-execution";
-import { WORKER_DATA_DIRECTORY_METADATA_KEY, WORKER_REMOVAL_CAPABILITY, WORKER_REMOVAL_PROBLEMS_SHOWN, WorkerRemovalRequest, WorkerRemovalResult, type WorkerRemovalReport } from "@ricsam/r5d-api/worker-removal";
+import { WORKER_DATA_DIRECTORY_METADATA_KEY, WORKER_REMOVAL_CAPABILITY, WORKER_REMOVAL_PROBLEMS_SHOWN, WORKER_SHUTDOWN_CAPABILITY, WorkerRemovalRequest, WorkerRemovalResult, type WorkerRemovalReport } from "@ricsam/r5d-api/worker-removal";
 import { REMOTE_ACCESS, type RemoteAccess } from "@ricsam/r5d-api/credential-scopes";
 import os from "node:os";
 import { createHash, randomUUID } from "node:crypto";
@@ -137,9 +137,10 @@ export type PersonalWorkerOptions = {
  * lease that carries the keeper's authority across the restart. */
 export type PersonalWorkerDrain = { id: string; kind: "update"; targetVersion: string; startedAt: number; phase: "draining" | "switching" };
 /** A removal of this worker from its account that the server acknowledged:
- * its operation's id, and whether the worker deletes its data directory once
- * it stopped. */
-export type WorkerRemoval = { removalId: string; deleteFiles: boolean };
+ * its operation's id, whether the worker deletes its data directory once
+ * it stopped, and whether it is a shutdown, which keeps it on the account's
+ * lists (and never deletes anything). */
+export type WorkerRemoval = { removalId: string; deleteFiles: boolean; shutdown: boolean };
 /** How long a switching worker waits for reads and controls already in flight
  * before leaving them, unacknowledged, to its successor. */
 const SWITCH_SETTLE_MS = 5000;
@@ -780,6 +781,8 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     [OTTI_NAMES_CAPABILITY]: true,
     // `remove`: it stops for good and deletes its data directory when asked.
     [WORKER_REMOVAL_CAPABILITY]: true,
+    // `remove` with `shutdown`: it says it was shut down, not removed.
+    [WORKER_SHUTDOWN_CAPABILITY]: true,
     // Uploads its agents' command output once a command ended, while the
     // server announces that it keeps it (`commandOutput`).
     [COMMAND_OUTPUT_UPLOAD_CAPABILITY]: true,
@@ -851,6 +854,8 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     // `remove`: it publishes what it can, stops for good and deletes its data
     // directory when asked.
     [WORKER_REMOVAL_CAPABILITY]: true,
+    // `remove` with `shutdown`: it says it was shut down, not removed.
+    [WORKER_SHUTDOWN_CAPABILITY]: true,
     // Uploads its agents' command output once a command ended, while the
     // server announces that it keeps it (`commandOutput`).
     [COMMAND_OUTPUT_UPLOAD_CAPABILITY]: true };
@@ -1333,23 +1338,26 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
    * forced pauses there (`unpublished`): nothing else
    * happens, and the worker goes on as before. Any other answers `stopping`,
    * and the worker stops for good once the server holds that answer
-   * (`beginRemoval`). A request it can't take is refused definitely. */
+   * (`beginRemoval`): a shutdown (`shutdown`) too, which deletes nothing and
+   * keeps it on the account's lists. A request it can't take is refused
+   * definitely. */
   async function answerRemoval(raw: unknown): Promise<WorkerRemovalResult> {
     const parsed = WorkerRemovalRequest.safeParse(raw);
     if (!parsed.success || parsed.data.userId !== grant.userId) throw new WorkspaceError("invalid_request", "Invalid worker removal", true);
     const { removalId, deleteFiles, force } = parsed.data.command;
+    const what = parsed.data.command.shutdown ? "shutdown" : "removal";
     // Removals run one at a time (one lane), and none starts once one began.
-    if (removing) throw new WorkspaceError("worker_removal_under_way", `This worker is being removed already (removal ${removing.removalId})`, true);
+    if (removing) throw new WorkspaceError("worker_removal_under_way", `This worker is being ${removing.shutdown ? "shut down" : "removed"} already (${removing.shutdown ? "shutdown" : "removal"} ${removing.removalId})`, true);
     // A remote holds no workspace: it has nothing to publish.
-    if (!options.remote) log(`removal ${removalId}: publishing what it has not published yet`);
+    if (!options.remote) log(`${what} ${removalId}: publishing what it has not published yet`);
     const problems = await activeRuntime.prepareRemoval();
     // A user stop meanwhile: the worker stops, and is not removed.
-    if (halted()) throw new WorkspaceError("worker_stopping", "The worker was stopped while it prepared its removal, so it was not removed", true);
+    if (halted()) throw new WorkspaceError("worker_stopping", `The worker was stopped while it prepared its ${what}, so it was not ${what === "shutdown" ? "shut down from your account" : "removed"}`, true);
     const shown = problems.slice(0, WORKER_REMOVAL_PROBLEMS_SHOWN), more = problems.length - shown.length;
     const paused = deleteFiles && !force && problems.length > 0;
     if (problems.length) {
       const listed = problems.slice(0, 5).map((problem) => `${problem.directory ?? "the workspace"} (${problem.code})`).join(", ");
-      log(`removal ${removalId}: ${problems.length === 1 ? "one thing" : `${problems.length} things`} could not be published: ${listed}${problems.length > 5 ? ", …" : ""}; ${paused ? "it pauses, and the worker goes on as before" : deleteFiles ? "it goes on all the same, as asked: they are deleted with the files" : "they stay on this machine with its files"}`);
+      log(`${what} ${removalId}: ${problems.length === 1 ? "one thing" : `${problems.length} things`} could not be published: ${listed}${problems.length > 5 ? ", …" : ""}; ${paused ? "it pauses, and the worker goes on as before" : deleteFiles ? "it goes on all the same, as asked: they are deleted with the files" : "they stay on this machine with its files"}`);
     }
     if (paused) return { outcome: "unpublished", problems: shown, more };
     return { outcome: "stopping", deleteFiles, directory: root, problems: shown, more };
@@ -1358,7 +1366,7 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
   function stoppingRemoval(request: unknown, result: unknown): WorkerRemoval | null {
     const parsed = WorkerRemovalRequest.safeParse(request), answer = WorkerRemovalResult.safeParse(result);
     if (!parsed.success || !answer.success || answer.data.outcome !== "stopping") return null;
-    return { removalId: parsed.data.command.removalId, deleteFiles: answer.data.deleteFiles };
+    return { removalId: parsed.data.command.removalId, deleteFiles: answer.data.deleteFiles, shutdown: parsed.data.command.shutdown === true };
   }
   /** A removal's acknowledgement, sent again while no answer comes: a server
    * that took it offers the action no more, and this process would go on
@@ -1392,7 +1400,7 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
       await writeRemovalMarker(root, { removalId: removal.removalId, deleteFiles: true, resourceId: identity.resourceId, instanceId: identity.instanceId }).catch((error: unknown) => {
         log(`removal: ${path.join(root, REMOVAL_MARKER)} was not written (${safeError(error)}): if this process is stopped before it deleted its files, they stay`);
       });
-    log(`removal ${removal.removalId}: acknowledged; it takes no new work`);
+    log(`${removal.shutdown ? "shutdown" : "removal"} ${removal.removalId}: acknowledged; it takes no new work`);
     reportRemoval(removal);
   }
   /** The end of a removal, once the worker stopped like a user stop (its
@@ -1413,18 +1421,20 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
       log(files.files === "deleted" ? `removal: deleted its data directory ${root}` : `removal: could not delete all of its data directory: ${files.leftover} is left (${files.detail})`);
     }
     const report: WorkerRemovalReport = { removalId: removal.removalId, files: files.files, directory: root, leftover: files.leftover, ...(files.files === "partial" ? { detail: files.detail } : {}) };
-    await reportRemovalStop(report);
+    await reportRemovalStop(report, removal.shutdown);
     return report;
   }
   /** The removal's stop report: the server ends the registration's lease
-   * with it, then signs the worker out and forgets it. Sent again while no
+   * with it, then changes its sign-in as its owner chose and, for a removal,
+   * forgets it. Sent again while no
    * answer comes; without it the server goes on after a while all the same,
    * not knowing what became of the files. */
-  async function reportRemovalStop(report: WorkerRemovalReport) {
+  async function reportRemovalStop(report: WorkerRemovalReport, shutdown: boolean) {
     for (let attempt = 1; ; attempt++) {
       try {
         await request(`${endpoint}/stopped`, { instanceId: identity.instanceId, bootId: registeredBootId, removal: report }, STOP_REPORT_TIMEOUT_MS);
-        log("removal: reported to the server, which signs this worker out and forgets it");
+        // The server changes its sign-in as its owner chose, which this worker isn't told: it may keep it.
+        log(shutdown ? "shutdown: reported to the server" : "removal: reported to the server, which takes this worker off your lists");
         return;
       } catch (error) {
         if (attempt < REMOVAL_REQUEST_ATTEMPTS && unanswered(error)) {
@@ -1846,6 +1856,8 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
      * its close (an orderly one) stops it for good, deletes its data
      * directory when asked and reports what became of it. */
     removalReady,
+    /** The removal or shutdown the server acknowledged, once it did; null before. */
+    acknowledgedRemoval: (): WorkerRemoval | null => removing,
     keeper: activeRuntime.keeper,
     /** `handover: true` leaves every running process with the keeper for the
      * next worker process; a plain close (a user stop) ends them. `update`

@@ -1893,9 +1893,10 @@ export type R5dctlWorkerSummary = {
   /** Where it keeps its data, as it last reported it: what its removal deletes; null for a
    * release that doesn't report it, absent from servers that predate it. */
   dataDirectory?: string | null;
-  /** Whether its release deletes its files when it is removed while connected. */
+  /** Whether its release takes the removal while connected: it stops when asked (so it can be shut down, or removed
+   * keeping its sign-in) and deletes its files when asked. */
   filesDeletable?: boolean;
-  /** Its removal in progress, or one that ended without removing it in the last 10 minutes. */
+  /** Its removal or shutdown in progress, or one that ended without doing it in the last 10 minutes. */
   removal?: R5dctlWorkerRemoval | null;
 };
 
@@ -1917,20 +1918,23 @@ export type WorkerNotTakingWorkStatus = {
 export type R5dctlSignInClient = { kind: string; label: string };
 
 /**
- * A worker's or remote's removal, as
- * `account.workers.remove` starts it and `account.workers.removal` reads it:
- * pending or running while it goes on, succeeded once it is removed, failed
- * when it ended without removing it (`phase` `paused`: it couldn't publish
- * everything, `unpublished` says what, and nothing changed). `files`: what
- * became of its data directory. `signInChange`: what its sign-in lost and who
- * else it signed out.
+ * A worker's or remote's removal or shutdown (`action`), as
+ * `account.workers.remove` and `account.workers.shutdown` start it and
+ * `account.workers.removal` reads it: pending or running while it goes on,
+ * succeeded once it is removed (`phase` `removed`) or shut down (`shut-down`,
+ * still listed), failed when it ended without that (`phase` `paused`: it
+ * couldn't publish everything, `unpublished` says what, and nothing changed).
+ * `files`: what became of its data directory. `signInChange`: what its sign-in
+ * lost and who else it signed out.
  */
 export type R5dctlWorkerRemoval = {
   id: string;
   workerLabel: string;
   kind: "worker" | "remote";
+  /** Absent from servers that predate shutdowns: a removal. */
+  action?: "remove" | "shutdown";
   status: "pending" | "running" | "succeeded" | "failed";
-  phase: "queued" | "publishing" | "stopping" | "deleting" | "signing-out" | "removed" | "paused" | "failed";
+  phase: "queued" | "publishing" | "stopping" | "deleting" | "signing-out" | "removed" | "shut-down" | "paused" | "failed";
   message: string;
   connected: boolean;
   /** How it is removed: by the worker itself, by its sign-in (a connected one whose release doesn't take it), or
@@ -3378,16 +3382,24 @@ export class R5dctlClient {
         method: "PUT", path: `/api/user/workers/${encodeURIComponent(label)}/command-slots`, body: { commandSlots },
       }),
       /** Removes a worker or remote: its sign-in
-       * changes (`signIn`: only this machine's access, the whole machine's,
-       * or for one that is offline nothing), it leaves the account's lists,
-       * and a connected one that takes it first publishes, stops for good and
-       * with `deleteFiles` deletes its data directory. `force` goes on
-       * although it couldn't publish everything. Answers once the removal is
-       * persisted; follow it with `removal`. 409 `code`: `keep_needs_offline`,
-       * `files_need_connection`, `files_need_update`, `removal_active`. */
+       * changes as `signIn` says (only this machine's access, the whole
+       * machine's, or nothing), it leaves the account's lists, and a connected
+       * one that takes it first publishes, stops for good and with
+       * `deleteFiles` deletes its data directory. `force` goes on although it
+       * couldn't publish everything. Answers once the removal is persisted;
+       * follow it with `removal`. 409 `code`: `keep_needs_update` (connected,
+       * and its release can't be asked to stop), `files_need_connection`,
+       * `files_need_update`, `removal_active`. */
       remove: (label: string, input: { requestId: string; signIn: "only" | "whole" | "keep"; deleteFiles: boolean; force?: boolean }) =>
         this.request<{ removal: R5dctlWorkerRemoval; deduplicated: boolean }>({ method: "POST", path: `/api/user/workers/${encodeURIComponent(label)}/remove`, body: input }),
-      /** One removal by its id, also once its worker left the lists. */
+      /** Shuts a connected worker or remote down: it publishes what it can, stops for good (exit code 78) and stays on
+       * the account's lists, disconnected, until it starts again; its sign-in then changes as `signIn` says (`keep`
+       * changes nothing). One whose release can't be asked to stop stops once its sign-in changes, so it can't keep
+       * it. Answers once the shutdown is persisted; follow it with `removal`. 409 `code`: `shutdown_needs_connection`,
+       * `keep_needs_update`, `removal_active`. */
+      shutdown: (label: string, input: { requestId: string; signIn: "only" | "whole" | "keep" }) =>
+        this.request<{ removal: R5dctlWorkerRemoval; deduplicated: boolean }>({ method: "POST", path: `/api/user/workers/${encodeURIComponent(label)}/shutdown`, body: input }),
+      /** One removal or shutdown by its id, also once its worker left the lists. */
       removal: (id: string) => this.request<{ removal: R5dctlWorkerRemoval }>({ method: "GET", path: `/api/user/worker-removals/${encodeURIComponent(id)}` }),
     },
     getSettings: (): Promise<R5dctlAccountWorkspaceSettings> =>

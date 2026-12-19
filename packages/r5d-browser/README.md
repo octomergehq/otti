@@ -117,7 +117,8 @@ receipts of browser actions stay on the machine through server deployments and c
 
 Exit codes: 0 after a clean stop; 1 for a failed start or stop and for usage errors; 78 when the credential is missing
 or the server refuses it, so that a service manager that restarts failed services leaves it stopped until someone signs
-in; 127 when the launcher finds no Bun.
+in, and after a shutdown from its settings (Settings → Browser, Shut down or remove…), which stops it as Ctrl+C does
+and keeps it on your lists; 127 when the launcher finds no Bun.
 
 ### State
 

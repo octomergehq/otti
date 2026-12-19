@@ -257,6 +257,7 @@ See [Sign in](#sign-in) and [API keys](#api-keys).
 otti account status
 otti account workers list
 otti account workers set <label> [--description <text>] [--command-slots <n|default>]
+otti account workers shutdown <label> [--sign-out|--sign-out-machine]
 otti account workers remove <label> [--keep-files] [--sign-out-machine|--keep-sign-in] [--force]
 otti account browsers list
 otti account browsers default <label-or-id>
@@ -288,13 +289,19 @@ don't narrow them. They work the same for people and agents.
 - **`account workers set`** describes what a worker is for, in one line of at most 200 characters that agents read when
   they choose a worker (an empty text clears it), or sets its command slots: how many agent commands it runs at once,
   1 to 100, or `default` (16).
+- **`account workers shutdown`** shuts a connected worker or remote down, as its settings' Shut down does: it publishes
+  what it can, stops and exits with code 78, and it stays on the account's lists, disconnected, until it starts again on
+  its machine. Its files stay there. By default its sign-in stays as it is; `--sign-out` takes away only that machine's
+  access and `--sign-out-machine` revokes the whole sign-in. A release that can't be asked to stop needs one of them:
+  it stops once its sign-in changes.
 - **`account workers remove`** removes a worker or remote from the account, as its settings' Remove does. A connected one
   first publishes what it can, then stops for good and deletes its data directory on its machine; `--keep-files` leaves
   its files there. When it can't publish everything, nothing changes and the command lists what; `--force` removes it
   anyway. An offline one's files stay on its machine, and the command says where. By default only that machine's
   access goes; `--sign-out-machine` revokes the whole sign-in, signing out everything on the machine, and
-  `--keep-sign-in` leaves the sign-in as it is (for an offline worker or remote only). Changing a sign-in takes Full
-  access.
+  `--keep-sign-in` leaves the sign-in as it is, so the machine stays signed in. Changing a sign-in takes Full access.
+  Nothing blocks a worker that was shut down or removed: a service that restarts it whatever its exit code (launchd, a
+  container's restart policy) starts it again, and it connects if its sign-in still allows it.
 - **`account browsers list`** shows each browser's connection state, which one is the account's default (and, run by an
   agent, which one its conversation uses), its version, source revision, update policy, label and host.
   **`account browsers default`** makes a browser the default of chats that haven't chosen one, from their next browser

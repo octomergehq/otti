@@ -112,7 +112,7 @@ root or an agent's workspace is refused, and so is a start that sets only `R5D_W
 name: rename it.
 
 **Exit codes:** 78 for a missing or refused credential, a setting only the person starting it can change, a Bun older
-than 1.4 (once it said which Bun it found and how to upgrade it), and a removal from the account; 79 when the person
+than 1.4 (once it said which Bun it found and how to upgrade it), and a shutdown or removal from the account; 79 when the person
 starting it kept a workspace lock its start asked about; 127 from the launcher when there is no Bun; 1 for every
 other failure. A service manager can leave the worker stopped on 78 until someone signs in again
 (`RestartPreventExitStatus=78`).
@@ -226,11 +226,15 @@ Bun's and Node's on its `PATH`. Update CLIs in Settings → Workers installs the
 was installed (Bun's or npm's global install). See [Run the worker as a
 service](https://docs.octomerge.dev/get-started/worker-service).
 
-## Removal
+## Shutdown and removal
 
-A worker or remote removed from your account while it is connected (Settings → Workers, Remove…) publishes what it
-can, stops for good, deletes its data directory (`<root>/personal/<key>`) unless you keep its files, and exits with
-78. A start that finds the removal unfinished finishes it instead of starting.
+A worker or remote shut down from your account while it is connected (Settings → Workers, Shut down or remove…)
+publishes what it can, stops and exits with 78; it stays on your lists, disconnected, and its files stay. One removed
+from your account does the same and also leaves your lists, deleting its data directory (`<root>/personal/<key>`) unless
+you keep its files. A start that finds a removal unfinished finishes it instead of starting. Either way its sign-in
+changes only as you choose, and nothing blocks it from connecting again: a service that restarts it whatever its exit
+code (launchd's `KeepAlive`, a container's restart policy) starts it again, and it connects if its sign-in still allows
+it.
 
 ## In a container
 

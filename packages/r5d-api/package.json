@@ -68,6 +68,11 @@
       "import": "./dist/mjs/client-login.mjs",
       "require": "./dist/cjs/client-login.cjs"
     },
+    "./client-shutdown": {
+      "types": "./dist/types/client-shutdown.d.ts",
+      "import": "./dist/mjs/client-shutdown.mjs",
+      "require": "./dist/cjs/client-shutdown.cjs"
+    },
     "./client-update": {
       "types": "./dist/types/client-update.d.ts",
       "import": "./dist/mjs/client-update.mjs",

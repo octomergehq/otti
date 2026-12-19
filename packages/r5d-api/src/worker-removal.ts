@@ -1,9 +1,11 @@
 /**
- * The removal of a worker or remote: what the server
+ * The removal or shutdown of a worker or remote: what the server
  * asks a connected worker (`WorkerRemovalRequest`, a durable `remove` action),
  * what the worker answers (`WorkerRemovalResult`) and what it reports last, in
  * its stop report, once it stopped and deleted its files (`WorkerRemovalReport`).
- * Shared by the worker and the server.
+ * A shutdown is the same request without deleting anything: the worker stops
+ * for good, and the account keeps it on its lists. Shared by the worker and
+ * the server.
  */
 import { z } from "zod";
 
@@ -12,6 +14,11 @@ import { z } from "zod";
  * asked. Without it a connected worker is removed by its sign-in alone, and
  * its files stay. */
 export const WORKER_REMOVAL_CAPABILITY = "workerRemoval";
+
+/** A worker that reads `shutdown` in its `remove` command advertises this
+ * capability: it then says it was shut down, not removed. A worker without it
+ * is never sent the field (its command is strict), and stops all the same. */
+export const WORKER_SHUTDOWN_CAPABILITY = "workerShutdown";
 
 /** Where a worker keeps its data (its `personal/<key>` directory under its
  * root), in its poll metadata: what the removal deletes, and what the dialog
@@ -26,6 +33,10 @@ export const WorkerRemovalCommand = z
     deleteFiles: z.boolean(),
     /** Go on although something could not be published (Remove anyway). */
     force: z.boolean(),
+    /** A shutdown: it stops for good and stays on the account's lists, its
+     * files kept (`deleteFiles` is false). Only for a worker that advertises
+     * `WORKER_SHUTDOWN_CAPABILITY`. */
+    shutdown: z.boolean().optional(),
   })
   .strict();
 export type WorkerRemovalCommand = z.infer<typeof WorkerRemovalCommand>;
