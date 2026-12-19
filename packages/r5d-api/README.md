@@ -181,6 +181,7 @@ the approved credential in the configuration file), `clientAuthStatus`, `clientL
 - `sessions`: `describe(sessionId)`, `status(sessionId)`, `update(sessionId, { name })`, `delete(sessionId)`,
   `children(sessionId)`, `recent({ limit?, worker? })`, `prompt(sessionId, input)`, `answerQuestions(sessionId, input)`,
   `answerEnvRequest(sessionId, input)`, `dismissRequest(sessionId, input)`, `requests(sessionId)`,
+  `drafts(sessionId)`, `saveDraft(sessionId, input)`, `discardDraft(sessionId, draftId)` ([below](#drafts)),
   `resume(sessionId, { requestId, confirm: true, group? })`, `stop(sessionId, { subagents?, parent?, reason? })`,
   `compact(sessionId, { requestId, instructions? })`, `detach(sessionId)`, `setWorker(sessionId, { worker, wait? })`,
   `archive(sessionId, { confirm?, team? })`, `unarchive(sessionId, { team? })`, `archived({ project? })`.
@@ -197,8 +198,8 @@ the approved credential in the configuration file), `clientAuthStatus`, `clientL
   conversations you read.
 - `workspace`: `status()`, `sync({ worker? })`, `reset({ worker?, confirmed: true })`,
   `recoverHydration({ worker, transactionId, confirmed: true })`, `startOperation(input)`, `operation(operationId)`,
-  `sessions.start({ prompt, worker?, model?, effort?, provider?, requestId?, parentSessionId? })` (a conversation in the
-  account workspace).
+  `sessions.start({ prompt, worker?, model?, effort?, provider?, requestId?, parentSessionId?, draft? })` (a
+  conversation in the account workspace).
 - `processes`: `list({ project?, branch?, session?, subagents?, worker? })`,
   `history({ project?, branch?, session?, worker?, limit? })`, `inventory(filters?)`, `historyInventory(filters?)`,
   `inspect(runId)`, `log(runId, { tail?, grep? })`, `stop(runId)`, `release(runId)`, `stopSession(sessionId, { subagents? })`;
@@ -218,7 +219,8 @@ the approved credential in the configuration file), `clientAuthStatus`, `clientL
   `octomergeChoiceRefusal(error)`, `DEFINITE_SERVER_REFUSAL_CODES`, `describeRequester(requester)`, `sessionLinkTarget(value)`,
   `sameServerOrigin(left, right)`, `verifyTeamWebhookSignature(body, signatureHeader, secret)`,
   `signTeamWebhookPayload(body, secret)`, `branchNameProblem(name)` (why a branch name is refused, or null),
-  `MESSAGE_SENDER_MAX_LENGTH`, `COMPACTION_REFUSAL_CODES`, `AGENT_MESSAGE_KINDS`, the model efforts below, and the stop
+  `MESSAGE_SENDER_MAX_LENGTH`, `COMPACTION_REFUSAL_CODES`, `AGENT_MESSAGE_KINDS`, the model efforts below, the drafts'
+  limits `OCTOMERGE_SESSION_DRAFT_MAX_CHARS` and `OCTOMERGE_SESSION_DRAFTS_MAX`, and the stop
   and continue choices' `OCTOMERGE_SUBAGENT_CHOICES`, `OCTOMERGE_PARENT_CHOICES`, `OCTOMERGE_GROUP_CHOICES`,
   `OCTOMERGE_BRANCH_CHOICES`, `OCTOMERGE_STOP_REASON_MAX_CHARS` and `OCTOMERGE_CHOICE_REFUSAL_CODES`
   ([below](#stop-and-continue-choices)).
@@ -317,14 +319,14 @@ a branch of the project's remote, fetched when the branch is created (`"clean"` 
 itself. Repeat a lost answer (a network error, a 502 or 504, a 503 that doesn't say nothing changed) with the same
 `requestId`: the server continues the same creation and answers its outcome.
 
-`projects.sessions.start(...)` takes `worker`, `prompt`, `requestId`, optionally `model`, `effort`, `provider` and
-`parentSessionId` (a session to notify when the run ends), and either an existing `worktree`, or a `newWorktree` with a
-`source`, a `workingTree` and optionally `wait`. A `newWorktree` start creates its branch first, as
-`projects.branches.create(...)` does (it may answer `202` `queued`), then starts the session. A `"clean"` request is
-refused, rather than carried, when the selected worker is too old for it. Poll `sessions.status(...)` until the run
-is queued, running, failed or stopped before following `sessions.events(...)`, an async iterable over the session's
-server-sent events (`/api/sessions/:sessionId/events`); abort its `signal` to stop. Reusing the same `requestId` and
-body is idempotent.
+`projects.sessions.start(...)` takes `worker`, `prompt`, `requestId`, optionally `model`, `effort`, `provider`,
+`parentSessionId` (a session to notify when the run ends) and `draft` ([below](#drafts)), and either an existing
+`worktree`, or a `newWorktree` with a `source`, a `workingTree` and optionally `wait`. A `newWorktree` start creates its
+branch first, as `projects.branches.create(...)` does (it may answer `202` `queued`), then starts the session. A
+`"clean"` request is refused, rather than carried, when the selected worker is too old for it. Poll
+`sessions.status(...)` until the run is queued, running, failed or stopped before following `sessions.events(...)`, an
+async iterable over the session's server-sent events (`/api/sessions/:sessionId/events`); abort its `signal` to stop.
+Reusing the same `requestId` and body is idempotent.
 
 `projects.branches.delete(...)` deletes 1 to 100 branch incarnations (`{ branchName, branchId }`, as
 `projects.branches.list` names them) and their sessions in the request, and answers `200 { results }`, one per branch
@@ -393,6 +395,38 @@ resume continues it from the fresh context. `sessions.resume(...)` resumes a sto
 it; its `resume.status` is `queued`, `applied` or `blocked`, and with `group: "all"`, `group` says what each session
 stopped together with it did. A session that went back to waiting or to idle there is `applied` at once, without a
 run, and `resume.restored` (`waiting` or `idle`) says so: its status's generation is still the one its Stop ended.
+
+### Drafts
+
+A conversation holds drafts: messages saved instead of sent, by its owner (in the chat, or with their own credential)
+or by an agent with its credential. The chat shows them as chips above the composer, where the owner
+reads, edits, sends or discards each one. Nothing runs until the owner sends a draft, and only the owner sends one: it
+is then the owner's message, whose input ID is the draft's `id`. A teammate reading a shared conversation never sees
+its drafts.
+
+- `sessions.drafts(sessionId)` answers `{ session, drafts }`, newest first (`OctomergeSessionDraft`: `id`, `revision`,
+  `message`, `attachments`, the model `context` and `workerLabel` it is sent with, `author`, `editedByOwner`,
+  `createdAt`, `updatedAt`). `author` is the agent session that saved it (`{ kind: "agent", sessionId, sessionName?,
+  workerLabel? }`, as its credential names it), or null when the owner wrote it; `editedByOwner` marks an agent's draft
+  the owner changed since, which is the owner's from then on.
+- `sessions.saveDraft(sessionId, { id, expectedRevision, message, model?, effort?, provider?, worker? })` answers
+  `{ session, draft, created }`. With `expectedRevision: null` it creates draft `id` (a UUID of your choosing): a retry
+  with the same `id` and content answers the draft it created (`created: false`), and other content under that `id`
+  is refused. A number replaces exactly that revision of draft `id`: read the draft first, and a revision that moved
+  meanwhile is refused rather than overwritten. `model`, `effort` and `provider` resolve as for `sessions.prompt(...)`
+  (an `effort` alone: the model the conversation runs on now, at that effort); `worker` is the worker the message is
+  sent to (sending it to another worker than the conversation's moves the conversation there, as the chat's worker
+  menu does), null for the conversation's. What a save leaves out, a new draft doesn't name, and a replacement keeps
+  from the draft, its files too. A draft saved with the API carries text only, at most
+  `OCTOMERGE_SESSION_DRAFT_MAX_CHARS` (256,000) characters.
+- `sessions.discardDraft(sessionId, draftId)` answers `{ session, draftId, discarded }`; `discarded` is false when
+  the draft was gone already (sent or discarded).
+- An agent's credential replaces and discards only the drafts its own session saved, and only until the owner changes
+  them. Refusals answer 409 with the reason: another writer's draft, a revision that moved, a conversation that holds
+  `OCTOMERGE_SESSION_DRAFTS_MAX` (50) drafts already, an `id` already used or already sent as a message.
+- `projects.sessions.start(...)` and `workspace.sessions.start(...)` with `draft: true` create the conversation with
+  the prompt as its draft instead of sending it, and nothing runs until the owner sends it. The receipt names the draft
+  (`draft: { id, revision }`); the workspace start's receipt then has no `input`.
 
 ### Stop and continue choices
 

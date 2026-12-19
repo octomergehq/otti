@@ -155,8 +155,8 @@ Global options go before the command (`otti -p my-project get branches`).
 | `-v, --version` | Print the version. |
 | `-h, --help` | Print help (see [Help](#help)). |
 
-`session start`, `status`, `prompt`, `resume`, `compact`, `stop`, `detach` and `set-worker` take their session as an
-argument and refuse `-b` and `-s`; of them, only `session start` takes `-p`.
+`session start`, `status`, `prompt`, `draft`, `drafts`, `resume`, `compact`, `stop`, `detach` and `set-worker` take their
+session as an argument and refuse `-b` and `-s`; of them, only `session start` takes `-p`.
 
 ## Environment variables
 
@@ -745,10 +745,13 @@ otti -p my-project -b main search "create branch" --since 7d
 ### Agents: start, prompt and steer
 
 ```text
-otti -p <project> session start --worker <label> (--worktree <branch> | --new-worktree <branch> --source worktree:<branch>|remote:<branch> [--working-tree carry|clean] [--wait|--no-wait]) [--model <id>] [--effort <effort>] [--provider <name>] [-f|--follow|--watch] [--tools] [--parent-session <session-id>] [--delay <duration> | --schedule <time> | --cron <expression> [--timezone <zone>]] [--request-id <uuid>] ("<prompt>"|-|--prompt-file <path>)
-otti session start --workspace [--worker <label>] [--model <id>] [--effort <effort>] [--provider <name>] [-f|--follow|--watch] [--tools] [--parent-session <session-id>] [--request-id <uuid>] ("<prompt>"|-|--prompt-file <path>)
+otti -p <project> session start --worker <label> (--worktree <branch> | --new-worktree <branch> --source worktree:<branch>|remote:<branch> [--working-tree carry|clean] [--wait|--no-wait]) [--model <id>] [--effort <effort>] [--provider <name>] [-f|--follow|--watch] [--tools] [--parent-session <session-id>] [--delay <duration> | --schedule <time> | --cron <expression> [--timezone <zone>]] [--draft] [--request-id <uuid>] ("<prompt>"|-|--prompt-file <path>)
+otti session start --workspace [--worker <label>] [--model <id>] [--effort <effort>] [--provider <name>] [-f|--follow|--watch] [--tools] [--parent-session <session-id>] [--draft] [--request-id <uuid>] ("<prompt>"|-|--prompt-file <path>)
 otti session status <session-id>
 otti session prompt [--worker <label>|--move-to <label>] [--model <id>] [--effort <effort>] [--provider <name>] [--delivery queue|steer|force] [--kind <kind>] [--sender <name>] [--group all|this] [--request-id <uuid>] <session-id> ("<prompt>"|-|--prompt-file <path>)
+otti session draft [--model <id>] [--effort <effort>] [--provider <name>] [--worker <label>] [--replace <draft-id>] [--request-id <uuid>] <session-id> ("<prompt>"|-|--prompt-file <path>)
+otti session draft --discard <draft-id> <session-id>
+otti session drafts <session-id>
 otti session resume <session-id> --confirm [--group all|this] [--request-id <id>]
 otti session compact <session-id> [--prompt "<instructions>"|--prompt-file <path|->] [--request-id <uuid>]
 otti session stop <session-id> [--subagents stop|continue] [--parent tell|quiet] [--reason <text>]
@@ -779,6 +782,9 @@ calls. Task specialization belongs in the prompt: there are no predefined agent 
   command slots, less one (15 with the default 16).
 - `--request-id <uuid>` keeps the creation's identity: after an uncertain answer, retry the identical command with the
   same ID, which returns the same session.
+- `--draft` creates the session with the prompt as its draft instead of sending it (see **Drafts** below): nothing runs
+  until the user sends it from the chat, so it takes no `-f`, `--tools`, `--delay`, `--schedule` or `--cron`. The
+  output's first line names the draft (`draft: { id, revision }` in `--json`).
 
 The server records the author of the first message from the launching credential; a parent link only chooses who is
 notified on completion.
@@ -816,10 +822,10 @@ that worker.
   once its turn has ended, since a command's exit wakes its agent only while the agent waits.
 
 **Prompt text.** A prompt is its words, `-` to read it from stdin, or `--prompt-file <path>` (whose `-` reads stdin too),
-for `session start` as for `session prompt`. Words are what your shell leaves of them: inside double quotes it expands
-`$VAR`, backticks and `$(…)`, and a substitution that fails is replaced by nothing while the command still succeeds, so
-the session gets an altered message. Give a message with code, commands, paths, `$` or backticks on stdin from a heredoc
-with a quoted delimiter, which the shell passes as written, or in a file:
+for `session start` and `session draft` as for `session prompt`. Words are what your shell leaves of them: inside double
+quotes it expands `$VAR`, backticks and `$(…)`, and a substitution that fails is replaced by nothing while the command
+still succeeds, so the session gets an altered message. Give a message with code, commands, paths, `$` or backticks on
+stdin from a heredoc with a quoted delimiter, which the shell passes as written, or in a file:
 
 ```bash
 otti session prompt --prompt-file - SESSION_ID <<'EOF'
@@ -896,6 +902,35 @@ accepted. When the input was accepted but the status can't be read afterwards, t
 `answer-questions`, `answer-env-request` and `dismiss-request` take `--worker`, `--move-to`, `--model`, `--effort`,
 `--provider`, `--group` and `--request-id` as `session prompt` does.
 
+**Drafts.** `session draft` saves a message in a session as a draft for the user to send, instead of sending it. The
+user sees each draft as a chip above the chat's composer, where they read it, edit it, send it or
+discard it. Nothing runs until the user sends a draft, and only the user sends one, from the chat: once sent, it is the
+user's message. Use it for a prompt the user should review before anything runs, in any session the user owns, an
+agent's own (`"$OTTI_SESSION_ID"`) included; `session start --draft` makes one the first message of a new session.
+
+- The draft's text is given as a prompt's is (words, `-`, or `--prompt-file`; see **Prompt text** above), and a draft
+  saved with otti carries text only: file references in its text work as in a prompt. A draft holds at most 256,000
+  characters, and a session at most 50 drafts.
+- `--model`, `--effort` and `--provider` choose the model the message is sent with, as for `session prompt` (an
+  effort alone: the model the session runs on now, at that effort); without them, a new draft names no model.
+  `--worker <label>` is the worker it is sent to: sending it to another worker than the session's moves the session
+  there, as the chat's worker menu does (unlike `session prompt --worker`, which only checks). Without it, a new
+  draft goes to the session's worker.
+- The output names the draft's ID. A call whose outcome is unknown prints it as a request ID: check `session drafts`,
+  then retry the identical command with `--request-id <id>`, which saves the draft once. A refusal prints only its
+  reason.
+- `--replace <draft-id>` saves a new version of a draft in place of the revision it reads first, so a change made
+  meanwhile is refused, never overwritten. The new version keeps the draft's model, worker and files unless
+  `--model`, `--effort`, `--provider` or `--worker` name others. `--discard <draft-id>` withdraws a draft; one that is
+  gone already (sent or discarded) is reported, and nothing changes.
+- An agent replaces or withdraws only the drafts it saved, and only until the user changes one: the user's change makes
+  the draft theirs. Any other attempt is refused with the reason.
+- **`session drafts`** lists a session's drafts, newest first: each one's ID, revision, when it was last saved, who
+  wrote it (the user, or the agent session that saved it, by its name and the start of its ID, marked `edited by` the
+  user once they changed it), the model and worker it names, and its first line. `--json` gives every field and the
+  whole text. Output read with a person's own credential calls the user `you`. Only the session's owner reads its
+  drafts, with their own credential or an agent's; a teammate reading a shared session never sees them.
+
 **The model a session runs on.** `session status` prints the model, effort and provider the conversation's head runs
 on (`Model:`, `Effort:` and `Provider:` lines; `model` in `--json`): what its next model step uses, and what a resume,
 or a prompt without `--model` and `--effort`, keeps. They are those the latest input on the path to the selected head
@@ -954,6 +989,12 @@ otti session start --workspace "Check which workers are connected and summarize 
 otti session prompt --delivery steer SESSION_ID "Also check the migration"
 otti session prompt --kind report PARENT_SESSION_ID "Previs 2 is rendered: renders/previs-2.mp4"
 otti session prompt --move-to my-mac SESSION_ID "Run the macOS tests"
+otti session draft --prompt-file - SESSION_ID <<'EOF'
+Review the migration in `drizzle/` before we ship it.
+EOF
+otti session drafts SESSION_ID
+otti session draft --discard DRAFT_ID SESSION_ID
+otti -p my-project session start --worker WORKER_LABEL --worktree main --draft "Triage the new issues"
 otti -s SESSION_ID answer-questions -a1 "Recipe Collection" -a2 - < answer.md
 otti -s SESSION_ID dismiss-request --note "Answered in my message"
 otti session stop SESSION_ID --subagents continue

@@ -47,6 +47,8 @@ import {
   COMPACTION_INSTRUCTIONS_MAX_CHARS,
   R5DCTL_GROUP_CHOICES,
   R5DCTL_PARENT_CHOICES,
+  R5DCTL_SESSION_DRAFT_MAX_CHARS,
+  R5DCTL_SESSION_DRAFTS_MAX,
   R5DCTL_STOP_REASON_MAX_CHARS,
   R5DCTL_SUBAGENT_CHOICES,
   type R5dctlBranchChoice,
@@ -126,6 +128,10 @@ import {
   type R5dctlSessionDescription,
   type R5dctlSessionDetachResponse,
   type R5dctlSessionDismissResponse,
+  type R5dctlSessionDraft,
+  type R5dctlSessionDraftDiscardResponse,
+  type R5dctlSessionDraftSaveResponse,
+  type R5dctlSessionDraftsResponse,
   type R5dctlSessionRequestsResponse,
   type R5dctlUserRequestStatus,
   type R5dctlSessionEvent,
@@ -247,6 +253,7 @@ type CommandExecutionPlan =
   | { kind: "teams"; command: R5dctlTeamsCommand }
   | { kind: "work-items"; command: R5dctlWorkItemsCommand }
   | { kind: "requests"; command: R5dctlRequestsCommand }
+  | { kind: "drafts"; command: R5dctlDraftCommand }
   | { kind: "search"; input: R5dctlSearchInput }
   | { kind: "conversation-files"; command: R5dctlConversationFilesCommand }
   | {
@@ -419,11 +426,14 @@ const AGENT_MESSAGE_KIND_HELP = AGENT_MESSAGE_KINDS.map((kind, index) =>
 
 const SESSION_RUN_HELP_TEXT = [
   "Usage:",
-  '  r5dctl -p <project> session start --worker <label> --worktree <branch> [--model <id>] [--effort <effort>] [--provider <name>] [-f|--follow|--watch] [--tools] [--parent-session <session-id>] ("<prompt>"|-|--prompt-file <path>)',
-  '  r5dctl -p <project> session start --worker <label> --new-worktree <branch> --source worktree:<branch>|remote:<branch> [--working-tree carry|clean] [--wait|--no-wait] [--model <id>] [--effort <effort>] [--provider <name>] [-f|--follow|--watch] [--tools] [--parent-session <session-id>] ("<prompt>"|-|--prompt-file <path>)',
-  '  r5dctl session start --workspace [--worker <label>] [--model <id>] [--effort <effort>] [--provider <name>] [-f|--follow|--watch] [--tools] [--parent-session <session-id>] ("<prompt>"|-|--prompt-file <path>)',
+  '  r5dctl -p <project> session start --worker <label> --worktree <branch> [--model <id>] [--effort <effort>] [--provider <name>] [-f|--follow|--watch] [--tools] [--parent-session <session-id>] [--draft] ("<prompt>"|-|--prompt-file <path>)',
+  '  r5dctl -p <project> session start --worker <label> --new-worktree <branch> --source worktree:<branch>|remote:<branch> [--working-tree carry|clean] [--wait|--no-wait] [--model <id>] [--effort <effort>] [--provider <name>] [-f|--follow|--watch] [--tools] [--parent-session <session-id>] [--draft] ("<prompt>"|-|--prompt-file <path>)',
+  '  r5dctl session start --workspace [--worker <label>] [--model <id>] [--effort <effort>] [--provider <name>] [-f|--follow|--watch] [--tools] [--parent-session <session-id>] [--draft] ("<prompt>"|-|--prompt-file <path>)',
   "  r5dctl session status <session-id>",
   '  r5dctl session prompt [--worker <label>|--move-to <label>] [--model <id>] [--effort <effort>] [--provider <name>] [--delivery queue|steer|force] [--kind <kind>] [--sender <name>] [--group all|this] [--request-id <uuid>] <session-id> ("<prompt>"|-|--prompt-file <path>)',
+  '  r5dctl session draft [--model <id>] [--effort <effort>] [--provider <name>] [--worker <label>] [--replace <draft-id>] [--request-id <uuid>] <session-id> ("<prompt>"|-|--prompt-file <path>)',
+  "  r5dctl session draft --discard <draft-id> <session-id>",
+  "  r5dctl session drafts <session-id>",
   "  r5dctl session stop <session-id> [--subagents stop|continue] [--parent tell|quiet] [--reason <text>]",
   "  r5dctl session detach <session-id>",
   "  r5dctl session resume <session-id> --confirm [--group all|this] [--request-id <id>]",
@@ -482,6 +492,16 @@ const SESSION_RUN_HELP_TEXT = [
   "or write it to a file for --prompt-file <path>. An answer (-a1 -), --context - and --note - read stdin the same way, one",
   "text per command. Text from stdin or a file is UTF-8 without NUL characters and is sent without its leading and trailing",
   "whitespace; an empty one sends nothing. Retrying with --request-id needs the same text again.",
+  "draft saves a message in a session as a draft for the user to send, instead of sending it: the user sees it as a chip",
+  "above the chat's composer, and reads it, edits it, sends it or discards it there. Nothing runs until",
+  "the user sends it, and only the user sends a draft: once sent, it is the user's message. An agent replaces a draft",
+  "(--replace <draft-id>, which reads its current revision first) or withdraws it (--discard <draft-id>) only when it saved",
+  "the draft and the user hasn't changed it since: the user's change makes a draft theirs. --model, --effort and --provider",
+  "choose the model it is sent with, as for prompt, and --worker <label> the worker it is sent to: sending it to another",
+  "worker than the session's moves the session there, as the chat's worker menu does. A draft from r5dctl carries text only,",
+  `given as a prompt's is; file references in it work as in a prompt. A session holds at most ${R5DCTL_SESSION_DRAFTS_MAX} drafts. drafts lists a`,
+  "session's drafts, newest first, with who wrote each. start --draft creates the session with the prompt as its draft:",
+  "nothing runs until the user sends it from the chat, so it takes no -f/--follow/--watch, --tools or scheduling.",
   "claim takes atomic ownership of a topic within the session's project branch (one winner; a losing call prints the holder and expiry).",
   "With --notify a losing call also registers the session to be woken when the claim is released, expires or its implicit holder is",
   "idle: call `wait`, and on the claim_released wake retry the claim (claims stay first-come; other waiters may win, then register again).",
@@ -824,20 +844,21 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
   {
     section: "sessions",
     usage:
-      '-p <project> session start --worker <label> (--worktree <branch>|--new-worktree <branch> --source worktree:<branch>|remote:<branch> [--working-tree carry|clean] [--wait|--no-wait]) [--model <id>] [--effort <effort>] [--provider <name>] [-f|--follow|--watch] [--tools] [--parent-session <session-id>] ("<prompt>"|-|--prompt-file <path>)',
+      '-p <project> session start --worker <label> (--worktree <branch>|--new-worktree <branch> --source worktree:<branch>|remote:<branch> [--working-tree carry|clean] [--wait|--no-wait]) [--model <id>] [--effort <effort>] [--provider <name>] [-f|--follow|--watch] [--tools] [--parent-session <session-id>] [--draft] ("<prompt>"|-|--prompt-file <path>)',
     description:
       "Start an ordinary agent session on an explicit existing or new worktree. Schedule an existing worktree with --delay <10m>, --schedule <ISO timestamp>, or --cron <expression> [--timezone <IANA zone>]. Scheduled starts reject follow/tools and new worktrees. A new worktree is created in the request first, like `create branch`: from --source worktree:<branch>, that branch as the server last synchronized it (from an agent's shell, as the agent's worker has it now), with its uncommitted changes unless --working-tree clean is passed; --source remote:<branch> is fetched from the remote when the branch is created. " +
       `--new-worktree names the branch it creates. When its source never synchronized yet or storage restarts: ${WAIT_FLAGS_HELP} ${BRANCH_NAME_RULE} ` +
       "--parent-session links it like start_subagent: the parent is notified when the run finishes. " +
       "--model <id> names a model that get models lists (else the project and branch's default model runs it), --effort <effort> one of its efforts (else its default effort), and --provider <name> its provider, needed only when two enabled providers offer the same model ID. " +
+      "--draft creates the session with the prompt as its draft instead of sending it: the user sees it as a chip above the chat's composer and reads it, edits it, sends it or discards it there; nothing runs until the user sends it, and once sent it is the user's message. The output names the draft (draft in --json). With --draft, -f/--follow/--watch, --tools, --delay, --schedule and --cron are refused. " +
       "The prompt is its words, - to read it from stdin, or --prompt-file <path> (- for stdin), as for session prompt: a prompt with code, commands, paths, $ or backticks goes on stdin from a heredoc with a quoted delimiter (<<'EOF') or in a file, since the shell expands those inside double quotes.",
   },
   {
     section: "sessions",
     usage:
-      'session start --workspace [--worker <label>] [--model <id>] [--effort <effort>] [--provider <name>] [-f|--follow|--watch] [--tools] [--parent-session <session-id>] ("<prompt>"|-|--prompt-file <path>)',
+      'session start --workspace [--worker <label>] [--model <id>] [--effort <effort>] [--provider <name>] [-f|--follow|--watch] [--tools] [--parent-session <session-id>] [--draft] ("<prompt>"|-|--prompt-file <path>)',
     description:
-      "Start a workspace agent session across your account workspace (without a project or worktree). Omit --worker when you have a default worker or a single live workspace worker. Mutually exclusive with -p, --worktree and --new-worktree. Supports --model, --effort, --provider, -f/--follow/--watch, --tools, --parent-session, and prompt text, - or --prompt-file <path>.",
+      "Start a workspace agent session across your account workspace (without a project or worktree). Omit --worker when you have a default worker or a single live workspace worker. Mutually exclusive with -p, --worktree and --new-worktree. Supports --model, --effort, --provider, -f/--follow/--watch, --tools, --parent-session, --draft (the prompt becomes the new session's draft, and nothing runs until the user sends it from the chat, as for a project's session start), and prompt text, - or --prompt-file <path>.",
   },
   {
     section: "sessions",
@@ -879,6 +900,29 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
       'session prompt [--worker <label>|--move-to <label>] [--model <id>] [--effort <effort>] [--provider <name>] [--delivery queue|steer|force] [--kind <kind>] [--sender <name>] [--group all|this] [--request-id <uuid>] <session-id> ("<prompt>"|-|--prompt-file <path>)',
     description:
       `Prompt a session: steer after the next tool result, ending a wait (default); queue a follow-up for after the recipient's whole turn (a wait does not end a turn, so that can be hours); or force in place of the current tool round. The prompt is its words, - to read it from stdin, or --prompt-file <path> (- for stdin). Inside double quotes the shell expands $VAR, \`…\` and $(…) before r5dctl runs, and replaces a substitution that fails by nothing while the command still runs, so pass a message with code, commands, paths, $ or backticks on stdin from a heredoc with a quoted delimiter, which the shell leaves as written (r5dctl session prompt --prompt-file - <session-id> <<'EOF', the message, then EOF on a line of its own), or in a file. Text from stdin or a file is UTF-8 without NUL characters; an empty one sends nothing. The prompt reaches the session on the worker it runs on now and never moves it; the receipt names that worker. --worker <label> only checks: when the session runs on another worker the prompt is refused, nothing delivered or moved. --move-to <label> moves an idle or stopped session to that worker first; the receipt says it moved, and so does the message the recipient's agent reads. A command prompting its own session ($OTTI_SESSION_ID) is how a long command wakes the agent that started it once its turn has ended, since a run's exit wakes an agent only while it waits. The first output line says how it was delivered. The session keeps its current model and effort; --model and --effort deliberately change them, so omit them in reports to another agent. An idle unfinished session may require explicit continuation or confirmation of interrupted tools. Blocked delivery reports the saved message/queue ID and reason; inspect the existing queue in the session UI instead of sending duplicates. --kind says what the message asks of its recipient: ${AGENT_MESSAGE_KIND_HELP}; a message that mixes them takes the kind that asks the most. The recipient reads the kind in the message's header, and when its context is reset, its fresh context quotes word for word the latest direction, question or answer of the session that started it and the messages the model writing its summary chose to keep, never a notification; a message without --kind from the starting session counts as a direction. The recipient sees the verified sender session id; --sender only adds a display title of at most ${MESSAGE_SENDER_MAX_LENGTH} characters (in an agent shell it defaults to the session's name, shortened to fit). A refusal prints only its reason: nothing was accepted. A call whose outcome is unknown (no answer, or a server error) prints its request ID: check session status, then retry the identical command with --request-id <id> so the prompt is delivered at most once. An unavailable status on its receipt still means the prompt was accepted. --group is needed when a Stop that reached other sessions too holds the session (it was stopped together with them): --group all continues every one of them (each resumes, goes back to waiting or back to idle, and the stop notices they left are removed), --group this only this session, which reads that the others stay stopped. Without it the prompt is refused, nothing accepted; session status lists the sessions stopped together. --group all is refused where it would run interrupted tool calls again: session resume --confirm --group all confirms them.`,
+  },
+  {
+    section: "sessions",
+    usage:
+      'session draft [--model <id>] [--effort <effort>] [--provider <name>] [--worker <label>] [--replace <draft-id>] [--request-id <uuid>] <session-id> ("<prompt>"|-|--prompt-file <path>)',
+    description:
+      "Save a message in a session as a draft for the user to send, instead of sending it: the user sees it as a chip above the chat's composer, and reads it, edits it, sends it or discards it there. Nothing runs until the user sends it, and only the user sends a draft, from the chat: once sent it is the user's message, which the session's agent reads as the user's. Use it for a prompt the user should review before anything runs, in any session the user owns, an agent's own ($OTTI_SESSION_ID) included; session start --draft makes one a new session's first message. The output names the draft's ID. " +
+      "--replace <draft-id> saves a new version of a draft in place of the revision it reads first: a change made meanwhile is refused, never overwritten. The new version keeps the draft's model, worker and files unless --model, --effort, --provider or --worker name others. An agent replaces a draft, or withdraws it with --discard, only when it saved the draft and the user hasn't changed it since: the user's change makes a draft theirs. " +
+      "--model, --effort and --provider choose the model the message is sent with, as for session prompt (an effort alone: the model the session runs on now, at that effort); without them, a new draft names no model. --worker <label> is the worker it is sent to: sending it to another worker than the session's moves the session there, as the chat's worker menu does (session prompt's --worker only checks); without it, a new draft goes to the session's worker. " +
+      "A draft from r5dctl carries text only: file references in its text work as in a prompt. The text is its words, - to read it from stdin, or --prompt-file <path> (- for stdin), as for session prompt: text with code, commands, paths, $ or backticks goes on stdin from a heredoc with a quoted delimiter (r5dctl session draft --prompt-file - <session-id> <<'EOF', the text, then EOF on a line of its own) or in a file, since the shell expands those inside double quotes. " +
+      `A session holds at most ${R5DCTL_SESSION_DRAFTS_MAX} drafts, and a draft at most ${R5DCTL_SESSION_DRAFT_MAX_CHARS.toLocaleString("en-US")} characters. A refusal prints only its reason: nothing was saved. A call whose outcome is unknown prints the draft's request ID: check session drafts, then retry the identical command with --request-id <id>, which saves the draft once.`,
+  },
+  {
+    section: "sessions",
+    usage: "session draft --discard <draft-id> <session-id>",
+    description:
+      "Withdraw a draft from a session: the chat no longer shows its chip. An agent withdraws only the drafts it saved and the user hasn't changed since. A draft that is gone already (sent or discarded) is reported, and nothing changes. session drafts lists a session's drafts with their IDs.",
+  },
+  {
+    section: "sessions",
+    usage: "session drafts <session-id>",
+    description:
+      "List a session's drafts, newest first: the messages saved for the user to send, which the chat shows as chips above its composer. Each has its ID, its revision, when it was last saved, who wrote it (the user, or the agent session that saved it, by its name and the start of its ID, marked edited by the user once the user changed it: the draft is then the user's, and the agent may no longer replace or withdraw it), the model and worker it is sent with when it names them, and its first line; --json gives every field and the whole text. Run with a person's own credential rather than an agent's, it calls the user you. Only the session's owner reads its drafts, with their own credential or an agent's: a teammate reading a shared session never sees them.",
   },
   {
     section: "sessions",
@@ -1317,6 +1361,8 @@ type R5dctlSessionStartCommon = {
   includeTools: boolean;
   parentSessionId?: string;
   requestId?: string;
+  /** `--draft`: the prompt becomes the new conversation's draft, which only its owner sends; nothing runs before. */
+  draft?: true;
 };
 
 type R5dctlSessionStartCommand =
@@ -3100,6 +3146,7 @@ export function parseSessionRunCommand(
         ["--follow", "--follow"],
         ["--watch", "--follow"],
         ["--tools", "--tools"],
+        ["--draft", "--draft"],
         ...WAIT_FLAGS,
       ]),
       "session start",
@@ -3118,6 +3165,13 @@ export function parseSessionRunCommand(
     const model = parseModel(parsed.values.get("--model"));
     const effort = parseEffort(parsed.values.get("--effort"));
     const provider = parseProvider(parsed.values.get("--provider"));
+    // A draft start runs nothing: there is nothing to follow, and it is saved now, not on a schedule.
+    const draft = parsed.booleans.has("--draft");
+    if (draft) {
+      if (parsed.booleans.has("--follow") || parsed.booleans.has("--tools"))
+        throw new CliValidationError("--draft saves the prompt for the user to send, so nothing runs to follow: leave out -f/--follow/--watch and --tools");
+      if (timing) throw new CliValidationError("--draft saves the prompt as the new session's draft now, so it takes no --delay, --schedule or --cron");
+    }
     if (workspace) {
       if (options.project) throw new CliValidationError("--workspace cannot be combined with --project/-p");
       if (worktree || newWorktree) throw new CliValidationError("--workspace cannot be combined with --worktree or --new-worktree");
@@ -3140,6 +3194,7 @@ export function parseSessionRunCommand(
         follow: parsed.booleans.has("--follow"),
         includeTools: parsed.booleans.has("--tools"),
         ...(parentSessionId ? { parentSessionId } : {}),
+        ...(draft ? { draft } : {}),
       };
     }
     const project = requireValue(options.project, "--project/-p or --workspace is required for `session start`");
@@ -3165,6 +3220,7 @@ export function parseSessionRunCommand(
       follow: parsed.booleans.has("--follow"),
       includeTools: parsed.booleans.has("--tools"),
       ...(parentSessionId ? { parentSessionId } : {}),
+      ...(draft ? { draft } : {}),
       ...(worktree
         ? { worktree }
         : (() => {
@@ -3909,6 +3965,231 @@ export async function executeWorkItemsCommand(client: Pick<R5dctlClient, "sessio
     human: (response.removed ? `Removed work item ${command.url} from session ${response.sessionId}.\n`
       : `Session ${response.sessionId} has no work item with the URL ${command.url}; nothing was removed.\n`) + renderSessionWorkItems(response),
   };
+}
+
+/**
+ * `session draft` (a new draft, `--replace` or `--discard`) and `session drafts`: a conversation's drafts, messages
+ * saved for its owner to send. Only the owner sends a draft, from the chat; an agent's credential saves, replaces and
+ * withdraws only its own drafts, until the owner changes them (the server decides, and the command prints its refusal).
+ */
+export type R5dctlDraftCommand =
+  | { action: "list"; sessionId: string }
+  | {
+      action: "save";
+      sessionId: string;
+      /** Its words, or stdin or a file to read it from before anything is sent. */
+      message: R5dctlMessageText;
+      /** The draft to replace: its current revision is read first. Omitted: a new draft. */
+      replace?: string;
+      model?: string;
+      effort?: ModelEffort;
+      provider?: string;
+      /** The worker the message is sent to; omitted: a new draft's goes to the conversation's, a replacement keeps the
+       * draft's. */
+      worker?: string;
+      /** A new draft's ID, reused after an uncertain answer so that the draft is saved once. */
+      requestId?: string;
+    }
+  | { action: "discard"; sessionId: string; draftId: string };
+
+/** The flags of a draft's content, which `--discard` takes none of. */
+const DRAFT_CONTENT_FLAGS = ["--model", "--effort", "--provider", "--worker", "--replace", "--request-id", "--prompt-file"] as const;
+
+/** `session draft ...` and `session drafts ...`: `args` starts with the command's name. */
+export function parseSessionDraftCommand(args: string[]): R5dctlDraftCommand {
+  if (args[0] === "drafts") {
+    const parsed = parseCommandOperands(args.slice(1), new Set(), new Map(), "session drafts");
+    const sessionId = requireValue(parsed.positionals[0], "Session id is required for `session drafts`");
+    if (parsed.positionals.length > 1) throw new CliValidationError(`Unexpected session drafts argument: ${parsed.positionals[1]}`);
+    return { action: "list", sessionId };
+  }
+  const parsed = parseCommandOperands(args.slice(1), new Set([...DRAFT_CONTENT_FLAGS, "--discard"]), new Map(), "session draft", 1);
+  const sessionId = requireValue(parsed.positionals[0], "Session id is required for `session draft`");
+  if (sessionId === "-") throw new CliValidationError("Name the session before the draft's text: r5dctl session draft <session-id> -");
+  const discard = parsed.values.get("--discard");
+  if (discard !== undefined) {
+    if (parsed.positionals.length > 1 || parsed.values.has("--prompt-file"))
+      throw new CliValidationError("--discard withdraws a draft and takes no text: r5dctl session draft --discard <draft-id> <session-id>");
+    const content = DRAFT_CONTENT_FLAGS.filter((flag) => parsed.values.has(flag));
+    if (content.length) throw new CliValidationError(`--discard withdraws a draft, so it takes no ${content.join(", ")}`);
+    return { action: "discard", sessionId, draftId: discard };
+  }
+  const message = parsePromptText(parsed.positionals.slice(1), parsed.values.get("--prompt-file"), "session draft");
+  const replace = parsed.values.get("--replace");
+  const requestId = parseRequestId(parsed.values.get("--request-id"));
+  if (replace !== undefined && requestId)
+    throw new CliValidationError("--request-id names a new draft, and --replace keeps the ID of the draft it replaces: leave out one of them");
+  const model = parseModel(parsed.values.get("--model"));
+  const effort = parseEffort(parsed.values.get("--effort"));
+  const provider = parseProvider(parsed.values.get("--provider"));
+  const worker = parsed.values.get("--worker");
+  return {
+    action: "save",
+    sessionId,
+    message,
+    ...(replace !== undefined ? { replace } : {}),
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
+    ...(provider ? { provider } : {}),
+    ...(worker ? { worker } : {}),
+    ...(requestId ? { requestId } : {}),
+  };
+}
+
+/**
+ * Whose words a draft command's output uses for the conversation's owner: "you" for a person's own credential, "the
+ * user" for an agent's, whose reader is not the owner.
+ */
+export type R5dctlDraftReader = R5dctlOperationReader;
+
+/** Text someone else wrote (a draft, a session's name), as one printable line: control and bidirectional
+ * formatting characters can't act on the terminal or reorder the line. */
+function printableLine(text: string): string {
+  // eslint-disable-next-line no-control-regex
+  return text.replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, " ").replace(/\s+/g, " ").trim();
+}
+
+/** A draft's first line with text, cut to `max` characters, as the chat's chip names it. */
+export function draftTitle(message: string, max = 80): string {
+  const line = printableLine(message.split("\n").find((part) => part.trim()) ?? "");
+  return line.length > max ? `${line.slice(0, max - 1).trimEnd()}…` : line;
+}
+
+/** A session as the draft commands name it: its ID, and its name when it has one. */
+function draftSessionLabel(session: Pick<R5dctlSessionDescription, "id" | "name">): string {
+  const name = session.name ? printableLine(session.name) : "";
+  return name ? `${session.id} (${name})` : session.id;
+}
+
+/** Who wrote a draft: the owner, or the agent session that saved it (its name and the start of its ID). */
+function draftAuthorLabel(draft: R5dctlSessionDraft, reader: R5dctlDraftReader): string {
+  const owner = reader === "agent" ? "the user" : "you";
+  if (!draft.author) return owner;
+  const name = draft.author.sessionName ? printableLine(draft.author.sessionName) : "";
+  return `agent ${name ? `"${name}" ` : ""}(${draft.author.sessionId.slice(0, 8)})${draft.editedByOwner ? `, edited by ${owner}` : ""}`;
+}
+
+/** The model and worker a draft is sent with, when it names them. */
+function draftSelection(draft: Pick<R5dctlSessionDraft, "context" | "workerLabel">): string[] {
+  const { model, effort } = draft.context ?? {};
+  return [
+    ...(model ? [`model ${model}${effort ? ` at ${effort} effort` : ""}`] : effort ? [`${effort} effort`] : []),
+    ...(draft.workerLabel ? [`worker ${draft.workerLabel}`] : []),
+  ];
+}
+
+/** What `session drafts` prints: each draft with its ID, revision, last save, writer, model and worker, and its
+ * first line. The whole text is in `--json`. */
+export function renderSessionDrafts(response: R5dctlSessionDraftsResponse, reader: R5dctlDraftReader = "person"): string {
+  const session = draftSessionLabel(response.session);
+  if (!response.drafts.length) return `Session ${session} holds no drafts.\n`;
+  const lines = [
+    `Drafts of session ${session}, newest first. ${reader === "agent" ? "The user sends, edits or discards them" : "Send, edit or discard them"} in the chat, where they are chips above the composer:`,
+  ];
+  for (const draft of response.drafts) {
+    const files = draft.attachments?.length ? [`${counted(draft.attachments.length, "file")} attached`] : [];
+    const details = [...draftSelection(draft), ...files];
+    lines.push(
+      `- ${draft.id}: revision ${draft.revision}, saved ${formatQueuedAt(draft.updatedAt)} by ${draftAuthorLabel(draft, reader)}${details.length ? `; ${details.join(", ")}` : ""}`,
+      `    ${draftTitle(draft.message) || "(no text)"}`,
+    );
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+/** Who sends a draft, as the draft commands' output says it. */
+function draftSender(reader: R5dctlDraftReader): string {
+  return reader === "agent"
+    ? "Nothing runs until the user sends it from the chat, where it is a chip above the composer that they read, edit or discard; once sent, it is their message."
+    : "Nothing runs until you send it from the chat, where it is a chip above the composer that you can also edit or discard.";
+}
+
+/** What `session draft` prints: the draft it saved, or the one a retry found. */
+export function renderDraftSaved(response: R5dctlSessionDraftSaveResponse, options: { replaced?: boolean; reader?: R5dctlDraftReader } = {}): string {
+  const { draft } = response;
+  const session = draftSessionLabel(response.session);
+  const headline = options.replaced
+    ? `Replaced draft ${draft.id} in session ${session}: revision ${draft.revision}.`
+    : response.created
+      ? `Saved draft ${draft.id} in session ${session}.`
+      : `Draft ${draft.id} was saved in session ${session} already: this retry saved nothing new (revision ${draft.revision}).`;
+  const selection = draftSelection(draft);
+  const lines = [
+    headline,
+    draftSender(options.reader ?? "person"),
+    ...(selection.length ? [`Sent with: ${selection.join(", ")}`] : []),
+    `Next: ${cli()} session drafts ${response.session.id}`,
+  ];
+  return `${lines.join("\n")}\n`;
+}
+
+/** What `session draft --discard` prints. */
+export function renderDraftDiscarded(response: R5dctlSessionDraftDiscardResponse): string {
+  const session = draftSessionLabel(response.session);
+  return response.discarded
+    ? `Discarded draft ${response.draftId} from session ${session}: the chat no longer shows it.\n`
+    : `Session ${session} holds no draft ${response.draftId}: it was sent or discarded already, or never saved there. Nothing changed.\n`;
+}
+
+/** A drafts request's failure: an older server lacks the routes (its generic 404); any other failure prints its
+ * refusal, or the hint when its outcome is unknown (`withRequestHint`). */
+function draftFailure(error: unknown, command: string, hint: string): Error {
+  if (isUnsupportedServerRoute(error)) return new Error(`This server does not support \`${command}\` yet. Update the server.`, { cause: error });
+  return withRequestHint(error, hint, "input");
+}
+
+export async function executeDraftCommand(
+  client: { sessions: Pick<R5dctlClient["sessions"], "drafts" | "saveDraft" | "discardDraft"> },
+  command: R5dctlDraftCommand,
+  options: { reader?: R5dctlDraftReader } = {},
+): Promise<{ data: unknown; human: string }> {
+  const reader = options.reader ?? "person";
+  // A read changes nothing, so its failure needs no hint.
+  const readDrafts = (name: string) =>
+    client.sessions.drafts(command.sessionId).catch((error: unknown) => {
+      throw isUnsupportedServerRoute(error) ? draftFailure(error, name, "") : error;
+    });
+  if (command.action === "list") {
+    const response = await readDrafts("session drafts");
+    return { data: response, human: renderSessionDrafts(response, reader) };
+  }
+  if (command.action === "discard") {
+    const response = await client.sessions.discardDraft(command.sessionId, command.draftId).catch((error: unknown) => {
+      throw draftFailure(error, "session draft --discard",
+        `Discarding draft ${command.draftId}: the outcome is unknown. Run the same command again: it discards the draft, or says that it is gone already.`);
+    });
+    return { data: response, human: renderDraftDiscarded(response) };
+  }
+  const message = await readMessageText(command.message, "The draft");
+  if (message.length > R5DCTL_SESSION_DRAFT_MAX_CHARS)
+    throw new CliValidationError(`A draft holds at most ${R5DCTL_SESSION_DRAFT_MAX_CHARS.toLocaleString("en-US")} characters; this one has ${message.length.toLocaleString("en-US")}. Nothing was saved.`);
+  const content = {
+    message,
+    ...(command.model ? { model: command.model } : {}),
+    ...(command.effort ? { effort: command.effort } : {}),
+    ...(command.provider ? { provider: command.provider } : {}),
+    ...(command.worker ? { worker: command.worker } : {}),
+  };
+  if (command.replace !== undefined) {
+    // The revision it replaces is the one it reads now: a change made meanwhile is refused, never overwritten.
+    const { session, drafts } = await readDrafts("session draft --replace");
+    const current = drafts.find((draft) => draft.id === command.replace);
+    if (!current)
+      throw new CliValidationError(
+        `Session ${draftSessionLabel(session)} holds no draft ${command.replace}: it was sent or discarded, or never saved there (${cli()} session drafts ${session.id} lists its drafts). Nothing was saved.`,
+      );
+    const response = await client.sessions.saveDraft(command.sessionId, { id: current.id, expectedRevision: current.revision, ...content }).catch((error: unknown) => {
+      throw draftFailure(error, "session draft --replace",
+        `Replacing draft ${current.id} (revision ${current.revision}): it may have been saved. Check ${cli()} session drafts ${command.sessionId}: when the draft holds your text, it was; otherwise run the same command again.`);
+    });
+    return { data: response, human: renderDraftSaved(response, { replaced: true, reader }) };
+  }
+  const id = command.requestId ?? randomUUID();
+  const response = await client.sessions.saveDraft(command.sessionId, { id, expectedRevision: null, ...content }).catch((error: unknown) => {
+    throw draftFailure(error, "session draft",
+      `Draft request: ${id}. It may have been saved: check ${cli()} session drafts ${command.sessionId} before retrying, and retry only the identical command with --request-id ${id}, which saves it once.`);
+  });
+  return { data: response, human: renderDraftSaved(response, { reader }) };
 }
 
 /**
@@ -6546,6 +6827,8 @@ export type R5dctlCommandResponse = Partial<Omit<R5dctlSessionObservation, "chil
   model?: unknown;
   /** `session status`: what a Stop and a continuation of the session need; older servers omit it. */
   choices?: R5dctlSessionChoices;
+  /** `session start --draft`: the draft the prompt became; older servers omit it. */
+  draft?: unknown;
   /** `session resume --group all`: what each session stopped together with it did. */
   group?: R5dctlGroupContinueResult;
 };
@@ -6623,24 +6906,43 @@ function pushWorktreeOriginLines(lines: string[], session: R5dctlCommandResponse
   lines.push(`Working tree: ${mode}${detail ? ` (${detail})` : ""}`);
 }
 
-export function renderSessionRunStart(session: R5dctlCommandResponse): string {
+export function renderSessionRunStart(session: R5dctlCommandResponse, options: { draftRequested?: boolean; reader?: R5dctlOperationReader } = {}): string {
   const isWorkspace =
     ((session as { session?: { projectId?: unknown } }).session?.projectId === null) ||
     responseString(session, "sessionPath")?.startsWith("/workspace/chat/") === true;
-  const lines = [
-    `Session: ${responseString(session, "sessionId") ?? "(unknown)"}`,
+  const draft = startDraftOf(session.draft);
+  const sessionId = responseString(session, "sessionId");
+  const lines: string[] = [];
+  // A draft start ran nothing: its first line says what became of the prompt.
+  if (draft)
+    lines.push(
+      `Draft: ${draft.id}: the prompt is the new session's draft. Nothing runs until ${options.reader === "agent" ? "the user sends it" : "you send it"} from the chat, where it is a chip above the composer.`,
+    );
+  else if (options.draftRequested)
+    lines.push(
+      `Warning: the server answered without a draft, so it may not support --draft and may have run the prompt: check ${cli()} session status ${sessionId ?? "<session-id>"}.`,
+    );
+  lines.push(
+    `Session: ${sessionId ?? "(unknown)"}`,
     `Status: ${formatStatusValue(session.status) ?? (session.statusUnavailable ? "unavailable" : "queued")}`,
     isWorkspace ? "Scope: workspace" : `Worktree: ${responseString(session, "branchName") ?? "(provisioning)"}`,
-  ];
+  );
   pushWorktreeOriginLines(lines, session);
   lines.push(`Worker: ${responseString(session, "worker") ?? "(unassigned)"}`);
   const sessionUrl = responseString(session, "url") ?? responseString(session, "sessionUrl");
   if (sessionUrl) lines.push(`URL: ${sessionUrl}`);
   lines.push(...formatSessionWarningLines(session));
-  const sessionId = responseString(session, "sessionId");
-  if (session.statusUnavailable) lines.push(formatStatusUnavailable(session.statusUnavailable, "The session was created and its prompt accepted", sessionId));
-  if (sessionId) lines.push("", `Next: ${cli()} session status ${sessionId}`);
+  if (session.statusUnavailable)
+    lines.push(formatStatusUnavailable(session.statusUnavailable, draft ? "The session was created with the prompt as its draft" : "The session was created and its prompt accepted", sessionId));
+  if (sessionId) lines.push("", `Next: ${cli()} session ${draft ? "drafts" : "status"} ${sessionId}`);
   return `${lines.join("\n")}\n`;
+}
+
+/** The draft a draft start's receipt names, when it names one. */
+function startDraftOf(value: unknown): { id: string; revision: number } | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const draft = value as { id?: unknown; revision?: unknown };
+  return typeof draft.id === "string" && draft.id && typeof draft.revision === "number" ? { id: draft.id, revision: draft.revision } : undefined;
 }
 
 /** The request was accepted even though its status read failed: say so, so the caller does not repeat it. */
@@ -7164,6 +7466,8 @@ export async function dispatchSessionRunCommand(
   if (command.kind === "start") {
     const prompt = await readMessageText(command.prompt, "The prompt");
     const requestId = command.requestId ?? randomUUID();
+    // A draft start's output says what became of the prompt, in the words of whoever reads it.
+    const startRenderOptions = { ...(command.draft ? { draftRequested: true } : {}), ...(options.reader ? { reader: options.reader } : {}) };
     if (command.workspace) {
       if (!client.workspace) throw new Error("Client does not support workspace sessions");
       const workspaceInput: R5dctlWorkspaceSessionStartInput = {
@@ -7174,6 +7478,7 @@ export async function dispatchSessionRunCommand(
         ...(command.provider ? { provider: command.provider } : {}),
         requestId,
         ...(command.parentSessionId ? { parentSessionId: command.parentSessionId } : {}),
+        ...(command.draft ? { draft: true } : {}),
       };
       const data = await repeatWhileAnswerLost(
         "Starting the workspace session",
@@ -7182,7 +7487,7 @@ export async function dispatchSessionRunCommand(
       ).catch((error: unknown) => {
         throw withRequestHint(error, formatRequestRetryHint("Start", requestId), "operation");
       });
-      return { data, human: renderSessionRunStart(data) };
+      return { data, human: renderSessionRunStart(data, startRenderOptions) };
     }
     const commonInput = {
       prompt,
@@ -7205,7 +7510,7 @@ export async function dispatchSessionRunCommand(
     }
     let input: R5dctlSessionStartInput;
     if (command.worktree !== undefined) {
-      input = { ...commonInput, worktree: command.worktree };
+      input = { ...commonInput, worktree: command.worktree, ...(command.draft ? { draft: true } : {}) };
     } else if (command.newWorktree !== undefined && command.source !== undefined) {
       input = {
         ...commonInput,
@@ -7213,6 +7518,7 @@ export async function dispatchSessionRunCommand(
         source: command.source,
         workingTree: command.workingTree,
         ...(command.wait !== undefined ? { wait: command.wait } : {}),
+        ...(command.draft ? { draft: true } : {}),
       };
     } else {
       throw new Error("Session start requires an existing or new worktree");
@@ -7229,7 +7535,7 @@ export async function dispatchSessionRunCommand(
     // ran, the same request (same requestId) starts the session on it.
     const data = await printingRemoteSource(command.source, () =>
       sendUntilSettled(client, `Creating branch ${printedBranchName(command.newWorktree ?? "")} for the session`, start, () => null, waitOptions));
-    return { data, human: renderSessionRunStart(data) };
+    return { data, human: renderSessionRunStart(data, startRenderOptions) };
   }
   if (command.kind === "status") {
     const data = await client.sessions.status(command.sessionId);
@@ -9999,6 +10305,11 @@ export function resolveCommandExecution(options: GlobalOptions, rest: string[]):
       if (options.project || options.branch) throw new CliValidationError("session requests takes no -p or -b: it reads a session (-s, or an agent shell's own)");
       return { kind: "requests", command: parseSessionRequestsArgs(commandArgs.slice(1), options) };
     }
+    if (commandArgs[0] === "draft" || commandArgs[0] === "drafts") {
+      // As session prompt: the session is an argument.
+      rejectSessionRunGlobalScopes(options, false);
+      return { kind: "drafts", command: parseSessionDraftCommand(commandArgs) };
+    }
     if (commandArgs[0] === "claim" || commandArgs[0] === "claims") {
       // The global -p/-b select a sibling checkout as the claim scope (both or
       // neither); the acting session is normalized the same way as before.
@@ -10205,6 +10516,13 @@ async function runCommand(argv: string[], diagnostic: CliInvocationDiagnostic, c
 
   if (execution.kind === "conversation-files") return await executeConversationFilesCommand(client, execution.command, options.json, connection.origin);
 
+  if (execution.kind === "drafts") {
+    // An agent's output names the conversation's owner "the user", a person's own "you".
+    const result = await executeDraftCommand(client, execution.command, { reader: operationReaderOf(connection) });
+    writeDataOutput(options.json, result.data, result.human);
+    return 0;
+  }
+
   if (execution.kind === "session-run") {
     // A prompt on stdin or in a file is read before the command says what it
     // does, so a terminal asks for it first.
@@ -10213,7 +10531,7 @@ async function runCommand(argv: string[], diagnostic: CliInvocationDiagnostic, c
       // Give immediate lifecycle feedback while the request records its
       // durable operation handle.
       if (command.kind === "start") {
-        process.stderr.write(command.timing ? "Creating schedule...\n" : "Starting session...\n");
+        process.stderr.write(command.timing ? "Creating schedule...\n" : command.draft ? "Creating the session with the prompt as its draft...\n" : "Starting session...\n");
       } else if (command.kind === "stop") {
         process.stderr.write(`Stopping session ${command.sessionId}...\n`);
       } else if (command.kind === "set-worker") {

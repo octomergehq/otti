@@ -1422,7 +1422,10 @@ export type R5dctlGroupContinueResult = {
   removedStopNoticesCount: number;
 };
 
-export type R5dctlSessionStartResponse = R5dctlSessionRunResponse | R5dctlSessionStatusUnavailable;
+export type R5dctlSessionStartResponse = (R5dctlSessionRunResponse | R5dctlSessionStatusUnavailable) & {
+  /** A start with `draft: true`: the draft its prompt became. Nothing runs until the conversation's owner sends it. */
+  draft?: R5dctlStartDraft;
+};
 export type R5dctlSessionStatusResponse = R5dctlSessionRunResponse;
 /**
  * Sent in place of the run status when a request was accepted but the session
@@ -1497,6 +1500,84 @@ export type R5dctlUserRequestStatus = {
   closedAt?: string;
 };
 export type R5dctlSessionRequestsResponse = { session: R5dctlSessionDescription; requests: R5dctlUserRequestStatus[] };
+
+/** The agent session that saved a draft with its credential, as that credential names it (never what the caller says). */
+export type R5dctlSessionDraftAuthor = { kind: "agent"; sessionId: string; sessionName?: string; workerLabel?: string };
+
+/**
+ * One of a conversation's drafts (`sessions.drafts`): a message saved instead of sent, by the conversation's owner (in
+ * the chat, or with their own credential) or by an agent with its credential. The chat shows a conversation's drafts
+ * as chips above its composer, where the owner reads, edits, sends or discards each one. Nothing
+ * runs until the owner sends a draft, and only the owner sends one, also one an agent saved: it is then the owner's
+ * message, whose input ID is the draft's `id`.
+ */
+export type R5dctlSessionDraft = {
+  /** The draft's identity: it stays across saves and is its message's input ID once it is sent. */
+  id: string;
+  /** Increases with every save: a replacement names the revision it replaces. */
+  revision: number;
+  message: string;
+  /** Files attached in the chat, each with the worker that holds it: the API attaches none, and its replacement of a
+   * draft keeps the draft's. */
+  attachments: { filename: string; worker?: { label: string; resourceId: string } }[];
+  /** The model the message is sent with: its provider connection (`provider` is the connection's kind), model ID and
+   * effort; empty when the draft names none. */
+  context: { connection?: { provider: string; connectionId: string }; model?: string; effort?: ModelEffort };
+  /** The worker the message is sent to; null: the conversation's. */
+  workerLabel: string | null;
+  /** The agent session that saved it; null: the owner wrote it. */
+  author: R5dctlSessionDraftAuthor | null;
+  /** The owner changed an agent's draft since that agent saved it: the draft is the owner's now, and the agent may no
+   * longer replace or withdraw it. */
+  editedByOwner: boolean;
+  createdAt: string;
+  updatedAt: string;
+};
+
+/** The most characters a draft's text holds, as a message's (the server's SESSION_DRAFT_MAX_CHARS). */
+export const R5DCTL_SESSION_DRAFT_MAX_CHARS = 256_000;
+
+/** The most drafts a conversation holds: a save beyond them is refused until one is sent or discarded (the server's
+ * SESSION_DRAFTS_MAX). */
+export const R5DCTL_SESSION_DRAFTS_MAX = 50;
+
+/** A conversation's drafts, newest first (`sessions.drafts`). */
+export type R5dctlSessionDraftsResponse = { session: R5dctlSessionDescription; drafts: R5dctlSessionDraft[] };
+
+/**
+ * What `sessions.saveDraft` saves. `id` is the draft's identity (a UUID), which becomes its message's input ID once the
+ * owner sends it. With `expectedRevision` null it creates draft `id`: a retry with the same `id` and content answers
+ * the draft it created (`created: false`), and the same `id` with other content is refused. A number replaces exactly
+ * that revision of draft `id`, and a revision that moved meanwhile is refused (409); a retry whose first answer was
+ * lost answers the draft it saved. `model`, `effort` and `provider` choose the model the message is sent with, resolved
+ * as for `sessions.prompt`; `worker` the worker it is sent to (null: the conversation's). What a save leaves out, a new
+ * draft doesn't name, and a replacement keeps from the draft, its files too. A draft saved with the API carries text
+ * only.
+ */
+export type R5dctlSessionDraftSaveInput = {
+  id: string;
+  expectedRevision: number | null;
+  message: string;
+  /** A model ID (`models.list`). */
+  model?: string;
+  /** One of the model's efforts; alone, the model the conversation runs on now, at that effort. */
+  effort?: ModelEffort;
+  /** The provider, needed only when two enabled providers offer the model's ID. */
+  provider?: string;
+  /** The worker the message is sent to: sending it to another worker than the conversation's moves the conversation
+   * there, as the chat's worker menu does. Null: the conversation's; omitted: as the draft has it (a new draft: the
+   * conversation's). */
+  worker?: string | null;
+};
+
+/** The draft `sessions.saveDraft` saved; `created` is false for a replacement and for a retry that found the draft. */
+export type R5dctlSessionDraftSaveResponse = { session: R5dctlSessionDescription; draft: R5dctlSessionDraft; created: boolean };
+
+/** What `sessions.discardDraft` did: `discarded` false when the draft was gone already (sent or discarded). */
+export type R5dctlSessionDraftDiscardResponse = { session: R5dctlSessionDescription; draftId: string; discarded: boolean };
+
+/** The draft a start with `draft: true` saved its prompt as: the new conversation's draft, at its first revision. */
+export type R5dctlStartDraft = { id: string; revision: number };
 export type R5dctlSessionResumeResponse = (R5dctlSessionRunResponse | R5dctlSessionStatusUnavailable) & {
   /** `restored`: with `group: "all"`, the session went back to waiting or to idle at once, without a run, and the
    * resume is `applied`; its status's generation is then still the one its Stop ended. */
@@ -1531,6 +1612,9 @@ type R5dctlSessionStartBaseInput = {
   requestId: string;
   /** Session that launched this run; it is notified when the run reaches a terminal status. */
   parentSessionId?: string;
+  /** Saves the prompt as the new conversation's draft instead of sending it: nothing runs until the conversation's owner
+   * sends it from the chat. The receipt names the draft (`draft`). */
+  draft?: boolean;
 };
 
 /** A model one of the account's enabled providers offers, by its ID, with the efforts it accepts. */
@@ -1591,6 +1675,9 @@ export type R5dctlWorkspaceSessionStartInput = {
   requestId?: string;
   /** Session that launched this run; it is notified when the run reaches a terminal status. */
   parentSessionId?: string;
+  /** Saves the prompt as the new conversation's draft instead of sending it: nothing runs until the conversation's owner
+   * sends it from the chat. The receipt names the draft (`draft`) and no input. */
+  draft?: boolean;
 };
 
 export type R5dctlWorkspaceSessionStartResponse = R5dctlSessionStartResponse & {
@@ -1603,7 +1690,8 @@ export type R5dctlWorkspaceSessionStartResponse = R5dctlSessionStartResponse & {
     createdAt: string;
     updatedAt: string;
   };
-  input: {
+  /** The prompt's input; absent for a draft start, which sent nothing. */
+  input?: {
     id: string;
     delivery: "immediate" | "queued";
     execution: "started" | "starting" | "blocked" | "queued" | "steered" | "forced" | "quiet";
@@ -4323,6 +4411,35 @@ export class R5dctlClient {
       this.request<R5dctlSessionRequestsResponse>({
         method: "GET",
         path: `/api/r5dctl/sessions/${encodeURIComponent(sessionId)}/requests`,
+      }),
+
+    /** The conversation's drafts, newest first: messages saved instead of sent, which the chat shows in its Drafts
+     * banner (`R5dctlSessionDraft`). Only the conversation's owner reads them, with their own credential or an agent's. */
+    drafts: (sessionId: string) =>
+      this.request<R5dctlSessionDraftsResponse>({
+        method: "GET",
+        path: `/api/r5dctl/sessions/${encodeURIComponent(sessionId)}/drafts`,
+      }),
+
+    /** Saves one of the conversation's drafts (`R5dctlSessionDraftSaveInput`): a new one, or a new revision of one.
+     * Nothing runs: only the conversation's owner sends a draft, from the chat, and it is then the owner's message. An
+     * agent replaces only the drafts it saved, and only until the owner changes them. Refusals answer 409 with the
+     * reason: such a replacement, a revision that moved, a conversation that holds as many drafts as it may, an `id`
+     * already used for other content or already sent as a message. */
+    saveDraft: (sessionId: string, input: R5dctlSessionDraftSaveInput) =>
+      this.request<R5dctlSessionDraftSaveResponse>({
+        method: "PUT",
+        path: `/api/r5dctl/sessions/${encodeURIComponent(sessionId)}/drafts`,
+        body: input,
+      }),
+
+    /** Discards one of the conversation's drafts, whatever its revision; one that is gone already (sent or discarded)
+     * answers `discarded: false`. An agent withdraws only the drafts it saved, and only until the owner changes them:
+     * other drafts are refused with 409. */
+    discardDraft: (sessionId: string, draftId: string) =>
+      this.request<R5dctlSessionDraftDiscardResponse>({
+        method: "DELETE",
+        path: `/api/r5dctl/sessions/${encodeURIComponent(sessionId)}/drafts/${encodeURIComponent(draftId)}`,
       }),
 
     /** The tracker items a session works on, which r5d shows as badges on it.
