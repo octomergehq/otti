@@ -20,7 +20,8 @@ original names (`@ricsam/r5d-*`), by which installed clients update themselves.
 
 ## Building
 
-You need [Bun](https://bun.sh) 1.3 or newer and Node.js 18 or newer.
+You need [Bun](https://bun.sh) 1.3 or newer and Node.js 18 or newer. The repository has no lockfile: `bun install`
+resolves every version, and `bunfig.toml` has it take only versions published at least 3 days ago.
 
 ```sh
 bun install
