@@ -153,7 +153,9 @@ export async function openPersonalRemoteRuntime(options: {
     throw error;
   }
   options.onStartupRenew?.(host.renew);
-  ledger.exec(`PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;
+  // Waits up to 5 s for a lock another connection holds for a moment (someone reading the records), as the
+  // command output ledger's connection does, rather than failing a write with SQLITE_BUSY.
+  ledger.exec(`PRAGMA busy_timeout = 5000;PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;
     CREATE TABLE IF NOT EXISTS runs(seq INTEGER PRIMARY KEY AUTOINCREMENT, operation_id TEXT NOT NULL UNIQUE, session_id TEXT NOT NULL,
       request_hash TEXT NOT NULL, argv TEXT NOT NULL, cwd TEXT NOT NULL, state TEXT NOT NULL, receipt TEXT,
       started_at TEXT NOT NULL, updated_at TEXT NOT NULL, completed_at TEXT);

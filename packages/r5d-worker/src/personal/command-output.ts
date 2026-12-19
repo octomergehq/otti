@@ -229,7 +229,10 @@ CREATE INDEX IF NOT EXISTS runs_delete ON runs (delete_at) WHERE delete_at IS NO
 
 /** Opens the ledger, made private before SQLite first opens it (its WAL and
  * shared memory take its mode). Null for a ledger a later release wrote:
- * that release's uploader owns it. */
+ * that release's uploader owns it. Its connection waits up to 5 s for a lock
+ * another connection holds for a moment (a later release's start, or someone
+ * reading the ledger), as the workspace state's does, rather than failing a
+ * tick with SQLITE_BUSY. */
 function openLedger(file: string): Database | null {
   try {
     closeSync(openSync(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (process.platform === "win32" ? 0 : constants.O_NOFOLLOW), 0o600));
@@ -241,7 +244,7 @@ function openLedger(file: string): Database | null {
     throw new Error(`${file} is not a private file of this user`);
   const db = new Database(file);
   try {
-    db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
+    db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
     const version = (db.query("PRAGMA user_version").get() as { user_version: number }).user_version;
     if (version > LEDGER_VERSION) {
       db.close();
