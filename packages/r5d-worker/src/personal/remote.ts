@@ -31,6 +31,8 @@ import { resolveWorkerShell } from "./shell";
 import { PersonalRemoteRequest, WORKER_WITHOUT_WORKSPACE } from "./remote-protocol";
 import { WORKER_COMMAND } from "../log-prefix";
 import { installationDirectory } from "./state-paths";
+import { RUN_RECORD_COMPACTION, type CommandOutputSource, type EndedRun } from "./command-output";
+import { compactSqliteStore } from "../runtime/sqlite-compaction";
 
 const sha256 = (value: Buffer | string) => createHash("sha256").update(value).digest("hex");
 const TERMINAL_STATES = new Set(["completed", "cancelled", "unknown"]);
@@ -141,9 +143,10 @@ export async function openPersonalRemoteRuntime(options: {
     throw error;
   }
   const keeper = host.keeper;
+  const runsFile = path.join(stateRoot, "runs.sqlite");
   let ledger: Database;
   try {
-    ledger = new Database(path.join(stateRoot, "runs.sqlite"));
+    ledger = new Database(runsFile);
   } catch (error) {
     await host.release();
     await releaseLock();
@@ -521,6 +524,9 @@ export async function openPersonalRemoteRuntime(options: {
           receipt = { operationId: row.operation_id, userId: grant.userId, sessionId: row.session_id, payloadHash: row.request_hash, state: "unknown", pid: null, pty: false, lane: "general",
             stdoutBytes: 0, stderrBytes: 0, stdinClosed: true, exitCode: null, signal: null, reason: "run_not_found" };
         }
+        // Deleted meanwhile (its output is with the server, command-output.ts):
+        // it is no longer reported.
+        if (closing || !runRow(row.operation_id)) continue;
       }
       const argv = JSON.parse(row.argv) as string[];
       processes.push({ operationId: row.operation_id, sessionId: row.session_id, workbenchId: "remote", state: receipt.state, argv, commandTruncated: false,
@@ -530,6 +536,58 @@ export async function openPersonalRemoteRuntime(options: {
     }
     return WorkerStateSnapshot.parse({ workbenches: [], processes });
   }
+  /**
+   * What the upload of agents' command output reads and deletes
+   * (`command-output.ts`): this remote's run records and its keepers' output.
+   * The settled runs in the order they ended are read with the index of the
+   * state report's ended runs (`runs_ended`), whose terms the queries repeat.
+   */
+  type EndedRow = RunRow & { seq: number };
+  const endedRun = (row: EndedRow): EndedRun => {
+    let argv: string[] | null = null;
+    try {
+      argv = JSON.parse(row.argv) as string[];
+    } catch {
+      // Unreadable: the upload names the command as unavailable.
+    }
+    return { runId: row.operation_id, seq: row.seq, sessionId: row.session_id, argv, cwd: row.cwd, startedAt: row.started_at, updatedAt: row.updated_at, completedAt: row.completed_at };
+  };
+  const refuseWhileClosing = () => {
+    if (closing) throw new WorkspaceError("authority_closed", "The remote is stopping", true);
+  };
+  const ENDED = "state IN ('completed','cancelled','unknown') AND receipt IS NOT NULL AND state <> 'unknown'";
+  const commandOutput: CommandOutputSource = {
+    endedRunsAfter(after, limit, through) {
+      refuseWhileClosing();
+      const rows = through
+        ? ledger.query(`SELECT * FROM runs WHERE ${ENDED} AND (completed_at, seq) > (?1, ?2) AND (completed_at, seq) <= (?3, ?4) ORDER BY completed_at, seq LIMIT ?5`).all(after.at, after.seq, through.at, through.seq, limit)
+        : ledger.query(`SELECT * FROM runs WHERE ${ENDED} AND (completed_at, seq) > (?1, ?2) ORDER BY completed_at, seq LIMIT ?3`).all(after.at, after.seq, limit);
+      return (rows as EndedRow[]).map(endedRun);
+    },
+    endedRunsBefore(before, limit) {
+      refuseWhileClosing();
+      const rows = (before.at !== null
+        ? ledger.query(`SELECT * FROM runs WHERE ${ENDED} AND (completed_at, seq) < (?1, ?2) ORDER BY completed_at DESC, seq DESC LIMIT ?3`).all(before.at, before.seq, limit)
+        : []) as EndedRow[];
+      // A remote records every run's end: none comes without one.
+      return rows.map(endedRun);
+    },
+    endedRun(run) {
+      refuseWhileClosing();
+      const row = ledger.query("SELECT * FROM runs WHERE operation_id=?").get(run.runId) as EndedRow | null;
+      return row ? endedRun(row) : null;
+    },
+    read: (run, stdoutOffset, stderrOffset, maxBytes, ordered) =>
+      track(() => host.client.poll(runIdentity(run.sessionId, run.runId), stdoutOffset, stderrOffset, maxBytes, { ordered })),
+    discard: (runs, forget) => track(() => host.client.discard(runs.map((run) => runIdentity(run.sessionId, run.runId)), forget)),
+    forget: (runs) =>
+      track(async () => {
+        ledger.transaction(() => {
+          for (const run of runs) ledger.query("DELETE FROM runs WHERE operation_id=? AND state IN ('completed','cancelled')").run(run.runId);
+        })();
+      }),
+    compact: () => (closing ? null : { name: "runs.sqlite", result: compactSqliteStore(ledger, runsFile, RUN_RECORD_COMPACTION), limits: RUN_RECORD_COMPACTION }),
+  };
   let closed: Promise<void> | undefined;
   return {
     grant,
@@ -542,6 +600,8 @@ export async function openPersonalRemoteRuntime(options: {
     currentState,
     /** A remote holds no workspace, so it publishes nothing. */
     publicationState: () => null,
+    /** What the upload of agents' command output reads and deletes. */
+    commandOutput,
     /** Nor has it anything to publish before its removal. */
     async prepareRemoval(): Promise<WorkerRemovalProblem[]> {
       if (closing) throw new WorkspaceError("authority_closed", "The remote is stopping, so it was not removed", true);

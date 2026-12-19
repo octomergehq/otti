@@ -46,6 +46,8 @@ import { CLIENT_CUTOVER_CAPABILITY, CLIENT_REGISTRY_CAPABILITY, clientPackageReg
 import { ClientConnectionError, ClientCredentialError, PERSONAL_LABEL_HELD, PERSONAL_RESOURCE_ALREADY_LIVE, clientConfigUsesNewName, clientConfigValues, defaultClientConfigPath, missingClientCredentialMessage, refusedClientCredentialMessage, resolveClientConnection, type ClientCredential } from "@ricsam/r5d-api/client-connection";
 import { clientCommandName, currentClientLaunch, reportedClientLaunch } from "@ricsam/r5d-api/client-launch";
 import { AGENT_OTTI_CAPABILITY, OTTI_NAMES_CAPABILITY } from "@ricsam/r5d-api/command-names";
+import { COMMAND_OUTPUT_POLL_FIELD, COMMAND_OUTPUT_PROTOCOL, COMMAND_OUTPUT_UPLOAD_CAPABILITY } from "@ricsam/r5d-api/command-output";
+import { COMMAND_OUTPUT_LEDGER, startCommandOutputUploader, type CommandOutputUploader } from "./command-output";
 import type { LifeVestLink } from "../life-vest/link";
 import { WORKER_COMMAND, WORKER_LOG, workerNamed } from "../log-prefix";
 declare const __R5D_CONTENT_DIGEST__: string;
@@ -778,6 +780,9 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     [OTTI_NAMES_CAPABILITY]: true,
     // `remove`: it stops for good and deletes its data directory when asked.
     [WORKER_REMOVAL_CAPABILITY]: true,
+    // Uploads its agents' command output once a command ended, while the
+    // server announces that it keeps it (`commandOutput`).
+    [COMMAND_OUTPUT_UPLOAD_CAPABILITY]: true,
   } as Record<string, boolean> : { [ARTIFACT_TRANSFER_FAST_CHUNKS_CAPABILITY]: true, [ARTIFACT_TRANSFER_LARGE_CHUNKS_CAPABILITY]: true, transientReads: true, workerState: true, updateClis: true, durableWorkspace: true, fileWalk: true, fileSearch: true, agentFileReads: true, gitReceipts: true, publishReceipts: true, workerDrain: true, [CLIENT_CUTOVER_CAPABILITY]: true, [CLIENT_REGISTRY_CAPABILITY]: true, [TERMINAL_STREAM_CAPABILITY]: true, artifactTransfers: true, ownedArtifacts: true, artifactSource: true, artifactSync: true, artifactZstd: ARTIFACT_ZSTD_SUPPORTED,
     // Applies the command slots its owner chooses and reports its load.
     [WORKER_COMMAND_SLOTS_CAPABILITY]: true,
@@ -845,7 +850,10 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     [WORKER_WORKSPACE_SNAPSHOTS_ONLY_CAPABILITY]: true,
     // `remove`: it publishes what it can, stops for good and deletes its data
     // directory when asked.
-    [WORKER_REMOVAL_CAPABILITY]: true };
+    [WORKER_REMOVAL_CAPABILITY]: true,
+    // Uploads its agents' command output once a command ended, while the
+    // server announces that it keeps it (`commandOutput`).
+    [COMMAND_OUTPUT_UPLOAD_CAPABILITY]: true };
   /** The latest publication cycle's state for the poll metadata, bound
    * to this process's boot id; null until a cycle completes. */
   const publicationState = (): WorkerPublicationState | null => {
@@ -1469,7 +1477,31 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
       tcp: activeRuntime.tcp,
     });
   };
-  type PollResponse = { actions?: PersonalQueuedAction[]; clientRelease?: unknown; clientCutover?: unknown; clientRegistry?: unknown; workspace?: unknown; forwardStream?: unknown };
+  type PollResponse = { actions?: PersonalQueuedAction[]; clientRelease?: unknown; clientCutover?: unknown; clientRegistry?: unknown; workspace?: unknown; forwardStream?: unknown; [COMMAND_OUTPUT_POLL_FIELD]?: unknown };
+  /** The upload of agents' command output (`command-output.ts`): started
+   * once a poll answer announces that the server keeps it, and told every
+   * answer's announcement, without which it uploads and deletes nothing. A
+   * ledger that cannot be opened is tried again 10 minutes later; one a later
+   * release wrote is left alone. */
+  let commandOutput: CommandOutputUploader | null = null, commandOutputFailedAt = 0;
+  const observeCommandOutput = (announced: boolean) => {
+    if (announced && !commandOutput && !stopped && Date.now() - commandOutputFailedAt >= 10 * 60_000) {
+      try {
+        commandOutput = startCommandOutputUploader({
+          file: path.join(root, COMMAND_OUTPUT_LEDGER),
+          source: activeRuntime.commandOutput,
+          post: async (body, signal, timeoutMs) =>
+            (await request<{ result?: unknown }>(`${endpoint}/output`, { instanceId: identity.instanceId, ...body }, timeoutMs, AbortSignal.any([signal, halt.signal]))).result,
+          log,
+        });
+        if (!commandOutput) commandOutputFailedAt = Number.POSITIVE_INFINITY;
+      } catch (error) {
+        commandOutputFailedAt = Date.now();
+        log(`uploading command output could not start (${safeError(error)}${error instanceof Error && error.message ? `: ${error.message.replace(/\s+/g, " ").slice(0, 200)}` : ""}); it is tried again in 10 minutes`);
+      }
+    }
+    commandOutput?.observe(announced);
+  };
   const poll = async () => {
     if (Date.now() - lastReceiptReconciliation >= 5000) {
       lastReceiptReconciliation = Date.now();
@@ -1749,6 +1781,8 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
       if ("clientCutover" in response) updates?.observeCutover(response.clientCutover, grant.installationId, response.clientRegistry);
       if ("clientRelease" in response) updates?.observe(response.clientRelease, grant.installationId, response.clientRegistry);
       if (response.forwardStream === true) startForwards();
+      // Agents' command output goes to the server while it says it keeps it.
+      observeCommandOutput(response[COMMAND_OUTPUT_POLL_FIELD] === COMMAND_OUTPUT_PROTOCOL);
       // Once the first answer named the release the environment wants (and
       // any cutover), which the updater then keeps, with the keeper settled
       // (started, adopted or replaced): the releases nothing needs any more
@@ -1830,6 +1864,9 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
      * data directory, as it reported it; any other close answers null. */
     async close(closeOptions: { handover?: boolean; update?: boolean; keepRuns?: boolean; consoleClosed?: Promise<number> } = {}): Promise<WorkerRemovalReport | null> {
       stopped = true;
+      // The upload of command output never holds a stop: one in flight is
+      // abandoned, and the next start goes on from its ledger.
+      commandOutput?.close();
       // Its poll loop ends now: the life vest stops expecting it to turn.
       lifeVest?.phase("stopping");
       // A user stop cancels the poll in flight and the loop's pauses at once,

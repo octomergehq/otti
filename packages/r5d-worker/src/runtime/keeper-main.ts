@@ -56,6 +56,8 @@ export async function runPersonalKeeper(configFile: string) {
       lastContact = Date.now();
     },
     shutdown: () => stop("shutdown requested"),
+    // What the executor does by itself, such as compacting its store.
+    log,
   });
   function stop(reason: string) {
     if (stopping) return;

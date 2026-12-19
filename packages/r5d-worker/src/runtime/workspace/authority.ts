@@ -12,8 +12,9 @@ import { canonicalJson, OperationEnvelope, operationPayloadHash, RuntimeId } fro
 import { HISTORY_DIVERGED_AFTER_RESTORE_CODE, HISTORY_RESTORE_UNKNOWN_CODE, RESET_UNFINISHED_CODE } from "@ricsam/r5d-api/worker-state";
 import { foldedPathRelation } from "@ricsam/r5d-api/branch-names";
 import { STORAGE_LIMITS, GitOid, BranchName, safeTreePath, StorageId } from "./storage-wire";
-import { ExecutorError, isDefiniteStartRejection, NUL_INPUT_UNSUPPORTED_MESSAGE, PROCESS_STOP_GRACE_MS, RELEASE_UNSUPPORTED_MESSAGE, ShellPayload, type PollResult, type ReleaseResult, type RunIdentity, type RunReceipt, type StopReason, type StreamFrame } from "../protocol";
+import { DISCARD_UNSUPPORTED_MESSAGE, ExecutorError, isDefiniteStartRejection, NUL_INPUT_UNSUPPORTED_MESSAGE, PROCESS_STOP_GRACE_MS, RELEASE_UNSUPPORTED_MESSAGE, ShellPayload, type DiscardResult, type PollResult, type ReleaseResult, type RunIdentity, type RunReceipt, type StopReason, type StreamFrame } from "../protocol";
 import type { ExecutorSubscription } from "../client";
+import type { SqliteCompaction, SqliteCompactionLimits } from "../sqlite-compaction";
 import {
   ApprovedWorkbench,
   WorkspaceConfig,
@@ -25,7 +26,7 @@ import {
   type WorkspaceState,
   type ApprovedWorkbench as ApprovedWorkbenchInput,
 } from "./contracts";
-import { WorkspaceStateStore, WORKSPACE_STATE_DATABASE } from "./state-store";
+import { WorkspaceStateStore, WORKSPACE_STATE_DATABASE, type EndedRunPosition, type EndedRunRecord } from "./state-store";
 import { resolveWorkbenchRecord } from "./state-conversion";
 import { lockBusyMessage, workspaceLockOwner, WORKSPACE_LOCK } from "./lock";
 import { SessionArtifactStore, SessionArtifactChunk, RESERVED_ARTIFACT_ENV, sessionArtifactMetrics } from "./artifacts";
@@ -115,6 +116,21 @@ type Bench = { config: ReturnType<typeof ApprovedWorkbench.parse>; state: Worksp
  * record names the run (`record`: a request for a run on a
  * conversation's previous worker names no checkout). */
 export type RunLocation = "workbench" | "record";
+/** A settled run as its record holds it, for the upload of command output
+ * (`WorkspaceAuthority.endedRunsAfter`): its run ID (the keeper's operation
+ * ID), where it stands in the order runs ended (`completedAt`, `seq`), its
+ * checkout and conversation, and what the lists show of it. */
+export type EndedRunInfo = {
+  runId: string;
+  seq: number;
+  workbenchId: string;
+  sessionId: string | null;
+  argv: string[] | null;
+  cwd: string | null;
+  startedAt: string | null;
+  updatedAt: string | null;
+  completedAt: string | null;
+};
 /** How a checkout reaches its project's history: `storage` is the
  * history-scoped client when the server offers that scope (any workspace
  * worker, any checkout), else the conversation-scoped one; `gitProtocol`
@@ -1037,7 +1053,10 @@ export class WorkspaceAuthority {
           receipt = {operationId:entry.operationId,userId:manifest.userId,sessionId,payloadHash:entry.run.payloadHash,state:"unknown",pid:null,pty:false,lane:"general",stdoutBytes:0,stderrBytes:0,stdinClosed:true,exitCode:null,signal:null,reason:"run_not_found"};
         }
       }
-      const metadata = this.store.run(entry.workbenchId,entry.operationId)!;
+      const metadata = this.store.run(entry.workbenchId,entry.operationId);
+      // Deleted while this report was read (its output is with the server,
+      // personal/command-output.ts): it is simply no longer reported.
+      if (!metadata) continue;
       const argv = (metadata.argv ?? ["[command metadata unavailable]"]).slice(0,128).map(value => value.slice(0,4096));
       result.push({operationId:entry.operationId,sessionId,workbenchId:entry.workbenchId,state:receipt.state,argv,
         commandTruncated:!!metadata.argv && (metadata.argv.length>128 || metadata.argv.some(value => value.length>4096)),
@@ -1046,6 +1065,82 @@ export class WorkspaceAuthority {
         stdoutBytes:receipt.stdoutBytes,stderrBytes:receipt.stderrBytes});
     }
     return result;
+  }
+
+  /**
+   * Settled runs of every checkout in the order they ended, after `after`
+   * (up to `through` when it is given) or, with `endedRunsBefore`, before a
+   * position, the latest first: what the upload of command output takes on
+   * (`personal/command-output.ts`). Each names its conversation (a record from
+   * before runs carried their session belongs to its workbench's; null when
+   * neither is known), command line, directory and times.
+   */
+  endedRunsAfter(after: { at: string; seq: number }, limit: number, through?: { at: string; seq: number }): EndedRunInfo[] {
+    return this.store.endedRunsAfter(after, limit, through).map((record) => this.endedRunInfo(record));
+  }
+  endedRunsBefore(before: EndedRunPosition, limit: number): EndedRunInfo[] {
+    return this.store.endedRunsBefore(before, limit).map((record) => this.endedRunInfo(record));
+  }
+  /** One run's record, as `endedRunsAfter` gives it; null when it has none. */
+  endedRun(workbenchId: string, operationId: string): EndedRunInfo | null {
+    const record = this.store.endedRun(workbenchId, operationId);
+    return record ? this.endedRunInfo(record) : null;
+  }
+  private endedRunInfo({ seq, workbenchId, operationId, run }: EndedRunRecord): EndedRunInfo {
+    const manifest = this.benches.get(workbenchId)?.config;
+    return {
+      runId: operationId, seq, workbenchId, sessionId: run.sessionId ?? manifest?.sessionId ?? null, argv: run.argv ?? null, cwd: run.cwd ?? manifest?.cwd ?? null,
+      startedAt: run.startedAt ?? null, updatedAt: run.updatedAt ?? null, completedAt: run.completedAt ?? null,
+    };
+  }
+  /** Reads a run's output by its own record, for the upload of command
+   * output: a `poll` with the route's fence, from its checkout's record
+   * whichever conversation it belongs to. It never attaches a terminal and
+   * records nothing of the run. */
+  async readRun(workbenchId: string, operationId: string, stdoutOffset: number, stderrOffset: number, maxBytes: number, options: { ordered?: boolean } = {}): Promise<PollResult> {
+    return this.action(async () => {
+      const b = this.benches.get(workbenchId), record = b ? this.store.run(workbenchId, operationId) : null;
+      if (!b || !record) throw new WorkspaceError("run_not_found", "No run with this operation id was admitted on this worker", true);
+      const identity = { userId: b.config.userId, sessionId: record.sessionId ?? b.config.sessionId };
+      await this.owned();
+      const route = await this.route(b, identity);
+      return route.client.poll({ operationId, ...identity, fence: route.workerFence }, stdoutOffset, stderrOffset, maxBytes, { ordered: options.ordered });
+    });
+  }
+  /** Deletes settled runs' output in the keeper, and with `forget` their
+   * receipts (`HostExecutorClient.discard`), with the route's fence: their
+   * output is with the server. Every keeper generation is asked
+   * (`RoutedExecutorClient.discard`). */
+  async discardRuns(runs: Array<{ operationId: string; userId: string; sessionId: string }>, forget: boolean): Promise<DiscardResult> {
+    return this.action(async () => {
+      if (!runs.length) return { discarded: [], missing: [], refused: [] };
+      await this.owned();
+      const route = await this.options.executor({ userId: runs[0]!.userId, sessionId: runs[0]!.sessionId });
+      if (route.workerFence.installationId !== this.config.installationId)
+        throw new WorkspaceError("wrong_installation", "Executor route is for another installation");
+      if (!route.client.discard) throw new WorkspaceError("discard_unsupported", DISCARD_UNSUPPORTED_MESSAGE, true);
+      return route.client.discard(runs.map((run) => ({ ...run, fence: route.workerFence })), forget);
+    });
+  }
+  /** Deletes settled runs' records and the receipts retained with them, once
+   * the keeper forgot them: each workbench's in one transaction, on its runs'
+   * queue. A live or unresolved record stays. */
+  async forgetRuns(runs: Array<{ workbenchId: string; operationId: string }>): Promise<void> {
+    const byWorkbench = new Map<string, string[]>();
+    for (const run of runs) byWorkbench.set(run.workbenchId, [...(byWorkbench.get(run.workbenchId) ?? []), run.operationId]);
+    for (const [workbenchId, operationIds] of byWorkbench)
+      await this.serialKey(`runs:${workbenchId}`, async () => {
+        this.store.transaction((tx) => {
+          for (const operationId of operationIds) tx.forgetRun(workbenchId, operationId);
+        });
+      }, false, false);
+  }
+  /** Returns the state database's free pages to the file system once enough
+   * of it is free, after deleted run records: null while the authority
+   * closes. Synchronous, so between its transactions. */
+  compactRunRecords(limits: SqliteCompactionLimits): SqliteCompaction | null {
+    if (this.closing || this.closed) return null;
+    return this.store.compact(limits);
   }
 
   async fileHistoryDates(identity: WorkspaceIdentity, file: string) {

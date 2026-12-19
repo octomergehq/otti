@@ -1,6 +1,6 @@
 import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
-import { promises as fs } from "node:fs";
+import { promises as fs, readdirSync } from "node:fs";
 import { z } from "zod";
 import { RuntimeHello, RuntimeId, OwnershipFence, canonicalJson } from "@ricsam/r5d-api/runtime-protocol";
 import { AGENT_COMMAND_DIRECTORIES, type KeeperIdentity } from "@ricsam/r5d-api/client-identity";
@@ -8,7 +8,7 @@ import { CommandSlots, DEFAULT_COMMAND_SLOTS } from "@ricsam/r5d-api/worker-capa
 import { HostExecutorClient } from "../runtime/client";
 import { tokenHash } from "../runtime/executor";
 import { EXECUTOR_CAPABILITY, EXECUTOR_CAPACITY_CAPABILITY, EXECUTOR_PIPE_TERMINAL_CAPABILITY, EXECUTOR_RELEASE_CAPABILITY, ExecutorCredential, ExecutorError, type AdapterGrant, type ExecutorStatus } from "../runtime/protocol";
-import { privateDirectory, readPrivateJson, renamePatiently } from "../runtime/storage";
+import { privateDirectory, readPrivateJson, removePatiently, renamePatiently } from "../runtime/storage";
 import { environmentName } from "../runtime/host-environment";
 import { othersMayChange } from "@ricsam/r5d-api/private-access";
 import { GitIdentity, ProjectGitAttribution } from "../runtime/workspace/git-identity";
@@ -27,8 +27,12 @@ import { WORKER_LOG } from "../log-prefix";
 
 /** How often the earlier keeper generations are looked after: one whose
  * processes ended is replaced by a keeper of this release, one that is not
- * open is opened again. */
+ * open is opened again, and one that holds no run any more is retired. */
 const KEEPER_MAINTENANCE_MS = 30_000;
+/** A retired generation's directory is renamed to this prefix before it is
+ * deleted, so that a deletion that does not finish (a stop, a program that
+ * holds a file on Windows) is finished by a later pass. */
+const RETIRED_GENERATION_PREFIX = ".retired-";
 /** At most this often an earlier generation's lapsed authority asks for a new
  * epoch (`needsNewEpoch`). */
 const KEEPER_EPOCH_RETRY_MS = 5 * 60_000;
@@ -53,6 +57,8 @@ type Generation = {
    * stale fence (its authority lapsed) and whether the log said so; null while
    * it renews. */
   refused: { reason: string; since: number; stale: boolean; logged: boolean } | null;
+  /** It is being retired: its authority is no longer renewed. */
+  retiring?: boolean;
 };
 
 export const PersonalWorkerGrant = z
@@ -542,9 +548,9 @@ export async function openPersonalExecutorHost(options: {
      * rotation gives every keeper (`needsNewEpoch`). */
     function renewPrevious(generation: Generation, next: PersonalWorkerGrant) {
       generation.nextGrant = next;
-      if (generation.renewal || stopped) return;
+      if (generation.renewal || stopped || generation.retiring) return;
       generation.renewal = (async () => {
-        while (generation.nextGrant) {
+        while (generation.nextGrant && !generation.retiring) {
           const grantToApply = generation.nextGrant;
           generation.nextGrant = null;
           try {
@@ -552,8 +558,9 @@ export async function openPersonalExecutorHost(options: {
             if (generation.refused?.logged) log(`the keeper of ${generation.name} (an earlier generation) renews its authority again`);
             generation.refused = null;
           } catch (error) {
-            // A host that stops (or detaches) ends its renewals: nothing to say.
-            if (stopped) return;
+            // A host that stops (or detaches) ends its renewals: nothing to
+            // say; nor about a generation that is being retired.
+            if (stopped || generation.retiring) return;
             const reason = error instanceof ExecutorError ? error.code : error instanceof Error ? error.message : String(error);
             // A keeper this process started on an existing store refuses the
             // epoch of the store's lapsed authority until it gets the next one,
@@ -687,11 +694,104 @@ export async function openPersonalExecutorHost(options: {
      * another release whose processes have all ended is replaced by one of
      * this release in the same state directory, which answers for its
      * finished commands (and reads its store without the older release's
-     * costs); a generation whose keeper is not open is opened again. New
+     * costs); a keeper of this release that holds no run any more is retired
+     * (`retire`); a generation whose keeper is not open is opened again. New
      * commands never wait for it.
      */
     let maintaining = false;
     const order = (name: string) => generations.previous.indexOf(name);
+    /** Retired generations' sockets beside the root (Windows) whose deletion
+     * failed, tried again every pass. */
+    const retiredSockets = new Set<string>();
+    /** Deletes a retired generation's directory: renamed aside first
+     * (`RETIRED_GENERATION_PREFIX`), so that a deletion that does not finish
+     * is finished by a later pass, whichever process makes it. On Windows
+     * its socket beside the root goes too. */
+    function removeGenerationFiles(name: string) {
+      const aside = path.join(root, `${RETIRED_GENERATION_PREFIX}${name}-${randomBytes(4).toString("hex")}`);
+      try {
+        renamePatiently(path.join(root, name), aside);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+      if (process.platform === "win32") retiredSockets.add(keeperSocketPath(root, name));
+      removeRetiredLeftovers(true);
+    }
+    /** What retirements left behind: directories renamed aside and Windows
+     * sockets whose deletion did not finish. `strict` throws the first
+     * failure, for the retirement that is under way; a later pass only tries
+     * again. */
+    function removeRetiredLeftovers(strict = false) {
+      let failure: unknown;
+      const attempt = (remove: () => void) => {
+        try {
+          remove();
+          return true;
+        } catch (error) {
+          failure ??= error;
+          return false;
+        }
+      };
+      let entries: string[] = [];
+      attempt(() => {
+        entries = readdirSync(root).filter((entry) => entry.startsWith(RETIRED_GENERATION_PREFIX));
+      });
+      for (const entry of entries) attempt(() => removePatiently(path.join(root, entry), { recursive: true }));
+      for (const socket of [...retiredSockets]) if (attempt(() => removePatiently(socket))) retiredSockets.delete(socket);
+      if (strict && failure) throw failure;
+    }
+    /**
+     * Retires an earlier generation whose keeper, of this release, runs no
+     * process and holds no run any more (`status.runs` 0): every run it had
+     * was forgotten once its output was with the server
+     * (`personal/command-output.ts`). Its keeper stops, the generations file
+     * stops naming it (made durable before anything is deleted), and its
+     * directory is deleted (on Windows also its socket beside the root).
+     * Answers whether it retired it. A keeper that does not stop is opened
+     * again by the next pass, and a file that cannot be written leaves the
+     * generation named, to be retired by a later pass: nothing of it is
+     * deleted before.
+     */
+    async function retire(generation: Generation): Promise<boolean> {
+      const status = await generation.keeper.status().catch(() => null);
+      const live = status ? Object.values(status.active ?? {}).reduce((sum, count) => sum + count, 0) : null;
+      if (!status || status.keeper?.version !== version || live !== 0 || status.runs !== 0 || status.unknown !== 0) return false;
+      generation.retiring = true;
+      generation.nextGrant = null;
+      await generation.renewal?.catch(() => undefined);
+      const keeperName = generation.keeper.pid ? `keeper ${generation.keeper.pid}` : "keeper";
+      const drop = () => {
+        const index = previous.indexOf(generation);
+        if (index >= 0) previous.splice(index, 1);
+      };
+      try {
+        await generation.keeper.shutdown();
+      } catch (error) {
+        // It may still run: the next pass adopts it again (or starts a
+        // keeper there), and tries its retirement again.
+        drop();
+        unopened.add(generation.name);
+        throw error;
+      }
+      drop();
+      const next: KeeperGenerations = { ...generations, previous: generations.previous.filter((name) => name !== generation.name) };
+      try {
+        writeKeeperGenerations(root, next);
+      } catch (error) {
+        // Still named: the next pass starts a keeper there, and retires it again.
+        unopened.add(generation.name);
+        throw error;
+      }
+      generations = next;
+      let leftover = "";
+      try {
+        removeGenerationFiles(generation.name);
+      } catch (error) {
+        leftover = `; deleting its files did not finish (${error instanceof Error ? error.message : String(error)}) and is tried again every ${KEEPER_MAINTENANCE_MS / 1000} s`;
+      }
+      log(`retired ${generation.name}, an earlier keeper generation that held no command any more: its ${keeperName} stopped and its directory was deleted${leftover}`);
+      return true;
+    }
     maintenance = setInterval(() => {
       if (maintaining || stopped) return;
       maintaining = true;
@@ -707,6 +807,15 @@ export async function openPersonalExecutorHost(options: {
           previous.splice(previous.indexOf(generation), 1);
           unopened.add(generation.name);
         }
+        for (const generation of [...previous]) {
+          if (stopped) return;
+          if (generation.keeper.version !== version || generation.keeper.liveRuns !== 0) continue;
+          await retire(generation).catch((error: unknown) => {
+            log(`${generation.name}, an earlier keeper generation that holds no command any more, was not retired (${error instanceof Error ? error.message : String(error)}); it is tried again in ${KEEPER_MAINTENANCE_MS / 1000} s`);
+          });
+        }
+        if (stopped) return;
+        removeRetiredLeftovers();
         for (const name of [...unopened]) {
           if (stopped) return;
           try {

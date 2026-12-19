@@ -44,6 +44,20 @@ export const EXECUTOR_RELEASE_CAPABILITY = "host-release-v1";
  * `maxBytes` of it. Callers send `ordered` and `tail` only to an executor
  * that advertises this; an older one refuses unknown fields. */
 export const EXECUTOR_OUTPUT_ORDER_CAPABILITY = "host-output-order-v1";
+/** Discarding settled runs' output: `discard` deletes each settled run's
+ * output files, order, rotation and host rows, and with `forget` its receipt
+ * too, once the worker's server keeps the output (`personal/command-output.ts`).
+ * `status.runs` counts the receipts the store holds. A client sends `discard`
+ * only to an executor that advertises this; an older one refuses unknown
+ * commands. */
+export const EXECUTOR_DISCARD_CAPABILITY = "host-output-discard-v1";
+/** Why a discard was refused for a keeper without
+ * `EXECUTOR_DISCARD_CAPABILITY` (`discard_unsupported`): an adopted keeper of
+ * an earlier release, which a start replaces once it is idle. */
+export const DISCARD_UNSUPPORTED_MESSAGE =
+  "This worker's keeper predates discarding a command's output, so nothing was deleted. It is replaced the next time the worker starts with no process running.";
+/** The most runs one `discard` names. */
+export const DISCARD_MAX_RUNS = 256;
 /** A native Windows keeper that runs PowerShell 7, Windows PowerShell and cmd
  * commands by their own rules (`shell-command.ts`).
  * A keeper without it would start `pwsh.exe -c …` as an ordinary program,
@@ -237,6 +251,11 @@ export const ExecutorCommand = z.discriminatedUnion("method", [
   // Releases a run whose processes could not be confirmed stopped:
   // `HostExecutor.release`. Advertised as `host-release-v1`.
   z.object({ method: z.literal("release"), run: RunIdentity }).strict(),
+  // Deletes settled runs' output (and with `forget` their receipts):
+  // `HostExecutor.discard`. An adapter's runs are authorized as its polls
+  // are; the controller names runs of its users. Advertised as
+  // `host-output-discard-v1`.
+  z.object({ method: z.literal("discard"), runs: z.array(RunIdentity).min(1).max(DISCARD_MAX_RUNS), forget: z.boolean() }).strict(),
   // Controller only: sets the slots of the named lanes from now on.
   // Runs already admitted keep running; a lane with fewer slots than live
   // runs admits again once enough of them end. Advertised as
@@ -377,6 +396,10 @@ export type ExecutorStatus = {
    * handle. A start is refused (`capacity_busy`) once they reach `capacity`.
    * Absent from older keepers, which count `active` only. */
   held?: Record<z.infer<typeof Lane>, number>;
+  /** The receipts the store holds, settled or not: zero once every run it
+   * had was forgotten (`discard` with `forget`). At most a minute old.
+   * Absent from keepers without `host-output-discard-v1`. */
+  runs?: number;
   adapters?: AdapterRegistration[];
   keeper?: KeeperFacts;
 };
@@ -438,6 +461,18 @@ export type ActionReceipt = {
  * request released it (false: it had settled already, by itself or by an
  * earlier release). */
 export type ReleaseResult = { receipt: RunReceipt; released: boolean };
+/** A `discard`, by operation ID: the runs whose output it deleted (and
+ * with `forget` their receipts), the runs the store does not have (forgotten
+ * already, or never its own), and the runs it refused with a code
+ * (`run_not_settled`: live or unresolved). A worker's routed client
+ * (`personal/keeper-generations.ts`) leaves runs it could not ask every
+ * keeper about `unanswered`; a keeper never does. */
+export type DiscardResult = {
+  discarded: string[];
+  missing: string[];
+  refused: Array<{ operationId: string; code: string }>;
+  unanswered?: string[];
+};
 /** Frames written after a subscription's admission reply, one per line. `offset`
  * is the durable stdout offset after the frame's bytes. */
 export type StreamFrame = { event: "output"; offset: number; base64: string } | { event: "exit"; receipt: RunReceipt };

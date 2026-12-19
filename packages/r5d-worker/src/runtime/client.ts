@@ -7,6 +7,8 @@ import { privateAccessProblem } from "@ricsam/r5d-api/private-access";
 import type { OperationEnvelope, OwnershipFence } from "@ricsam/r5d-api/runtime-protocol";
 import {
   AdapterConfig,
+  DISCARD_UNSUPPORTED_MESSAGE,
+  EXECUTOR_DISCARD_CAPABILITY,
   EXECUTOR_NUL_INPUT_CAPABILITY,
   EXECUTOR_OUTPUT_ORDER_CAPABILITY,
   EXECUTOR_RELEASE_CAPABILITY,
@@ -20,6 +22,7 @@ import {
   type ActionReceipt,
   type AdapterGrant,
   type AdapterRegistration,
+  type DiscardResult,
   type ExecutorCommand,
   type InputResult,
   type Lane,
@@ -254,6 +257,15 @@ export class HostExecutorClient {
   release(run: RunIdentity) {
     if (!this.supports(EXECUTOR_RELEASE_CAPABILITY)) return Promise.reject(new ExecutorError("release_unsupported", RELEASE_UNSUPPORTED_MESSAGE));
     return this.request<ReleaseResult>({ method: "release", run });
+  }
+  /** Deletes settled runs' output (at most `DISCARD_MAX_RUNS`), and with
+   * `forget` their receipts, once the worker's server keeps it. Only an
+   * executor that advertises `host-output-discard-v1` knows the command; for
+   * an older one it is refused here (`discard_unsupported`), before anything
+   * is sent. */
+  discard(runs: RunIdentity[], forget: boolean) {
+    if (!this.supports(EXECUTOR_DISCARD_CAPABILITY)) return Promise.reject(new ExecutorError("discard_unsupported", DISCARD_UNSUPPORTED_MESSAGE));
+    return this.request<DiscardResult>({ method: "discard", runs, forget });
   }
   /** Live PTY input without a durable action: nothing to replay, nothing to poison. */
   input(run: RunIdentity, data?: string, resize?: { cols: number; rows: number }) {

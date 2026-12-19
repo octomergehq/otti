@@ -5,6 +5,7 @@ import { canonicalJson, RuntimeId } from "@ricsam/r5d-api/runtime-protocol";
 import { WorkspaceError, type WorkspaceRun, type WorkspaceState } from "./contracts";
 import { GitOid } from "./storage-wire";
 import { Lane, type RunReceipt } from "../protocol";
+import { compactSqliteStore, type SqliteCompaction, type SqliteCompactionLimits } from "../sqlite-compaction";
 
 /** The workspace authority's durable metadata and run records live in one
  * worker-local SQLite database, `<root>/state/workspace.sqlite`. It is owned
@@ -186,6 +187,12 @@ type RunRow = {
   completed_at: string | null;
 };
 const RUN_COLUMNS = "operation_id, session_id, state, payload_hash, mutating, artifact_environment, argv, cwd, started_at, updated_at, completed_at";
+/** A settled run's record in the order runs ended (`endedRunsAfter`,
+ * `endedRunsBefore`): its record's sequence number and its workbench. */
+export type EndedRunRecord = { seq: number; workbenchId: string; operationId: string; run: WorkspaceRun };
+/** Where a run stands in that order: its `completed_at` (null for a record
+ * from before ends were recorded) and its sequence number. */
+export type EndedRunPosition = { at: string | null; seq: number };
 
 function invalid(message: string): never {
   throw new WorkspaceError("invalid_state", message);
@@ -323,6 +330,18 @@ export class WorkspaceStateTransaction {
   }
   deleteRun(workbenchId: string, operationId: string) {
     this.db.query("DELETE FROM runs WHERE workbench_id = ? AND operation_id = ?").run(workbenchId, operationId);
+  }
+  /** Deletes a settled run's record with the receipt retained beside it,
+   * once its output is with the server and the keeper forgot it
+   * (`personal/command-output.ts`). A live or unresolved record stays.
+   * Answers whether it deleted one. */
+  forgetRun(workbenchId: string, operationId: string) {
+    const { changes } = this.db
+      .query("DELETE FROM runs WHERE workbench_id = ? AND operation_id = ? AND state IN ('completed', 'cancelled')")
+      .run(workbenchId, operationId);
+    // The retained receipt goes with it (its foreign key cascades).
+    if (changes) this.db.query("DELETE FROM process_receipts WHERE workbench_id = ? AND operation_id = ?").run(workbenchId, operationId);
+    return changes === 1;
   }
   recordConversion(evidence: ConversionEvidence) {
     this.db
@@ -557,6 +576,59 @@ export class WorkspaceStateStore {
     const receipt = decode(RetainedProcessReceipt, row.receipt, "terminal process receipt");
     if (receipt.operationId !== operationId) invalid("Terminal process receipt identity differs from its run");
     return receipt;
+  }
+  /**
+   * Settled runs (completed or cancelled), every workbench's, in the order
+   * they ended (`completed_at`, then `seq`): those after `after`, up to
+   * `through` (included) when it is given. The upload of command output
+   * reads the runs that end from a cursor (`personal/command-output.ts`).
+   * The `runs_current_ended` index serves it.
+   */
+  endedRunsAfter(after: { at: string; seq: number }, limit: number, through?: { at: string; seq: number }): EndedRunRecord[] {
+    const rows = (
+      through
+        ? this.db
+            .query(`SELECT seq, workbench_id, ${RUN_COLUMNS} FROM runs WHERE state IN ('completed','cancelled') AND (completed_at, seq) > (?1, ?2) AND (completed_at, seq) <= (?3, ?4) ORDER BY completed_at, seq LIMIT ?5`)
+            .all(after.at, after.seq, through.at, through.seq, limit)
+        : this.db
+            .query(`SELECT seq, workbench_id, ${RUN_COLUMNS} FROM runs WHERE state IN ('completed','cancelled') AND (completed_at, seq) > (?1, ?2) ORDER BY completed_at, seq LIMIT ?3`)
+            .all(after.at, after.seq, limit)
+    ) as Array<RunRow & { seq: number; workbench_id: string }>;
+    return rows.map((row) => ({ seq: row.seq, workbenchId: row.workbench_id, operationId: row.operation_id, run: runFromRow(row) }));
+  }
+  /** Settled runs that ended before `before`, the latest first. Records
+   * without an end time (from before it was recorded) come after every
+   * other, by `seq`: `before.at` null walks those. */
+  endedRunsBefore(before: EndedRunPosition, limit: number): EndedRunRecord[] {
+    const rows = (
+      before.at !== null
+        ? this.db
+            .query(`SELECT seq, workbench_id, ${RUN_COLUMNS} FROM runs WHERE state IN ('completed','cancelled') AND (completed_at, seq) < (?1, ?2) ORDER BY completed_at DESC, seq DESC LIMIT ?3`)
+            .all(before.at, before.seq, limit)
+        : []
+    ) as Array<RunRow & { seq: number; workbench_id: string }>;
+    if (rows.length < limit)
+      rows.push(
+        ...(this.db
+          .query(`SELECT seq, workbench_id, ${RUN_COLUMNS} FROM runs WHERE state IN ('completed','cancelled') AND completed_at IS NULL AND seq < ?1 ORDER BY seq DESC LIMIT ?2`)
+          .all(before.at === null ? before.seq : Number.MAX_SAFE_INTEGER, limit - rows.length) as Array<RunRow & { seq: number; workbench_id: string }>),
+      );
+    return rows.map((row) => ({ seq: row.seq, workbenchId: row.workbench_id, operationId: row.operation_id, run: runFromRow(row) }));
+  }
+  /** Returns the database's free pages to the file system once enough of it
+   * is free (`compactSqliteStore`): after the upload of command output
+   * deleted many run records. Synchronous, so between transactions. */
+  compact(limits: SqliteCompactionLimits): SqliteCompaction {
+    if (this.readOnly) throw new WorkspaceError("read_only", "Workspace state database is open for inspection only");
+    return compactSqliteStore(this.db, this.file, limits);
+  }
+  /** One run's record with its sequence number, as `endedRunsAfter` gives
+   * it, settled or not. */
+  endedRun(workbenchId: string, operationId: string): EndedRunRecord | null {
+    const row = this.db
+      .query(`SELECT seq, workbench_id, ${RUN_COLUMNS} FROM runs WHERE workbench_id = ? AND operation_id = ?`)
+      .get(workbenchId, operationId) as (RunRow & { seq: number; workbench_id: string }) | null;
+    return row ? { seq: row.seq, workbenchId: row.workbench_id, operationId: row.operation_id, run: runFromRow(row) } : null;
   }
   /** Records whose outcome is not settled: live and unresolved runs. */
   unsettledRuns(workbenchId: string): Array<[string, WorkspaceRun]> {

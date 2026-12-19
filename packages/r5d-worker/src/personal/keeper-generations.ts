@@ -5,7 +5,7 @@ import { z } from "zod";
 import { syncDirectory } from "@ricsam/r5d-api/private-access";
 import type { OperationEnvelope } from "@ricsam/r5d-api/runtime-protocol";
 import type { ExecutorStreamHandlers, HostExecutorClient } from "../runtime/client";
-import { EXECUTOR_OUTPUT_BATCHED_CAPABILITY, ExecutorError, WINDOWS_SOCKET_PATH_MAX, type RunIdentity, type StopReason } from "../runtime/protocol";
+import { EXECUTOR_DISCARD_CAPABILITY, EXECUTOR_OUTPUT_BATCHED_CAPABILITY, ExecutorError, WINDOWS_SOCKET_PATH_MAX, type DiscardResult, type RunIdentity, type StopReason } from "../runtime/protocol";
 import { readPrivateJson, renamePatiently } from "../runtime/storage";
 
 /**
@@ -26,12 +26,19 @@ import { readPrivateJson, renamePatiently } from "../runtime/storage";
  * `<root>/executor` is the first generation and a successor is
  * `<root>/executor-<n>`. `<root>/executor-generations.json` names the current
  * one and the earlier ones the worker still keeps, newest first; without it,
- * `executor` is the only one.
+ * `executor` is the only one. An earlier generation whose keeper of this
+ * release holds no run any more (every run's output went to the server and
+ * was forgotten, `discard`) is retired: its keeper stops, the file no longer
+ * names it, and its directory is deleted (executor-host.ts).
  */
 
 /** What this release requires of the keeper it gives new runs: an adopted
- * keeper without one of these, which still has live runs, gets a successor. */
-export const REQUIRED_KEEPER_CAPABILITIES: readonly string[] = [EXECUTOR_OUTPUT_BATCHED_CAPABILITY];
+ * keeper without one of these, which still has live runs, gets a successor.
+ * Output that never holds up the keeper (`host-output-batched-v1`), and
+ * output the worker can delete once its server keeps it
+ * (`host-output-discard-v1`): a keeper without it would keep every new run's
+ * output for as long as it is never idle. */
+export const REQUIRED_KEEPER_CAPABILITIES: readonly string[] = [EXECUTOR_OUTPUT_BATCHED_CAPABILITY, EXECUTOR_DISCARD_CAPABILITY];
 /** The capabilities a keeper lacks of those, by its executor hello. */
 export const missingKeeperCapabilities = (capabilities: readonly string[]) =>
   REQUIRED_KEEPER_CAPABILITIES.filter((capability) => !capabilities.includes(capability));
@@ -193,5 +200,51 @@ export class RoutedExecutorClient {
   }
   subscribe(run: RunIdentity, offset: number, handlers: ExecutorStreamHandlers) {
     return this.route((client) => client.subscribe(run, offset, handlers));
+  }
+  /**
+   * Deletes settled runs' output, and with `forget` their receipts, in
+   * whichever generation has them (`HostExecutorClient.discard`): the current
+   * keeper first, then the runs it does not have to each earlier generation
+   * in turn, newest first. A run is `missing` only once every generation was
+   * asked and none had it. While one could not be asked (its keeper has not
+   * taken this process's authority yet, is not open, or failed to answer),
+   * the runs the others did not have stay `unanswered`; when one of them
+   * lacks the command (an earlier release's keeper, until it is replaced),
+   * they are refused `discard_unsupported`. Only the current keeper's own
+   * failure fails the call.
+   */
+  async discard(runs: RunIdentity[], forget: boolean): Promise<DiscardResult> {
+    const { current, previous, complete } = this.routes();
+    const result: Required<DiscardResult> = { discarded: [], missing: [], refused: [], unanswered: [] };
+    let left = runs;
+    // Why a generation was not asked, when one was not.
+    const skipped: { reason: "unavailable" | "unsupported" | null } = { reason: complete ? null : "unavailable" };
+    const ask = async (client: HostExecutorClient, own: boolean) => {
+      let answer: DiscardResult;
+      try {
+        answer = await client.discard(left, forget);
+      } catch (error) {
+        if (error instanceof ExecutorError && error.code === "discard_unsupported") skipped.reason = "unsupported";
+        else if (own) throw error;
+        else skipped.reason ??= "unavailable";
+        return;
+      }
+      result.discarded.push(...answer.discarded);
+      result.refused.push(...answer.refused);
+      const missing = new Set(answer.missing);
+      left = left.filter((run) => missing.has(run.operationId));
+    };
+    if (left.length) await ask(current, true);
+    for (const route of previous) {
+      if (!left.length) break;
+      const client = route.client() ?? (await route.ready());
+      if (client) await ask(client, false);
+      else skipped.reason ??= "unavailable";
+    }
+    const ids = left.map((run) => run.operationId);
+    if (!skipped.reason) result.missing.push(...ids);
+    else if (skipped.reason === "unsupported") result.refused.push(...ids.map((operationId) => ({ operationId, code: "discard_unsupported" })));
+    else result.unanswered.push(...ids);
+    return result;
   }
 }

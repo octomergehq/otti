@@ -78,6 +78,11 @@
       "import": "./dist/mjs/command-names.mjs",
       "require": "./dist/cjs/command-names.cjs"
     },
+    "./command-output": {
+      "types": "./dist/types/command-output.d.ts",
+      "import": "./dist/mjs/command-output.mjs",
+      "require": "./dist/cjs/command-output.cjs"
+    },
     "./context-compaction": {
       "types": "./dist/types/context-compaction.d.ts",
       "import": "./dist/mjs/context-compaction.mjs",

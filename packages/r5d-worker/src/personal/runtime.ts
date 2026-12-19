@@ -35,6 +35,8 @@ import { WORKER_COMMAND, WORKER_LOG, workerNamed } from "../log-prefix";
 import type { WorkerRemovalProblem } from "@ricsam/r5d-api/worker-removal";
 import { installationDirectory } from "./state-paths";
 import { repairMovedState } from "./state-repair";
+import { RUN_RECORD_COMPACTION, type CommandOutputSource } from "./command-output";
+import { WORKSPACE_STATE_DATABASE } from "../runtime/workspace/state-store";
 
 export { PersonalWorkerGrant } from "./executor-host";
 const Workbench = z
@@ -1455,6 +1457,24 @@ export async function openPersonalWorkerRuntime(options: {
       resetProjectCheckouts,
       /** No remote: this worker holds a workspace. */
       remote: null,
+      /** What the upload of agents' command output reads and deletes
+       * (`command-output.ts`): the authority's run records, every
+       * checkout's, and the keepers' output. */
+      commandOutput: {
+        endedRunsAfter: (after, limit, through) => authority.endedRunsAfter(after, limit, through),
+        endedRunsBefore: (before, limit) => authority.endedRunsBefore(before, limit),
+        endedRun: (run) => (run.workbenchId ? authority.endedRun(run.workbenchId, run.runId) : null),
+        read: async (run, stdoutOffset, stderrOffset, maxBytes, ordered) => {
+          if (!run.workbenchId) throw new WorkspaceError("run_not_found", "The run names no checkout of this worker", true);
+          return authority.readRun(run.workbenchId, run.runId, stdoutOffset, stderrOffset, maxBytes, { ordered });
+        },
+        discard: (runs, forget) => authority.discardRuns(runs.map((run) => ({ operationId: run.runId, userId: grant.userId, sessionId: run.sessionId })), forget),
+        forget: (runs) => authority.forgetRuns(runs.flatMap((run) => (run.workbenchId ? [{ workbenchId: run.workbenchId, operationId: run.runId }] : []))),
+        compact: () => {
+          const result = authority.compactRunRecords(RUN_RECORD_COMPACTION);
+          return result && { name: WORKSPACE_STATE_DATABASE, result, limits: RUN_RECORD_COMPACTION };
+        },
+      } satisfies CommandOutputSource,
       /** The loopback connections of browser port forwards, for their live channel. */
       tcp,
       diagnostics,

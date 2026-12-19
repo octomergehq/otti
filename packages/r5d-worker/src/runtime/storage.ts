@@ -89,6 +89,23 @@ export function renamePatiently(from: string, to: string): void {
   }
 }
 
+/** Deletes a file, or a directory with everything in it (`recursive`);
+ * one that is gone needs nothing. Tried again for a moment on Windows while
+ * another program holds a file open without letting it be deleted (EPERM,
+ * EBUSY, EACCES), as `renamePatiently`. */
+export function removePatiently(path: string, options: { recursive?: boolean } = {}): void {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      rmSync(path, { force: true, recursive: options.recursive === true });
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code ?? "";
+      if (!windows || attempt >= 20 || !["EPERM", "EBUSY", "EACCES", "ENOTEMPTY"].includes(code)) throw error;
+      Bun.sleepSync(50);
+    }
+  }
+}
+
 function privateDatabase(path: string): Database {
   // SQLite copies the main file's mode when creating its journal/WAL/SHM.
   // Provision it before opening: chmod after schema writes leaves public
@@ -235,6 +252,10 @@ export class ExecutorStore {
   }
   all(): RunReceipt[] {
     return (this.db.query("SELECT receipt FROM runs").all() as { receipt: string }[]).map((row) => JSON.parse(row.receipt));
+  }
+  /** How many receipts the store holds, settled or not. */
+  count(): number {
+    return (this.db.query("SELECT COUNT(*) AS count FROM runs").get() as { count: number }).count;
   }
   /** The runs whose outcome is unknown: their processes could not be
    * confirmed stopped, or their keeper restarted. Each holds its slot. */
@@ -624,5 +645,46 @@ export class ExecutorStore {
   close(): void {
     this.db.close();
     this.lock.close();
+  }
+  /**
+   * Deletes settled runs' output (`HostExecutor.discard`): each run's files
+   * first, the current and the previous one of each stream (one that is gone
+   * needs nothing), then, in one transaction for them all, its order,
+   * rotation, host and action rows and, with `forget`, its receipt. Without
+   * `forget` the receipt stays, with every byte dropped (`stdoutDroppedBytes`
+   * at its count) and a rotation row that says so: a later read answers no
+   * output, at the end. A discard interrupted between the files and the rows
+   * leaves reads of those runs failing (`output_truncated`) until it is asked
+   * again, which finishes it. The caller checks that the runs are settled;
+   * `receipts` are updated in place.
+   */
+  discardOutput(receipts: readonly RunReceipt[], forget: boolean): void {
+    for (const receipt of receipts)
+      for (const stream of STREAMS) {
+        removePatiently(this.outputPath(receipt.operationId, stream));
+        removePatiently(this.previousPath(receipt.operationId, stream));
+      }
+    this.db.transaction(() => {
+      for (const receipt of receipts) {
+        const id = receipt.operationId;
+        this.db.query("DELETE FROM output_order WHERE run_id=?").run(id);
+        this.db.query("DELETE FROM output_rotation WHERE run_id=?").run(id);
+        this.db.query("DELETE FROM run_hosts WHERE run_id=?").run(id);
+        // Before the receipt, which they reference.
+        this.db.query("DELETE FROM actions WHERE run_id=?").run(id);
+        if (forget) {
+          this.db.query("DELETE FROM runs WHERE id=?").run(id);
+          continue;
+        }
+        for (const stream of STREAMS) {
+          const bytes = receipt[stream === "stdout" ? "stdoutBytes" : "stderrBytes"];
+          if (bytes <= 0) continue;
+          // Every byte is before the oldest one kept: a read starts at the end.
+          this.db.query("INSERT INTO output_rotation VALUES (?,?,NULL,?)").run(id, stream, bytes);
+          receipt[stream === "stdout" ? "stdoutDroppedBytes" : "stderrDroppedBytes"] = bytes;
+        }
+        this.db.query("UPDATE runs SET receipt=? WHERE id=?").run(JSON.stringify(receipt), id);
+      }
+    }).immediate();
   }
 }

@@ -1,7 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { realpathSync, rmSync, writeFileSync, lstatSync, readFileSync, closeSync } from "node:fs";
-import { isAbsolute, join, relative } from "node:path";
+import { basename, isAbsolute, join, relative } from "node:path";
 import { windowsCloseHandle, windowsExitCode, windowsOpenProcess, type WindowsHandle } from "@ricsam/r5d-api/windows-native";
 import { PtySession } from "./pty";
 import { shellSpawnArguments } from "./shell-command";
@@ -31,6 +31,7 @@ import {
   ExecutorRequest,
   EXECUTOR_CAPABILITY,
   EXECUTOR_CAPACITY_CAPABILITY,
+  EXECUTOR_DISCARD_CAPABILITY,
   EXECUTOR_LIFETIME_CAPABILITY,
   EXECUTOR_NUL_INPUT_CAPABILITY,
   EXECUTOR_OUTPUT_BATCHED_CAPABILITY,
@@ -45,6 +46,7 @@ import {
   STREAM_CHUNK_BYTES,
   ShellPayload,
   type ActionReceipt,
+  type DiscardResult,
   type ExecutorStatus,
   type KeeperFacts,
   type PollResult,
@@ -58,6 +60,7 @@ import {
   type SubscribeResult,
 } from "./protocol";
 import { ExecutorStore, openPrivateFile, privateDirectory, type OutputChunk, type OutputWrite } from "./storage";
+import { compactSqliteStore, describeSqliteCompaction, type SqliteCompactionLimits } from "./sqlite-compaction";
 import { AdapterGrantRegistry, digest } from "./releases/grants";
 import { hostEnvironment, mergeEnvironment } from "./host-environment";
 
@@ -146,6 +149,17 @@ const OUTPUT_RESUME_BYTES = 1024 * 1024;
 const OUTPUT_SYNC_MS = 2_000;
 /** How long a run's final receipt waits for its output to be durable. */
 const OUTPUT_FINAL_SYNC_WAIT_MS = 5_000;
+/** How long `status.runs`, a count of every receipt, may be: the worker asks
+ * for status every few seconds, and a store may hold hundreds of thousands of
+ * receipts. Admissions and forgetting discards keep it current meanwhile. */
+const RUN_COUNT_MAX_AGE_MS = 60_000;
+/** The store returns the pages of rows discards deleted to the file system
+ * at most this often, once at least `minFreeBytes` and half of it are free
+ * and at most `maxLiveBytes` are rows: `VACUUM` copies the live rows while it
+ * holds the keeper's thread (about 11 ms per MiB), so a store of more rows
+ * keeps its free pages for new rows until discards bring it below. */
+const STORE_COMPACTION_INTERVAL_MS = 10 * 60_000;
+const STORE_COMPACTION: SqliteCompactionLimits = { minFreeBytes: 64 * 1024 * 1024, maxLiveBytes: 8 * 1024 * 1024 };
 /** One live observer of a PTY's durable stdout, pumped from the store so a
  * replay and the live tail are the same bytes at the same offsets. */
 type Subscriber = { operationId: string; offset: number; sink: StreamSink; pumping: boolean; dirty: boolean; closed: boolean };
@@ -169,6 +183,9 @@ export type HostExecutorHooks = {
   /** Accepts the controller's `shutdown`. Called on a later turn than the one
    * resolving the reply, so the transport has written the reply first. */
   shutdown?(): void;
+  /** The owning process's log, for what the executor did by itself (a
+   * compaction of its store). Nothing is logged without it. */
+  log?(line: string): void;
 };
 
 /** Resource owner, never instantiated in a replaceable adapter. No legacy worker singleton imports. */
@@ -212,6 +229,14 @@ export class HostExecutor {
   private readonly syncTimer: ReturnType<typeof setInterval>;
   /** The store is closed: nothing is written any more. */
   private storeClosed = false;
+  /** How many receipts the store holds, and when it was counted
+   * (monotonic): `status.runs`. */
+  private runCount: { value: number; at: number } | null = null;
+  /** A discard deleted rows since the store was last compacted, when that
+   * was (monotonic), and whether a deferred compaction was logged. */
+  private compactionDue = false;
+  private compactedAt = Number.NEGATIVE_INFINITY;
+  private readonly compactionLog: { deferred?: boolean } = {};
 
   constructor(
     config: ExecutorConfig,
@@ -246,6 +271,7 @@ export class HostExecutor {
         EXECUTOR_RELEASE_CAPABILITY,
         EXECUTOR_OUTPUT_ORDER_CAPABILITY,
         EXECUTOR_OUTPUT_BATCHED_CAPABILITY,
+        EXECUTOR_DISCARD_CAPABILITY,
         ...(windows ? [EXECUTOR_WINDOWS_SHELLS_CAPABILITY] : []),
         ...(nativePty ? [EXECUTOR_PTY_CAPABILITY] : []),
       ],
@@ -266,6 +292,8 @@ export class HostExecutor {
       // So are the unresolved runs it holds no handle for, as often.
       if (!this.orphanPass && now - this.orphansCheckedAt >= CLEANUP_RETRY_MS) void this.reconcileOrphans();
       this.hangUpUnattachedTerminals();
+      // What discards deleted goes back to the file system, now and then.
+      if (this.compactionDue && now - this.compactedAt >= STORE_COMPACTION_INTERVAL_MS) this.compactStore();
       // A lapsed authority ends no run: the worker cannot reach its
       // server, and polls and stops are admitted again once it renews. A run
       // ends when the worker process itself is gone: it stopped contacting
@@ -650,6 +678,7 @@ export class HostExecutor {
         degraded: this.poisoned,
         unresolved: perLane((lane) => unresolved.filter((receipt) => receipt.lane === lane).length),
         held: perLane((lane) => this.heldSlots(lane, unresolved)),
+        runs: this.storedRuns(),
         ...(principal.role === "controller" ? { adapters: this.adapters.list() } : {}),
         ...(this.hooks.keeper ? { keeper: { ...this.hooks.keeper } } : {}),
       } satisfies ExecutorStatus;
@@ -759,6 +788,7 @@ export class HostExecutor {
         reason: null,
       };
       this.store.put(receipt); // Intent is durable before credential staging or spawn.
+      if (this.runCount) this.runCount.value++;
       const secrets = join(this.config.stateDir, "secrets", tokenHash(operation.operationId));
       // Whether a process may exist: set just before the spawn.
       let spawning = false;
@@ -929,6 +959,7 @@ export class HostExecutor {
         return receipt;
       }
     }
+    if (command.method === "discard") return this.discard(principal, command.runs, command.forget);
     const receipt = this.receipt(principal, command.run);
     if (command.method === "release") return this.release(receipt);
     if (command.method === "poll") {
@@ -1061,6 +1092,75 @@ export class HostExecutor {
       }
       return { actionId: command.actionId, state: "unknown" };
     }
+  }
+  /**
+   * Deletes settled runs' output, and with `forget` their receipts
+   * (`ExecutorStore.discardOutput`), once the worker's server keeps it
+   * (`host-output-discard-v1`). Every run is authorized first, as a poll is
+   * (the controller: a run of one of its users on this worker), so a request
+   * refused for one deletes nothing. A run the store does not have under that
+   * identity is `missing`; a live or unresolved one is refused
+   * (`run_not_settled`): its output may still grow, and it needs a stop or a
+   * release first.
+   */
+  private discard(principal: Principal, runs: RunIdentity[], forget: boolean): DiscardResult {
+    for (const run of runs) {
+      if (principal.role !== "controller") this.authorize(principal, run);
+      else {
+        this.workerFence(run.fence);
+        if (!principal.userIds.includes(run.userId)) throw new ExecutorError("forbidden");
+      }
+    }
+    const result: DiscardResult = { discarded: [], missing: [], refused: [] };
+    const settled: RunReceipt[] = [], seen = new Set<string>();
+    for (const run of runs) {
+      if (seen.has(run.operationId)) continue;
+      seen.add(run.operationId);
+      const receipt = this.store.get(run.operationId);
+      if (!receipt || receipt.userId !== run.userId || receipt.sessionId !== (run.sessionId ?? null)) result.missing.push(run.operationId);
+      else if ((receipt.state !== "completed" && receipt.state !== "cancelled") || this.active.has(run.operationId))
+        result.refused.push({ operationId: run.operationId, code: "run_not_settled" });
+      else settled.push(receipt);
+    }
+    if (!settled.length) return result;
+    this.store.discardOutput(settled, forget);
+    for (const receipt of settled) result.discarded.push(receipt.operationId);
+    if (forget && this.runCount) this.runCount.value = Math.max(0, this.runCount.value - settled.length);
+    this.compactionDue = true;
+    return result;
+  }
+  /** `status.runs`: the receipts the store holds, counted at most every
+   * RUN_COUNT_MAX_AGE_MS and kept current by admissions and forgetting
+   * discards in between. */
+  private storedRuns(): number {
+    const now = performance.now();
+    if (!this.runCount || now - this.runCount.at >= RUN_COUNT_MAX_AGE_MS) this.runCount = { value: this.store.count(), at: now };
+    return this.runCount.value;
+  }
+  /**
+   * Returns the pages of the rows discards deleted to the file system
+   * (`compactSqliteStore`), at most every STORE_COMPACTION_INTERVAL_MS, in the
+   * ordered request queue, and only while few rows are live
+   * (`STORE_COMPACTION`): it holds the keeper's thread while it runs. A
+   * failure (a full disk) leaves the store as it was, every row kept, and it
+   * is tried again an interval later.
+   */
+  private compactStore(): void {
+    this.compactionDue = false;
+    this.compactedAt = performance.now();
+    const task = this.serial.then(() => {
+      if (this.closing || this.storeClosed) return;
+      try {
+        // Named with its generation's directory: a worker may run several keepers.
+        const name = `${basename(this.config.stateDir)}/receipts.sqlite`;
+        const line = describeSqliteCompaction(name, compactSqliteStore(this.store.db, join(this.config.stateDir, "receipts.sqlite"), STORE_COMPACTION), STORE_COMPACTION, this.compactionLog);
+        if (line) this.hooks.log?.(line);
+      } catch (error) {
+        this.compactionDue = true;
+        this.hooks.log?.(`${basename(this.config.stateDir)}/receipts.sqlite compaction failed (${error instanceof Error ? error.message.replace(/\s+/g, " ").slice(0, 200) : "unknown error"}); it is unchanged, and the keeper tries again in ${STORE_COMPACTION_INTERVAL_MS / 60_000} minutes`);
+      }
+    });
+    this.serial = task.catch(() => {});
   }
   /**
    * Releases a run whose processes could not be confirmed stopped, on

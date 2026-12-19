@@ -50,7 +50,7 @@ export const WorkspaceConfig = z
   .strict();
 export type WorkspaceConfig = z.input<typeof WorkspaceConfig>;
 export type ExecutorRoute = {
-  client: Pick<HostExecutorClient, "start" | "poll" | "write" | "cancel"> & Partial<Pick<HostExecutorClient, "resize" | "subscribe" | "input" | "release">>;
+  client: Pick<HostExecutorClient, "start" | "poll" | "write" | "cancel"> & Partial<Pick<HostExecutorClient, "resize" | "subscribe" | "input" | "release" | "discard">>;
   workerFence: OwnershipFence;
 };
 export type WorkspaceIdentity = { userId: string; sessionId: string };

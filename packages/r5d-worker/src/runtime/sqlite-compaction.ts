@@ -61,3 +61,37 @@ export function compactSqliteStore(db: Database, file: string, limits: SqliteCom
   const checkpoint = db.query("PRAGMA wal_checkpoint(TRUNCATE)").get() as { busy?: unknown } | null;
   return { state: "compacted", vacuumed: vacuum, checkpointed: checkpoint?.busy === 0, before, after: sqliteStoreSize(db, file), durationMs: performance.now() - started };
 }
+
+/** `256 MiB`, `1.2 GiB`: a size in a compaction's log line. */
+function size(bytes: number): string {
+  const units = ["bytes", "KiB", "MiB", "GiB", "TiB"];
+  let value = bytes, unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit++;
+  }
+  return unit ? `${Number.isInteger(value) ? value : value.toFixed(1)} ${units[unit]}` : `${bytes} bytes`;
+}
+const duration = (ms: number) => (ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`);
+
+/**
+ * What a compaction of the store `name` did, for its process's log, or null
+ * when there is nothing to say: too few free pages, or a compaction that
+ * returned nothing. A store of more live rows than one compaction copies is
+ * said once per process (`logged.deferred`).
+ */
+export function describeSqliteCompaction(name: string, result: SqliteCompaction, limits: SqliteCompactionLimits, logged: { deferred?: boolean } = {}): string | null {
+  if (result.state === "kept") {
+    if (result.reason !== "live" || logged.deferred) return null;
+    logged.deferred = true;
+    const { size: store } = result;
+    return `${name} compaction deferred: it holds ${size((store.pages - store.freePages) * store.pageSize)} of rows beside ${size(store.freePages * store.pageSize)} of free pages, and one compaction copies at most ${size(limits.maxLiveBytes)} of rows; it runs once deleted rows bring them below that`;
+  }
+  const { before, after } = result;
+  if (!result.vacuumed && after.fileBytes >= before.fileBytes) return null;
+  const took = `${name} compacted in ${duration(result.durationMs)}`;
+  const free = ` (${before.freePages} of its ${before.pages} pages were free)`;
+  return !result.checkpointed
+    ? `${took} to ${size(after.pages * after.pageSize)}${free}; the file stays at ${size(after.fileBytes)} until a checkpoint completes, which another connection to it holds back`
+    : `${took}: it went from ${size(before.fileBytes)} to ${size(after.fileBytes)}${result.vacuumed ? free : ", finishing an earlier compaction that no checkpoint had completed"}`;
+}

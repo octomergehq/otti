@@ -121,9 +121,10 @@ other failure. A service manager can leave the worker stopped on 78 until someon
 
 A worker keeps its state in its root (`--root`, else `OTTI_WORKER_ROOT`, else `~/.local/share/otti`), in
 `personal/<key>`, where the key is a hash of the server and the label: its identity, its update store, the keeper's
-files and, for each installation of the server, its workspace (`workspace/<installation>`, which agents' shells get as
-`OTTI_ROOT`) and the authority's repositories (`workspace-authority/<installation>`). A root is used at its real path,
-so a root that is a symbolic link works.
+files, the ledger of its command output's upload (`command-output.sqlite`, below) and, for each installation of the
+server, its workspace (`workspace/<installation>`, which agents' shells get as `OTTI_ROOT`) and the authority's
+repositories (`workspace-authority/<installation>`). A root is used at its real path, so a root that is a symbolic
+link works.
 
 `otti-worker move --to <dir>` moves a stopped worker's root, with everything in it, to another directory on the same
 file system and mount, and the worker keeps its identity and workspace there:
@@ -150,6 +151,16 @@ identity, but not the agent credential; with Remote alone, none of them (restric
 a machine you do not trust, sign in with `--remote` and approve Remote only.
 
 On Windows the worker runs natively as a remote only; a worker with a workspace runs in WSL2 there.
+
+## Agents' command output
+
+While the server keeps agents' command output (it says so in every poll answer), a worker or remote uploads the
+output of each agent's command once the command ended, with its exit and what the command lists show of it; from then
+on the server answers every read of it, also while the worker is offline. A day after the server stored it, and once
+it confirmed that it still holds it, the worker deletes its own copy and its record of the command. A person's own
+terminals are not uploaded: their output is deleted from the worker 7 days after they ended. Output the server refused
+stays. The upload's progress is in `command-output.sqlite` in the worker's state directory, so a stop or an update
+loses none of it ([runtime](src/runtime/README.md#agents-command-output-kept-by-the-server)).
 
 ## The life vest
 
