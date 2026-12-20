@@ -1678,7 +1678,9 @@ export async function clientLogout(connection: ClientConnection, options: AuthRe
  * Only a sign-in saved in a configuration file is swapped: a credential given with a flag or a variable is the
  * caller's to replace. The swap runs under a lock beside the file (its real path, so clients that reach it through a
  * link share the lock), which every client of the machine takes: one client swaps, and the others find the new
- * sign-in in the file. Anything that keeps it from swapping (a server that hasn't switched, or predates the swap;
+ * sign-in in the file. A sign-in or a sign-out saved while the request runs takes no lock: the new secret is saved
+ * only while the file still holds the secret that was swapped, so what they saved stays, and the new secret goes
+ * unused. Anything that keeps it from swapping (a server that hasn't switched, or predates the swap;
  * another client holding the lock; an unreachable server) leaves the sign-in as it is: the client goes on with it and
  * tries again at its next start.
  */
@@ -1700,8 +1702,9 @@ export type CredentialSwapOutcome<T extends SwappableConnection = ClientConnecti
   /** Nothing to swap (no saved sign-in, or one in the current format), or nothing to swap for yet: the server still
    * issues the earlier format, or predates the swap. */
   | { swapped: false; reason: "not_saved" | "current" | "unavailable"; connection: T }
-  /** Left as it is: another client swapped this sign-in (a copy of it elsewhere) and uses the new secret, another
-   * client of this machine holds the lock, or the swap failed. `detail` says which. */
+  /** Left as it is: another client swapped this sign-in (a copy of it elsewhere) and uses the new secret, or the file's
+   * sign-in changed while the request ran (a sign-in or a sign-out saved meanwhile); another client of this machine
+   * holds the lock; or the swap failed. `detail` says which. */
   | { swapped: false; reason: "elsewhere" | "busy" | "failed"; detail: string; connection: T };
 
 const SWAP_LOCK_WAIT_MS = 10_000;
@@ -1816,9 +1819,20 @@ export async function swapEarlierFormatCredential<T extends SwappableConnection>
     }
     const token = typeof body?.token === "string" ? body.token : "";
     if (!isCurrentFormatAccountCredential(token)) return { swapped: false, reason: "failed", detail: `${connection.origin} answered without a credential`, connection };
-    // Read again inside the lock, so a change another writer made meanwhile (a sign-in for another server) stays.
+    // Read again inside the lock, so a change another writer made meanwhile stays: a sign-in for another server, and
+    // this server's own sign-in or sign-out, which take no lock. The new secret replaces only the secret it was issued
+    // for; when the file holds another sign-in for this server now, or none, it stays as it is, and the new secret goes
+    // unused (the earlier one keeps working until the cut, unless that sign-out revoked it).
     const config = readClientConfigFile(file);
-    writeClientConfig(file, withClientSignIn(config, file, connection.origin, { ...saved, [credential.type]: token }).config);
+    const now = clientConfigSignIn(config, file, connection.origin);
+    if (now?.[credential.type] !== credential.value)
+      return {
+        swapped: false,
+        reason: "elsewhere",
+        detail: `the sign-in to ${connection.origin} in ${file} changed while it was being swapped (signed in or out meanwhile), so it stays as it is`,
+        connection,
+      };
+    writeClientConfig(file, withClientSignIn(config, file, connection.origin, { ...now, [credential.type]: token }).config);
     return { swapped: true, by: "this", configPath: file, connection: withCredentialValue(connection, token) };
   } catch (error) {
     // The new secret is lost when it couldn't be saved: the earlier one keeps working, and the next start asks again.
