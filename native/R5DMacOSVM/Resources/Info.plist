@@ -5,11 +5,11 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleDisplayName</key>
-    <string>R5DMacOSVM</string>
+    <string>OttiMacOSVM</string>
     <key>CFBundleExecutable</key>
-    <string>R5DMacOSVM</string>
+    <string>OttiMacOSVM</string>
     <key>CFBundleIdentifier</key>
-    <string>dev.r5d.macos-vm</string>
+    <string>dev.octomerge.macos-vm</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>

@@ -6,10 +6,27 @@ import Foundation
 final class VMManager {
     private let paths: VMPaths
     private let reporter: ProgressReporter
+    /// The VMs that stay in the storage of earlier versions for now (StorageMove).
+    private let leftBehind: [String: StorageMove.LeftBehind]
+    /// The storage of earlier versions, when this command uses the default storage.
+    private let earlier: EarlierStorage?
 
-    init(paths: VMPaths, reporter: ProgressReporter) {
+    init(
+        paths: VMPaths,
+        reporter: ProgressReporter,
+        leftBehind: [String: StorageMove.LeftBehind] = [:],
+        earlier: EarlierStorage? = nil
+    ) {
         self.paths = paths
         self.reporter = reporter
+        self.leftBehind = leftBehind
+        self.earlier = earlier
+    }
+
+    /// The error for a VM that isn't in the storage: one that hasn't moved yet says why.
+    private func missing(_ name: String) -> VMError {
+        guard let earlier = leftBehind[name] else { return .missingVM("VM \(name) does not exist.") }
+        return .vmBusy("VM \(name) is still at \(StorageMove.display(earlier.path)), where earlier versions kept VMs: \(earlier.reason)")
     }
 
     func doctor() async throws {
@@ -71,6 +88,11 @@ final class VMManager {
     }
 
     func create(_ options: CreateOptions) async throws {
+        if let earlier = leftBehind[options.name] {
+            throw VMError.vmAlreadyExists(
+                "A VM named \(options.name) is still at \(StorageMove.display(earlier.path)), where earlier versions kept VMs: \(earlier.reason)"
+            )
+        }
         try paths.prepareRoots()
         let capacity = try paths.stateRoot.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
             .volumeAvailableCapacityForImportantUsage ?? 0
@@ -89,7 +111,12 @@ final class VMManager {
 
     func run(name: String) throws -> Never {
         try paths.prepareRoots()
-        let runner = try VMRunner(name: name, paths: paths, reporter: reporter)
+        let runner: VMRunner
+        do {
+            runner = try VMRunner(name: name, paths: paths, reporter: reporter)
+        } catch VMError.missingVM {
+            throw missing(name)
+        }
         return try runner.run()
     }
 
@@ -97,7 +124,7 @@ final class VMManager {
         try paths.prepareRoots()
         let bundle = try paths.bundle(for: name)
         guard FileManager.default.fileExists(atPath: bundle.path) else {
-            throw VMError.missingVM("VM \(name) does not exist.")
+            throw missing(name)
         }
         let lockAvailable = try LockProbe.isAvailable(url: paths.lockFile(for: name))
         if !lockAvailable {
@@ -120,7 +147,7 @@ final class VMManager {
         try paths.prepareRoots()
         let bundle = try paths.bundle(for: name)
         guard FileManager.default.fileExists(atPath: bundle.path) else {
-            throw VMError.missingVM("VM \(name) does not exist.")
+            throw missing(name)
         }
         guard !(try LockProbe.isAvailable(url: paths.lockFile(for: name))) else {
             reporter.result(vm: name, fields: ["state": "stopped", "accepted": false])
@@ -175,12 +202,21 @@ final class VMManager {
             options: [.skipsHiddenFiles]
         )
         var entries: [[String: Any]] = []
-        for url in urls where url.pathExtension == "r5dvm" {
+        for url in urls where url.pathExtension == VMPaths.bundleExtension {
             guard let manifest = try? VMManifest.load(from: paths.manifest(forBundle: url)) else { continue }
             let name = manifest.name
             let running = !(try LockProbe.isAvailable(url: paths.lockFile(for: name)))
             let state = running ? "running" : (FileManager.default.fileExists(atPath: paths.savedState(forBundle: url).path) ? "saved" : "stopped")
             entries.append(["name": name, "workerLabel": manifest.workerLabel, "state": state, "path": url.path])
+        }
+        // A VM that hasn't moved from the storage of earlier versions yet, which the move said why.
+        for (name, earlier) in leftBehind {
+            entries.append([
+                "name": name,
+                "workerLabel": earlier.workerLabel ?? "-",
+                "state": "not moved",
+                "path": earlier.path.path,
+            ])
         }
         entries.sort { ($0["name"] as? String ?? "") < ($1["name"] as? String ?? "") }
         reporter.result(fields: ["vms": entries])
@@ -205,7 +241,11 @@ final class VMManager {
             try FileManager.default.removeItem(at: file)
             count += 1
         }
-        reporter.result(fields: ["pruned": true, "filesRemoved": count, "bytesRemoved": bytes])
+        var fields: [String: Any] = ["pruned": true, "filesRemoved": count, "bytesRemoved": bytes]
+        if let earlier, StorageMove.removeEarlierCache(earlier, reporter: reporter) {
+            fields["earlierCacheRemoved"] = earlier.cacheRoot.path
+        }
+        reporter.result(fields: fields)
     }
 
     nonisolated static func hasVirtualizationEntitlement(executable: URL) -> Bool {
@@ -228,7 +268,7 @@ final class VMManager {
     private func validatedDeletableBundle(name: String) throws -> URL {
         let bundle = try paths.bundle(for: name)
         guard FileManager.default.fileExists(atPath: bundle.path) else {
-            throw VMError.missingVM("VM \(name) does not exist.")
+            throw missing(name)
         }
         let standardizedBundle = bundle.standardizedFileURL
         var fileInfo = stat()
@@ -240,7 +280,8 @@ final class VMManager {
         }
         let resolvedRootPrefix = paths.stateRoot.resolvingSymlinksInPath().path + "/"
         let resolvedBundle = standardizedBundle.resolvingSymlinksInPath()
-        guard resolvedBundle.path.hasPrefix(resolvedRootPrefix), standardizedBundle.path.hasSuffix(".r5dvm") else {
+        guard resolvedBundle.path.hasPrefix(resolvedRootPrefix),
+              standardizedBundle.path.hasSuffix(".\(VMPaths.bundleExtension)") else {
             throw VMError.invalidVM("Refusing to delete an unsafe VM path: \(standardizedBundle.path)")
         }
         return standardizedBundle

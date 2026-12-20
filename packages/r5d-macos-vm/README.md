@@ -1,6 +1,6 @@
 # @ricsam/r5d-macos-vm
 
-`otti-macos-vm` creates and runs macOS virtual machines on an Apple silicon Mac and sets each one up as a worker for Octomerge (https://octomerge.dev) or another server. The npm package holds the CLI and the guest setup scripts, but no Apple software and no prebuilt VM image. The CLI downloads a signed and notarized native runner, the Otti macOS VM app (`R5DMacOSVM.app`), from `downloads.octomerge.dev`, and the runner downloads the current compatible macOS restore image directly from Apple and installs it locally. Versions released before Octomerge moved from r5d.dev to octomerge.dev download the runner from `downloads.r5d.dev`, which serves the same files.
+`otti-macos-vm` creates and runs macOS virtual machines on an Apple silicon Mac and sets each one up as a worker for Octomerge (https://octomerge.dev) or another server. The npm package holds the CLI and the guest setup scripts, but no Apple software and no prebuilt VM image. The CLI downloads a signed and notarized native runner, the Otti macOS VM app (`OttiMacOSVM.app`), from `downloads.octomerge.dev`, and the runner downloads the current compatible macOS restore image directly from Apple and installs it locally. Versions released before Octomerge moved from r5d.dev to octomerge.dev download the runner from `downloads.r5d.dev`, which serves the same files.
 
 This is the working package behind `otti-macos-vm`. People install its front door, `@octomerge/otti-macos-vm`, whose `otti-macos-vm` command runs this package at exactly the same version. This package's own command, `r5d-macos-vm`, does the same; installs from before the front door use it, and both manage the same VMs.
 
@@ -103,7 +103,7 @@ otti-macos-vm --version                       Show the version
 
 A command without a name uses the VM `otti-macos`; `delete` needs the name. `otti-macos-vm --help` lists the commands.
 
-VMs created by earlier versions keep the names they were created with: the default VM is `r5d-macos`, so name it in commands (`otti-macos-vm start r5d-macos`), and its setup folder in the VM is `r5d Setup`, with `Install r5d.command`.
+VMs created by earlier versions keep their names: the default VM was `r5d-macos`, so name it in commands (`otti-macos-vm start r5d-macos`). They move to this version's storage by themselves ([VMs from earlier versions](#vms-from-earlier-versions)).
 
 `create` takes:
 
@@ -125,17 +125,27 @@ Without `--json`, `list` prints a table of VM names, states, worker labels and b
 
 - `OTTI_BASE_URL`: the server whose error-reporting settings the CLI reads (below); https://octomerge.dev by default.
 - `SENTRY_DSN`: when set, the CLI sends its error reports there instead of reading the server's settings.
-- `OTTI_MACOS_VM_BOOTSTRAP`: the guest setup folder of the native runner when it runs on its own without `--bootstrap-dir`. The CLI always passes `--bootstrap-dir` to `create`.
+- `OTTI_MACOS_VM_BOOTSTRAP`: the guest setup folder of the native runner. The CLI sets it to its own `bootstrap/` for every command and passes `--bootstrap-dir` to `create`; set it only to run the native runner on its own.
 
 ## Storage and security
 
-- VM bundles: `~/Library/Application Support/r5d/macos-vms/`
-- Apple restore-image cache: `~/Library/Caches/dev.r5d.macos-vm/restore/`
-- Versioned native runners: `~/Library/Caches/dev.r5d.macos-vm/runtimes/<package-version>/`
+- VM bundles: `~/Library/Application Support/Octomerge/macos-vms/<name>.ottivm`
+- Apple restore-image cache: `~/Library/Caches/dev.octomerge.macos-vm/restore/`
+- Versioned native runners: `~/Library/Caches/dev.octomerge.macos-vm/runtimes/<package-version>/`
 
 Every npm version pins the native archive's exact HTTPS URL, SHA-256, byte length, Apple Team ID, bundle ID, arm64 architecture and macOS deployment target. Before execution, the CLI uses built-in macOS security tools to verify the checksum, Mach-O metadata, Developer ID signature, exact virtualization-only entitlement set, hardened runtime, stapled notarization ticket and Gatekeeper's notarization assessment. It does not invoke Xcode or its command-line tools. Downloads and extraction are locked and promoted into the cache atomically.
 
 The package never distributes an IPSW, installed macOS disk, auxiliary storage, hardware model or machine identifier. Restore images come from Apple and stay in the local cache only when requested or needed for installation.
+
+## VMs from earlier versions
+
+Earlier versions kept VMs in `~/Library/Application Support/r5d/macos-vms` as `<name>.r5dvm`, and their caches in `~/Library/Caches/dev.r5d.macos-vm`. The first command of this version moves every VM to `~/Library/Application Support/Octomerge/macos-vms` as `<name>.ottivm`, with the restore images of the earlier cache. A move renames each VM without copying its disk, so it takes no time or space; the VMs stay on the same volume.
+
+- A VM that an earlier version of the app runs stays where it is: close its window, and the next command moves it. Until then, commands that name it say why it hasn't moved, and `list` shows it as `not moved`.
+- A VM whose name is already taken in the new folder stays too, until one of the two is renamed or deleted.
+- `otti-macos-vm cache prune` also removes the earlier cache, unless an earlier version of the app runs from it.
+
+A moved VM's setup folder becomes this version's, `Octomerge Setup`, with the VM's worker label and the server it was created for. In a VM whose installer hasn't run yet, open `Install Octomerge.command` from it as in a new VM. In a VM whose installer ran, open `Update Earlier Setup.command` once instead: it renames what the earlier installer set up in the VM (its folders in `~/Library`, the worker window's login item and the sudo rule), and once you stop the worker, installs the CLIs again, has the worker move its state with `otti-worker move --to ~/.local/share/otti` and opens the worker's window again. It is safe to run again; `Install Octomerge.command` points to it in such a VM.
 
 ## Error reports
 
@@ -143,9 +153,9 @@ A command other than `--help` and `--version` first reads the error-reporting se
 
 ## Updating and removing
 
-Run the install command again to update the CLI. Each version uses its own native runner, which it downloads on first use, and an update never modifies existing VMs. In the VM, the worker updates itself (`--auto-update`).
+Run the install command again to update the CLI. Each version uses its own native runner, which it downloads on first use. An update keeps every VM as it is, apart from the move of VMs from earlier versions (above). In the VM, the worker updates itself (`--auto-update`).
 
-`npm uninstall -g @octomerge/otti-macos-vm` removes only the CLI. For complete removal, revoke the VM's worker credential on its server (Settings → CLI & API → Authorized devices), delete or purge each VM, run `otti-macos-vm cache prune`, and then uninstall the npm package. The cache folder, `~/Library/Caches/dev.r5d.macos-vm/`, can be removed by hand once the CLI is uninstalled; npm lifecycle scripts never remove VM bundles.
+`npm uninstall -g @octomerge/otti-macos-vm` removes only the CLI. For complete removal, revoke the VM's worker credential on its server (Settings → CLI & API → Authorized devices), delete or purge each VM, run `otti-macos-vm cache prune`, and then uninstall the npm package. The cache folder, `~/Library/Caches/dev.octomerge.macos-vm/`, can be removed by hand once the CLI is uninstalled; npm lifecycle scripts never remove VM bundles.
 
 ## Troubleshooting
 

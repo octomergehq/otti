@@ -2,13 +2,17 @@
 set -euo pipefail
 
 usage() {
-  print -u2 "Usage: install-worker-launch-agent.sh [label] [vm-name] [--after-terminal-quits] [--base-url <origin>]"
+  print -u2 "Usage: install-worker-launch-agent.sh [label] [vm-name] [--after-terminal-quits | --no-start] [--base-url <origin>]"
   exit 2
 }
 
 WORKER_LABEL="${1:-macos-vm}"
 VM_NAME="${2:-otti-macos}"
 START_AFTER_TERMINAL_QUITS=false
+# --no-start writes the worker's Terminal script and LaunchAgent without
+# loading it: the worker window then opens at the next login (Update Earlier
+# Setup.command loads it once the worker has moved its state).
+NO_START=false
 # The server the worker signs in to and connects to, when the VM was created
 # for another one than Octomerge, https://octomerge.dev (both commands'
 # default).
@@ -18,8 +22,13 @@ if (( $# > 2 )); then
   while (( $# > 0 )); do
     case "$1" in
       --after-terminal-quits)
-        [[ "$START_AFTER_TERMINAL_QUITS" == false ]] || usage
+        [[ "$START_AFTER_TERMINAL_QUITS" == false && "$NO_START" == false ]] || usage
         START_AFTER_TERMINAL_QUITS=true
+        shift
+        ;;
+      --no-start)
+        [[ "$START_AFTER_TERMINAL_QUITS" == false && "$NO_START" == false ]] || usage
+        NO_START=true
         shift
         ;;
       --base-url)
@@ -88,6 +97,9 @@ mv -f "$temporary_start" "$START_SCRIPT"
 mv -f "$temporary_plist" "$PLIST"
 trap - EXIT
 
+if [[ "$NO_START" == true ]]; then
+  exit 0
+fi
 launchctl bootout "gui/$(id -u)" "$PLIST" >/dev/null 2>&1 || true
 if [[ "$START_AFTER_TERMINAL_QUITS" == true ]]; then
   # Permissions granted to Terminal apply to a newly started Terminal, so the

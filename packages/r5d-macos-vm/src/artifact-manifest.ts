@@ -2,10 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 
 export const MACOS_VM_PACKAGE_NAME = "@ricsam/r5d-macos-vm";
-export const NATIVE_ARCHIVE_NAME = "R5DMacOSVM.app.zip";
-export const NATIVE_APP_NAME = "R5DMacOSVM.app";
-export const NATIVE_EXECUTABLE_NAME = "R5DMacOSVM";
-export const NATIVE_BUNDLE_IDENTIFIER = "dev.r5d.macos-vm";
+export const NATIVE_ARCHIVE_NAME = "OttiMacOSVM.app.zip";
+export const NATIVE_APP_NAME = "OttiMacOSVM.app";
+export const NATIVE_EXECUTABLE_NAME = "OttiMacOSVM";
+export const NATIVE_BUNDLE_IDENTIFIER = "dev.octomerge.macos-vm";
 export const NATIVE_MINIMUM_MACOS_VERSION = "14.0";
 /** The host the notarized app is published on since the move to octomerge.dev. downloads.r5d.dev serves the same
  * files, and the manifests of the versions published before the move name it, so a version is released on one host
@@ -20,7 +20,8 @@ const FORBIDDEN_VM_ARTIFACT_BASENAMES = new Set([
   "restoreimage.ipsw",
   "savefile.vzvmsave",
 ]);
-const FORBIDDEN_VM_ARTIFACT_EXTENSION = /\.(?:img|ipsw|r5dvm|vzvmsave)$/i;
+// VM bundles: `.ottivm`, and `.r5dvm` of earlier versions.
+const FORBIDDEN_VM_ARTIFACT_EXTENSION = /\.(?:img|ipsw|ottivm|r5dvm|vzvmsave)$/i;
 
 export type NativeArtifactManifest = {
   schemaVersion: 1;

@@ -22,6 +22,14 @@ OTHER_ENVIRONMENT=false
 ORIGIN_PATTERN='^https://([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?(:[1-9][0-9]{0,4})?$'
 CLI_VERSION_PATTERN='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-(rev\.g[0-9a-f]{40}|prod\.[1-9][0-9]*\.g[0-9a-f]{40})$'
 
+# A VM that an earlier installer set up has its own folders, worker window and
+# sudo rule under earlier names: Update Earlier Setup.command renames them and
+# keeps its worker, where installing again would open a second worker window.
+if [[ -e "$HOME/Library/LaunchAgents/dev.r5d.worker-terminal.plist" || -d "$HOME/Library/Application Support/r5d" || -d "$HOME/Library/Logs/r5d" ]]; then
+  print -u2 "An earlier installer set up this VM. Open “Update Earlier Setup.command” in this folder instead: it renames that setup and keeps its worker."
+  exit 1
+fi
+
 mkdir -p "$STATE_DIR" "$LOG_DIR"
 chmod 700 "$STATE_DIR" "$LOG_DIR"
 exec > >(tee -a "$LOG_FILE") 2>&1
@@ -124,35 +132,17 @@ fi
 brew update
 brew install gh node bun
 
-# The environment's own npm registry (npm.octomerge.dev for Octomerge) serves the CLIs
-# and passes their dependencies through; --cli-version pins all three.
-# Octomerge's commands (otti, otti-worker, otti-browser) come in front doors
-# under @octomerge, each starting its working package (@ricsam/r5dctl,
-# r5d-worker, r5d-browser) at exactly its own version. A release from before
-# them, or a registry without them, has only the working packages, with their
-# own commands (r5dctl, r5d-worker, r5d-browser); so does a registry whose
-# front doors have no release under latest yet (their placeholder 0.0.0).
-# start-worker.command runs whichever it finds.
-frontdoor_version="$(npm view "@octomerge/otti-worker@${CLI_VERSION:-latest}" version --registry "$REGISTRY" 2>/dev/null || true)"
-if [[ "$frontdoor_version" =~ "$CLI_VERSION_PATTERN" ]]; then
-  cli_commands=(otti otti-worker otti-browser)
-  cli_packages=("@octomerge/otti@$frontdoor_version" "@octomerge/otti-worker@$frontdoor_version" "@octomerge/otti-browser@$frontdoor_version")
-  print "Installing otti, otti-worker and otti-browser $frontdoor_version from $REGISTRY."
+# The command-line tools (otti, otti-worker, otti-browser) from the server's
+# registry, at the CLI release create pinned or its latest.
+if [[ -n "$CLI_VERSION" ]]; then
+  "$SCRIPT_DIR/install-command-line-tools.sh" "$REGISTRY" "$CLI_VERSION"
 else
-  cli_release=""
-  [[ -z "$CLI_VERSION" ]] || cli_release="@$CLI_VERSION"
-  cli_commands=(r5dctl r5d-worker r5d-browser)
-  cli_packages=("@ricsam/r5dctl$cli_release" "@ricsam/r5d-worker$cli_release" "@ricsam/r5d-browser$cli_release")
-  print "Installing r5dctl, r5d-worker and r5d-browser ${CLI_VERSION:-latest} from $REGISTRY."
+  "$SCRIPT_DIR/install-command-line-tools.sh" "$REGISTRY"
 fi
-npm install --global --omit=dev --registry "$REGISTRY" "${cli_packages[@]}"
 
 gh --version >/dev/null
 node --version >/dev/null
 bun --version >/dev/null
-for cli_command in "${cli_commands[@]}"; do
-  "$cli_command" --version >/dev/null
-done
 
 print
 print "Give agents full access to this VM?"

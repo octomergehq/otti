@@ -20,3 +20,10 @@ for a VM dedicated to agents. Run grant-agent-access.sh from this folder in
 a Terminal to set that up later.
 
 The installer is safe to run again after an interrupted step.
+
+In a VM that an earlier installer set up, open “Update Earlier Setup.command”
+once instead. It renames what that installer set up to the names this one
+uses (its folders, the worker window's login item and the sudo rule) and,
+once you stop the worker, installs the command-line tools again, has the
+worker move its state and opens the worker's window again. It is safe to run
+again.

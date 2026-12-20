@@ -41,8 +41,13 @@ enum R5DMacOSVMMain {
             guard case .run(let name) = options.command else {
                 throw VMError.runtime("Only a VM run command may enter the AppKit application loop.")
             }
-            let paths = try makePaths(options: options)
-            let manager = VMManager(paths: paths, reporter: reporter)
+            let storage = try prepareStorage(options: options, reporter: reporter)
+            let manager = VMManager(
+                paths: storage.paths,
+                reporter: reporter,
+                leftBehind: storage.leftBehind,
+                earlier: storage.earlier
+            )
             try manager.run(name: name)
         } catch {
             reporter.finish()
@@ -56,8 +61,13 @@ enum R5DMacOSVMMain {
     private static func runCommand(options: CLIOptions) async -> Int32 {
         let reporter = ProgressReporter(json: options.json)
         do {
-            let paths = try makePaths(options: options)
-            let manager = VMManager(paths: paths, reporter: reporter)
+            let storage = try prepareStorage(options: options, reporter: reporter)
+            let manager = VMManager(
+                paths: storage.paths,
+                reporter: reporter,
+                leftBehind: storage.leftBehind,
+                earlier: storage.earlier
+            )
             switch options.command {
             case .doctor:
                 try await manager.doctor()
@@ -100,11 +110,24 @@ enum R5DMacOSVMMain {
         }
     }
 
-    private static func makePaths(options: CLIOptions) throws -> VMPaths {
+    /// The storage a command uses: --state-root, else the default storage, to which the VMs of earlier versions move
+    /// first (StorageMove), with those that stay where they are for now.
+    private static func prepareStorage(
+        options: CLIOptions,
+        reporter: ProgressReporter
+    ) throws -> (paths: VMPaths, leftBehind: [String: StorageMove.LeftBehind], earlier: EarlierStorage?) {
         if let root = options.stateRoot {
-            return VMPaths(stateRoot: root)
+            return (VMPaths(stateRoot: root), [:], nil)
         }
-        return try VMPaths.defaults()
+        let paths = try VMPaths.defaults()
+        let earlier = try EarlierStorage.defaults()
+        let leftBehind = try StorageMove.run(
+            into: paths,
+            from: earlier,
+            setupSource: GuestSetup.locateSource(),
+            reporter: reporter
+        )
+        return (paths, leftBehind, earlier)
     }
 
     private static func replaceWithApplicationRunner(arguments: [String]) throws -> Never {

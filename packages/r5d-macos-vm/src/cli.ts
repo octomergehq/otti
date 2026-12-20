@@ -50,7 +50,7 @@ type CliDependencies = {
   runtime?: RuntimeDependencies;
   ensureRuntime?: (manifest: NativeArtifactManifest, dependencies?: RuntimeDependencies) => Promise<string>;
   /** Runs the native runner; `env` names the command it was started by for its usage and errors (HostCommand in
-   * native/R5DMacOSVM). */
+   * native/R5DMacOSVM) and this package's guest setup folder. */
   invokeNative?: (executable: string, args: readonly string[], env: NodeJS.ProcessEnv) => Promise<number>;
   pruneRuntimes?: (currentExecutable: string, cacheRoot?: string) => Promise<string[]>;
   stdout?: { write: (value: string) => unknown };
@@ -101,6 +101,12 @@ export const GUEST_ENVIRONMENT_FILE = ".otti-environment";
 /** Tells the native runner the command it was started by, which its usage and
  * errors name. */
 export const NATIVE_COMMAND_ENV = "OTTI_MACOS_VM_COMMAND";
+
+/** Names the guest setup folder of this package for the native runner: create
+ * copies it into a new VM, and the runner gives it to a VM created by an
+ * earlier version, instead of that VM's earlier folder (GuestSetup in
+ * native/R5DMacOSVM). */
+export const NATIVE_BOOTSTRAP_ENV = "OTTI_MACOS_VM_BOOTSTRAP";
 
 // The guest's Install Octomerge.command checks the values again with these patterns.
 // An https origin: a DNS name whose last label starts with a letter, and an
@@ -355,6 +361,7 @@ export async function runCli(args: readonly string[], dependencies: CliDependenc
     exitCode = await (dependencies.invokeNative ?? invokeNativeProcess)(executable, nativeArgs, {
       ...process.env,
       [NATIVE_COMMAND_ENV]: names.macosVm,
+      [NATIVE_BOOTSTRAP_ENV]: path.resolve(bootstrapDir),
     });
   } finally {
     environmentBootstrap?.remove();

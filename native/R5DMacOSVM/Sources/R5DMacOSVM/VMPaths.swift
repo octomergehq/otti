@@ -29,11 +29,17 @@ enum AtomicFile {
 
 struct VMPaths: Sendable {
     static let namePattern = try! NSRegularExpression(pattern: "^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
+    /// A VM's bundle in the storage is `<name>.ottivm`.
+    static let bundleExtension = "ottivm"
+    /// The app's bundle ID, which also names its caches.
+    static let cacheName = "dev.octomerge.macos-vm"
 
     let stateRoot: URL
     let cacheRoot: URL
     let runtimeRoot: URL
 
+    /// The storage a Mac's VMs have unless --state-root names another: ~/Library/Application Support/Octomerge/macos-vms,
+    /// with the caches in ~/Library/Caches/dev.octomerge.macos-vm and the locks in $TMPDIR/dev.octomerge.macos-vm.
     static func defaults(fileManager: FileManager = .default) throws -> VMPaths {
         let appSupport = try fileManager.url(
             for: .applicationSupportDirectory,
@@ -48,9 +54,9 @@ struct VMPaths: Sendable {
             create: true
         )
         return VMPaths(
-            stateRoot: appSupport.appendingPathComponent("r5d/macos-vms", isDirectory: true),
-            cacheRoot: caches.appendingPathComponent("dev.r5d.macos-vm", isDirectory: true),
-            runtimeRoot: fileManager.temporaryDirectory.appendingPathComponent("dev.r5d.macos-vm", isDirectory: true)
+            stateRoot: appSupport.appendingPathComponent("Octomerge/macos-vms", isDirectory: true),
+            cacheRoot: caches.appendingPathComponent(cacheName, isDirectory: true),
+            runtimeRoot: fileManager.temporaryDirectory.appendingPathComponent(cacheName, isDirectory: true)
         )
     }
 
@@ -70,9 +76,9 @@ struct VMPaths: Sendable {
     }
 
     func prepareRoots() throws {
-        try createPrivateDirectory(stateRoot)
-        try createPrivateDirectory(cacheRoot)
-        try createPrivateDirectory(runtimeRoot)
+        try Self.createPrivateDirectory(stateRoot)
+        try Self.createPrivateDirectory(cacheRoot)
+        try Self.createPrivateDirectory(runtimeRoot)
     }
 
     func prepareRestoreCache() throws -> URL {
@@ -80,7 +86,7 @@ struct VMPaths: Sendable {
         guard restoreDirectory.deletingLastPathComponent() == cacheRoot.standardizedFileURL else {
             throw VMError.runtime("Refusing to use an unsafe restore-image cache path.")
         }
-        try createPrivateDirectory(restoreDirectory)
+        try Self.createPrivateDirectory(restoreDirectory)
         guard restoreDirectory.resolvingSymlinksInPath().deletingLastPathComponent()
             == cacheRoot.resolvingSymlinksInPath().standardizedFileURL else {
             throw VMError.runtime("Refusing to use a restore-image cache outside the managed cache root.")
@@ -90,7 +96,7 @@ struct VMPaths: Sendable {
 
     func bundle(for name: String) throws -> URL {
         try validateName(name)
-        return stateRoot.appendingPathComponent("\(name).r5dvm", isDirectory: true)
+        return stateRoot.appendingPathComponent("\(name).\(Self.bundleExtension)", isDirectory: true)
     }
 
     func temporaryBundle(for name: String) throws -> URL {
@@ -152,19 +158,22 @@ struct VMPaths: Sendable {
 
     func lockFile(for name: String) throws -> URL {
         try validateName(name)
-        return runtimeRoot.appendingPathComponent("\(hash(name)).lock")
+        return runtimeRoot.appendingPathComponent("\(Self.runtimeName(for: name)).lock")
     }
 
     func socketFile(for name: String) throws -> URL {
         try validateName(name)
-        return runtimeRoot.appendingPathComponent("\(hash(name)).sock")
+        return runtimeRoot.appendingPathComponent("\(Self.runtimeName(for: name)).sock")
     }
 
-    private func hash(_ value: String) -> String {
-        SHA256.hash(data: Data(value.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
+    /// The name of a VM's lock and control socket in a runtime root, the same in every version.
+    static func runtimeName(for vmName: String) -> String {
+        SHA256.hash(data: Data(vmName.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
     }
 
-    private func createPrivateDirectory(_ url: URL) throws {
+    /// Creates the directory, or checks the one there, as a storage directory: a real directory of this user, readable
+    /// by this user only.
+    static func createPrivateDirectory(_ url: URL) throws {
         var info = stat()
         if lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFLNK {
             throw VMError.runtime("Refusing to use symbolic-link storage directory at \(url.path).")

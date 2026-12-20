@@ -5,7 +5,8 @@ let package = Package(
     name: "R5DMacOSVM",
     platforms: [.macOS(.v14)],
     products: [
-        .executable(name: "R5DMacOSVM", targets: ["R5DMacOSVM"]),
+        // The app's executable, OttiMacOSVM.app/Contents/MacOS/OttiMacOSVM.
+        .executable(name: "OttiMacOSVM", targets: ["R5DMacOSVM"]),
     ],
     targets: [
         .executableTarget(

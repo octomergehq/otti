@@ -37,8 +37,11 @@ async function ensurePrivateDirectory(directory: string, description: string): P
   await fs.promises.chmod(directory, 0o700);
 }
 
+/** The app's bundle ID, which names the cache of its native runners (below) and of its restore images. */
+export const NATIVE_CACHE_NAME = "dev.octomerge.macos-vm";
+
 export function defaultCacheRoot(): string {
-  return path.join(os.homedir(), "Library", "Caches", "dev.r5d.macos-vm");
+  return path.join(os.homedir(), "Library", "Caches", NATIVE_CACHE_NAME);
 }
 
 export function runtimeDirectory(cacheRoot: string, manifest: NativeArtifactManifest): string {

@@ -107,7 +107,7 @@ final class RuntimeControlServer: @unchecked Sendable {
 
     private let socketURL: URL
     private let handler: Handler
-    private let queue = DispatchQueue(label: "dev.r5d.macos-vm.control")
+    private let queue = DispatchQueue(label: "dev.octomerge.macos-vm.control")
     private var descriptor: Int32 = -1
     private var source: DispatchSourceRead?
 

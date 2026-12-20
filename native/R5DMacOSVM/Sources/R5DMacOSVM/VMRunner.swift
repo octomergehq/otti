@@ -296,7 +296,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, NSWindowDelegate, @precon
 
 @MainActor
 enum VMWindowInputFocus {
-    static let accessibilityIdentifier = "r5d-vm-display"
+    static let accessibilityIdentifier = "otti-vm-display"
 
     @discardableResult
     static func show(window: NSWindow, view: VZVirtualMachineView) -> Bool {

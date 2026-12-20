@@ -181,21 +181,12 @@ final class VMInstaller {
     }
 
     private func locateBootstrapDirectory() throws -> URL {
-        if let override = ProcessInfo.processInfo.environment["OTTI_MACOS_VM_BOOTSTRAP"], !override.isEmpty {
-            return URL(fileURLWithPath: override, isDirectory: true)
+        guard let source = GuestSetup.locateSource() else {
+            throw VMError.invalidConfiguration(
+                "Guest bootstrap assets were not found. Pass --bootstrap-dir or set \(GuestSetup.sourceEnvironmentVariable)."
+            )
         }
-        let executable = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
-        let bundled = executable
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("Resources/bootstrap", isDirectory: true)
-        if FileManager.default.fileExists(atPath: bundled.path) { return bundled }
-        let development = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-            .appendingPathComponent("packages/r5d-macos-vm/bootstrap", isDirectory: true)
-        if FileManager.default.fileExists(atPath: development.path) { return development }
-        throw VMError.invalidConfiguration(
-            "Guest bootstrap assets were not found. Pass --bootstrap-dir or set OTTI_MACOS_VM_BOOTSTRAP."
-        )
+        return source
     }
 
     private static func versionString(_ version: OperatingSystemVersion) -> String {
