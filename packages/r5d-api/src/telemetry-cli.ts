@@ -1,5 +1,5 @@
 /** Additional evidence only: never included in the stable fingerprint. */
-export const CLI_COMMAND_CATEGORIES = ["account", "projects", "sessions", "workspace", "auth", "transfer", "ps", "get", "set", "describe", "create", "update", "rename", "remote", "delete", "conversation", "shell", "checkout", "session", "schedule", "share", "teams", "archive", "unarchive", "files", "search", "answer_questions", "answer_env_request", "dismiss_request", "git_identity", "instructions", "unknown"] as const;
+export const CLI_COMMAND_CATEGORIES = ["account", "projects", "sessions", "workspace", "auth", "transfer", "ps", "get", "set", "describe", "create", "update", "rename", "remote", "delete", "conversation", "shell", "checkout", "session", "schedule", "queue", "share", "teams", "archive", "unarchive", "files", "search", "answer_questions", "answer_env_request", "dismiss_request", "git_identity", "instructions", "unknown"] as const;
 export const CLI_FAILURE_PHASES = ["global_parsing", "configuration", "command_parsing", "execution", "follow"] as const;
 export const CLI_DIAGNOSTIC_TAGS = {
   command_category: CLI_COMMAND_CATEGORIES,

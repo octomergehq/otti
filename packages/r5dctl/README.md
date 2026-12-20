@@ -163,7 +163,7 @@ session as an argument and refuse `-b` and `-s`; of them, only `session start` t
 | Variable | Read by |
 | --- | --- |
 | `OTTI_BASE_URL`, `OTTI_TOKEN`, `OTTI_API_KEY` | Server and credential resolution, unless `--config` names a file. |
-| `OTTI_SESSION_ID` | The acting session of commands that take `-s` (`share`, `session work-items`, `session requests`, `session claim`, `get skills`, `get mcp-servers`, `checkout path`) when `-s` is left out; an agent shell's own session. |
+| `OTTI_SESSION_ID` | The acting session of commands that take `-s` (`share`, `session work-items`, `session requests`, `session claim`, `queue add`, `get skills`, `get mcp-servers`, `checkout path`) when `-s` is left out; an agent shell's own session. |
 | `OTTI_SESSION_NAME` | The default `--sender` title of `session prompt` in an agent shell. |
 | `OTTI_ROOT` | With `OTTI_SESSION_ID`, an agent shell's own artifacts folder (`$OTTI_ROOT/artifacts/$OTTI_SESSION_ID`), where `conversation file` saves; a path under it is looked up as `$OTTI_ROOT/…`. |
 | `HOME` | `conversation file` looks a path under it up as `~/…` too. |
@@ -1054,6 +1054,39 @@ list`** lists schedules of every worker, or of the one `--worker` names, with th
 **`schedule remove`** removes a schedule's future runs that no run has claimed yet; it never stops a session already
 started (use `session stop`). See the manual's
 [scheduled sessions](https://docs.octomerge.dev/cli/otti#scheduled-sessions) for retries and missed runs.
+
+### Work queues
+
+```text
+otti queue list [<queue>] [--finished <n>]
+otti queue show <queue>#<n>
+otti queue create <queue> [--note <text>] [--ttl <duration>]
+otti queue set <queue> [--note <text>|--no-note] [--ttl <duration>]
+otti queue delete <queue>
+otti [-s <session-id>] queue add <queue> --note <text> [--ttl <duration>] [--to-front|--ahead-of <job>|--behind <job>] [--kind <kind>] [--request-id <uuid>] ["<message>"|-|--prompt-file <path>]
+otti -p <project> session start --worker <label> --worktree <branch> --queue <queue> --note <text> [--ttl <duration>] [--to-front|--ahead-of <job>|--behind <job>] ["<prompt>"|-|--prompt-file <path>]
+otti queue done <queue>#<n> [--note <text>]
+otti queue renew <queue>#<n> [--ttl <duration>]
+otti queue move <queue>#<n> --to-front|--to-back|--ahead-of <job>|--behind <job>
+otti queue remove <queue>#<n> [--reason <text>]
+```
+
+A work queue is a named shared resource of the account, such as a deployment or a machine, that one job at a time
+holds. A job is a turn: **`queue add`** adds one that wakes the acting session (`-s`, else `OTTI_SESSION_ID`) with an
+optional message, and **`session start --queue`** one that starts a new session from the prompt, with the target, model
+and parent flags of a scheduled start. A job added to a free queue is in progress at once; otherwise it waits in line,
+at the back or where `--to-front`, `--ahead-of` or `--behind` put it. Jobs are named `<queue>#<number>`, such as
+`release#12`; quote the name in shells that give `#` a meaning.
+
+The job in progress holds the queue until someone marks it done with **`queue done`**, the only way a job ends: that
+hands the queue at once to the next waiting job whose session can take work. Its session is woken with a notice
+(`queue_turn`) that names the job, its lease and the message, or its session is started from the prompt. A job whose
+session is stopped or archived, or whose worker is offline, keeps its place, and the jobs behind it go first
+meanwhile. A lease (`--ttl`, 60 minutes unless the queue or the job names another) only tells: when it runs out, the
+session holding the queue and whoever added the job are told once (`queue_job`), and the queue stays held; **`queue
+renew`** restarts it. **`queue move`** and **`queue remove`** change the waiting line (a removed job won't get its turn). Anyone in the account, a person
+or an agent, may take any of these actions, and each job's history records who did what. **`queue list`** shows each
+queue's job in progress, its waiting jobs in order (with why one can't start now) and its latest finished jobs.
 
 ### Coordination claims
 

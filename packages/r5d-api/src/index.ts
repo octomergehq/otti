@@ -60,6 +60,94 @@ export type R5dctlSchedule = {
   createdAt: string;
 };
 
+/** Who did something in a work queue: the account's owner, one of its agents (its session), or the server itself. */
+export type R5dctlQueueActor = { kind: "user" } | { kind: "agent"; sessionId: string; sessionName?: string } | { kind: "platform" };
+
+/** Where a waiting job goes in line; `job` is the number of another waiting job of the same queue. */
+export type R5dctlQueuePlacement = { at: "front" } | { at: "back" } | { at: "ahead"; job: number } | { at: "behind"; job: number };
+
+/**
+ * A job in a work queue: a turn that wakes a session with an optional message (`wake`), or starts a session from a
+ * prompt (`start`). It waits in line, is `in_progress` while its session holds the queue, and ends only when someone
+ * marks it `done`, which hands the queue to the next job. A waiting job taken out of the queue is `removed`.
+ */
+export type R5dctlQueueJob = {
+  id: string;
+  /** `<queue>#<number>`, such as `release#12`: never reused. */
+  ref: string;
+  queue: string;
+  number: number;
+  state: "waiting" | "in_progress" | "done" | "removed";
+  note: string;
+  /** 1 for the next waiting job; null once it no longer waits. */
+  position: number | null;
+  kind: "wake" | "start";
+  /** The session a wake job wakes, or the session a start job starts (reserved when the job was added). */
+  sessionId: string;
+  sessionName: string | null;
+  message: string | null;
+  messageKind: AgentMessageKind | null;
+  start: {
+    projectId: string; projectPath: string; worker: string; worktree: string;
+    model?: string; effort?: ModelEffort; provider?: string; parentSessionId?: string;
+    prompt: string;
+  } | null;
+  ttlSeconds: number;
+  addedAt: string;
+  addedBy: R5dctlQueueActor;
+  startedAt: string | null;
+  renewedAt: string | null;
+  expiresAt: string | null;
+  /** In progress past its lease: it still holds its queue. */
+  overdue: boolean;
+  turn: { deliveredAt: string | null; result: string | null } | null;
+  lastError: string | null;
+  retryAt: string | null;
+  /** Why a waiting job can't come in progress now: it keeps its place, and the next job that can goes first. */
+  blocker: {
+    reason: "session_deleted" | "session_archived" | "session_stopped" | "session_paused" | "worker_offline" | "worker_removed" | "worktree_archived" | "worktree_unavailable" | "project_unavailable" | "retrying";
+    detail: string;
+  } | null;
+  doneAt: string | null;
+  doneBy: R5dctlQueueActor | null;
+  doneNote: string | null;
+  removedAt: string | null;
+  removedBy: R5dctlQueueActor | null;
+  removedReason: string | null;
+  history: Array<{ at: string; action: string; by?: R5dctlQueueActor; note?: string }>;
+};
+
+/** A work queue: the job in progress, the waiting jobs in order, and the latest finished jobs (done or removed). */
+export type R5dctlQueue = {
+  id: string;
+  name: string;
+  note: string | null;
+  /** A new job's lease unless the job names its own. */
+  ttlSeconds: number;
+  createdAt: string;
+  createdBy: R5dctlQueueActor;
+  inProgress: R5dctlQueueJob | null;
+  waiting: R5dctlQueueJob[];
+  finished: R5dctlQueueJob[];
+  finishedCount: number;
+};
+
+/** A session a queue list names (a job's, or whoever acted), with where its chat is: a project branch, or the
+ * account workspace (no project). */
+export type R5dctlQueueSession = { id: string; name: string | null; projectId: string | null; branchName: string | null; deleted: boolean };
+
+/** A job to add: one that wakes a session (with an optional message), or one that starts a session, as
+ * `session start` names it. */
+export type R5dctlQueueJobAddInput = {
+  requestId: string;
+  note: string;
+  ttlSeconds?: number;
+  placement?: R5dctlQueuePlacement;
+  target:
+    | { kind: "wake"; sessionId: string; message?: string; messageKind?: AgentMessageKind }
+    | { kind: "start"; project: string; worker: string; worktree: string; model?: string; effort?: ModelEffort; provider?: string; parentSessionId?: string; prompt: string };
+};
+
 export type R5dctlProject = {
   id: string;
   /** The project's name within the account: what `-p` and `@<slug>/<branch>` references use. */
@@ -4050,6 +4138,30 @@ export class R5dctlClient {
       this.request<{ schedules: R5dctlSchedule[] }>({ method: "GET", path: "/api/otti/schedules", query: filters }),
     remove: (scheduleId: string) =>
       this.request<{ id: string; status: "removed" }>({ method: "DELETE", path: `/api/otti/schedules/${encodeURIComponent(scheduleId)}` }),
+  };
+
+  /** Work queues: each job wakes or starts a session when it's its turn; marking a job done hands the queue on. */
+  readonly queues = {
+    list: (filters: { queue?: string; finished?: number } = {}) =>
+      this.request<{ queues: R5dctlQueue[]; sessions: R5dctlQueueSession[] }>({ method: "GET", path: "/api/otti/queues", query: { queue: filters.queue, finished: filters.finished === undefined ? undefined : String(filters.finished) } }),
+    create: (input: { name: string; note?: string; ttlSeconds?: number }) =>
+      this.request<R5dctlQueue>({ method: "POST", path: "/api/otti/queues", body: input }),
+    update: (queue: string, input: { note?: string | null; ttlSeconds?: number }) =>
+      this.request<R5dctlQueue>({ method: "PATCH", path: `/api/otti/queues/${encodeURIComponent(queue)}`, body: input }),
+    delete: (queue: string) =>
+      this.request<{ name: string; deleted: true; jobsDeleted: number }>({ method: "DELETE", path: `/api/otti/queues/${encodeURIComponent(queue)}` }),
+    add: (queue: string, input: R5dctlQueueJobAddInput) =>
+      this.request<{ job: R5dctlQueueJob; queue: R5dctlQueue }>({ method: "POST", path: `/api/otti/queues/${encodeURIComponent(queue)}/jobs`, body: input }),
+    job: (queue: string, number: number) =>
+      this.request<{ job: R5dctlQueueJob }>({ method: "GET", path: `/api/otti/queues/${encodeURIComponent(queue)}/jobs/${number}` }),
+    done: (queue: string, number: number, input: { note?: string } = {}) =>
+      this.request<{ job: R5dctlQueueJob; next: R5dctlQueueJob | null; waiting: number; alreadyDone: boolean }>({ method: "POST", path: `/api/otti/queues/${encodeURIComponent(queue)}/jobs/${number}/done`, body: input }),
+    renew: (queue: string, number: number, input: { ttlSeconds?: number } = {}) =>
+      this.request<{ job: R5dctlQueueJob }>({ method: "POST", path: `/api/otti/queues/${encodeURIComponent(queue)}/jobs/${number}/renew`, body: input }),
+    move: (queue: string, number: number, placement: R5dctlQueuePlacement) =>
+      this.request<{ job: R5dctlQueueJob; queue: R5dctlQueue }>({ method: "POST", path: `/api/otti/queues/${encodeURIComponent(queue)}/jobs/${number}/move`, body: { placement } }),
+    remove: (queue: string, number: number, input: { reason?: string } = {}) =>
+      this.request<{ job: R5dctlQueueJob }>({ method: "POST", path: `/api/otti/queues/${encodeURIComponent(queue)}/jobs/${number}/remove`, body: input }),
   };
 
   /** Git provider repositories the account is connected to (e.g. GitHub). */

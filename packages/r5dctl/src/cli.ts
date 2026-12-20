@@ -200,6 +200,8 @@ import {
 import { ACCOUNT_HELP_ENTRIES, executeAccountCommand, getAccountHelp, parseAccountCommand, workerNotTakingWorkText, type AccountCommand } from "./account";
 import { executeGitIdentityCommand, formatGitIdentity, GIT_IDENTITY_HELP_NOTES, parseGitIdentityCommand, PROJECT_GIT_IDENTITY_HELP_ENTRIES, type GitIdentityCommand } from "./git-identity";
 import { executeProjectInstructionsCommand, parseProjectInstructionsCommand, PROJECT_INSTRUCTIONS_HELP_ENTRIES, PROJECT_INSTRUCTIONS_HELP_NOTES, type ProjectInstructionsCommand } from "./project-instructions";
+import { executeQueueCommand, parseQueueCommand, parseQueueDuration, parseQueuePlacement, QUEUE_HELP_ENTRIES, QUEUE_HELP_NOTES, renderQueueJobAdded, type QueueCommand } from "./queue";
+import type { R5dctlQueuePlacement } from "@ricsam/r5d-api";
 import { LIFETIME_HELP, LIFETIME_USAGE, LIFETIME_VALUE_FLAGS, lifetimeFlag, NO_LIFETIME_FLAG, storedLifetimeProblem } from "./lifetime-flags";
 import { lifetimeFields, lifetimeText, type EnvLifetimeRule, type EnvLifetimeState } from "@ricsam/r5d-api/env-lifetime";
 import { importProgressWords } from "@ricsam/r5d-api/import-progress";
@@ -249,6 +251,7 @@ type CommandExecutionPlan =
       command: R5dctlSessionRunCommand;
     }
   | { kind: "schedules"; command: ScheduleCommand }
+  | { kind: "queue"; command: QueueCommand }
   | { kind: "share"; command: R5dctlShareCommand }
   | { kind: "teams"; command: R5dctlTeamsCommand }
   | { kind: "work-items"; command: R5dctlWorkItemsCommand }
@@ -541,6 +544,7 @@ const SESSION_RUN_HELP_TEXT = [
   "effort. An effort alone keeps the session's model (start: the default model) at that effort. --provider <name> (a unique start",
   "of a name is enough) is needed only when two enabled providers offer the same model ID.",
   "Schedule an existing --worktree with --delay <10m> | --schedule <ISO timestamp> | --cron <expression> [--timezone <IANA zone>].",
+  "Or add it to a work queue with --queue <queue> --note <text>: the session starts at the job's turn (r5dctl queue --help).",
   "Scheduling rejects --new-worktree, --follow/--watch/-f and --tools; UTC is the default cron timezone.",
   "Manage: r5dctl [--json] [-p <project>] schedule list [--worker <label>] | r5dctl [--json] schedule remove <schedule-id>",
   "Session start, prompt and answers accept --request-id <UUID>; after an uncertain response, retry the identical command with the same ID",
@@ -846,7 +850,7 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
     usage:
       '-p <project> session start --worker <label> (--worktree <branch>|--new-worktree <branch> --source worktree:<branch>|remote:<branch> [--working-tree carry|clean] [--wait|--no-wait]) [--model <id>] [--effort <effort>] [--provider <name>] [-f|--follow|--watch] [--tools] [--parent-session <session-id>] [--draft] ("<prompt>"|-|--prompt-file <path>)',
     description:
-      "Start an ordinary agent session on an explicit existing or new worktree. Schedule an existing worktree with --delay <10m>, --schedule <ISO timestamp>, or --cron <expression> [--timezone <IANA zone>]. Scheduled starts reject follow/tools and new worktrees. A new worktree is created in the request first, like `create branch`: from --source worktree:<branch>, that branch as the server last synchronized it (from an agent's shell, as the agent's worker has it now), with its uncommitted changes unless --working-tree clean is passed; --source remote:<branch> is fetched from the remote when the branch is created. " +
+      "Start an ordinary agent session on an explicit existing or new worktree. Schedule an existing worktree with --delay <10m>, --schedule <ISO timestamp>, or --cron <expression> [--timezone <IANA zone>]. Scheduled starts reject follow/tools and new worktrees. --queue <queue> --note <text> [--ttl <duration>] [--to-front|--ahead-of <job>|--behind <job>] adds a job to that work queue instead, whose turn starts the session on an existing worktree (see queue --help); it rejects follow/tools, new worktrees and timing. A new worktree is created in the request first, like `create branch`: from --source worktree:<branch>, that branch as the server last synchronized it (from an agent's shell, as the agent's worker has it now), with its uncommitted changes unless --working-tree clean is passed; --source remote:<branch> is fetched from the remote when the branch is created. " +
       `--new-worktree names the branch it creates. When its source never synchronized yet or storage restarts: ${WAIT_FLAGS_HELP} ${BRANCH_NAME_RULE} ` +
       "--parent-session links it like start_subagent: the parent is notified when the run finishes. " +
       "--model <id> names a model that get models lists (else the project and branch's default model runs it), --effort <effort> one of its efforts (else its default effort), and --provider <name> its provider, needed only when two enabled providers offer the same model ID. " +
@@ -888,6 +892,7 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
     usage: "[--json] schedule remove <schedule-id>",
     description: "Remove future unclaimed runs; a run already claimed may still complete, and sessions it launched are not stopped.",
   },
+  ...QUEUE_HELP_ENTRIES.map((entry) => ({ ...entry, section: "sessions" as const })),
   {
     section: "sessions",
     usage: "session status <session-id>",
@@ -1145,6 +1150,15 @@ const GROUP_HELP_TEXTS: ReadonlyMap<string, string> = new Map([
   ["session", SESSION_RUN_HELP_TEXT],
   ["session work-items", WORK_ITEMS_HELP_TEXT],
   ["share", SHARE_HELP_TEXT],
+  ["queue", [
+    "Usage:",
+    ...QUEUE_HELP_ENTRIES.flatMap((entry) => [`  r5dctl ${entry.usage}`, `    ${entry.description}`]),
+    "  r5dctl -p <project> session start --worker <label> --worktree <branch> --queue <queue> --note <text> [--ttl <duration>] [--to-front|--ahead-of <job>|--behind <job>] [--model <id>] [--effort <effort>] [--provider <name>] [--parent-session <session-id>] (\"<prompt>\"|-|--prompt-file <path>)",
+    "    Add a job whose turn starts a new session from the prompt, as a scheduled start does: the same target, model and parent flags.",
+    "",
+    ...QUEUE_HELP_NOTES,
+    "",
+  ].join("\n")],
   ["git-identity", [
     "Usage:",
     ...PROJECT_GIT_IDENTITY_HELP_ENTRIES.flatMap((entry) => [`  r5dctl ${entry.usage}`, `    ${entry.description}`]),
@@ -1347,6 +1361,9 @@ function parseLongOptionWithEquals(arg: string, optionName: string): string | un
   return arg.slice(prefix.length);
 }
 
+/** `session start --queue <queue> --note <text>`: the session starts at the job's turn in that queue. */
+type R5dctlQueuedStart = { name: string; note: string; ttlSeconds?: number; placement?: R5dctlQueuePlacement };
+
 type R5dctlSessionStartCommon = {
   kind: "start";
   /** A model ID (`get models`); omitted, the branch's or account's default model. */
@@ -1371,6 +1388,7 @@ type R5dctlSessionStartCommand =
       project?: never;
       worker?: string;
       timing?: never;
+      queue?: never;
       worktree?: never;
       newWorktree?: never;
       source?: never;
@@ -1382,6 +1400,8 @@ type R5dctlSessionStartCommand =
       project: string;
       worker: string;
       timing?: R5dctlScheduleTiming;
+      /** `--queue`: a job in that work queue whose turn starts the session. */
+      queue?: R5dctlQueuedStart;
     } & (
       | { worktree: string; newWorktree?: never; source?: never; workingTree?: never; wait?: never }
       | {
@@ -2984,6 +3004,23 @@ function rejectSessionRunGlobalScopes(options: Pick<GlobalOptions, "project" | "
   if (options.session) throw new CliValidationError("--session/-s is not supported for `session`; pass the session id explicitly");
 }
 
+/** `session start --queue <queue> --note <text> [--ttl <duration>] [--to-front|--ahead-of <job>|--behind <job>]`: the
+ * session starts at the job's turn. --note, --ttl and the placement flags go only with --queue. */
+function parseQueuedStart(values: Map<string, string>, booleans: Set<string>): R5dctlQueuedStart | undefined {
+  const name = values.get("--queue")?.trim();
+  const queueOnly = ["--note", "--ttl", "--ahead-of", "--behind"].filter((flag) => values.has(flag)).concat(booleans.has("--to-front") ? ["--to-front"] : []);
+  if (!name) {
+    if (queueOnly.length) throw new CliValidationError(`${queueOnly.join(", ")} ${queueOnly.length === 1 ? "goes" : "go"} only with --queue <queue>`);
+    return undefined;
+  }
+  if (!/^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/.test(name)) throw new CliValidationError(`Invalid --queue ${JSON.stringify(name)}: a queue's name is 1 to 40 lowercase letters, digits and hyphens`);
+  const note = values.get("--note")?.trim();
+  if (!note) throw new CliValidationError("--queue needs --note: one line saying what the job is, for whoever reads the queue");
+  if (note.length > 300 || /[\u0000-\u001f\u007f]/.test(note)) throw new CliValidationError("--note takes one line of text, at most 300 characters");
+  const placement = parseQueuePlacement(values, booleans, name);
+  return { name, note, ...(values.has("--ttl") ? { ttlSeconds: parseQueueDuration(values.get("--ttl")!) } : {}), ...(placement ? { placement } : {}) };
+}
+
 export function parseScheduleTiming(values: Map<string, string>): R5dctlScheduleTiming | undefined {
   const selected = ["--delay", "--schedule", "--cron"].filter((flag) => values.has(flag));
   if (selected.length > 1) throw new Error("--delay, --schedule and --cron are mutually exclusive");
@@ -3139,9 +3176,10 @@ export function parseSessionRunCommand(
     rejectSessionRunGlobalScopes(options, true);
     const parsed = parseCommandOperands(
       commandArgs,
-      new Set(["--worker", "--worktree", "--new-worktree", "--source", "--working-tree", "--model", "--effort", "--provider", "--parent-session", "--delay", "--schedule", "--cron", "--timezone", "--request-id", "--prompt-file"]),
+      new Set(["--worker", "--worktree", "--new-worktree", "--source", "--working-tree", "--model", "--effort", "--provider", "--parent-session", "--delay", "--schedule", "--cron", "--timezone", "--request-id", "--prompt-file", "--queue", "--note", "--ttl", "--ahead-of", "--behind"]),
       new Map([
         ["--workspace", "--workspace"],
+        ["--to-front", "--to-front"],
         ["-f", "--follow"],
         ["--follow", "--follow"],
         ["--watch", "--follow"],
@@ -3161,6 +3199,7 @@ export function parseSessionRunCommand(
     const wait = waitOption(parsed.booleans);
     const parentSessionId = parsed.values.get("--parent-session")?.trim();
     const timing = parseScheduleTiming(parsed.values);
+    const queue = parseQueuedStart(parsed.values, parsed.booleans);
     const requestId = parseRequestId(parsed.values.get("--request-id"));
     const model = parseModel(parsed.values.get("--model"));
     const effort = parseEffort(parsed.values.get("--effort"));
@@ -3171,7 +3210,9 @@ export function parseSessionRunCommand(
       if (parsed.booleans.has("--follow") || parsed.booleans.has("--tools"))
         throw new CliValidationError("--draft saves the prompt for the user to send, so nothing runs to follow: leave out -f/--follow/--watch and --tools");
       if (timing) throw new CliValidationError("--draft saves the prompt as the new session's draft now, so it takes no --delay, --schedule or --cron");
+      if (queue) throw new CliValidationError("--draft saves the prompt as the new session's draft now, so it takes no --queue");
     }
+    if (queue && timing) throw new CliValidationError("--queue starts the session at its job's turn, --delay, --schedule and --cron at a time: use one of them");
     if (workspace) {
       if (options.project) throw new CliValidationError("--workspace cannot be combined with --project/-p");
       if (worktree || newWorktree) throw new CliValidationError("--workspace cannot be combined with --worktree or --new-worktree");
@@ -3179,6 +3220,7 @@ export function parseSessionRunCommand(
         throw new CliValidationError("--source, --working-tree, and --wait/--no-wait are only supported with --new-worktree");
       }
       if (timing) throw new CliValidationError("Scheduling is not supported with --workspace");
+      if (queue) throw new CliValidationError("--queue starts a session in a project: name it with -p and --worktree instead of --workspace");
       const rawWorker = parsed.values.get("--worker");
       const worker = rawWorker?.trim();
       if (rawWorker !== undefined && !worker) throw new CliValidationError("--worker must not be empty");
@@ -3207,8 +3249,12 @@ export function parseSessionRunCommand(
     if (timing && (!worktree || parsed.booleans.has("--follow") || parsed.booleans.has("--tools"))) {
       throw new Error("Scheduling requires --worktree and does not support --new-worktree, --follow/--watch/-f or --tools");
     }
+    if (queue && (!worktree || parsed.booleans.has("--follow") || parsed.booleans.has("--tools"))) {
+      throw new CliValidationError("--queue requires --worktree and does not support --new-worktree, --follow/--watch/-f or --tools: the session starts later, at its job's turn");
+    }
     return {
       ...(timing ? { timing } : {}),
+      ...(queue ? { queue } : {}),
       ...(requestId ? { requestId } : {}),
       kind: "start",
       project,
@@ -6786,6 +6832,9 @@ async function setProjectEnvs(client: R5dctlClient, projectRef: string, args: st
 
 export type R5dctlCommandResponse = Partial<Omit<R5dctlSessionObservation, "childSessions">> & {
   id?: string;
+  /** A queued start's job and its queue (`session start --queue`). */
+  job?: unknown;
+  queue?: unknown;
   timing?: R5dctlScheduleTiming;
   nextRunAt?: string | null;
   sessionId?: string;
@@ -6835,6 +6884,7 @@ export type R5dctlCommandResponse = Partial<Omit<R5dctlSessionObservation, "chil
 
 export type R5dctlSessionRunClient = {
   schedules?: Pick<R5dctlClient["schedules"], "create">;
+  queues?: Pick<R5dctlClient["queues"], "add">;
   /** Waits for, and cancels, an operation the server answered `queued` for. */
   operations: Pick<R5dctlClient["operations"], "wait" | "cancel">;
   projects: {
@@ -7498,6 +7548,25 @@ export async function dispatchSessionRunCommand(
       requestId,
       ...(command.parentSessionId ? { parentSessionId: command.parentSessionId } : {}),
     };
+    if (command.queue) {
+      if (!command.worktree || command.follow || command.includeTools) throw new Error("A queued start requires an existing worktree without follow/tools");
+      if (!client.queues) throw new Error("Client does not support work queues");
+      try {
+        const data = await client.queues.add(command.queue.name, {
+          requestId, note: command.queue.note,
+          ...(command.queue.ttlSeconds !== undefined ? { ttlSeconds: command.queue.ttlSeconds } : {}),
+          ...(command.queue.placement ? { placement: command.queue.placement } : {}),
+          target: {
+            kind: "start", project: command.project, worker: command.worker, worktree: command.worktree, prompt,
+            ...(command.model ? { model: command.model } : {}), ...(command.effort ? { effort: command.effort } : {}),
+            ...(command.provider ? { provider: command.provider } : {}), ...(command.parentSessionId ? { parentSessionId: command.parentSessionId } : {}),
+          },
+        });
+        return { data, human: renderQueueJobAdded(data, false) };
+      } catch (error) {
+        throw withRequestHint(error, `Queue request: ${requestId}. If the response was lost, retry the same command with --request-id ${requestId}: it adds the job at most once.`, "operation");
+      }
+    }
     if (command.timing) {
       if (!command.worktree || command.follow || command.includeTools) throw new Error("Scheduling requires an existing worktree without follow/tools");
       if (!client.schedules) throw new Error("Client does not support schedules");
@@ -10358,6 +10427,9 @@ export function resolveCommandExecution(options: GlobalOptions, rest: string[]):
 
   if (command === "schedule") return { kind: "schedules", command: parseSchedulesCommand(options, commandArgs) };
 
+  // Work queues: account-wide; -s names the session a queue add job wakes.
+  if (command === "queue") return { kind: "queue", command: parseQueueCommand(commandArgs, options) };
+
   if (command === "answer-questions") {
     const sessionId = options.session;
     if (!sessionId) {
@@ -10417,7 +10489,7 @@ function commandCategory(command: string | undefined): CliInvocationDiagnostic["
     case "account": case "projects": case "sessions": case "workspace":
     case "auth": case "transfer": case "ps": case "get": case "set": case "describe":
     case "create": case "update": case "rename": case "remote": case "delete": case "conversation": case "shell":
-    case "checkout": case "session": case "schedule": case "share": case "teams": case "archive": case "unarchive": case "files": case "search": return command;
+    case "checkout": case "session": case "schedule": case "queue": case "share": case "teams": case "archive": case "unarchive": case "files": case "search": return command;
     case "git-identity": return "git_identity";
     case "instructions": return "instructions";
     case "answer-questions": return "answer_questions";
@@ -10507,6 +10579,13 @@ async function runCommand(argv: string[], diagnostic: CliInvocationDiagnostic, c
     return 0;
   }
 
+  if (execution.kind === "queue") {
+    // A message on stdin or in a file is read as session prompt reads one.
+    const result = await executeQueueCommand(client, execution.command, { readMessage: readMessageText });
+    writeDataOutput(options.json, result.data, result.human);
+    return 0;
+  }
+
   if (execution.kind === "share" || execution.kind === "teams" || execution.kind === "work-items" || execution.kind === "requests") {
     const result = execution.kind === "share" ? await executeShareCommand(client, execution.command)
       : execution.kind === "teams" ? await executeTeamsCommand(client, execution.command)
@@ -10539,7 +10618,7 @@ async function runCommand(argv: string[], diagnostic: CliInvocationDiagnostic, c
       // Give immediate lifecycle feedback while the request records its
       // durable operation handle.
       if (command.kind === "start") {
-        process.stderr.write(command.timing ? "Creating schedule...\n" : command.draft ? "Creating the session with the prompt as its draft...\n" : "Starting session...\n");
+        process.stderr.write(command.timing ? "Creating schedule...\n" : command.queue ? `Adding the job to queue ${command.queue.name}...\n` : command.draft ? "Creating the session with the prompt as its draft...\n" : "Starting session...\n");
       } else if (command.kind === "stop") {
         process.stderr.write(`Stopping session ${command.sessionId}...\n`);
       } else if (command.kind === "set-worker") {
