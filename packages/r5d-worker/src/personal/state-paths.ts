@@ -24,6 +24,9 @@ import { installationDirectoryName } from "../runtime/workspace/files";
  *
  * No start lands on fresh state while the worker's old state exists: the
  * place that holds a worker's state wins, and state in two places is refused.
+ * A state a merge moved into another root (`r5d-worker move --to <another
+ * worker root>`) leaves a link at its old name, which a start with the old
+ * root follows to the other root (`mergedStateRoot`).
  */
 
 /** A start refused for a setting or a state only the person starting it can

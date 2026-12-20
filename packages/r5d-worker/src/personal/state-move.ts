@@ -5,18 +5,19 @@ import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { accessSync, closeSync, constants, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync, type Stats } from "node:fs";
 import { Database } from "bun:sqlite";
-import { sameClientReleaseVersion, selectedClientRelease, type StatePathsFloor } from "@ricsam/r5d-api/client-update";
+import { selectedClientRelease, type StatePathsFloor } from "@ricsam/r5d-api/client-update";
 import { newClientConfigPath } from "@ricsam/r5d-api/client-connection";
-import { pathHasEarlierNames } from "@ricsam/r5d-api/client-names";
 import { installationDirectoryName } from "../runtime/workspace/files";
 import { describeLockHolder, inspectWorkspaceLock } from "../runtime/workspace/lock";
 import { workerNamed } from "../log-prefix";
 import { canonicalPath, DEFAULT_WORKER_ROOT, EARLIER_DEFAULT_WORKER_ROOT, INSTALLATION_PARENTS, installationDirectory, isRealDirectory, isWorkerRoot, MOVE_JOURNAL, moveEntryBeside, occupied, realPathOrNull, within } from "./state-paths";
 import { describeRecords, describeStateRepair, inspectMovedState, repairMovedState, type LeftRecord, type StateRecordKind, type StateRepair } from "./state-repair";
 import { isKeeperCommand } from "./keeper-generations";
+import { followableMergeRoot, MERGE_LINK_MARKER } from "./merge-links";
 import {
-  browserMoveLocks, browserStateBusy, installedLaunchers, launcherInstallAdvice, leftoverLauncherNote, lockHolder, machineProcesses, MoveLocks, moveBrowsers, moveSignIn, outdatedLaunchers, planBrowsers, planSignIn, processesIn, runningClients, serviceFiles, tilde,
-  type BrowserPlan, type InstalledLauncher, type MachineProcess, type SignInPlan,
+  asidePath, BROWSER_MARKER, browserMoveLocks, browserStateBusy, formatStateRefusal, hasEarlierNames, installedLaunchers, launcherInstallAdvice, launcherReleaseKnown, leftoverLauncherNote, lockHolder, machineBrowserStates, machineProcesses, MachineRefusal, MoveLocks, moveBrowsers,
+  moveSignIn, outdatedLaunchers, planBrowsers, planSignIn, processesIn, runningClients, serviceFiles, signInReleaseRefusal, tilde, userName,
+  type BrowserPlan, type InstalledLauncher, type MachineProcess, type SignInPlan, type StateRefusal,
 } from "./machine-move";
 
 /**
@@ -78,15 +79,15 @@ export const MOVE_EXIT = { done: 0, refused: 1, usage: 2, unfinished: 3 } as con
 
 export const MOVE_USAGE =
   "Usage: r5d-worker move --to <dir> [--root <dir>] [--dry-run]\n\n" +
-  "Moves what this machine keeps under the clients' earlier names to their current ones: the worker root, the sign-in and the browser's state. Stop every client of the machine first: its workers and remotes, its browsers and their Chrome, otti, and Otti Desktop.\n" +
-  "- The worker root, the state of stopped workers with everything beside it, goes to <dir>, and a link stays at the old path. The root is --root, else OTTI_WORKER_ROOT, else the default root that holds this machine's worker state; where both default roots hold some, --to one of them moves the other into it. " +
-  "<dir> must not exist, or be an empty directory of yours, or a worker root of yours to merge into (each entry and state directory moves into it, refused where one of the same name is there, with a link at each old name), on the same file system and mount: where you may not create it, such as /var/lib/otti, have it made empty and yours first (sudo install -d -o <you> -m 700 /var/lib/otti). The root may not be a mount point, nor, moving its entries, one of them. " +
+  "Moves what this machine keeps under the clients' earlier names to their current ones: the worker root, the sign-in and the browser's state. Stop every client of the machine first: its workers and remotes, its browsers and the Chrome they opened (a browser's Ctrl+C leaves its Chrome open: quit that Chrome too, or start the browser with --close-browser-on-exit, which closes it), otti, and Otti Desktop.\n" +
+  "- The worker root, the state of stopped workers with everything beside it, goes to <dir>, and a link stays at the old path. The root is --root, else OTTI_WORKER_ROOT, else the default root that holds this machine's worker state; where both default roots hold some, --to the current one (~/.local/share/otti) moves the other into it. " +
+  "<dir> must not exist, or be an empty directory of yours, or a worker root of yours to merge into (each entry and state directory moves into it, refused where one of the same name is there, with a link at each old name, which a start with --root <the old root> follows), on the same file system and mount: where you may not create it, such as /var/lib/otti, have it made empty and yours first (sudo install -d -o <you> -m 700 /var/lib/otti). The root may not be a mount point, nor, moving its entries, one of them. " +
   "Each installation's directories take the name new state uses, with a link at each old name, and the worker's records of its paths are repaired and checked.\n" +
   "- The sign-in, ~/.config/r5d/r5dctl/config.json with a pending sign-in beside it, goes to ~/.config/otti, and nothing stays at the old path: the clients read the new one. Both there and different is refused.\n" +
   "- The browser's state, ~/.r5d/personal-browser with each server's state in it, goes to ~/.local/share/otti-browser, and a link at the old path leads there. A state in both places is refused.\n" +
   "Keep the services from starting until the move is done and they name the new paths (systemctl disable --now <unit>, enable it afterwards): if a move stops part way, nothing may be at an old path, where a launcher installed earlier would make fresh state with a new identity.\n" +
-  "It refuses, changing nothing, while a client of the machine runs, while a worker, life vest, keeper, browser or another move of a state runs, while a launcher installed on the machine is from a release that doesn't know these paths (it says what to install), and while a state's automatic updates selected a release that doesn't know moves, which a launcher would start on the moved state and which refuses it.\n" +
-  "--dry-run shows what it would do. A move that stops part way says what to do: run it again to finish it; until then a start of this release refuses the root. --to <the old path> moves everything back and removes the links. Run again once everything moved, it says there is nothing left to move.\n" +
+  "It refuses, changing nothing, and names everything in the way at once: a client of the machine that runs; a worker, life vest, keeper, browser or another move of a state that runs, and the Chrome a browser opened (with its PID); a launcher installed on the machine from a release that doesn't know these paths (it says what to install); a state whose automatic updates selected a release that doesn't know moves, which a launcher would start on the moved state and which refuses it; for a merge, a worker launcher installed on the machine or a merged state's selected release that doesn't follow the links a merge leaves (started with --root <the old root>, it would stop at them); and, when the sign-in moves, a browser's state whose launcher would start a release from before ~/.config/otti, which would find no sign-in. A leftover state, of a server that is gone or a client you no longer use, is named with the mv that sets it aside.\n" +
+  "--dry-run shows what it would do. A move that stops part way says what to do: run it again to finish it; until then a start of this release refuses the root. --to <the old path>, where a move or a merge left its links, moves everything back and removes the links; --to another path with an earlier name is refused, since nothing came from there. Run again once everything moved forward, it says there is nothing left to move (exit 0); a merge's move back run again is refused, changing nothing, with nothing to move back (exit 1) when the root it went back to has an earlier name; to a root with the current names it would be a new merge of the other root into it, so read the dry run.\n" +
   "It prints the lines of this machine's systemd units, their drop-ins (*.conf) and LaunchAgents that name an old path, each with what it becomes: a systemd unit's --root, --config and WorkingDirectory=, a LaunchAgent's ProgramArguments and WorkingDirectory.\n" +
   "Exit codes: 0 moved, or nothing left to move (or a dry run that found nothing in the way), 1 refused with nothing changed, 2 a usage error, 3 stopped part way, or moved with records the worker refuses (it names them).";
 
@@ -100,7 +101,7 @@ type Journal = { version: 1; from: string; to: string; direction: Direction; met
 /** A state directory the move moves, where it is now. */
 type StatePlan = { key: string; directory: string; resourceId: string | null; installations: { name: string; id: string }[] };
 /** `entries`: a merge's entries of the root beside `personal/`. */
-type Plan = { journal: Journal; resumed: boolean; at: string; states: StatePlan[]; entries: string[]; notes: string[] };
+type Plan = { journal: Journal; resumed: boolean; at: string; states: StatePlan[]; entries: string[]; notes: string[]; refusals: string[] };
 
 const expandHome = (value: string) => (value === "~" ? os.homedir() : value.startsWith("~/") ? path.join(os.homedir(), value.slice(2)) : value);
 const short = (key: string) => `${key.slice(0, 8)}…`;
@@ -404,30 +405,41 @@ function stateDetails(state: string): string {
  * nothing. A note in `notes` where nothing can tell. A state that blocks the
  * move is described (`stateDetails`), with both ways on: let it update, or,
  * when it is a leftover (of a server that is gone, or a worker no longer
- * used), move it out of the root. `state` is the state directory of `key`
- * in `root`, where it is now. */
-function releaseRefusal(state: string, key: string, root: string, version: string, notes: string[]): string | null {
-  const which = `personal/${key} (${stateDetails(state)})`;
-  const aside = `If it is a leftover, of a server that is gone or a worker you no longer use, move it out of the root instead: mv ${quoted(state)} ${quoted(path.join(path.dirname(root), `${path.basename(root)}-aside-${key.slice(0, 8)}`))}`;
+ * used), set it aside, out of the root. `state` is the state directory of
+ * `key` in `root`, where it is now. A launcher's own release (no update
+ * selected) passes when it is known to know moves (`launcherReleaseKnown`:
+ * by its version, as this release, or as that of a launcher installed here
+ * that knows them, `known`). */
+function releaseRefusal(state: string, key: string, root: string, version: string, known: string[], notes: string[], merging = false): StateRefusal | null {
+  const what = `personal/${key} (${stateDetails(state)})`;
+  const aside = `If it is a leftover, of a server that is gone or a worker you no longer use, set it aside, out of the root: mv ${quoted(state)} ${quoted(asidePath(root, key))}`;
   const update = `If that worker is still in use, start it with automatic updates on until it runs this release (${version}) or a later one, stop it, then move.`;
   let selected: ReturnType<typeof selectedClientRelease>;
   try {
     selected = selectedClientRelease(state);
   } catch (error) {
-    return `${which}: its update store cannot be read (${errorText(error)}). ${aside}`;
+    return { what, why: `its update store cannot be read (${errorText(error)})`, ways: [aside] };
   }
   if (selected.selected === "release") {
     if (!selected.installed)
-      return `${which}: its update store selects ${selected.release.version}, which is not installed there (${selected.directory}). If that worker is still in use, start it once, so that it installs that release again or replaces it, and stop it. ${aside}`;
-    if (existsSync(path.join(selected.directory, MOVE_MARKER))) return null;
-    return `${which}: its automatic updates selected ${selected.release.version}, a release that doesn't know moves, which its launcher would start on the moved state, and which refuses it. ${update} ${aside}`;
+      return { what, why: `its update store selects ${selected.release.version}, which is not installed there (${selected.directory})`, ways: ["If that worker is still in use, start it once, so that it installs that release again or replaces it, and stop it.", aside] };
+    if (!existsSync(path.join(selected.directory, MOVE_MARKER)))
+      return { what, why: `its automatic updates selected ${selected.release.version}, a release that doesn't know moves, which its launcher would start on the moved state, and which refuses it`, ways: [update, aside] };
+    // A merged state is reached through the link the merge leaves, which an earlier release stops at.
+    if (merging && !existsSync(path.join(selected.directory, MERGE_LINK_MARKER)))
+      return { what, why: `its automatic updates selected ${selected.release.version}, a release that doesn't follow the links a merge leaves, which its launcher would start on the merged state, and which stops at the link when it is started with --root ${root}`, ways: [update, aside] };
+    return null;
   }
   if (selected.enabled === false) {
     notes.push(`personal/${short(key)} has automatic updates off and no release selected: start it with this release (${version}) or a later one after the move; an earlier release refuses the moved state`);
     return null;
   }
-  if (selected.version !== null && sameClientReleaseVersion(selected.version, version)) return null;
-  return `${which}: no update is selected yet, so its launcher starts its own release${selected.version ? ` (${selected.version})` : ""}, and this release cannot tell whether that one knows moves. ${update} Or move it with the release its launcher runs, if that one knows moves. ${aside}`;
+  if (launcherReleaseKnown(selected.version, version, known)) return null;
+  return {
+    what,
+    why: `no update is selected yet, so its launcher starts its own release${selected.version ? ` (${selected.version})` : ""}, and this release cannot tell whether that one knows moves`,
+    ways: [`${update} Or move it with the release its launcher runs, if that one knows moves.`, aside],
+  };
 }
 
 /** Whether a file renames from the directory `source` into `target` and
@@ -567,7 +579,7 @@ function serviceLines(moves: { from: string; to: string }[]): string[] {
  */
 function verify(checked: { state: string; repair: StateRepair; others: Set<string> }[]) {
   const problems: string[] = [], notes: string[] = [];
-  let found = 0;
+  let found = 0, checkouts = 0;
   const git = spawnSync("git", ["--version"], { encoding: "utf8" }).status === 0;
   const resolves = (recorded: string) => {
     try {
@@ -592,6 +604,7 @@ function verify(checked: { state: string; repair: StateRepair; others: Set<strin
         );
     }
     for (const step of repair.failed) problems.push(`${state}: the check of the ${step.step} stopped (${step.reason})`);
+    checkouts += repair.pointers.length;
     if (!git) continue;
     for (const pointer of repair.pointers) {
       if (left.has(pointer)) continue;
@@ -615,7 +628,7 @@ function verify(checked: { state: string; repair: StateRepair; others: Set<strin
         );
     }
   }
-  return { problems, notes, found, git };
+  return { problems, notes, found, git, checkouts };
 }
 /** A record the check only notes, with what it really does; null for a problem. */
 function verifyNote(entry: LeftRecord): string | null {
@@ -758,7 +771,7 @@ function mergedKeys(journal: Pick<Journal, "from" | "to" | "direction">): string
 /** The worker root's plan, after every check: a Refusal says why nothing may
  * change. `none`, with why, when there is no root to move: no worker state is
  * in the default roots, or the root is at `to` already. */
-async function plan(options: { to: string; root?: string; environment: Record<string, string | undefined>; version: string; processes: MachineProcess[] }): Promise<Plan | { none: string; to: string }> {
+async function plan(options: { to: string; root?: string; environment: Record<string, string | undefined>; version: string; known: string[]; processes: MachineProcess[] }): Promise<Plan | { none: string; to: string }> {
   const given = path.resolve(expandHome(options.to));
   if (path.dirname(given) === given) throw new Refusal("--to names the file system's root.");
   const to = path.join(canonicalPath(path.dirname(given)), path.basename(given));
@@ -800,7 +813,11 @@ async function plan(options: { to: string; root?: string; environment: Record<st
       if (directory !== from && isWorkerRoot(directory)) throw new Refusal(`${to} is inside the root of another worker (${directory} holds worker state under personal/).`);
       if (path.dirname(directory) === directory) break;
     }
-    if (!stateKeys(from).length) throw new Refusal(`${from} holds no worker state (no personal/<key> directory).`);
+    if (!stateKeys(from).length) {
+      // Run again after a merge: the links it left lead to its states, in `to` now.
+      if (isRealDirectory(to) && mergedKeys({ from, to, direction: "forward" }).length) return { none: `the worker states of ${from} are in ${to} already, where the links a merge left there lead`, to };
+      throw new Refusal(`${from} holds no worker state (no personal/<key> directory).`);
+    }
     let stat: Stats | null = null;
     try {
       stat = lstatSync(to);
@@ -822,9 +839,13 @@ async function plan(options: { to: string; root?: string; environment: Record<st
         throw new Refusal(`You may not change ${to} or ${from}, between which the merged states move back.`);
     } else {
       direction = "forward";
+      // A move goes to the current names, or back where one left its links: a
+      // forward move or merge into a path with an earlier name would put the
+      // state there while the sign-in and the browser's state go forward.
+      if (hasEarlierNames(to)) throw new Refusal(nothingToMoveBack(from, to));
       if (!stat) {
         if (!isRealDirectory(path.dirname(to))) throw new Refusal(`${path.dirname(to)} is not a directory: create it first.`);
-        if (!writable(path.dirname(to))) throw new Refusal(`You may not create ${to}: have it made, empty and yours, first (sudo install -d -o ${os.userInfo().username} -m 700 ${to}).`);
+        if (!writable(path.dirname(to))) throw new Refusal(`You may not create ${to}: have it made, empty and yours, first (sudo install -d -o ${userName() ?? "<you>"} -m 700 ${to}).`);
         method = "rename";
       } else {
         if (!stat.isDirectory()) throw new Refusal(`${to} exists and is not a directory.`);
@@ -862,7 +883,7 @@ async function plan(options: { to: string; root?: string; environment: Record<st
     journal = { version: 1, from, to, direction, method, startedAt: new Date().toISOString() };
   }
   if (journal.method !== "merge") checkOwnEntries(journal, resumed);
-  const states: StatePlan[] = [], busy: string[] = [], blocked: string[] = [], old: string[] = [];
+  const states: StatePlan[] = [], busy: string[] = [], blocked: string[] = [], old: StateRefusal[] = [];
   let at: string, entries: string[] = [], located: { key: string; directory: string }[];
   if (journal.method === "merge") {
     // The states and entries a merge moves, where each is now. The states
@@ -894,7 +915,7 @@ async function plan(options: { to: string; root?: string; environment: Record<st
     }
     for (const reason of await running(state, options.processes)) busy.push(`personal/${short(key)}: ${reason}`);
     if (journal.direction === "forward") {
-      const refusal = releaseRefusal(state, key, journal.from, options.version, notes);
+      const refusal = releaseRefusal(state, key, journal.from, options.version, options.known, notes, journal.method === "merge");
       if (refusal) old.push(refusal);
       // What the rename of its installations' directories would meet: the
       // same test as the step itself.
@@ -909,16 +930,39 @@ async function plan(options: { to: string; root?: string; environment: Record<st
     }
     states.push({ key, directory: state, resourceId, installations: installations(state) });
   }
+  // Everything in the way, all at once: who runs, what is in the way, and
+  // each state whose release would refuse it once it moved.
+  const refusals: string[] = [];
   if (busy.length) {
     const moving = busy.some((reason) => reason.includes("a move of its root runs"));
-    throw new Refusal(`The worker or what it started still runs:\n  ${[...busy, ...blocked].join("\n  ")}\nStop the worker (its service, or Ctrl+C where it runs)${moving ? ", or let the other move finish" : ""}, then run the move again.`);
+    refusals.push(`The worker or what it started still runs:\n  ${busy.join("\n  ")}\nStop the worker (its service, or Ctrl+C where it runs)${moving ? ", or let the other move finish" : ""}, then run the move again.`);
   }
-  if (blocked.length) throw new Refusal(`The state holds what is in the move's way:\n  ${blocked.join("\n  ")}\nTake it out of the way, then run the move again.`);
-  if (old.length) throw new Refusal(old.join("\n"));
+  if (blocked.length) refusals.push(`The state holds what is in the move's way:\n  ${blocked.join("\n  ")}\nTake it out of the way, then run the move again.`);
+  if (old.length)
+    refusals.push(
+      `${old.length === 1 ? "A state's release" : `${old.length} states' releases`} would refuse the moved state: an earlier release refuses a state moved under it, and starts nothing.\n  ${old.map(formatStateRefusal).join("\n  ")}`,
+    );
   const users = processesIn(at, options.processes);
   if (users.length)
     notes.push(`${plural(users.length, "process", "processes")} of yours name${users.length === 1 ? "s" : ""} the root in ${users.length === 1 ? "its" : "their"} command line or work${users.length === 1 ? "s" : ""} in it; ${users.length === 1 ? "it keeps" : "they keep"} working through the link at the old path:\n    ${users.slice(0, 8).join("\n    ")}${users.length > 8 ? `\n    … and ${users.length - 8} more` : ""}`);
-  return { journal, resumed, at, states, entries, notes };
+  return { journal, resumed, at, states, entries, notes, refusals };
+}
+
+/** The refusal of a move to `to`, a path with an earlier name, that is no
+ * move back: no move or merge left its links there. It says what goes to
+ * the current names instead: the worker state `to` holds itself, else that
+ * of `from`. */
+function nothingToMoveBack(from: string, to: string): string {
+  const current = path.join(canonicalPath(path.dirname(DEFAULT_WORKER_ROOT())), path.basename(DEFAULT_WORKER_ROOT()));
+  const defaults = [EARLIER_DEFAULT_WORKER_ROOT(), DEFAULT_WORKER_ROOT()].map((root) => realPathOrNull(root) ?? path.join(canonicalPath(path.dirname(root)), path.basename(root)));
+  const moveTo = (root: string) => `r5d-worker move${defaults.includes(root) ? "" : ` --root ${quoted(root)}`} --to ${quoted(current)}`;
+  const way =
+    isRealDirectory(to) && stateKeys(to).length
+      ? `to move the worker state of ${to} to the current names, run ${moveTo(to)}`
+      : from === current
+        ? `the worker state of ${from} has the current names already`
+        : `to move the worker state of ${from} to the current names, run ${moveTo(from)}`;
+  return `Nothing to move back to ${to}: it has an earlier name, and no move or merge left its links there (the link a move leaves at a root's old path, or those a merge leaves at its states' old names), so ${from} holds nothing that came from there. A move goes to the current names, or back to where it left its links: ${way}.`;
 }
 
 /** One run of a move: what it wrote and took, for its clean-up when it stops
@@ -1248,22 +1292,42 @@ export async function runWorkerMove(args: string[], context: { version: string; 
   let moving: Plan | null = null, none: { none: string; to: string } | null = null;
   let signIn: SignInPlan | null = null, browsers: BrowserPlan | null = null, machine: Direction | null = null;
   const notes: string[] = [];
+  // Everything in the way, gathered before the move says no: each section
+  // names what to do about it.
+  const refusals: string[] = [];
+  const gather = <T>(task: () => T): T | null => {
+    try {
+      return task();
+    } catch (error) {
+      if (!(error instanceof MachineRefusal)) throw error;
+      refusals.push(errorText(error));
+      return null;
+    }
+  };
   try {
     const processes = machineProcesses();
-    const worker = await plan({ ...options, environment, version: context.version, processes });
+    // The launchers installed here: those from before these paths block a
+    // forward move (below), and the releases of those that know them are
+    // known to know moves and the current sign-in.
+    const launchers = installedLaunchers(environment);
+    const known = [...new Set(launchers.launchers.flatMap((launcher) => (launcher.current && launcher.version ? [launcher.version] : [])))];
+    const worker = await plan({ ...options, environment, version: context.version, known, processes });
     if ("none" in worker) none = worker;
-    else moving = worker;
+    else {
+      moving = worker;
+      refusals.push(...worker.refusals);
+    }
     // The sign-in and the browser's state go the root's way: back only when
-    // the root goes back to a path with an earlier name; without a root to
-    // move, back when --to names such a path.
-    machine = moving ? (moving.journal.direction === "forward" ? "forward" : pathHasEarlierNames(moving.journal.to) ? "back" : null) : pathHasEarlierNames(none!.to) ? "back" : "forward";
+    // the root goes back to a path with an earlier name, never forward with a
+    // root that goes back; without a root to move, back when --to names such
+    // a path.
+    machine = moving ? (moving.journal.direction === "forward" ? "forward" : hasEarlierNames(moving.journal.to) ? "back" : null) : hasEarlierNames(none!.to) ? "back" : "forward";
     if (machine) {
-      signIn = planSignIn(machine);
-      browsers = planBrowsers(machine);
+      signIn = gather(() => planSignIn(machine!));
+      browsers = gather(() => planBrowsers(machine!));
       notes.push(...(browsers?.notes ?? []));
     }
-    const browserStates = browsers?.states ?? [];
-    if (!moving && !signIn && !browsers) {
+    if (!moving && !signIn && !browsers && !refusals.length) {
       out(
         `Nothing to move: ${none!.none}, and ${machine === "back" ? "no sign-in or browser state of this machine was moved from an earlier name" : "this machine's sign-in and browser state have no earlier names"}.`,
       );
@@ -1274,21 +1338,66 @@ export async function runWorkerMove(args: string[], context: { version: string; 
     if (signIn) {
       const clients = runningClients(processes);
       if (clients.length)
-        throw new Refusal(`Clients of this machine still run, and the sign-in they read moves:\n  ${clients.join("\n  ")}\nStop every client of the machine (its workers, remotes and browsers, otti, Otti Desktop), then run the move again.`);
+        refusals.push(`Clients of this machine still run, and the sign-in they read moves:\n  ${clients.join("\n  ")}\nStop every client of the machine (its workers, remotes and browsers, otti, Otti Desktop), then run the move again.`);
     }
-    const busy = browserStates.flatMap((state) => browserStateBusy(state.directory, processes).map((reason) => `the browser ${browserState(state)}: ${reason}`));
-    if (busy.length) throw new Refusal(`A browser whose state moves still runs:\n  ${busy.join("\n  ")}\nStop it and the Chrome it opened, then run the move again.`);
+    // A browser's Ctrl+C leaves its Chrome running, which keeps its profile open.
+    const busyBrowsers = (browsers?.states ?? []).map((state) => ({ state, busy: browserStateBusy(state.directory, processes) })).filter((entry) => entry.busy.reasons.length);
+    if (busyBrowsers.length) {
+      const chromes = [...new Set(busyBrowsers.flatMap((entry) => entry.busy.chromes))];
+      refusals.push(
+        `A browser whose state moves still runs:\n  ${busyBrowsers.flatMap((entry) => entry.busy.reasons.map((reason) => `the browser ${browserState(entry.state)}: ${reason}`)).join("\n  ")}\n` +
+          (chromes.length
+            ? `Stop the browser (Ctrl+C where it runs, or its service) and quit the Chrome it opened, which Ctrl+C leaves running with its windows and tabs: from Chrome's menu, or with kill -TERM ${chromes.join(" ")}, which Chrome takes as a quit. The browser opens Chrome again at its next start; one started with --close-browser-on-exit closes its Chrome when it stops. Then run the move again.`
+            : "Stop the browser (Ctrl+C where it runs, or its service), then run the move again."),
+      );
+    }
     // A launcher from before these paths would look for the state and the sign-in at the earlier ones.
-    if (moving?.journal.direction === "forward" || machine === "forward") {
-      const found = installedLaunchers(environment);
-      notes.push(...found.notes);
-      const { blocking, leftovers } = outdatedLaunchers(found.launchers.filter((launcher) => (launcher.client === "worker" ? !!moving || !!signIn : !!browsers || !!signIn)));
-      notes.push(...leftovers.map(leftoverLauncherNote));
-      if (blocking.length)
-        throw new Refusal(
-          `Launchers installed on this machine are from a release that doesn't know these paths: after the move they would look for the state and the sign-in at the earlier ones.\n  ${blocking.map(describeLauncher).join("\n  ")}\n${launcherInstallAdvice(blocking, context.version)}`,
+    // After the sign-in moves, a state's launcher must start a release that reads it there.
+    if (signIn?.direction === "forward") {
+      const stranded: StateRefusal[] = [];
+      for (const state of machineBrowserStates()) {
+        const refusal = signInReleaseRefusal({
+          client: "browser",
+          state: state.directory,
+          what: `the browser ${state.directory}${state.origin ? ` (${state.origin})` : ""}`,
+          aside: asidePath(state.base, state.key),
+          marker: BROWSER_MARKER,
+          version: context.version,
+          known,
+          notes,
+        });
+        if (refusal) stranded.push(refusal);
+      }
+      // A moving worker state's release is checked above (`releaseRefusal`);
+      // a worker state that stays where it is (another root's, with --root)
+      // is left to its own move.
+      if (stranded.length)
+        refusals.push(
+          `The sign-in moves to ${tilde(signIn.to)}, where ${stranded.length === 1 ? "the release of this browser doesn't" : `the releases of ${stranded.length} browsers don't`} look for it: started after the move, ${stranded.length === 1 ? "it" : "each"} would find no sign-in.\n  ${stranded.map(formatStateRefusal).join("\n  ")}`,
         );
     }
+    if (moving?.journal.direction === "forward" || machine === "forward") {
+      notes.push(...launchers.notes);
+      // A merge leaves links at its states' old names, which a worker's launcher
+      // from before this release stops at when it is started with the old root.
+      const merging = moving?.journal.method === "merge" && moving.journal.direction === "forward";
+      const isCurrent = (launcher: InstalledLauncher) => launcher.current && (!merging || launcher.followsMerges);
+      const { blocking, leftovers } = outdatedLaunchers(
+        launchers.launchers.filter((launcher) => (launcher.client === "worker" ? !!moving || !!signIn : !!browsers || !!signIn)),
+        isCurrent,
+      );
+      notes.push(...leftovers.map(leftoverLauncherNote));
+      if (blocking.length) {
+        const why = [
+          ...(blocking.some((launcher) => !launcher.current) ? ["one from a release that doesn't know these paths would look for the state and the sign-in at the earlier ones after the move"] : []),
+          ...(blocking.some((launcher) => launcher.current) ? [`one from a release that doesn't follow the links a merge leaves would stop at them when it is started with --root ${moving!.journal.from}, exit and be started again`] : []),
+        ];
+        refusals.push(
+          `Launchers installed on this machine are from a release that can't start the moved state: ${why.join("; ")}.\n  ${blocking.map(describeLauncher).join("\n  ")}\n${launcherInstallAdvice(blocking, context.version)}`,
+        );
+      }
+    }
+    if (refusals.length) throw new Refusal(refusals.join("\n\n"));
   } catch (error) {
     // Planning only reads: whatever stopped it changed nothing.
     out(`Not moved: ${errorText(error)}\nNothing was changed.`);
@@ -1413,7 +1522,15 @@ export async function runWorkerMove(args: string[], context: { version: string; 
       out(`Repaired: ${counted(total)}.`);
       // 3. The check: what the worker refuses is a problem, what Git keeps and nothing uses a note.
       const verified = verify(checked);
-      out(`Checked: ${verified.git ? `Git finds the Git directory of ${plural(verified.found, "checkout")}` : "Git is not installed here, so no checkout was checked with it"}${verified.problems.length ? "" : ", and every record the worker checks names the state where it is now"}.`);
+      out(
+        `Checked: ${
+          !verified.checkouts
+            ? "the moved states hold no checkout"
+            : verified.git
+              ? `Git finds the Git directory of ${plural(verified.found, "checkout")}${verified.found < verified.checkouts ? ` of ${verified.checkouts}` : ""}`
+              : "Git is not installed here, so no checkout was checked with it"
+        }${verified.problems.length ? "" : ", and every record the worker checks names the state where it is now"}.`,
+      );
       for (const note of [...verified.notes, ...run.notes]) out(`  Note: ${note}`);
       problems = verified.problems;
       if (problems.length)
@@ -1430,7 +1547,11 @@ export async function runWorkerMove(args: string[], context: { version: string; 
             ? `Moved the merged states back to ${to}; the links the merge left are gone.`
             : `Moved the worker root back to ${to}; the links the move left are gone.`
           : method === "merge"
-            ? `Merged the worker root ${from} into ${to}. A link at each old name in ${from} leads there: services that still name the old paths and old absolute paths keep working, so keep them.`
+            ? `Merged the worker root ${from} into ${to}. A link at each old name in ${from} leads there, so keep them: old absolute paths keep working, and ${
+                followableMergeRoot(to)
+                  ? `a start of this release or a later one with --root ${from} follows the link at its state and runs on ${to} (an earlier release refuses that link)`
+                  : `a start with --root ${from} refuses the link at its state while others may read ${to}: make it private (chmod 700 ${quoted(to)}), as a worker makes its roots, and a start of this release or a later one follows the link`
+              }. A service that names ${from} should name ${to} instead.`
             : `Moved the worker root to ${to}. The link at ${from} leads there: a service that still names the old path and old absolute paths keep working, so keep it.`,
       );
     } catch (error) {
@@ -1486,11 +1607,13 @@ export async function runWorkerMove(args: string[], context: { version: string; 
   ];
   const lines = serviceLines(moves);
   const named = moves.map((move) => move.from).join(", ");
-  out(
-    lines.length
-      ? `A service names an old path (${named}): change it to the new one before its next start (for systemd, then run systemctl daemon-reload, and enable the unit again if the move's procedure disabled it):\n  ${lines.join("\n  ")}`
-      : `No systemd unit or LaunchAgent here names an old path (${named}). A service elsewhere that does must change it: a systemd unit in --root, --config and WorkingDirectory=, a LaunchAgent in its ProgramArguments and WorkingDirectory.`,
-  );
+  // A merge back that took nothing else has no old path of its own: the line above says it.
+  if (moves.length)
+    out(
+      lines.length
+        ? `A service names an old path (${named}): change it to the new one before its next start (for systemd, then run systemctl daemon-reload, and enable the unit again if the move's procedure disabled it):\n  ${lines.join("\n  ")}`
+        : `No systemd unit or LaunchAgent here names an old path (${named}). A service elsewhere that does must change it: a systemd unit in --root, --config and WorkingDirectory=, a LaunchAgent in its ProgramArguments and WorkingDirectory.`,
+    );
   if (moving && moving.journal.direction === "forward" && moving.journal.method !== "merge") {
     const defaults = [EARLIER_DEFAULT_WORKER_ROOT(), DEFAULT_WORKER_ROOT()].map((root) => path.join(canonicalPath(path.dirname(root)), path.basename(root)));
     if (defaults.includes(moving.journal.from) && moving.journal.to !== defaults[1])
@@ -1502,8 +1625,10 @@ export async function runWorkerMove(args: string[], context: { version: string; 
 /** What of a worker's state or configuration has a name that only releases
  * knowing moves know (`MOVE_MARKER`), for its update floor; null when
  * nothing has, and an earlier release would find all of it. */
-export function workerNewNames(input: { stateDirectory: string; root: string; rootGiven?: string; configUsesNewName?: boolean }, installationId: string): string | null {
+export function workerNewNames(input: { stateDirectory: string; root: string; rootGiven?: string; stateLink?: string; configUsesNewName?: boolean }, installationId: string): string | null {
   const names: string[] = [];
+  // An earlier release stops at the link a merge left, and refuses it.
+  if (input.stateLink) names.push(`its state is reached through the link a merge left at ${input.stateLink}`);
   const fresh = isLink(DEFAULT_WORKER_ROOT()) ? null : realPathOrNull(DEFAULT_WORKER_ROOT());
   // An earlier release looks in ~/.local/share/r5d, and would start afresh there.
   if (fresh && within(input.stateDirectory, fresh)) names.push(`its state is in ${DEFAULT_WORKER_ROOT()}`);
@@ -1530,7 +1655,9 @@ export function workerNewNames(input: { stateDirectory: string; root: string; ro
 
 /** The worker's floor under its updates (`StatePathsFloor`): while
  * `workerNewNames` names something, the updater stays off releases from
- * before moves, which would not find it. */
-export function workerStatePathsFloor(input: { stateDirectory: string; root: string; rootGiven?: string; configUsesNewName?: boolean }): StatePathsFloor {
-  return { marker: MOVE_MARKER, newNames: (installationId) => workerNewNames(input, installationId) };
+ * before moves, which would not find it; and while its start follows the link
+ * a merge left (`stateLink`), off releases that don't follow such links
+ * (`MERGE_LINK_MARKER`), which would stop at it, exit and be started again. */
+export function workerStatePathsFloor(input: { stateDirectory: string; root: string; rootGiven?: string; stateLink?: string; configUsesNewName?: boolean }): StatePathsFloor {
+  return { marker: input.stateLink ? MERGE_LINK_MARKER : MOVE_MARKER, newNames: (installationId) => workerNewNames(input, installationId) };
 }

@@ -132,20 +132,29 @@ file system and mount, and the worker keeps its identity and workspace there:
 - it leaves a link at each old name, so absolute paths that name the old place still resolve;
 - it repairs and checks the worker's records of its own paths (each checkout's `.git` file, for example);
 - `<dir>` may be another worker root of yours: the root's entries and the state of each of its workers move into it,
-  with a link at each old name, and a name already there is refused;
+  with a link at each old name, and a name already there is refused; a worker started with `--root <the old root>`
+  follows the link at its state and runs on `<dir>`. So a merge waits until every worker launcher installed on the
+  machine, and the release each merged state's automatic updates selected, follow those links: an earlier one, started
+  with `--root <the old root>`, would stop at them. The refusal says what to install, or to let the worker update;
 - it prints the lines of this machine's systemd units and LaunchAgents that name an old path, with what each becomes.
 
 A machine set up by an earlier release keeps its state under earlier names: the worker root `~/.local/share/r5d`, the
 sign-in `~/.config/r5d/r5dctl/config.json` and the browser's state in `~/.r5d/personal-browser`. The same command moves
 them all to the current ones (`~/.local/share/otti`, `~/.config/otti/config.json`, `~/.local/share/otti-browser`):
-install the CLIs again, stop every client of the machine (its workers, remotes and browsers, otti and Otti Desktop),
-run `otti-worker move --to ~/.local/share/otti`, and start them again. It refuses, changing nothing, while one of
-them runs, or while a launcher installed on the machine is from a release that doesn't know the current paths, and
-then says what to install.
+install the CLIs again, stop every client of the machine (its workers, remotes and browsers, the Chrome each browser
+opened, which Ctrl+C on a browser leaves open, otti and Otti Desktop), run `otti-worker move --to ~/.local/share/otti`,
+and start them again. It refuses, changing nothing, and names everything in the way at once: a client that runs (each
+Chrome with its PID), a launcher installed on the machine from a release that doesn't know the current paths (with
+what to install), a worker's state whose release would refuse the moved state, and a browser's whose release would
+find no sign-in. A leftover state, of a server that is gone or a client you no longer use, comes with the `mv` that
+sets it aside.
 
 Keep the services from starting until the move is done and they name the new paths (`systemctl disable --now <unit>`,
 enabled again afterwards). `--dry-run` shows what the move would do, a move that stopped part way is finished by
-running it again, and `--to <the old path>` moves everything back. `otti-worker move --help` gives its exit codes. A
+running it again, and `--to <the old path>` moves everything back where the move left its links (a path with an
+earlier name where no move left links is refused, so a merge's move back run again is refused when the root it went
+back to has an earlier name; to a root with the current names it would be a new merge, so read the dry run).
+`otti-worker move --help` gives its exit codes. A
 start repairs those records too, for a root moved by hand.
 
 ## Remotes

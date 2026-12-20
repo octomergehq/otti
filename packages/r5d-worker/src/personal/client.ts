@@ -17,6 +17,7 @@ import { CLIENT_IDENTITY_METADATA_KEY, NUL_INPUT_CAPABILITY, REMOTE_EXECUTION_CA
 import { clientNamesReport } from "@ricsam/r5d-api/client-names";
 import { privateDirectory, readPrivateJson } from "../runtime/storage";
 import { assertNoUnfinishedMove, canonicalPath, DEFAULT_WORKER_ROOT, defaultWorkerRoot, installationDirectory, isWorkerRoot, personalWorkerKey, within, WorkerSettingError } from "./state-paths";
+import { mergedStateRoot } from "./merge-links";
 import { compactSqliteStore, type SqliteCompaction, type SqliteCompactionLimits } from "../runtime/sqlite-compaction";
 import { EXECUTOR_CAPABILITY, ExecutorError } from "../runtime/protocol";
 import { openPersonalWorkerRuntime, PersonalWorkerGrant, type PersonalWorkerRuntime } from "./runtime";
@@ -104,6 +105,9 @@ export type PersonalWorkerOptions = {
    * when one names the root: a link there is the one a move left (the
    * update floor, `workerStatePathsFloor`). */
   rootGiven?: string;
+  /** The link a merge left at this worker's state in the root it was given,
+   * which the start followed to `root` (`mergedStateRoot`). */
+  stateLink?: string;
   /** Whether the sign-in is in the new default config, which no earlier
    * release reads (`clientConfigUsesNewName`). */
   configUsesNewName?: boolean;
@@ -243,8 +247,11 @@ export class WorkerRemoved extends WorkerSettingError {
  * nested inside another worker's root, or inside an agent shell's managed
  * workspace, would put this worker's private state where another worker
  * keeps and synchronizes its own. A root a move left unfinished is refused
- * (`assertNoUnfinishedMove`). */
-export function resolvePersonalWorkerRoot(flag: string | undefined, environment: Record<string, string | undefined>, key: string): string {
+ * (`assertNoUnfinishedMove`). Where a merge moved this worker's state into
+ * another worker root, the link it left at `personal/<key>` is followed, and
+ * the worker runs on that root (`mergedStateRoot`); `onMergeLink` hears of
+ * it, with the link. */
+export function resolvePersonalWorkerRoot(flag: string | undefined, environment: Record<string, string | undefined>, key: string, onMergeLink?: (link: string, root: string) => void): string {
   const explicit = flag ?? (environment[WORKER_ROOT_VARIABLE] || undefined);
   if (explicit === undefined && environment[RETIRED_WORKER_ROOT_VARIABLE]) {
     let fallback: string;
@@ -269,6 +276,17 @@ export function resolvePersonalWorkerRoot(flag: string | undefined, environment:
     throw new WorkerSettingError(`The worker root ${path.resolve(explicit ?? DEFAULT_WORKER_ROOT())} (${setting}) can't be resolved (${(error as NodeJS.ErrnoException).code ?? String(error)}): make the directories above it searchable by this user, or choose another with --root or ${WORKER_ROOT_VARIABLE}.`);
   }
   const given = explicit === undefined || path.resolve(explicit) === root ? root : `${path.resolve(explicit)} (${root})`;
+  checkWorkerRoot(root, given, setting, environment);
+  // The state a merge moved into another root: the link it left leads there.
+  const merged = mergedStateRoot(root, key);
+  if (merged === null) return root;
+  checkWorkerRoot(merged, `${merged} (the link a merge left at ${path.join(root, "personal", key)} leads there)`, setting, environment);
+  onMergeLink?.(path.join(root, "personal", key), merged);
+  return merged;
+}
+/** What a worker root may not be: inside an agent shell's managed workspace
+ * or another worker's root, or a root whose move is unfinished. */
+function checkWorkerRoot(root: string, given: string, setting: string, environment: Record<string, string | undefined>) {
   const fix = `Choose a directory outside it with --root or ${WORKER_ROOT_VARIABLE}.`;
   const managed = environment.OTTI_ROOT;
   if (managed) {
@@ -287,7 +305,6 @@ export function resolvePersonalWorkerRoot(flag: string | undefined, environment:
     if (path.dirname(directory) === directory) break;
   }
   assertNoUnfinishedMove(root);
-  return root;
 }
 export function parsePersonalWorkerOptions(
   args: string[],
@@ -376,7 +393,10 @@ export function parsePersonalWorkerOptions(
   if (description && !description.ok) throw new Error(`--description: ${description.error}`);
   // Not ~/.r5d: the workspace authority lives beneath this root, and it refuses
   // any path with a `.r5d` segment, which marks a legacy worktree (privateRoot).
-  const root = resolvePersonalWorkerRoot(values.root, environment, personalWorkerKey(connection.origin, label));
+  let stateLink: string | undefined;
+  const root = resolvePersonalWorkerRoot(values.root, environment, personalWorkerKey(connection.origin, label), (link) => {
+    stateLink = link;
+  });
   // A Windows keeper's socket is `<root>\personal\<key>.sock`, and AF_UNIX
   // takes at most WINDOWS_SOCKET_PATH_MAX bytes of path there: a longer root
   // is refused before anything registers.
@@ -394,6 +414,7 @@ export function parsePersonalWorkerOptions(
     credentialSource: connection.credential,
     root,
     ...(values.root ?? environment[WORKER_ROOT_VARIABLE] ? { rootGiven: path.resolve((values.root ?? environment[WORKER_ROOT_VARIABLE])!) } : {}),
+    ...(stateLink ? { stateLink } : {}),
     configUsesNewName: clientConfigUsesNewName(configPath, values.config !== undefined),
     initialSync,
     ...(shell ? { shell } : {}),
@@ -627,7 +648,7 @@ export function personalWorkerIdentity(input: {
 /** Which of the earlier names this worker still uses (`ClientNames`): its
  * root as given and where it is, its installation's directory once it
  * registered (`installation`), and the file its sign-in came from. */
-export function personalWorkerNames(options: Pick<PersonalWorkerOptions, "root" | "rootGiven" | "remote" | "credentialSource">, stateDirectory: string, installationId: string | null): ClientNames {
+export function personalWorkerNames(options: Pick<PersonalWorkerOptions, "root" | "rootGiven" | "stateLink" | "remote" | "credentialSource">, stateDirectory: string, installationId: string | null): ClientNames {
   let installation: string | null = null;
   if (installationId)
     try {
@@ -642,6 +663,8 @@ export function personalWorkerNames(options: Pick<PersonalWorkerOptions, "root" 
     paths: [
       { kind: "root", path: options.rootGiven },
       { kind: "root", path: options.root },
+      // The root whose merge link the start followed: removing it would strand this worker.
+      { kind: "root", path: options.stateLink ? path.dirname(path.dirname(options.stateLink)) : null },
       { kind: "installation", path: installation },
       { kind: "signIn", path: source?.kind === "config" ? source.path : null },
     ],
@@ -667,6 +690,11 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     }
   }
   const root = personalWorkerStateDirectory(options);
+  // Started on a root a merge left a link in: the state is where the link leads.
+  if (options.stateLink)
+    process.stderr.write(
+      `${WORKER_LOG} its state is in ${options.root}, where a merge moved it: the link the merge left at ${options.stateLink} leads there. Start it with --root ${options.root} (or OTTI_WORKER_ROOT), so that it no longer needs that link\n`,
+    );
   // A removal an earlier process of this worker acknowledged and did not
   // finish: it was killed, or crashed, while it
   // stopped or deleted its files. This start finishes it, before anything

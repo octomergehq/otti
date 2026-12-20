@@ -5,9 +5,11 @@ import { randomBytes } from "node:crypto";
 import { accessSync, closeSync, constants, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { newClientConfigPath } from "@ricsam/r5d-api/client-connection";
 import { findExecutable, searchPathOf } from "@ricsam/r5d-api/client-launch";
-import { currentLockProcess, lockProcessRunning, type LockProcess } from "@ricsam/r5d-api/client-update";
+import { pathHasEarlierNames } from "@ricsam/r5d-api/client-names";
+import { currentLockProcess, lockProcessRunning, sameClientReleaseVersion, selectedClientRelease, type LockProcess } from "@ricsam/r5d-api/client-update";
 import { parseProcStat } from "../life-vest/processes";
 import { canonicalPath, isRealDirectory, occupied, realPathOrNull, within } from "./state-paths";
+import { MERGE_LINK_MARKER } from "./merge-links";
 
 /**
  * What `move` moves of a machine besides its worker root (`state-move.ts`):
@@ -30,9 +32,12 @@ import { canonicalPath, isRealDirectory, occupied, realPathOrNull, within } from
  *   stranded; a move back renames the current base back to the earlier path.
  *
  * Before anything changes, `move` refuses while a client of this machine
- * runs (`runningClients`), and while a launcher installed on it is from a
- * release that doesn't know these paths (`installedLaunchers`): such a
- * launcher would look for the state and the sign-in at the earlier paths.
+ * runs (`runningClients`), while a browser whose state moves, or the Chrome
+ * it opened, runs (`browserStateBusy`), while a launcher installed on it is
+ * from a release that doesn't know these paths (`installedLaunchers`): such a
+ * launcher would look for the state and the sign-in at the earlier paths; and,
+ * when the sign-in moves, while a state's launcher would start a release that
+ * reads only the earlier sign-in file (`signInReleaseRefusal`).
  */
 
 /** The folder the clients kept the sign-in in before `~/.config/otti`. */
@@ -113,6 +118,56 @@ export const tilde = (value: string) => {
   const home = os.homedir();
   return value === home ? "~" : value.startsWith(home + path.sep) ? `~${value.slice(home.length)}` : value;
 };
+/** `value` as one word of a shell command. */
+export const shellWord = (value: string) => (/^[A-Za-z0-9_./~:@%+=-]+$/.test(value) ? value : `'${value.replace(/'/g, "'\\''")}'`);
+
+/** Whether `target` has one of the clients' earlier names (`pathHasEarlierNames`)
+ * below the home directory, or anywhere when it is outside it: a home that
+ * itself has one (`/home/r5d`) doesn't make every path in it earlier. */
+export function hasEarlierNames(target: string): boolean {
+  for (const home of [...new Set([os.homedir(), realPathOrNull(os.homedir()) ?? os.homedir()])])
+    if (target !== home && target.startsWith(home + path.sep)) return pathHasEarlierNames(path.relative(home, target));
+  return pathHasEarlierNames(target);
+}
+
+let cachedUserName: { name: string | null } | null = null;
+/** This process's user name, from its uid: `id -un`, else the passwd file.
+ * Not `os.userInfo()`: Bun takes the name there from USER, which a clean
+ * environment (`env -i`, a service, `setpriv`) leaves unset ("unknown"), and
+ * which `su` without `-` leaves naming the user before. Null when nothing
+ * names it. */
+export function userName(): string | null {
+  if (cachedUserName) return cachedUserName.name;
+  let name: string | null = null;
+  for (const id of ["/usr/bin/id", "/bin/id"]) {
+    if (!existsSync(id)) continue;
+    const result = spawnSync(id, ["-un"], { encoding: "utf8", timeout: 10_000, env: { PATH: "/usr/bin:/bin", LC_ALL: "C" } });
+    const found = result.status === 0 ? (result.stdout ?? "").trim() : "";
+    if (/^[^\s:/]+$/.test(found)) {
+      name = found;
+      break;
+    }
+  }
+  if (name === null)
+    try {
+      const uid = process.getuid?.();
+      for (const line of readFileSync("/etc/passwd", "utf8").split("\n")) {
+        const [entry, , id] = line.split(":");
+        if (entry && id !== undefined && Number(id) === uid) {
+          name = entry;
+          break;
+        }
+      }
+    } catch {
+      // No passwd file to read.
+    }
+  if (name === null) {
+    const fallback = os.userInfo().username;
+    if (fallback && fallback !== "unknown") name = fallback;
+  }
+  cachedUserName = { name };
+  return name;
+}
 
 // ---------------------------------------------------------------------------
 // The sign-in
@@ -324,22 +379,38 @@ export function planBrowsers(direction: Direction): BrowserPlan | null {
   return null;
 }
 
+/** What of a browser state runs (`browserStateBusy`): why it may not move,
+ * and the Chrome main processes that have one of its profiles open, which
+ * the browser's Ctrl+C leaves running. */
+export type BrowserBusy = { reasons: string[]; chromes: number[] };
+
 /** Why a browser state may not move now: its client, its launcher, a Chrome
- * on its profiles, or another process that works in it. Empty when nothing of
- * it runs. */
-export function browserStateBusy(directory: string, processes: MachineProcess[]): string[] {
-  const found: string[] = [];
-  const locks = [path.join("cli-updates", "launcher.json"), "run.lock", ...sessionDirectories(directory).map((session) => path.join("sessions", session, "run.lock"))];
+ * on its profiles, or another process that works in it. A Chrome's helpers
+ * (`--type=…`, its crash handler) quit with it, so they are named only when
+ * no Chrome main process is. Empty when nothing of it runs. */
+export function browserStateBusy(directory: string, processes: MachineProcess[]): BrowserBusy {
+  const reasons: string[] = [];
+  const sessions = sessionDirectories(directory);
+  const locks = [path.join("cli-updates", "launcher.json"), "run.lock", ...sessions.map((session) => path.join("sessions", session, "run.lock"))];
   for (const relative of locks) {
     const holder = lockHolder(path.join(directory, relative));
-    if (holder) found.push(holder.move ? `a move of it runs (PID ${holder.pid}, ${relative})` : `its ${relative.endsWith("launcher.json") ? "launcher" : "client"} runs (PID ${holder.pid}, ${relative})`);
+    if (holder) reasons.push(holder.move ? `a move of it runs (PID ${holder.pid}, ${relative})` : `its ${relative.endsWith("launcher.json") ? "launcher" : "client"} runs (PID ${holder.pid}, ${relative})`);
   }
-  for (const profile of ["chrome-profile", ...sessionDirectories(directory).map((session) => path.join("sessions", session, "chrome-profile"))]) {
-    const owner = profileLockOwner(path.join(directory, profile), processes);
-    if (owner) found.push(`${owner.who} holds its Chrome profile (${profile}/SingletonLock)${owner.hint ? `: ${owner.hint}` : ""}`);
+  const chromes = new Map<number, string>();
+  for (const profile of ["chrome-profile", ...sessions.map((session) => path.join("sessions", session, "chrome-profile"))]) {
+    const full = path.join(directory, profile);
+    for (const entry of processes) if (chromeOn(entry, full) === "main" && !chromes.has(entry.pid)) chromes.set(entry.pid, profile);
+    const owner = profileLockOwner(full, processes);
+    if (owner?.chrome !== undefined) {
+      if (!chromes.has(owner.chrome)) chromes.set(owner.chrome, profile);
+    } else if (owner) reasons.push(`${owner.who} holds its Chrome profile (${profile}/SingletonLock)${owner.hint ? `: ${owner.hint}` : ""}`);
   }
-  for (const user of processesIn(directory, processes)) found.push(`a process works in it: ${user}`);
-  return [...new Set(found)];
+  for (const [pid, profile] of chromes) reasons.push(`Chrome (PID ${pid}) has its profile open (${profile})`);
+  for (const entry of processesWorkingIn(directory, processes)) {
+    if (chromes.has(entry.pid) || (chromes.size && isChromeHelper(entry))) continue;
+    reasons.push(`a process works in it: ${describeProcess(entry, directory)}`);
+  }
+  return { reasons: [...new Set(reasons)], chromes: [...chromes.keys()] };
 }
 function sessionDirectories(directory: string): string[] {
   try {
@@ -351,10 +422,23 @@ function sessionDirectories(directory: string): string[] {
     return [];
   }
 }
+/** A process of Chrome's own that quits with its main process: a helper
+ * (`--type=renderer`, `gpu-process`, …) or its crash handler. */
+const isChromeHelper = (entry: MachineProcess) => entry.command.includes(" --type=") || /(?:^|[\\/])chrome_crashpad_handler(?:\s|$)/.test(entry.command);
+/** Whether a process is Chrome on the profile `profile`, by its command line
+ * (`--user-data-dir=<profile>`, at the path given or its real path): its main
+ * process, which quitting Chrome ends, or one of its helpers. */
+function chromeOn(entry: MachineProcess, profile: string): "main" | "helper" | null {
+  const places = [...new Set([profile, realPathOrNull(profile) ?? profile])];
+  const escaped = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (!places.some((place) => new RegExp(`--user-data-dir=${escaped(place)}(?=$|\\s|["'])`).test(entry.command))) return null;
+  return isChromeHelper(entry) ? "helper" : "main";
+}
 /** Who holds a Chrome profile, by its `SingletonLock` link (`<host>-<pid>`):
  * a lock of another host holds it (Chrome there may still use it), and one of
- * this host while its process runs. Null when it is free. */
-function profileLockOwner(profile: string, processes: MachineProcess[]): { who: string; hint?: string } | null {
+ * this host while its process runs: `chrome` when that is Chrome on the
+ * profile (its main process). Null when it is free. */
+function profileLockOwner(profile: string, processes: MachineProcess[]): { who: string; hint?: string; chrome?: number } | null {
   const lock = path.join(profile, "SingletonLock");
   if (!isLink(lock) && !occupied(lock)) return null;
   const target = linkTarget(lock);
@@ -365,9 +449,10 @@ function profileLockOwner(profile: string, processes: MachineProcess[]): { who: 
   if (process.platform === "linux" && !here.includes(host)) return { who: `Chrome on another host, ${host} (PID ${pid})`, hint: "remove the lock if no Chrome runs there any more" };
   const running = processes.find((entry) => entry.pid === pid);
   if (!running) return null;
+  if (chromeOn(running, profile) === "main") return { who: `Chrome (PID ${pid})`, chrome: pid };
   // On Linux only a Chrome on this profile counts: a reused PID is another process.
-  if (process.platform === "linux" && !running.command.includes(`--user-data-dir=${profile}`) && !running.command.includes(`--user-data-dir=${realPathOrNull(profile) ?? profile}`)) return null;
-  return { who: `Chrome (PID ${pid}: ${shownCommand(running.command)})` };
+  if (process.platform === "linux") return null;
+  return { who: `the process its lock names (PID ${pid}: ${shownCommand(running.command)})`, hint: `if that is no Chrome on this profile, the lock is stale: remove it (rm ${shellWord(lock)})` };
 }
 
 /** Moves the browser's base as planned, by renames that leave nothing at the
@@ -463,6 +548,102 @@ export function moveBrowsers(plan: BrowserPlan, onStarted: () => void): string[]
   syncDirectory(path.dirname(earlier));
   if (path.dirname(current) !== path.dirname(earlier) && isRealDirectory(path.dirname(current))) syncDirectory(path.dirname(current));
   return done;
+}
+
+// ---------------------------------------------------------------------------
+// The releases the sign-in's move would strand
+
+/** The file of a browser release that knows the current names, relative to
+ * its directory in the update store: the browser's own marker
+ * (`BROWSER_STATE_MARKER`, the browser's state-paths.ts). */
+export const BROWSER_MARKER = path.join("node_modules", "@ricsam", "r5d-browser", "dist", "mjs", "state-paths.mjs");
+
+/** A state the move refuses, as it lists it: the state (`what`), why
+ * (`why`), and each way out, one per line. */
+export type StateRefusal = { what: string; why: string; ways: string[] };
+export const formatStateRefusal = (refusal: StateRefusal) => `${refusal.what}: ${refusal.why}.${refusal.ways.map((way) => `\n    ${way}`).join("")}`;
+/** Where a leftover state of `container` (a worker root, a browser's base) is
+ * set aside: beside it, `<container>-aside-<the key's first 8 digits>`. */
+export const asidePath = (container: string, key: string) => path.join(path.dirname(container), `${path.basename(container)}-aside-${key.slice(0, 8)}`);
+
+/** The first release every build of which knows the current names and
+ * moves (`~/.local/share/otti`, `~/.config/otti`, `~/.local/share/otti-browser`,
+ * `move`): some builds of the release before it know them too, but not all. */
+const FIRST_RELEASE_WITH_CURRENT_NAMES = [0, 0, 198] as const;
+/** Whether the release `version` (`0.0.198-prod.…`, `0.0.198-rev.…`) is one
+ * every build of which knows the current names and moves; false where its
+ * version alone can't tell. */
+export function releaseKnowsCurrentNames(version: string): boolean {
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:[-+]|$)/.exec(version);
+  if (!match) return false;
+  for (let index = 0; index < 3; index++) {
+    const part = Number(match[index + 1]), floor = FIRST_RELEASE_WITH_CURRENT_NAMES[index]!;
+    if (part !== floor) return part > floor;
+  }
+  return true;
+}
+/** Whether a launcher's own release, `launcherVersion` (a state's
+ * `bootstrap.json`), is known to know the current names and moves: by its
+ * version, as this release (`version`), or as the release of a launcher
+ * installed on this machine that has the marker files (`known`). */
+export function launcherReleaseKnown(launcherVersion: string | null, version: string, known: string[]): boolean {
+  return launcherVersion !== null && (releaseKnowsCurrentNames(launcherVersion) || [version, ...known].some((release) => sameClientReleaseVersion(launcherVersion, release)));
+}
+
+/**
+ * Why the sign-in may not move to `~/.config/otti` while `state` is there:
+ * the release its launcher would start reads only the earlier file (a
+ * release from before the current names: `marker` is missing from its
+ * directory in the update store), so after the move it would find no
+ * sign-in, and never hear of a newer release. With no update selected, the
+ * launcher starts its own release, the one `bootstrap.json` names: known when
+ * that is one every build of which knows the current names, this release
+ * (`version`), or that of a launcher installed on this machine that knows
+ * them (`known`; `launcherReleaseKnown`). Null when the release knows them.
+ * Reads only.
+ */
+export function signInReleaseRefusal(input: { client: "worker" | "browser"; state: string; what: string; aside: string; marker: string; version: string; known: string[]; notes: string[] }): StateRefusal | null {
+  const { client, state, what, version } = input;
+  const signIn = tilde(newClientConfigPath()), earlier = tilde(path.join(EARLIER_SIGN_IN_DIRECTORY(), "config.json"));
+  const aside = `If it is a leftover, of a server that is gone or a ${client} you no longer use, set it aside: mv ${shellWord(state)} ${shellWord(input.aside)}`;
+  const update = `If that ${client} is still in use, start it with automatic updates on until it runs this release (${version}) or a later one (its server chooses the release it updates to), stop it, then move.`;
+  let selected: ReturnType<typeof selectedClientRelease>;
+  try {
+    selected = selectedClientRelease(state);
+  } catch (error) {
+    return { what, why: `its update store can't be read (${error instanceof Error ? error.message : String(error)}), so the move can't tell which release its launcher starts`, ways: [aside] };
+  }
+  if (selected.selected === "release") {
+    if (!selected.installed)
+      return { what, why: `its updates select ${selected.release.version}, which is not installed there (${tilde(selected.directory)})`, ways: [`If that ${client} is still in use, start it once, so that it installs that release again or replaces it, and stop it.`, aside] };
+    if (existsSync(path.join(selected.directory, input.marker))) return null;
+    return { what, why: `its updates selected ${selected.release.version}, a release that reads the sign-in only at ${earlier}: started after the move, it would find none`, ways: [update, aside] };
+  }
+  if (selected.enabled === false) {
+    input.notes.push(`${what} has automatic updates off and no release selected: its launcher starts its own release, which must read the sign-in at ${signIn}, where it moves`);
+    return null;
+  }
+  const launcherVersion = selected.version;
+  if (launcherReleaseKnown(launcherVersion, version, input.known)) return null;
+  return {
+    what,
+    why: `no update is selected yet, so its launcher starts its own release${launcherVersion ? ` (${launcherVersion})` : ""}, and the move can't tell whether that one reads the sign-in at ${signIn}, where it moves`,
+    ways: [update, aside],
+  };
+}
+
+/** The browser states of this machine, in the earlier base and in the
+ * current one, each once (the earlier base may be a link to the current one). */
+export function machineBrowserStates(): { key: string; directory: string; base: string; origin: string | null }[] {
+  const found = new Map<string, { key: string; directory: string; base: string; origin: string | null }>();
+  for (const base of [EARLIER_BROWSER_BASE(), BROWSER_BASE()]) {
+    if (!isRealDirectory(base)) continue;
+    for (const state of browserStates(base, base)) {
+      const real = realPathOrNull(state.directory) ?? state.directory;
+      if (!found.has(real)) found.set(real, { key: state.key, directory: state.directory, base, origin: state.origin });
+    }
+  }
+  return [...found.values()];
 }
 
 // ---------------------------------------------------------------------------
@@ -592,14 +773,24 @@ export function shownCommand(command: string): string {
 }
 
 /** Processes whose command line names `directory`, or whose working
- * directory is in it, as the move names them. */
-export function processesIn(directory: string, processes: MachineProcess[]): string[] {
+ * directory is in it. */
+export function processesWorkingIn(directory: string, processes: MachineProcess[]): MachineProcess[] {
   const real = realPathOrNull(directory);
   const places = [...new Set([directory, ...(real ? [real] : [])])];
   const names = (value: string) => places.some((place) => value === place || value.includes(place + path.sep) || value.includes(`${place} `) || value.endsWith(place));
-  return processes
-    .filter((entry) => places.some((place) => within(entry.cwd, place)) || names(entry.command))
-    .map((entry) => `PID ${entry.pid}${places.some((place) => within(entry.cwd, place)) ? ` (working directory ${entry.cwd})` : ""}: ${shownCommand(entry.command)}`);
+  return processes.filter((entry) => places.some((place) => within(entry.cwd, place)) || names(entry.command));
+}
+/** A process as the move names it: its PID, its working directory when that
+ * is in `directory`, and its command line (`shownCommand`). */
+function describeProcess(entry: MachineProcess, directory: string): string {
+  const real = realPathOrNull(directory);
+  const inside = [directory, ...(real ? [real] : [])].some((place) => within(entry.cwd, place));
+  return `PID ${entry.pid}${inside ? ` (working directory ${entry.cwd})` : ""}: ${shownCommand(entry.command)}`;
+}
+/** Processes whose command line names `directory`, or whose working
+ * directory is in it, as the move names them. */
+export function processesIn(directory: string, processes: MachineProcess[]): string[] {
+  return processesWorkingIn(directory, processes).map((entry) => describeProcess(entry, directory));
 }
 
 /** The commands of the clients, as their launchers and processes name them. */
@@ -640,6 +831,9 @@ export type InstalledLauncher = {
   version: string | null;
   /** Whether that release knows these paths (its marker file). */
   current: boolean;
+  /** Whether that release follows the links a merge leaves (a worker's: its
+   * marker file of merges), which a start with the old root meets. */
+  followsMerges: boolean;
   /** Who installed it, when its place says: Bun's global install or npm's. */
   installer: "bun" | "npm" | null;
 };
@@ -659,7 +853,9 @@ function readPackage(directory: string): { name: string; version: string | null 
   }
 }
 
-/** The client package a command's file belongs to: the nearest directory above it whose package.json names a launcher's package. */
+/** The client package a command's file belongs to: the nearest directory above it whose package.json names a launcher's
+ * package, or the package's own directory where that package.json is its build output's (`dist/mjs/package.json`,
+ * which names the package too): the marker files are relative to the package's directory. */
 function launcherPackage(file: string): { client: "worker" | "browser"; directory: string; name: string } | null {
   let real: string;
   try {
@@ -667,14 +863,18 @@ function launcherPackage(file: string): { client: "worker" | "browser"; director
   } catch {
     return null;
   }
-  for (let directory = path.dirname(real), depth = 0; depth < 8; directory = path.dirname(directory), depth++) {
-    const found = readPackage(directory);
-    if (found)
+  let found = null as { client: "worker" | "browser"; directory: string; name: string } | null;
+  for (let directory = path.dirname(real), depth = 0, above = 0; depth < 8 && above <= 2; directory = path.dirname(directory), depth++) {
+    const pkg = readPackage(directory);
+    if (found) {
+      above++;
+      if (pkg?.name === found.name) found = { client: found.client, name: found.name, directory };
+    } else if (pkg)
       for (const client of ["worker", "browser"] as const)
-        if (found.name === LAUNCHER_PACKAGES[client].frontDoor || found.name === LAUNCHER_PACKAGES[client].working) return { client, directory, name: found.name };
+        if (pkg.name === LAUNCHER_PACKAGES[client].frontDoor || pkg.name === LAUNCHER_PACKAGES[client].working) found = { client, directory, name: pkg.name };
     if (path.dirname(directory) === directory) break;
   }
-  return null;
+  return found;
 }
 
 /** Where Node finds `name` from `directory`: `node_modules/<name>` in it or
@@ -705,6 +905,7 @@ function describeLauncher(command: string, source: string): InstalledLauncher | 
     packageDirectory: working,
     version: readPackage(working)?.version ?? null,
     current: checkout || existsSync(path.join(working, packages.marker)),
+    followsMerges: found.client !== "worker" || checkout || existsSync(path.join(working, path.relative(path.join("node_modules", ...packages.working.split("/")), MERGE_LINK_MARKER))),
     installer: /\/\.bun\/install\/global\//.test(normalized) || (process.env.BUN_INSTALL && normalized.startsWith(`${process.env.BUN_INSTALL.split(path.sep).join("/")}/install/global/`)) ? "bun" : /\/lib\/node_modules\//.test(normalized) ? "npm" : null,
   };
 }
@@ -715,7 +916,7 @@ function describeLauncher(command: string, source: string): InstalledLauncher | 
  * launchd's agents, and its daemons that name this user (`UserName`). */
 export function serviceFiles(): { file: string; own: boolean }[] {
   const home = os.homedir();
-  const user = os.userInfo().username, uid = process.getuid?.();
+  const user = userName(), uid = process.getuid?.();
   const entries = (directory: string) => {
     try {
       return readdirSync(directory, { withFileTypes: true });
@@ -737,7 +938,7 @@ export function serviceFiles(): { file: string; own: boolean }[] {
         if (!entry.isFile() || !entry.name.endsWith(".plist")) continue;
         const file = path.join(place, entry.name);
         const daemon = place === "/Library/LaunchDaemons";
-        files.push({ file, own: !daemon || new RegExp(`<key>UserName</key>\\s*<string>${user.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}</string>`).test(text(file)) });
+        files.push({ file, own: !daemon || (user !== null && new RegExp(`<key>UserName</key>\\s*<string>${user.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}</string>`).test(text(file))) });
       }
     return files.sort((a, b) => (a.file < b.file ? -1 : 1));
   }
@@ -755,7 +956,7 @@ export function serviceFiles(): { file: string; own: boolean }[] {
     for (const unitFiles of units.values()) {
       const all = unitFiles.map(text).join("\n");
       const named = /^\s*User\s*=\s*(\S+)\s*$/m.exec(all)?.[1];
-      const own = userPlace || (named !== undefined ? named === user || named === String(uid) : uid === 0);
+      const own = userPlace || (named !== undefined ? (user !== null && named === user) || named === String(uid) : uid === 0);
       for (const file of unitFiles) files.push({ file, own });
     }
   }
@@ -844,10 +1045,10 @@ const removalCommand = (launcher: InstalledLauncher) => {
  * prefers it), and reinstalling the front doors leaves that command at its
  * release, so it runs only when someone types it. A service that names it is
  * a launcher of its own, and waits. */
-export function outdatedLaunchers(launchers: InstalledLauncher[]): { blocking: InstalledLauncher[]; leftovers: InstalledLauncher[] } {
+export function outdatedLaunchers(launchers: InstalledLauncher[], isCurrent: (launcher: InstalledLauncher) => boolean = (launcher) => launcher.current): { blocking: InstalledLauncher[]; leftovers: InstalledLauncher[] } {
   const frontDoorCurrent = (client: InstalledLauncher["client"]) =>
-    launchers.some((launcher) => launcher.client === client && launcher.source === "PATH" && commandName(launcher.command) === FRONT_DOOR_COMMANDS[client] && launcher.current);
-  const outdated = launchers.filter((launcher) => !launcher.current);
+    launchers.some((launcher) => launcher.client === client && launcher.source === "PATH" && commandName(launcher.command) === FRONT_DOOR_COMMANDS[client] && isCurrent(launcher));
+  const outdated = launchers.filter((launcher) => !isCurrent(launcher));
   const leftovers = outdated.filter((launcher) => ownCommandOnPath(launcher) && frontDoorCurrent(launcher.client));
   return { blocking: outdated.filter((launcher) => !leftovers.includes(launcher)), leftovers };
 }
@@ -855,7 +1056,9 @@ export function outdatedLaunchers(launchers: InstalledLauncher[]): { blocking: I
 /** What a move says about a leftover launcher (`outdatedLaunchers`). */
 export function leftoverLauncherNote(launcher: InstalledLauncher): string {
   const own = commandName(launcher.command);
-  return `${launcher.command} is ${LAUNCHER_PACKAGES[launcher.client].working} ${launcher.version ?? "(version unknown)"}, from a release that doesn't know these paths. ${FRONT_DOOR_COMMANDS[launcher.client]} knows them, and it is what a ${launcher.client} is set up to start, but ${own} started by hand would look for the state and the sign-in at the earlier ones. Remove it when nothing starts it any more: ${removalCommand(launcher)}`;
+  return launcher.current
+    ? `${launcher.command} is ${LAUNCHER_PACKAGES[launcher.client].working} ${launcher.version ?? "(version unknown)"}, from a release that doesn't follow the links a merge leaves. ${FRONT_DOOR_COMMANDS[launcher.client]} follows them, and it is what a ${launcher.client} is set up to start, but ${own} started by hand with --root <the old root>, the root the merge emptied, would stop at them. Remove it when nothing starts it any more: ${removalCommand(launcher)}`
+    : `${launcher.command} is ${LAUNCHER_PACKAGES[launcher.client].working} ${launcher.version ?? "(version unknown)"}, from a release that doesn't know these paths. ${FRONT_DOOR_COMMANDS[launcher.client]} knows them, and it is what a ${launcher.client} is set up to start, but ${own} started by hand would look for the state and the sign-in at the earlier ones. Remove it when nothing starts it any more: ${removalCommand(launcher)}`;
 }
 
 /** What a refusal for launchers from before these paths says to install:
