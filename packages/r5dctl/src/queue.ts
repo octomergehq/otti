@@ -97,7 +97,8 @@ export const QUEUE_HELP_NOTES = [
   "A job is named <queue>#<number>, such as release#12, and a number is never reused. In a shell command, quote it if your shell gives # a",
   "meaning ('release#12').",
   "A job's turn wakes its session with a notice (wake reason queue_turn) that names the job, its lease and the message, or starts its",
-  "session from the prompt of session start --queue, followed by the same notice. Durations are whole seconds or 90s, 30m or 2h.",
+  "session from the prompt of session start --queue, with the same note after the prompt in its first message. Durations are whole",
+  "seconds or 90s, 30m or 2h.",
   "Anyone in the account, a person or an agent, may add, move, remove and mark jobs done; each job's history records who did what.",
 ];
 
