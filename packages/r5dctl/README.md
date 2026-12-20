@@ -167,7 +167,7 @@ session as an argument and refuse `-b` and `-s`; of them, only `session start` t
 | `OTTI_SESSION_NAME` | The default `--sender` title of `session prompt` in an agent shell. |
 | `OTTI_ROOT` | With `OTTI_SESSION_ID`, an agent shell's own artifacts folder (`$OTTI_ROOT/artifacts/$OTTI_SESSION_ID`), where `conversation file` saves; a path under it is looked up as `$OTTI_ROOT/…`. |
 | `HOME` | `conversation file` looks a path under it up as `~/…` too. |
-| `R5D_CLIENT_LAUNCH` | Set by what launches this package, such as the `otti` front door, to say which command started it; it is removed from the environment at start. Don't set it yourself. |
+| `OTTI_CLIENT_LAUNCH` | Set by what launches this package, such as the `otti` front door, to say which command started it; it is removed from the environment at start, as is its earlier name `R5D_CLIENT_LAUNCH`, which launchers from earlier releases set. Don't set either yourself. |
 
 `R5D_BASE_URL`, `R5D_TOKEN` and `R5D_API_KEY` are not read.
 
