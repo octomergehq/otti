@@ -284,6 +284,37 @@ export const LifeVestIdentity = z.object({
 });
 export type LifeVestIdentity = z.infer<typeof LifeVestIdentity>;
 
+/** An absolute path on the client's host (a Windows path on a native Windows remote). */
+const HostPath = z.string().min(1).max(4096).refine((value) => isHostAbsolutePath(value) && !value.includes("\0"), "Absolute path required");
+/** What a path of the names report is: `root`, a worker's root (as given,
+ * and where it is); `installation`, a worker's directory of its
+ * installation; `signIn`, the file its sign-in came from; `browserBase`, a
+ * browser's state directory. A later client may name another kind, which an
+ * earlier server keeps as it is. */
+export const CLIENT_NAMES_PATH_KINDS = ["root", "installation", "signIn", "browserBase"] as const;
+export type ClientNamesPathKind = (typeof CLIENT_NAMES_PATH_KINDS)[number];
+/**
+ * Which of r5d's earlier names a worker or browser still uses, so that its
+ * owner and operators can see what is left to move (`client-names.ts`):
+ * - `stateDirectory`: where its state is, at its real path;
+ * - `earlier`: the paths it uses that carry the earlier names (a component
+ *   `r5d`, `.r5d` or `r5d-…`), each with what it is (`CLIENT_NAMES_PATH_KINDS`);
+ * - `launcher`: the release of the launcher that started it, from its launch
+ *   record (null: a launcher from before records named it, or none), and the
+ *   names its launch variables came under: `otti`, `earlier` (only the
+ *   earlier ones: a launcher installed from a release before the names) or
+ *   `none` (no launcher's variables).
+ * Clean: no path, and no launcher that passes only the earlier names.
+ */
+export const ClientNames = z.object({
+  stateDirectory: HostPath,
+  earlier: z.array(z.object({ kind: z.string().regex(/^[A-Za-z]{1,32}$/), path: HostPath })).max(8),
+  launcher: z.object({ version: Version.nullable(), variables: z.enum(["otti", "earlier", "none"]) }),
+});
+export type ClientNames = z.infer<typeof ClientNames>;
+/** Whether a names report shows nothing of the earlier names. */
+export const clientNamesClean = (names: ClientNames) => names.earlier.length === 0 && names.launcher.variables !== "earlier";
+
 /** The shell a command runs in on a worker, or why it runs in none. */
 export type WorkerShellSelection =
   | { ok: true; path: string; fallback: { requested: ShellName; path: string } | null }
@@ -387,6 +418,10 @@ export const WorkerClientIdentity = z.object({
    * worker has read what its life vest wrote. A report that fails its schema
    * is dropped alone, like `tools`. */
   lifeVest: LifeVestIdentity.optional().catch(undefined),
+  /** Which of the earlier names it still uses (`ClientNames`). Absent from
+   * workers that predate it. A report that fails its schema is dropped
+   * alone, like `tools`. */
+  names: ClientNames.optional().catch(undefined),
   ...Host,
   /** Names of the capability flags it sets. */
   capabilities: Capabilities,
@@ -428,6 +463,10 @@ export const BrowserClientIdentity = z.object({
   updatePolicy: ClientUpdatePolicy.nullable(),
   /** How it was started. Absent from browsers that predate it. */
   launch: ClientLaunch.optional(),
+  /** Which of the earlier names it still uses, with its state directory
+   * (`ClientNames`). Absent from browsers that predate it; dropped alone when
+   * it fails its schema. */
+  names: ClientNames.optional().catch(undefined),
   ...Host,
   capabilities: Capabilities,
 });

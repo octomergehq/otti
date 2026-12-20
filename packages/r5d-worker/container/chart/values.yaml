@@ -32,7 +32,7 @@ image:
 imagePullSecrets: []
 
 persistence:
-  # The worker's home, /home/r5d: its sign-in, its workspace with your
+  # The worker's home, /home/otti: its sign-in, its workspace with your
   # checkouts, and caches. helm uninstall keeps it (see NOTES.txt).
   size: 20Gi
   # The cluster's default storage class when empty. ReadWriteOnce.

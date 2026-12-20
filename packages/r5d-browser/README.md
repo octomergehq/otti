@@ -113,7 +113,7 @@ receipts of browser actions stay on the machine through server deployments and c
 | `OTTI_BROWSER_DIAGNOSTICS` | `1` writes connection diagnostics to stderr as `[otti-browser-diagnostic]` lines: counts, codes and categories, never requests, page data or error text. |
 | `DEBUG` | Playwright's debug logging. While it includes `pw:protocol`, `pw:*` or `*`, the client refuses secret fills, since that log would print the value. |
 | `DISPLAY`, `WAYLAND_DISPLAY` | On Linux, the display Chrome draws on; one of them is required. |
-| `R5D_BROWSER_CONTAINER` | Set to `1` by the container image, so that the client's notices about Chrome updates speak of the image. |
+| `OTTI_BROWSER_CONTAINER` | Set to `1` by the container image, so that the client's notices about Chrome updates speak of the image. |
 
 Exit codes: 0 after a clean stop; 1 for a failed start or stop and for usage errors; 78 when the credential is missing
 or the server refuses it, so that a service manager that restarts failed services leaves it stopped until someone signs

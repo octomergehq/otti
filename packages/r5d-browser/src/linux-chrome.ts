@@ -249,7 +249,8 @@ export class LinuxChromeFreshness {
 
   private behindMessage(newest: string): string {
     const behind = `Chrome ${this.chromeVersion} is older than the newest Google Chrome stable, ${newest}, and misses its security fixes.`;
-    if (this.options.inContainer ?? process.env.R5D_BROWSER_CONTAINER === "1")
+    // The browser's container image sets OTTI_BROWSER_CONTAINER=1; images built before set R5D_BROWSER_CONTAINER=1.
+    if (this.options.inContainer ?? (process.env.OTTI_BROWSER_CONTAINER || process.env.R5D_BROWSER_CONTAINER) === "1")
       return `${behind} Chrome stays the version this container's image installed: pull the image's tag again (docker pull …; a published image gets the newest Chrome within a day) or rebuild it (docker build --pull …), then recreate the container on the same volume, which keeps its sign-ins and state.`;
     return `${behind} Update the google-chrome-stable package (for example with apt), then quit this Chrome and start r5d-browser again.`;
   }

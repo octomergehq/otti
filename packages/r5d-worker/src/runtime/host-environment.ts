@@ -1,3 +1,5 @@
+import { LAUNCHER_VARIABLE_NAMES } from "@ricsam/r5d-api/client-launch";
+
 /** The environment every process the worker spawns for the user runs with.
  *
  * It is the host account's own environment, as the worker itself was started
@@ -13,19 +15,22 @@
  * A worker npx started has the environment of the person who ran npx: its
  * launcher already removed what npm's exec added (`npm_*` and its PATH
  * prefix). The variables the worker's own launcher and updater pass to
- * the worker process are not given on either: `R5D_CLIENT_LAUNCH`,
- * `R5D_CLIENT_UPDATE_CHILD`, and `R5D_CLIENT_UPDATE_RESTARTED`, which
+ * the worker process are not given on either, by either of their names
+ * (`LaunchVariable`): the launch record (`OTTI_CLIENT_LAUNCH`,
+ * `R5D_CLIENT_LAUNCH`), the update store (`OTTI_CLIENT_UPDATE_CHILD`,
+ * `R5D_CLIENT_UPDATE_CHILD`), and `R5D_CLIENT_UPDATE_RESTARTED`, which
  * launchers installed from an older release set on a client they start again
  * after an update's restart (no client reads it any more, but those launchers
  * keep running until their install is replaced); nor the life vest's
- * `R5D_LIFE_VEST`, which names where the worker writes its heartbeat.
+ * (`OTTI_LIFE_VEST`, `R5D_LIFE_VEST`), which names where the worker writes its
+ * heartbeat.
  *
  * On Windows (a native remote) the search path is `Path` and every variable
  * name compares without regard to case, so no POSIX PATH is added beside it,
  * and `SystemRoot`, `windir`, `ComSpec`, `PATHEXT`, `TEMP` and `TMP` stay as
  * the host has them: a program started without `SystemRoot` loses Winsock and
  * its crypto. */
-const LAUNCHER_VARIABLES = new Set(["R5D_CLIENT_LAUNCH", "R5D_CLIENT_UPDATE_CHILD", "R5D_CLIENT_UPDATE_RESTARTED", "R5D_LIFE_VEST"]);
+const LAUNCHER_VARIABLES = new Set(LAUNCHER_VARIABLE_NAMES);
 export function hostEnvironment(): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [name, value] of Object.entries(process.env)) if (typeof value === "string" && !LAUNCHER_VARIABLES.has(name)) env[name] = value;

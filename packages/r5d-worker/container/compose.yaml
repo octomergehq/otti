@@ -36,7 +36,7 @@ services:
       # OTTI_WORKER_REMOTE: "1"   # for a token made for a Remote
       # OTTI_WORKER_DESCRIPTION: Compose worker on my server
     volumes:
-      - home:/home/r5d
+      - home:/home/otti
 
 volumes:
   # The worker's home: its sign-in, its workspace and caches.

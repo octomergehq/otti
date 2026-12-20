@@ -70,16 +70,13 @@ case "${OTTI_ARCHIVE_WORKSPACE_LOCK:-}" in
 esac
 [ -z "$remote" ] || [ -z "$archive_lock" ] || fail "OTTI_ARCHIVE_WORKSPACE_LOCK applies to a worker with a workspace; a remote has no workspace lock."
 
-# The container's saved sign-in for OTTI_BASE_URL: what `auth` and `auth
-# --enroll` save (the configuration's default server's at its top level, other
+# The container's saved sign-in for OTTI_BASE_URL, in the configuration the
+# worker reads, ~/.config/otti/config.json: what `auth` and `auth --enroll`
+# save there (the configuration's default server's at its top level, other
 # servers' under `servers`, keyed by origin), or a credential in OTTI_TOKEN.
-# The configuration is the one the worker reads: ~/.config/otti/config.json,
-# or ~/.config/r5d/r5dctl/config.json on a volume an earlier release signed
-# in, which keeps that file.
 signed_in() {
   [ -n "${OTTI_TOKEN:-}" ] && return 0
-  config="$HOME/.config/r5d/r5dctl/config.json"
-  [ -e "$config" ] || [ -L "$config" ] || config="$HOME/.config/otti/config.json"
+  config="$HOME/.config/otti/config.json"
   [ -s "$config" ] || return 1
   node -e '
 const origin = (value) => { try { return new URL(value).origin; } catch { return null; } };

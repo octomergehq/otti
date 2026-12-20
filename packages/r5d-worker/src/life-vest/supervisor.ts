@@ -5,6 +5,7 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { CLIENT_CREDENTIAL_EXIT_CODE } from "@ricsam/r5d-api/client-connection";
 import { LIFE_VEST_REVIVALS_KEPT, type LifeVestRevival } from "@ricsam/r5d-api/client-identity";
+import { launchVariableValues } from "@ricsam/r5d-api/client-launch";
 import { CLIENT_RESTART_EXIT_CODE, currentLockProcess, lockProcessRunning, onStopSignals, withoutInitialReset, type LockProcess } from "@ricsam/r5d-api/client-update";
 import { WORKER_MINIMUM_BUN_TEXT } from "@ricsam/r5d-api/worker-state";
 import { privateDirectory } from "../runtime/storage";
@@ -374,7 +375,7 @@ export async function runLifeVest(options: LifeVestOptions): Promise<"restart" |
   const start = (first: boolean): Run => {
     // A user's --initial-sync reset applies to the first start only.
     const args = ["start", ...(first ? options.args : withoutInitialReset(options.args))];
-    const child = spawn(process.execPath, [options.entrypoint, ...args], { stdio: "inherit", env: { ...process.env, [LIFE_VEST_VARIABLE]: directory } });
+    const child = spawn(process.execPath, [options.entrypoint, ...args], { stdio: "inherit", env: { ...process.env, ...launchVariableValues(LIFE_VEST_VARIABLE, directory) } });
     const started: Run = { child, pid: child.pid ?? 0, startedAt: performance.now(), exit: Promise.resolve({ code: 1, signal: null }), exited: false, hung: null, termAt: null, killed: false };
     started.exit = new Promise<Ended>((resolve) => {
       child.once("exit", (code, signal) => {

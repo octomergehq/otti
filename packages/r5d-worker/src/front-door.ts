@@ -13,7 +13,8 @@ export async function versionRequested(argv: readonly string[]): Promise<boolean
 
 /** Start the worker as `command`, the front door that started it, or as
  * itself. The launcher records the command for the worker's processes and
- * their update restarts (`R5D_CLIENT_LAUNCH`), which name themselves by it. */
+ * their update restarts (`OTTI_CLIENT_LAUNCH`, and by its earlier name for
+ * a release from before it), which name themselves by it. */
 export async function launchWorker(command?: "otti-worker"): Promise<void> {
   // start's log carries the time of each line, this launcher's own too
   // (such as that Bun is missing, which a service would log again and again).

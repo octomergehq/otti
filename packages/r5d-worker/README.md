@@ -131,12 +131,22 @@ file system and mount, and the worker keeps its identity and workspace there:
 
 - it leaves a link at each old name, so absolute paths that name the old place still resolve;
 - it repairs and checks the worker's records of its own paths (each checkout's `.git` file, for example);
-- it prints the lines of this machine's systemd units and LaunchAgents that name the old path, with what each becomes.
+- `<dir>` may be another worker root of yours: the root's entries and the state of each of its workers move into it,
+  with a link at each old name, and a name already there is refused;
+- it prints the lines of this machine's systemd units and LaunchAgents that name an old path, with what each becomes.
 
-Keep the worker's service from starting until the move is done and the service names the new path (`systemctl
-disable --now <unit>`, enabled again afterwards). `--dry-run` shows what the move would do, a move that stopped part
-way is finished by running it again, and `--to <the old path>` moves it back. `otti-worker move --help` gives its
-exit codes. A start repairs those records too, for a root moved by hand.
+A machine set up by an earlier release keeps its state under earlier names: the worker root `~/.local/share/r5d`, the
+sign-in `~/.config/r5d/r5dctl/config.json` and the browser's state in `~/.r5d/personal-browser`. The same command moves
+them all to the current ones (`~/.local/share/otti`, `~/.config/otti/config.json`, `~/.local/share/otti-browser`):
+install the CLIs again, stop every client of the machine (its workers, remotes and browsers, otti and Otti Desktop),
+run `otti-worker move --to ~/.local/share/otti`, and start them again. It refuses, changing nothing, while one of
+them runs, or while a launcher installed on the machine is from a release that doesn't know the current paths, and
+then says what to install.
+
+Keep the services from starting until the move is done and they name the new paths (`systemctl disable --now <unit>`,
+enabled again afterwards). `--dry-run` shows what the move would do, a move that stopped part way is finished by
+running it again, and `--to <the old path>` moves everything back. `otti-worker move --help` gives its exit codes. A
+start repairs those records too, for a root moved by hand.
 
 ## Remotes
 
@@ -240,7 +250,7 @@ it.
 
 The worker image `ghcr.io/octomergehq/otti-worker:latest`, the image of npm's `latest` version, or
 `ghcr.io/octomergehq/otti-worker:<version>` for a version of its own (linux/amd64 and linux/arm64), runs this package
-and otti of one release with Node.js, npm, Bun and Git, as the user `r5d` (uid 1000) whose home, `/home/r5d`, is a
+and otti of one release with Node.js, npm, Bun and Git, as the user `otti` (uid 1000) whose home, `/home/otti`, is a
 volume. It connects with a one-time enrollment token (`auth --enroll`, then `start`) under tini, so a stop reaches the
 worker; give it 90 s. Settings → Workers names the image and its Helm chart
 (`oci://ghcr.io/octomergehq/charts/otti-worker`) at the server's version. See [Run a worker in a

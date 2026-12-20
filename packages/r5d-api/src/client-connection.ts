@@ -75,15 +75,16 @@ export class ClientCredentialError extends ClientConnectionError {
 /** The configuration every client reads, and `auth login` saves, unless
  * `--config` names another: `~/.config/otti/config.json`, or
  * `~/.config/r5d/r5dctl/config.json` on a machine that already has it, where
- * earlier releases kept it. Such a machine keeps it: it holds the sign-ins
- * its clients share, a launcher an earlier release installed reads only that
- * file, and a copy would diverge from it at the next sign-in. Whatever is at
+ * earlier releases kept it. Such a machine keeps it until its owner moves it
+ * (`otti-worker move`, which leaves nothing at the old path): it holds the
+ * sign-ins its clients share, a launcher an earlier release installed reads
+ * only that file, and a copy would diverge from it at the next sign-in. Whatever is at
  * the old path counts, a link or a file this user can't read too, so the
  * clients read it, or say why they can't, as before; only a path with nothing
  * there (or no directory above it) gives the new one, whose missing
  * directories saving creates private (0700), as it always did. */
 export function defaultClientConfigPath(): string {
-  const kept = path.join(os.homedir(), ".config", "r5d", "r5dctl", "config.json");
+  const kept = earlierClientConfigPath();
   try {
     fs.lstatSync(kept);
     return kept;
@@ -98,6 +99,12 @@ export function defaultClientConfigPath(): string {
  * (`defaultClientConfigPath`): `~/.config/otti/config.json`. */
 export function newClientConfigPath(): string {
   return path.join(os.homedir(), ".config", "otti", "config.json");
+}
+
+/** Where earlier releases kept the default configuration, which a machine
+ * that has it keeps until it is moved (`otti-worker move`). */
+export function earlierClientConfigPath(): string {
+  return path.join(os.homedir(), ".config", "r5d", "r5dctl", "config.json");
 }
 
 /** Whether a client's configuration is the new default file, which no

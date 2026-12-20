@@ -181,7 +181,7 @@ function requestedCommandSlots(value: unknown): number | null | undefined {
  * reads its arguments with (`parseGlobalArgs`: `--version` or `-v` before the
  * first command word, after global options and their values); r5dctl's own
  * answer stays `r5dctl <version>`, which the worker's update checks. Otherwise
- * it names the CLI's command in the CLI's launch record (`R5D_CLIENT_LAUNCH`)
+ * it names the CLI's command in the CLI's launch record (`OTTI_CLIENT_LAUNCH`)
  * for this one process, which the CLI takes out of its environment when it
  * starts: nothing it runs, and nothing else in the agent's shell, sees it.
  * Arguments are quoted shell words.
@@ -201,7 +201,7 @@ export function agentOttiWrapper(executable: string, cli: string, version: strin
     "    *) break ;;",
     "  esac",
     "done",
-    `export R5D_CLIENT_LAUNCH='{"package":"@ricsam/r5dctl","method":"package","registry":null,"command":"otti"}'`,
+    `export OTTI_CLIENT_LAUNCH='{"package":"@ricsam/r5dctl","method":"package","registry":null,"command":"otti"}'`,
     `exec ${executable} ${cli} "$@"`,
     "",
   ].join("\n");
@@ -224,7 +224,7 @@ export function agentOttiCmdWrapper(executable: string, cli: string, version: st
     'if "%~1"=="--version" goto version',
     'if "%~1"=="-v" goto version',
     'set "BUN_RUNTIME_TRANSPILER_CACHE_PATH=0"',
-    `set "R5D_CLIENT_LAUNCH={"package":"@ricsam/r5dctl","method":"package","registry":null,"command":"otti"}"`,
+    `set "OTTI_CLIENT_LAUNCH={"package":"@ricsam/r5dctl","method":"package","registry":null,"command":"otti"}"`,
     `${quoted(executable)} ${quoted(cli)} %*`,
     "exit /b %ERRORLEVEL%",
     ":version",

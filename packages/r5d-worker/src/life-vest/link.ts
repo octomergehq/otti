@@ -3,20 +3,21 @@ import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import { LifeVestIdentity } from "@ricsam/r5d-api/client-identity";
+import { LIFE_VEST_VARIABLE, readLaunchVariable } from "@ricsam/r5d-api/client-launch";
 import { ExecutorError } from "../runtime/protocol";
 import { openPrivateFile, renamePatiently } from "../runtime/storage";
 
 /**
  * What the life vest (the process `r5d-worker start` runs first) and the
  * worker it runs share: a private directory beside the worker's state, which
- * the life vest names to the worker in `LIFE_VEST_VARIABLE`; a `start` with
- * the variable set is the worker. The worker writes its heartbeat there; the
- * life vest writes what it is and what it revived, which the worker reports
- * in its identity. Agents' shells and terminals never get the variable
- * (`hostEnvironment`), so an agent's own `r5d-worker start` is a life vest of
- * its own.
+ * the life vest names to the worker in `LIFE_VEST_VARIABLE`, by both of its
+ * names (`LaunchVariable`); a `start` with the variable set is the worker. The
+ * worker writes its heartbeat there; the life vest writes what it is and what
+ * it revived, which the worker reports in its identity. Agents' shells and
+ * terminals never get the variable (`hostEnvironment`), so an agent's own
+ * `r5d-worker start` is a life vest of its own.
  */
-export const LIFE_VEST_VARIABLE = "R5D_LIFE_VEST";
+export { LIFE_VEST_VARIABLE };
 export const lifeVestDirectory = (stateDirectory: string) => path.join(stateDirectory, "life-vest");
 /** The worker's heartbeat: `WorkerHeartbeat`, rewritten every HEARTBEAT_INTERVAL_MS. */
 export const HEARTBEAT_FILE = "heartbeat.json";
@@ -143,7 +144,7 @@ export type LifeVestLink = {
  * heartbeat that cannot be written is skipped: the life vest then sees no
  * heartbeat, and only resumes and restarts the worker. */
 export function openLifeVestLink(environment: Record<string, string | undefined> = process.env): LifeVestLink | null {
-  const directory = environment[LIFE_VEST_VARIABLE];
+  const directory = readLaunchVariable(environment, LIFE_VEST_VARIABLE);
   if (!directory || !path.isAbsolute(directory)) return null;
   const heartbeatFile = path.join(directory, HEARTBEAT_FILE), stateFile = path.join(directory, STATE_FILE);
   let beat = 0, loop: number | null = null, phase: WorkerHeartbeat["phase"] = "starting", keeperPid: () => number | null = () => null;

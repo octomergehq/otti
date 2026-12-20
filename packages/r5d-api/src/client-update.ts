@@ -5,7 +5,7 @@ import { execFile, execFileSync, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { z } from "zod";
 import type { ClientUpdatePolicy } from "./client-identity";
-import { clientCommandName, clientPackageRegistry, findExecutable, searchPathOf } from "./client-launch";
+import { CLIENT_UPDATE_CHILD_VARIABLE, clientCommandName, clientPackageRegistry, findExecutable, launchVariableValues, readLaunchVariable, searchPathOf } from "./client-launch";
 import { othersMayChange, privateAccessProblem, syncDirectory } from "./private-access";
 import { loadWindowsNative, windowsBootId, windowsNativeLoaded, windowsProcess, windowsProcessIds } from "./windows-native";
 
@@ -120,7 +120,10 @@ const RESTART = 75;
 /** The exit code with which a client the updating launcher started asks it
  * for a restart into the release it selected. */
 export const CLIENT_RESTART_EXIT_CODE = RESTART;
-const CHILD = "R5D_CLIENT_UPDATE_CHILD";
+/** The update store the launcher's child runs from (`runUpdatingClient`), by
+ * both of its names (client-launch.ts): a launcher may start a release from
+ * before Octomerge's names, and one installed before sets only the earlier. */
+const CHILD = CLIENT_UPDATE_CHILD_VARIABLE;
 const runFile = promisify(execFile);
 const packageNames = (kind: UpdatingClient) => ["@ricsam/r5d-api", ...(kind === "r5d-worker" ? ["@ricsam/r5dctl"] : []), `@ricsam/${kind}`];
 const releaseKey = (release: ClientRelease) =>
@@ -1337,8 +1340,9 @@ export async function runUpdatingClient(input: {
   // launcher installed by an earlier release computes the old root, which
   // after a move (`r5d-worker move`) is a link to where the state is now, and
   // this release computes the real path: the same directory, so compared by
-  // real path, never by spelling.
-  const isChild = sameDirectory(process.env[CHILD], store.directory);
+  // real path, never by spelling. Such a launcher names it by CHILD's earlier
+  // name only.
+  const isChild = sameDirectory(readLaunchVariable(process.env, CHILD), store.directory);
   // Check selection only after the launcher lock and bootstrap override. A
   // manual package upgrade must be able to replace a damaged old selection.
   if (!isChild && !store.enabled && !fs.existsSync(path.join(store.directory, "current.json"))) {
@@ -1397,7 +1401,7 @@ export async function runUpdatingClient(input: {
       const args = restarted && input.kind === "r5d-worker" ? withoutInitialReset(own) : own;
       child = spawn(process.execPath, [entrypoint, ...args], {
         stdio: "inherit",
-        env: { ...process.env, [CHILD]: store.directory },
+        env: { ...process.env, ...launchVariableValues(CHILD, store.directory) },
       });
       const code = await new Promise<number>((resolve, reject) => {
         child!.once("error", reject);

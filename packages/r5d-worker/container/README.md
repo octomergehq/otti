@@ -22,9 +22,9 @@ enrollment token. The image, the entrypoint, the examples and the chart depend o
   names the server's version; the examples here and the manual name `<repository>:latest`, the image of the version
   npm's `latest` names. The StatefulSet's `app.kubernetes.io/name` is `otti-worker` in the chart and the manifest. A
   selector never changes, so a StatefulSet that selects another name is deleted before its upgrade (its claim stays).
-- **User:** uid and gid 1000 (`r5d`, the base image's `node` renamed), HOME `/home/r5d`, which is the volume: the
+- **User:** uid and gid 1000 (`otti`, the base image's `node` renamed), HOME `/home/otti`, which is the volume: the
   credential (`~/.config/otti/config.json`), the worker root (`~/.local/share/otti`) and caches. The CLIs
-  (`/usr/local/lib/r5d`), Bun and tini are root's and outside HOME, so a volume never hides a newer image.
+  (`/usr/local/lib/otti`), Bun and tini are root's and outside HOME, so a volume never hides a newer image.
 - **Commands:** `otti-worker` and `otti` in `/usr/local/bin`, each answering `--version` with its own name, and no
   others (an image of a release from before the front doors has `r5d-worker` and `r5dctl` instead). The build checks
   that the working packages' own entries answer `--version` with their names, as every update does.
@@ -50,7 +50,7 @@ enrollment token. The image, the entrypoint, the examples and the chart depend o
 - **Kubernetes:** a StatefulSet of one replica (`podManagementPolicy: Parallel`, `serviceName` without a Service), so
   a replacement pod starts only once the old one has ended, also after `kubectl delete pod` or a node drain; a
   Deployment's ReplicaSet would start it while the old pod still holds the volume. A separate ReadWriteOnce claim
-  `<name>-home` at `/home/r5d` (not a `volumeClaimTemplate`, so `helm uninstall` keeps it), `runAsUser`,
+  `<name>-home` at `/home/otti` (not a `volumeClaimTemplate`, so `helm uninstall` keeps it), `runAsUser`,
   `runAsGroup` and `fsGroup` 1000 with `fsGroupChangePolicy: OnRootMismatch` (a recursive change would add group
   access to the worker's private directories, which it refuses), and the token in a Secret under the key `token`.
 - **Helm values:** `label`, `baseUrl`, `enrollToken` or `existingSecret`, `remote`, `description`,

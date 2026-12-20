@@ -13,9 +13,10 @@ import { promises as fs, openSync, closeSync, existsSync } from "node:fs";
 import { Database } from "bun:sqlite";
 import { z } from "zod";
 import { canonicalJson, RUNTIME_PROTOCOL } from "@ricsam/r5d-api/runtime-protocol";
-import { CLIENT_IDENTITY_METADATA_KEY, NUL_INPUT_CAPABILITY, REMOTE_EXECUTION_CAPABILITY, TERMINAL_PIPES_CAPABILITY, clientCapabilityNames, clientPackageIdentity, parseWorkerDescription, type ClientUpdatePolicy, type KeeperIdentity, type LifeVestIdentity, type WorkerClientIdentity, type WorkerShell, type WorkerTools } from "@ricsam/r5d-api/client-identity";
+import { CLIENT_IDENTITY_METADATA_KEY, NUL_INPUT_CAPABILITY, REMOTE_EXECUTION_CAPABILITY, TERMINAL_PIPES_CAPABILITY, clientCapabilityNames, clientPackageIdentity, parseWorkerDescription, type ClientNames, type ClientUpdatePolicy, type KeeperIdentity, type LifeVestIdentity, type WorkerClientIdentity, type WorkerShell, type WorkerTools } from "@ricsam/r5d-api/client-identity";
+import { clientNamesReport } from "@ricsam/r5d-api/client-names";
 import { privateDirectory, readPrivateJson } from "../runtime/storage";
-import { assertNoUnfinishedMove, canonicalPath, DEFAULT_WORKER_ROOT, defaultWorkerRoot, isWorkerRoot, personalWorkerKey, within, WorkerSettingError } from "./state-paths";
+import { assertNoUnfinishedMove, canonicalPath, DEFAULT_WORKER_ROOT, defaultWorkerRoot, installationDirectory, isWorkerRoot, personalWorkerKey, within, WorkerSettingError } from "./state-paths";
 import { compactSqliteStore, type SqliteCompaction, type SqliteCompactionLimits } from "../runtime/sqlite-compaction";
 import { EXECUTOR_CAPABILITY, ExecutorError } from "../runtime/protocol";
 import { openPersonalWorkerRuntime, PersonalWorkerGrant, type PersonalWorkerRuntime } from "./runtime";
@@ -586,7 +587,8 @@ export function personalWorkerStateDirectory(options: Pick<PersonalWorkerOptions
  * how it was started and installed, the tools agents'
  * commands find on it (none until its first check finishes), the Bun it
  * runs on (bun-version.ts), the life vest it runs under (none until its
- * report is read), its host and its capability flags. */
+ * report is read), which of the earlier names it still uses (`names`), its
+ * host and its capability flags. */
 export function personalWorkerIdentity(input: {
   version: string;
   keeper: KeeperIdentity | null;
@@ -597,6 +599,7 @@ export function personalWorkerIdentity(input: {
   workspace?: boolean;
   tools?: WorkerTools;
   lifeVest?: LifeVestIdentity | null;
+  names?: ClientNames;
   capabilities: Record<string, unknown>;
 }): WorkerClientIdentity {
   const runtime = runningBun();
@@ -614,11 +617,35 @@ export function personalWorkerIdentity(input: {
     ...(input.tools ? { tools: input.tools } : {}),
     ...(runtime ? { runtime } : {}),
     ...(input.lifeVest ? { lifeVest: input.lifeVest } : {}),
+    ...(input.names ? { names: input.names } : {}),
     platform: process.platform,
     arch: process.arch,
     hostname: os.hostname(),
     capabilities: clientCapabilityNames(input.capabilities),
   };
+}
+/** Which of the earlier names this worker still uses (`ClientNames`): its
+ * root as given and where it is, its installation's directory once it
+ * registered (`installation`), and the file its sign-in came from. */
+export function personalWorkerNames(options: Pick<PersonalWorkerOptions, "root" | "rootGiven" | "remote" | "credentialSource">, stateDirectory: string, installationId: string | null): ClientNames {
+  let installation: string | null = null;
+  if (installationId)
+    try {
+      installation = path.join(stateDirectory, options.remote ? "remote" : "workspace", installationDirectory(stateDirectory, installationId));
+    } catch {
+      // Under two names, which the start refused: nothing to report.
+    }
+  const source = options.credentialSource?.source;
+  return clientNamesReport({
+    client: "r5d-worker",
+    stateDirectory,
+    paths: [
+      { kind: "root", path: options.rootGiven },
+      { kind: "root", path: options.root },
+      { kind: "installation", path: installation },
+      { kind: "signIn", path: source?.kind === "config" ? source.path : null },
+    ],
+  });
 }
 /** HTTP reconnects never replace the local source/PTY keeper. `stop` is the
  * user's stop: the start notices it at its waits (registration, the
@@ -877,6 +904,9 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     const state = runtime?.publicationState();
     return state ? { bootId, ...state } : null;
   };
+  /** The installation this worker registered with, once it did: the names
+   * report names its directory. */
+  let registeredInstallation: string | null = null;
   // The legacy keys stay beside the typed identity: a server release that
   // predates it reads them.
   const metadata = () => ({
@@ -904,7 +934,7 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     [WORKER_LOAD_METADATA_KEY]: { sampledAt: new Date().toISOString(), slots: runtime?.keeper.slots ?? null, ...sampleHostLoad(root) } satisfies WorkerLoadReport,
     // Whether it takes work: the server holds its work and says why while it does not.
     [WORKER_EXECUTION_METADATA_KEY]: { notTakingWork } satisfies WorkerExecutionReport,
-    [CLIENT_IDENTITY_METADATA_KEY]: personalWorkerIdentity({ version, keeper: runtime?.keeper.identity ?? null, updatePolicy: updates?.policy ?? null, shell, description: options.description, workspace: !options.remote, tools: tools.current(), lifeVest: lifeVest?.report() ?? null, capabilities }),
+    [CLIENT_IDENTITY_METADATA_KEY]: personalWorkerIdentity({ version, keeper: runtime?.keeper.identity ?? null, updatePolicy: updates?.policy ?? null, shell, description: options.description, workspace: !options.remote, tools: tools.current(), lifeVest: lifeVest?.report() ?? null, names: personalWorkerNames(options, root, registeredInstallation), capabilities }),
   });
   /** Tells the server that this process stopped in order, as its last
    * request: a worker that starts with the label under another identity (the
@@ -982,6 +1012,7 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     await reportStop();
     throw new PersonalWorkerStopped();
   }
+  registeredInstallation = grant.installationId;
   // Whether this remote is restricted, as its registration answered.
   const remoteAccess = options.remote ? personalRemoteAccess(grant) : undefined;
   let ledger: Database | undefined;

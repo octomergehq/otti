@@ -14,9 +14,9 @@ itself is described in [the package's README](../README.md).
 
 ## The contract
 
-- **User:** uid and gid 1000 (`r5d`, the base image's `node` renamed), with HOME `/home/r5d`, which is the one volume:
+- **User:** uid and gid 1000 (`otti`, the base image's `node` renamed), with HOME `/home/otti`, which is the one volume:
   the sign-in (`~/.config/otti/config.json`), the browser's state with Chrome's profiles and staged client updates
-  (`~/.local/share/otti-browser`), and caches. The client (`/usr/local/lib/r5d`), Bun and tini belong to root and live
+  (`~/.local/share/otti-browser`), and caches. The client (`/usr/local/lib/otti`), Bun and tini belong to root and live
   outside HOME, so a volume never hides a newer image. No file in the image is setuid or setgid, Chrome's setuid
   sandbox helper included.
 - **Security options, required:** `--security-opt seccomp=chrome-seccomp.json`, `--security-opt no-new-privileges` and
@@ -26,7 +26,7 @@ itself is described in [the package's README](../README.md).
   with a `comment`: `clone` and `unshare` may create user, PID and network namespaces (mount, cgroup, UTS and IPC
   namespaces stay refused), and `chroot` is allowed, which Chrome's sandbox does inside its own namespace. The cost:
   processes in the container may create unprivileged user namespaces, which Docker's default refuses. The image also
-  holds the profile at `/usr/local/share/r5d-browser/chrome-seccomp.json`.
+  holds the profile at `/usr/local/share/otti-browser/chrome-seccomp.json`.
 - **Also:** `--hostname <name>`, the same for every container of that volume: Chrome's profile lock names the host, and
   a lock from another host name stops the start. `--shm-size 2g`: Docker gives a container 64 MiB, and Chrome then keeps
   its shared memory in /tmp. `--stop-timeout 60`, so that a stop closes Chrome cleanly. Memory and CPU limits as wanted;
@@ -37,7 +37,7 @@ itself is described in [the package's README](../README.md).
     choice saved on the volume applies, else updates are on.
   - `OTTI_BROWSER_SCREEN`: Xvfb's screen, `1600x1000x24` by default.
   - `OTTI_TOKEN` or `OTTI_API_KEY`: a credential instead of the sign-in on the volume.
-  - The image sets `R5D_BROWSER_CONTAINER=1`, so that the client's notices about Chrome updates speak of the image.
+  - The image sets `OTTI_BROWSER_CONTAINER=1`, so that the client's notices about Chrome updates speak of the image.
 - **Entry:** tini is PID 1. Without arguments, the entrypoint starts Xvfb on `:99` unless `DISPLAY` names a display,
   then runs `exec otti-browser start --close-browser-on-exit`, so that a stop closes Chrome cleanly. Without
   `OTTI_BASE_URL`, or without a sign-in or credential, it says what is missing and exits with code 78, as the client
@@ -64,11 +64,11 @@ Octomerge publishes this image for linux/amd64:
 
 ```sh
 image=ghcr.io/octomergehq/otti-browser:latest   # or a version's tag, as Settings shows it
-docker run --rm --entrypoint cat "$image" /usr/local/share/r5d-browser/chrome-seccomp.json > chrome-seccomp.json
+docker run --rm --entrypoint cat "$image" /usr/local/share/otti-browser/chrome-seccomp.json > chrome-seccomp.json
 
 docker volume create my-browser-home
 # Sign in once: Settings → Browser shows the command with its --pair token.
-docker run --rm -it -v my-browser-home:/home/r5d "$image" \
+docker run --rm -it -v my-browser-home:/home/otti "$image" \
   otti-browser auth --base-url https://octomerge.dev
 # Start it.
 docker run -d --name my-browser --hostname my-browser \
@@ -77,7 +77,7 @@ docker run -d --name my-browser --hostname my-browser \
   --security-opt no-new-privileges --cap-drop ALL \
   --shm-size 2g --memory 4g --cpus 2 \
   -e OTTI_BASE_URL=https://octomerge.dev \
-  -v my-browser-home:/home/r5d "$image"
+  -v my-browser-home:/home/otti "$image"
 docker logs -f my-browser
 ```
 

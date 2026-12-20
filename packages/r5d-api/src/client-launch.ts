@@ -43,8 +43,10 @@ const packageOf = (client: LaunchedClient) => `@ricsam/${client}`;
  * `installer` is who installed the client's command on PATH, when known
  * (`globalInstaller`). `command` is the front door that started the client
  * (`otti`, `otti-worker`, `otti-browser`), absent when
- * it was started by its own command: an install from before the front doors. */
-export type ClientLaunch = { method: "npx" | "package"; registry: string | null; installer?: ClientInstaller; command?: FrontDoorCommand };
+ * it was started by its own command: an install from before the front doors.
+ * `launcherVersion` is the release of the launcher that recorded the launch,
+ * absent when that launcher is from before launch records named it. */
+export type ClientLaunch = { method: "npx" | "package"; registry: string | null; installer?: ClientInstaller; command?: FrontDoorCommand; launcherVersion?: string };
 
 /** The command a client answers to: the front door that started it, else its own. */
 export function clientCommandName(client: LaunchedClient, launch: Pick<ClientLaunch, "command"> = currentClientLaunch(client)): string {
@@ -57,13 +59,52 @@ export function clientCommandName(client: LaunchedClient, launch: Pick<ClientLau
 export type ClientInstaller = "bun" | "npm";
 
 /** The launch the launcher saw, for the client process it starts and that
- * process's update restarts: JSON with the package it describes and, when a
- * front door started the client, its command. The worker gives it to none of
- * the processes it starts for agents (host-environment.ts), and neither did
- * any release before the front doors, so their command never reaches an
- * agent's shell. A client's `--version` never reads it: updates check the
- * working package's own answer, with the running client's environment. */
-export const CLIENT_LAUNCH_VARIABLE = "R5D_CLIENT_LAUNCH";
+ * process's update restarts: JSON with the package it describes, the
+ * launcher's own release and, when a front door started the client, its
+ * command. The worker gives it to none of the processes it starts for agents
+ * (host-environment.ts), and neither did any release before the front doors,
+ * so their command never reaches an agent's shell. A client's `--version`
+ * never reads it: updates check the working package's own answer, with the
+ * running client's environment. */
+export const CLIENT_LAUNCH_VARIABLE = "OTTI_CLIENT_LAUNCH";
+/** The launch record's earlier name, which a launcher sets beside
+ * CLIENT_LAUNCH_VARIABLE (`LAUNCH_RECORD`). */
+export const EARLIER_CLIENT_LAUNCH_VARIABLE = "R5D_CLIENT_LAUNCH";
+
+/**
+ * A variable a launcher passes to the client process it starts, by its name
+ * and its earlier one: the launch record (`LAUNCH_RECORD`), the update store
+ * the launcher's child runs from (`CLIENT_UPDATE_CHILD_VARIABLE`,
+ * client-update.ts) and a worker's life vest (`LIFE_VEST_VARIABLE`). A
+ * launcher sets both names (`launchVariableValues`): it may start a release
+ * from before the names, which reads only the earlier one. A client reads the
+ * name first, else the earlier one (`readLaunchVariable`), which a launcher
+ * installed before sets alone.
+ */
+export type LaunchVariable = { readonly name: string; readonly earlier: string };
+export const LAUNCH_RECORD: LaunchVariable = Object.freeze({ name: CLIENT_LAUNCH_VARIABLE, earlier: EARLIER_CLIENT_LAUNCH_VARIABLE });
+/** The update store a launcher's child runs from (`runUpdatingClient`). */
+export const CLIENT_UPDATE_CHILD_VARIABLE: LaunchVariable = Object.freeze({ name: "OTTI_CLIENT_UPDATE_CHILD", earlier: "R5D_CLIENT_UPDATE_CHILD" });
+/** The directory a worker's life vest shares with the worker it runs. */
+export const LIFE_VEST_VARIABLE: LaunchVariable = Object.freeze({ name: "OTTI_LIFE_VEST", earlier: "R5D_LIFE_VEST" });
+/** Every name of the variables launchers pass, and `R5D_CLIENT_UPDATE_RESTARTED`,
+ * which launchers installed from an older release set on a client they start
+ * again after an update's restart (no client reads it). The worker keeps them
+ * all from agents' shells (host-environment.ts). */
+export const LAUNCHER_VARIABLE_NAMES: readonly string[] = Object.freeze([
+  ...[LAUNCH_RECORD, CLIENT_UPDATE_CHILD_VARIABLE, LIFE_VEST_VARIABLE].flatMap((variable) => [variable.name, variable.earlier]),
+  "R5D_CLIENT_UPDATE_RESTARTED",
+]);
+
+/** `variable`'s value in `env`: by its name, else by its earlier one; undefined when neither is set. */
+export function readLaunchVariable(env: Record<string, string | undefined>, variable: LaunchVariable): string | undefined {
+  return env[variable.name] || env[variable.earlier] || undefined;
+}
+
+/** `variable` set to `value` under both of its names, for a process a launcher starts. */
+export function launchVariableValues(variable: LaunchVariable, value: string): Record<string, string> {
+  return { [variable.name]: value, [variable.earlier]: value };
+}
 
 /**
  * An npm registry a client may install from: an absolute https URL
@@ -109,22 +150,28 @@ export function detectClientLaunch(client: LaunchedClient, file: string | undefi
   return { method: "npx", registry: clientPackageRegistry(env.npm_config_registry), ...started };
 }
 
+/** A release as a launch record may name it: a package version. */
+const LAUNCHER_VERSION = /^[0-9A-Za-z][0-9A-Za-z.+-]{0,199}$/;
+
 function parseLaunch(client: LaunchedClient, value: string | undefined): ClientLaunch | undefined {
   if (!value) return undefined;
   try {
-    const parsed = JSON.parse(value) as { package?: unknown; method?: unknown; registry?: unknown; command?: unknown };
+    const parsed = JSON.parse(value) as { package?: unknown; method?: unknown; registry?: unknown; command?: unknown; launcherVersion?: unknown };
     if (parsed.package !== packageOf(client) || (parsed.method !== "npx" && parsed.method !== "package")) return undefined;
     // Only the front door of this very client: never another's.
     const command = isFrontDoorCommand(parsed.command) && parsed.command === FRONT_DOOR_OF[client] ? { command: parsed.command } : {};
-    return { method: parsed.method, registry: clientPackageRegistry(parsed.registry), ...command };
+    const launcher = typeof parsed.launcherVersion === "string" && LAUNCHER_VERSION.test(parsed.launcherVersion) ? { launcherVersion: parsed.launcherVersion } : {};
+    return { method: parsed.method, registry: clientPackageRegistry(parsed.registry), ...command, ...launcher };
   } catch {
     return undefined;
   }
 }
 
-/** `CLIENT_LAUNCH_VARIABLE`'s value for `client` started as `launch`. */
+/** The launch record's value (`LAUNCH_RECORD`) for `client` started as
+ * `launch`, recorded by this release: it names this release as the
+ * launcher's (`launcherVersion`). */
 export function clientLaunchValue(client: LaunchedClient, launch: ClientLaunch): string {
-  return JSON.stringify({ package: packageOf(client), method: launch.method, registry: launch.registry, ...(launch.command ? { command: launch.command } : {}) });
+  return JSON.stringify({ package: packageOf(client), method: launch.method, registry: launch.registry, ...(launch.command ? { command: launch.command } : {}), launcherVersion: VERSION });
 }
 
 const launches = new Map<LaunchedClient, ClientLaunch>();
@@ -133,19 +180,32 @@ const launches = new Map<LaunchedClient, ClientLaunch>();
 export function currentClientLaunch(client: LaunchedClient): ClientLaunch {
   let launch = launches.get(client);
   if (!launch) {
-    launch = parseLaunch(client, process.env[CLIENT_LAUNCH_VARIABLE]) ?? detectClientLaunch(client, process.argv[1], process.env);
+    launch = parseLaunch(client, readLaunchVariable(process.env, LAUNCH_RECORD)) ?? detectClientLaunch(client, process.argv[1], process.env);
     launches.set(client, launch);
   }
   return launch;
 }
 
-/** r5dctl's launch, read once and taken out of its environment: a front door
- * (`otti`, the worker's `otti` in agents' shells) names itself there, and
- * nothing r5dctl runs inherits that. */
+/** r5dctl's launch, read once and taken out of its environment, by both of
+ * its names: a front door (`otti`, the worker's `otti` in agents' shells)
+ * names itself there, and nothing r5dctl runs inherits that. */
 export function takeClientLaunch(client: LaunchedClient): ClientLaunch {
   const launch = currentClientLaunch(client);
-  if (parseLaunch(client, process.env[CLIENT_LAUNCH_VARIABLE])) delete process.env[CLIENT_LAUNCH_VARIABLE];
+  if (parseLaunch(client, readLaunchVariable(process.env, LAUNCH_RECORD))) for (const name of [LAUNCH_RECORD.name, LAUNCH_RECORD.earlier]) delete process.env[name];
   return launch;
+}
+
+/** Under which names the launcher that started this process passed its
+ * variables (the launch record and the update store's, whichever it set):
+ * `otti`, a launcher that sets them by their names too; `earlier`, one
+ * installed from a release that sets only the earlier names; `none`, no
+ * launcher's variables (started directly, or a client run from source). A
+ * life vest's are left out: the worker's own release sets them. */
+export function launcherVariableNames(env: Record<string, string | undefined>): "otti" | "earlier" | "none" {
+  const variables = [LAUNCH_RECORD, CLIENT_UPDATE_CHILD_VARIABLE];
+  if (variables.some((variable) => env[variable.name])) return "otti";
+  if (variables.some((variable) => env[variable.earlier])) return "earlier";
+  return "none";
 }
 
 /** The directory Bun's global install puts commands in, as `bun pm bin -g`
@@ -197,11 +257,14 @@ export function globalInstaller(client: LaunchedClient, env: Record<string, stri
 
 const installers = new Map<LaunchedClient, ClientInstaller | null>();
 /** This process's launch with who installed the client's command on PATH,
- * for its identity: detected once per process, since its PATH doesn't change. */
+ * for its identity: detected once per process, since its PATH doesn't change.
+ * The launcher's release is reported with the names it uses
+ * (`launcherVariableNames`), not here. */
 export function reportedClientLaunch(client: LaunchedClient): ClientLaunch {
   if (!installers.has(client)) installers.set(client, globalInstaller(client) ?? null);
   const installer = installers.get(client);
-  return { ...currentClientLaunch(client), ...(installer ? { installer } : {}) };
+  const { launcherVersion: _launcher, ...launch } = currentClientLaunch(client);
+  return { ...launch, ...(installer ? { installer } : {}) };
 }
 
 /** The npx command that runs `client` at `version` from `registry`: its
@@ -337,8 +400,8 @@ export function missingBunMessage(client: Exclude<LaunchedClient, "r5dctl">, com
  * `otti-browser`, which pass their `command`). npm's global install (and npx)
  * starts it with Node, since its first line names Node: it starts the
  * client's real entry, `main`, with Bun, after removing what npx added to the
- * environment and recording how the client was started, by which command
- * (`CLIENT_LAUNCH_VARIABLE`). The client's stdin, stdout and stderr are this
+ * environment and recording how the client was started, by which command and
+ * launcher (`LAUNCH_RECORD`, by both of its names). The client's stdin, stdout and stderr are this
  * process's, stop signals reach it, and this process exits as it does.
  * Without Bun it says how to install it. Run by Bun itself (`bun x`, a Bun
  * global install), it imports `main` in place. `main` stays the client's
@@ -347,7 +410,7 @@ export function missingBunMessage(client: Exclude<LaunchedClient, "r5dctl">, com
 export async function launchClient(input: { client: Exclude<LaunchedClient, "r5dctl">; main: URL; command?: FrontDoorCommand }): Promise<void> {
   const main = fileURLToPath(input.main);
   const launch = detectClientLaunch(input.client, main, process.env, input.command);
-  const env = { ...withoutNpmExecEnvironment(process.env), [CLIENT_LAUNCH_VARIABLE]: clientLaunchValue(input.client, launch) };
+  const env = { ...withoutNpmExecEnvironment(process.env), ...launchVariableValues(LAUNCH_RECORD, clientLaunchValue(input.client, launch)) };
   if (process.versions.bun) {
     for (const name of Object.keys(process.env)) if (!(name in env)) delete process.env[name];
     Object.assign(process.env, env);

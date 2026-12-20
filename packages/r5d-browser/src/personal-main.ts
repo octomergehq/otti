@@ -47,7 +47,8 @@ import {
 import { CLIENT_CUTOVER_CAPABILITY, CLIENT_REGISTRY_CAPABILITY, onStopSignals, type ClientUpdater } from "@ricsam/r5d-api/client-update";
 import { syncDirectory } from "@ricsam/r5d-api/private-access";
 import { OTTI_NAMES_CAPABILITY } from "@ricsam/r5d-api/command-names";
-import { CLIENT_IDENTITY_METADATA_KEY, clientCapabilityNames, clientPackageIdentity, type BrowserClientIdentity, type ClientUpdatePolicy } from "@ricsam/r5d-api/client-identity";
+import { CLIENT_IDENTITY_METADATA_KEY, clientCapabilityNames, clientPackageIdentity, type BrowserClientIdentity, type ClientNames, type ClientUpdatePolicy } from "@ricsam/r5d-api/client-identity";
+import { clientNamesReport } from "@ricsam/r5d-api/client-names";
 import { CLIENT_SHUTDOWN_CAPABILITY, ClientShutdownRequest } from "@ricsam/r5d-api/client-shutdown";
 import {
   CLIENT_CREDENTIAL_EXIT_CODE,
@@ -169,7 +170,10 @@ export class BrowserSettingError extends ClientConnectionError {
 /** The base without `--root`: `~/.local/share/otti-browser`, or
  * `~/.r5d/personal-browser` where this machine's browser for the origin
  * already keeps its state (the directory `key`), as earlier releases did.
- * That state stays there, with the Chrome profile it signed in to. Whatever
+ * That state stays there, with the Chrome profile it signed in to, until its
+ * owner moves the machine (`otti-worker move`), which moves the base and
+ * leaves a link to the new one at its earlier path: every release then finds
+ * the state through it, at its real path. Whatever
  * is at its path counts, as for the configuration (`defaultClientConfigPath`):
  * a link there or a directory that can't be read is refused as before. State for the origin in both bases, at different real
  * paths, is refused too, as the worker's state in two places is: either may
@@ -403,8 +407,9 @@ const BROWSER_HOST_CAPABILITIES = {
 };
 /** The typed identity this browser process reports beside its free-form
  * metadata. Chrome's version is known once Chrome is launched or adopted,
- * after registration; how the browser was started from the start. */
-export function personalBrowserIdentity(input: { version: string; chromiumVersion: string | null; updatePolicy: ClientUpdatePolicy | null }): BrowserClientIdentity {
+ * after registration; how the browser was started, where its state is and
+ * which of the earlier names it still uses (`names`) from the start. */
+export function personalBrowserIdentity(input: { version: string; chromiumVersion: string | null; updatePolicy: ClientUpdatePolicy | null; names?: ClientNames }): BrowserClientIdentity {
   return {
     kind: "browser",
     package: clientPackageIdentity("@ricsam/r5d-browser", input.version),
@@ -412,6 +417,7 @@ export function personalBrowserIdentity(input: { version: string; chromiumVersio
     updatePolicy: input.updatePolicy,
     // With who installed the r5d-browser its PATH runs, for Settings' update command.
     launch: reportedClientLaunch("r5d-browser"),
+    ...(input.names ? { names: input.names } : {}),
     platform: process.platform,
     arch: process.arch,
     hostname: os.hostname(),
@@ -483,6 +489,17 @@ export async function startPersonalBrowser(
     credential = swap.connection.credential;
   }
   const root = personalBrowserStateDirectory(origin, options.rootPath);
+  // Where its state is, and which of the earlier names it still uses: its
+  // state directory (and its --root as given), the file its sign-in came from.
+  const names = clientNamesReport({
+    client: "r5d-browser",
+    stateDirectory: root,
+    paths: [
+      { kind: "browserBase", path: root },
+      { kind: "browserBase", path: options.rootPath === undefined ? null : path.resolve(options.rootPath) },
+      { kind: "signIn", path: credential.source.kind === "config" ? credential.source.path : null },
+    ],
+  });
   const bindingPath = path.join(root, "binding.json");
   const previous = readBinding(bindingPath);
   const resourceId = previous?.resourceId ?? randomUUID(),
@@ -553,7 +570,7 @@ export async function startPersonalBrowser(
             // The legacy keys stay beside the typed identity: a server release that
             // predates it reads them.
             metadata: { hostInfo, tabs: [], version, artifactTransfers: true, transientReads: true, capabilities: BROWSER_CAPABILITIES,
-              [CLIENT_IDENTITY_METADATA_KEY]: personalBrowserIdentity({ version, chromiumVersion: null, updatePolicy: updates?.policy ?? null }) },
+              [CLIENT_IDENTITY_METADATA_KEY]: personalBrowserIdentity({ version, chromiumVersion: null, updatePolicy: updates?.policy ?? null, names }) },
           },
         }),
       { origin, registeredBefore: previous !== undefined },
@@ -741,7 +758,7 @@ export async function startPersonalBrowser(
           {
             instanceId,
             metadata: { ...metadata, actionProgress: deadlines.progress(), autoUpdate: updates?.status, portForwards: forwards.list(), wakeEvents: wakeEvents.snapshot(),
-              [CLIENT_IDENTITY_METADATA_KEY]: personalBrowserIdentity({ version, chromiumVersion: launch.chromeVersion, updatePolicy: updates?.policy ?? null }) },
+              [CLIENT_IDENTITY_METADATA_KEY]: personalBrowserIdentity({ version, chromiumVersion: launch.chromeVersion, updatePolicy: updates?.policy ?? null, names }) },
             ...(updates?.checkRequested() ? { checkForUpdates: true } : {}),
           },
           shutdown.pollSignal,

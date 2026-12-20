@@ -3,12 +3,12 @@
 # my-browser and the address, and run it beside chrome-seccomp.json
 # (in this folder, and in the image:
 #   docker run --rm --entrypoint cat ghcr.io/octomergehq/otti-browser:latest \
-#     /usr/local/share/r5d-browser/chrome-seccomp.json > chrome-seccomp.json).
+#     /usr/local/share/otti-browser/chrome-seccomp.json > chrome-seccomp.json).
 # latest is the image of Octomerge's current release with the newest Chrome.
 #
 # 1. Sign the volume in once (Settings → Browser shows the command with its
 #    --pair token, which approves it on that page):
-#      docker run --rm -it -v my-browser-home:/home/r5d ghcr.io/octomergehq/otti-browser:latest \
+#      docker run --rm -it -v my-browser-home:/home/otti ghcr.io/octomergehq/otti-browser:latest \
 #        otti-browser auth --base-url https://octomerge.dev
 # 2. Start it (this file). Later starts need no new sign-in:
 #      docker restart my-browser                # or docker stop / docker start
@@ -21,5 +21,5 @@ docker run -d --name my-browser --hostname my-browser \
   --security-opt no-new-privileges --cap-drop ALL \
   --shm-size 2g --memory 4g --cpus 2 \
   -e OTTI_BASE_URL=https://octomerge.dev \
-  -v my-browser-home:/home/r5d \
+  -v my-browser-home:/home/otti \
   ghcr.io/octomergehq/otti-browser:latest

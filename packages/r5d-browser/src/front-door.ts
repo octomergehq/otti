@@ -23,7 +23,8 @@ export async function versionRequested(argv: readonly string[]): Promise<boolean
 
 /** Start the browser client as `command`, the front door that started it,
  * or as itself. The launcher records the command for the client's processes
- * and their update restarts (`R5D_CLIENT_LAUNCH`), which name themselves by it. */
+ * and their update restarts (`OTTI_CLIENT_LAUNCH`, and by its earlier name
+ * for a release from before it), which name themselves by it. */
 export async function launchBrowser(command?: "otti-browser"): Promise<void> {
   await launchClient({ client: "r5d-browser", main: new URL("./main.mjs", import.meta.url), ...(command ? { command } : {}) });
 }

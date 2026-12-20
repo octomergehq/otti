@@ -85,7 +85,7 @@ spec:
           {{- end }}
           volumeMounts:
             - name: home
-              mountPath: /home/r5d
+              mountPath: /home/otti
       volumes:
         - name: home
           persistentVolumeClaim:

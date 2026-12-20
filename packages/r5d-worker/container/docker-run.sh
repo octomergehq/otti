@@ -16,5 +16,5 @@ docker run -d --name my-worker --hostname my-worker \
   -e OTTI_BASE_URL=https://octomerge.dev \
   -e OTTI_WORKER_LABEL=my-worker \
   -e OTTI_ENROLL_TOKEN=otti_enroll_REPLACE_WITH_YOUR_TOKEN \
-  -v my-worker-home:/home/r5d \
+  -v my-worker-home:/home/otti \
   ghcr.io/octomergehq/otti-worker:latest

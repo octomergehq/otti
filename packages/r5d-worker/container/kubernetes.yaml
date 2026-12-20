@@ -21,7 +21,7 @@ type: Opaque
 stringData:
   token: otti_enroll_REPLACE_WITH_YOUR_TOKEN
 ---
-# The worker's home, /home/r5d: its sign-in, its workspace and caches.
+# The worker's home, /home/otti: its sign-in, its workspace and caches.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -111,7 +111,7 @@ spec:
               memory: 1Gi
           volumeMounts:
             - name: home
-              mountPath: /home/r5d
+              mountPath: /home/otti
       volumes:
         - name: home
           persistentVolumeClaim:
