@@ -23,15 +23,28 @@ import { OTTI_COMMANDS, type CommandNames } from "./command-names";
  *   API, connects no worker or remote, receives no secrets and approves
  *   nothing. It implies no other scope, and only `full` implies it. Offered
  *   only where it was asked for or is held (`ON_REQUEST_SCOPES`).
- * - `r5dctl:read`: the product API's reads (r5dctl, scripts).
+ * - `r5dctl:read`: the product API's reads (otti, scripts). Also named
+ *   `otti:read` (`CREDENTIAL_SCOPE_RENAMES`).
  * - `r5dctl:write`: the product API's changes too, such as starting agents on
- *   any worker; implies `r5dctl:read`.
+ *   any worker; implies `r5dctl:read`. Also named `otti:write`.
  * - `full`: everything the account can do, all of the above and connecting a
  *   worker with a workspace, approving sign-ins and administering credentials.
  */
 export const CREDENTIAL_SCOPES = ["browser", "remote", "remote:secrets", "agents", "r5dctl:read", "r5dctl:write", "full"] as const;
 export type CredentialScope = (typeof CREDENTIAL_SCOPES)[number];
-export const credentialScopeSchema = z.enum(CREDENTIAL_SCOPES);
+
+/** The product API's scopes under Octomerge's names: `otti:read` and `otti:write` are `r5dctl:read` and
+ * `r5dctl:write`, the IDs every credential stores and every server reports until a later release renames them.
+ * Clients and servers take either name wherever a scope comes in, and send and store the IDs above. */
+export const CREDENTIAL_SCOPE_RENAMES = { "otti:read": "r5dctl:read", "otti:write": "r5dctl:write" } as const satisfies Readonly<Record<string, CredentialScope>>;
+
+/** A scope's ID when `value` names one by either name; anything else unchanged. */
+export function canonicalCredentialScope(value: unknown): unknown {
+  return typeof value === "string" && Object.hasOwn(CREDENTIAL_SCOPE_RENAMES, value) ? CREDENTIAL_SCOPE_RENAMES[value as keyof typeof CREDENTIAL_SCOPE_RENAMES] : value;
+}
+
+/** A scope by either name, read as its ID. */
+export const credentialScopeSchema = z.preprocess(canonicalCredentialScope, z.enum(CREDENTIAL_SCOPES));
 /** A requested or granted set: at least one scope, each once at most. */
 export const credentialScopesSchema = z.array(credentialScopeSchema).min(1).max(CREDENTIAL_SCOPES.length);
 
@@ -39,9 +52,9 @@ export function isCredentialScope(value: unknown): value is CredentialScope {
   return typeof value === "string" && (CREDENTIAL_SCOPES as readonly string[]).includes(value);
 }
 
-/** The scopes of a stored set the server knows, ignoring anything else. */
+/** The scopes of a stored or reported set the client or server knows, by either name, ignoring anything else. */
 export function knownCredentialScopes(values: readonly unknown[] | null | undefined): CredentialScope[] {
-  return (values ?? []).filter(isCredentialScope);
+  return (values ?? []).map(canonicalCredentialScope).filter(isCredentialScope);
 }
 
 /** The narrower scope a scope implies besides itself; `full` implies every one. */
@@ -50,8 +63,9 @@ const IMPLIED_SCOPES: Readonly<Partial<Record<CredentialScope, CredentialScope>>
 /** Whether `scopes` allow `need`: `full` allows everything, `r5dctl:write`
  * allows `r5dctl:read` and `remote:secrets` allows `remote`. */
 export function credentialAllows(scopes: readonly string[], need: CredentialScope): boolean {
-  if (scopes.includes("full")) return true;
-  return scopes.includes(need) || scopes.some(scope => isCredentialScope(scope) && IMPLIED_SCOPES[scope] === need);
+  const known = knownCredentialScopes(scopes);
+  if (known.includes("full")) return true;
+  return known.includes(need) || known.some(scope => IMPLIED_SCOPES[scope] === need);
 }
 
 /** The smallest equivalent set, in vocabulary order: `full` alone when it is
@@ -210,10 +224,11 @@ export function clientRequestedScopes(client: CredentialClient, options: { remot
   return [options.readOnly ? "r5dctl:read" : "r5dctl:write"];
 }
 
-/** `--access` values: the scope names, and `otti` for `r5dctl:write` and
- * `otti:read` for `r5dctl:read`; `r5dctl`, the name for `r5dctl:write`
- * before them, is taken too. Not Agent host: only Otti Connect asks for it. */
-const ACCESS_ALIASES: Readonly<Record<string, CredentialScope>> = { otti: "r5dctl:write", "otti:read": "r5dctl:read", r5dctl: "r5dctl:write" };
+/** `--access` values: the scope names, and `otti` (or `otti:write`) for
+ * `r5dctl:write` and `otti:read` for `r5dctl:read`; `r5dctl`, the name for
+ * `r5dctl:write` before them, is taken too. Not Agent host: only Otti Connect
+ * asks for it. */
+const ACCESS_ALIASES: Readonly<Record<string, CredentialScope>> = { otti: "r5dctl:write", ...CREDENTIAL_SCOPE_RENAMES, r5dctl: "r5dctl:write" };
 const ACCESS_NAMES = ["browser", "remote", "remote:secrets", "otti", "otti:read", "full"];
 export function parseCredentialScopeArgument(value: string): CredentialScope[] {
   const scopes: CredentialScope[] = [];

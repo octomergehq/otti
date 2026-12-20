@@ -43,6 +43,7 @@ import { startWorkerToolsCheck } from "./tools";
 import { bunStartupRefusal, runningBun } from "./bun-version";
 import { prepareHostLoad, sampleHostLoad } from "./host-load";
 import { CLIENT_CUTOVER_CAPABILITY, CLIENT_REGISTRY_CAPABILITY, clientPackageRegistry, GIT_BRANCH_NAMES_CAPABILITY, GIT_REMOTES_CAPABILITY, HTTPS_REMOTES_CAPABILITY, PROJECT_RENAMES_CAPABILITY, PROJECT_SLUGS_CAPABILITY, SSH_HOST_ALIASES_CAPABILITY, type ClientUpdater } from "@ricsam/r5d-api/client-update";
+import { credentialSwapNotice, swapEarlierFormatCredential } from "@ricsam/r5d-api/client-login";
 import { ClientConnectionError, ClientCredentialError, PERSONAL_LABEL_HELD, PERSONAL_RESOURCE_ALREADY_LIVE, clientConfigUsesNewName, clientConfigValues, defaultClientConfigPath, missingClientCredentialMessage, refusedClientCredentialMessage, resolveClientConnection, type ClientCredential } from "@ricsam/r5d-api/client-connection";
 import { clientCommandName, currentClientLaunch, reportedClientLaunch } from "@ricsam/r5d-api/client-launch";
 import { AGENT_OTTI_CAPABILITY, OTTI_NAMES_CAPABILITY } from "@ricsam/r5d-api/command-names";
@@ -627,6 +628,17 @@ export function personalWorkerIdentity(input: {
  * keeper and its poll loop's turns in its heartbeat, and reports the life
  * vest in its identity. */
 export async function startPersonalWorker(options: PersonalWorkerOptions, version: string, updates?: ClientUpdater, stop?: AbortSignal, lifeVest?: LifeVestLink | null) {
+  // A saved sign-in of the earlier format is swapped for the current one first, once the server issues it: the same
+  // sign-in, so the worker keeps its identity and its running commands their credentials.
+  if (options.credentialSource) {
+    const swap = await swapEarlierFormatCredential({ origin: options.baseUrl, credential: options.credentialSource });
+    const notice = credentialSwapNotice(swap);
+    if (notice) process.stderr.write(`${WORKER_LOG} ${notice}\n`);
+    if (swap.connection.credential) {
+      options.credential = swap.connection.credential.value;
+      options.credentialSource = swap.connection.credential;
+    }
+  }
   const root = personalWorkerStateDirectory(options);
   // A removal an earlier process of this worker acknowledged and did not
   // finish: it was killed, or crashed, while it

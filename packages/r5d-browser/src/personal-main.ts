@@ -65,6 +65,7 @@ import {
   type ClientCredential,
 } from "@ricsam/r5d-api/client-connection";
 import { reportedClientLaunch } from "@ricsam/r5d-api/client-launch";
+import { credentialSwapNotice, swapEarlierFormatCredential } from "@ricsam/r5d-api/client-login";
 import { BROWSER_COMMAND, BROWSER_LOG, browserNamed } from "./log-prefix";
 declare const __R5D_CONTENT_DIGEST__: string;
 /** Client content digest stamped by the release script; development builds have none. */
@@ -469,7 +470,18 @@ export async function startPersonalBrowser(
 ): Promise<"restart" | void> {
   const launchedByUpdater = !!start.launched;
   const diagnostic = personalBrowserDiagnosticObserver(process.env.OTTI_BROWSER_DIAGNOSTICS === "1");
-  const { origin, originSource, token, credential } = personalBrowserConnection(options);
+  const connection = personalBrowserConnection(options);
+  const { origin, originSource } = connection;
+  let { token, credential } = connection;
+  // A saved sign-in of the earlier format is swapped for the current one first, once the server issues it: the same
+  // sign-in, so the browser keeps its registration.
+  const swap = await swapEarlierFormatCredential({ origin, credential });
+  const swapNotice = credentialSwapNotice(swap);
+  if (swapNotice) process.stdout.write(`${BROWSER_LOG} ${swapNotice}\n`);
+  if (swap.connection.credential) {
+    token = swap.connection.credential.value;
+    credential = swap.connection.credential;
+  }
   const root = personalBrowserStateDirectory(origin, options.rootPath);
   const bindingPath = path.join(root, "binding.json");
   const previous = readBinding(bindingPath);

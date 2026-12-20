@@ -62,11 +62,14 @@ Each method returns its route's answer, typed, and throws `OctomergeApiError` fo
 
 The credentials, by their prefix:
 
-- An account credential, `r5d_<public id>_<secret>`: an API key, created under Settings → CLI & API or with
-  `otti auth api-key create`, or a device sign-in, which `auth login` of `otti`, `otti-worker` or `otti-browser` saves
-  on a machine for all three.
-- An agent credential, `r5da1.…`, which an agent's shell receives as `OTTI_TOKEN`. It reaches what the user's own
-  credentials reach with Full access, apart from the web app's own chat routes.
+- An account credential, `otti_<public id>_<secret>` (`r5d_<public id>_<secret>` in the earlier format): an API key,
+  created under Settings → CLI & API or with `otti auth api-key create`, or a device sign-in, which `auth login` of
+  `otti`, `otti-worker` or `otti-browser` saves on a machine for all three. A saved sign-in in the earlier format is
+  swapped for the current one by `swapEarlierFormatCredential` (`@ricsam/r5d-api/client-login`), as the clients do at
+  their start, once the server issues the current format.
+- An agent credential, `otti_agent_…` (`r5da1.…` in the earlier format), which an agent's shell receives as
+  `OTTI_TOKEN`. It reaches what the user's own credentials reach with Full access, apart from the web app's own chat
+  routes.
 - A team API key, `otti_team_…`, which reads what is shared with one team and nothing else
   ([Team integrations](#team-integrations)).
 

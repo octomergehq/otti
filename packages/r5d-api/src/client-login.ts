@@ -21,6 +21,7 @@ import {
   withoutClientSignIn,
   type ClientConfigValues,
   type ClientConnection,
+  type ClientCredential,
   type ClientName,
   type ClientSignIn,
 } from "./client-connection";
@@ -147,7 +148,7 @@ export type ClientLoginFinishInput = {
 };
 
 /** Who a saved credential signs in as and what it may do, from GET
- * /api/r5dctl/auth/status. */
+ * /api/otti/auth/status. */
 export type ClientAuthStatus = {
   authenticated: boolean;
   /** `agent`: an agent shell's conversation credential (`OTTI_TOKEN`), which
@@ -434,6 +435,16 @@ function unreplaceable(target: string): string | null {
   return parent.mode & 0o1000 && parent.uid !== uid ? `it belongs to another user (uid ${stat.uid})` : null;
 }
 
+/** Why files can't be created in `directory`, or null when they can (as far as its permissions say). */
+function unwritableDirectory(directory: string): string | null {
+  try {
+    fs.accessSync(directory, fs.constants.W_OK);
+    return null;
+  } catch (error) {
+    return `can't write files in ${directory} (${fileFailure(error)})`;
+  }
+}
+
 /** Save the r5dctl configuration: only `baseUrl`, `token`, `apiKey` and the
  * `servers` that hold a credential, in a file only its owner can read (0600),
  * replaced atomically. The directories it creates for the file are private;
@@ -645,6 +656,20 @@ const sameScopes = (left: readonly CredentialScope[], right: readonly Credential
  * its `servers` entry for `origin`). Never a --token or --api-key flag, an
  * inherited OTTI_TOKEN, a saved API key or an agent credential: none of those
  * is this machine's sign-in. */
+/** This machine's saved sign-in for `input.origin` (`savedClientSignIn`), swapped for the current format first when it
+ * has the earlier one and the server issues the current (`swapEarlierFormatCredential`), which the person reads. */
+async function currentSavedSignIn(input: Pick<ClientLoginInput, "origin" | "configPath" | "configExplicit" | "headers">, fetchImpl: typeof fetch): Promise<string | undefined> {
+  const saved = savedClientSignIn(input.configPath, input.origin);
+  if (!saved || !isEarlierFormatAccountCredential(saved)) return saved;
+  const swap = await swapEarlierFormatCredential(
+    { origin: input.origin, credential: { value: saved, type: "token", source: { kind: "config", path: input.configPath, explicit: !!input.configExplicit } } },
+    { headers: input.headers, fetch: fetchImpl },
+  );
+  const notice = credentialSwapNotice(swap);
+  if (notice) process.stderr.write(`${notice[0]!.toUpperCase()}${notice.slice(1)}.\n`);
+  return swap.connection.credential?.value ?? saved;
+}
+
 function savedClientSignIn(configPath: string, origin: string): string | undefined {
   let token: string | undefined;
   try {
@@ -698,14 +723,14 @@ function sharedSignIn(origin: string, saved: SavedClientSignIn): string {
   return `r5dctl, r5d-worker and r5d-browser on this machine share it.${saved.others.length ? ` It is the default server's, beside the sign-ins for ${saved.others.join(", ")}.` : ""}`;
 }
 
-/** Who the saved sign-in is and what it allows: GET /api/r5dctl/auth/status
+/** Who the saved sign-in is and what it allows: GET /api/otti/auth/status
  * answers any account credential, whatever it allows. Null when it no longer
  * signs in (revoked); an answer that says nothing about it stops the sign-in,
  * so that a working credential is never replaced unseen. */
 async function savedSignInStatus(input: Pick<ClientLoginInput, "origin" | "headers">, fetchImpl: typeof fetch, token: string): Promise<ClientAuthStatus | null> {
   let response: JsonResponse;
   try {
-    response = await requestJson(fetchImpl, `${input.origin}/api/r5dctl/auth/status`, { method: "GET", headers: { ...(input.headers ?? {}), authorization: `Bearer ${token}` } });
+    response = await requestJson(fetchImpl, `${input.origin}/api/otti/auth/status`, { method: "GET", headers: { ...(input.headers ?? {}), authorization: `Bearer ${token}` } });
   } catch (error) {
     throw new ClientLoginError(`Cannot reach ${input.origin} to check this machine's sign-in: ${error instanceof Error ? error.message : String(error)}`, "unavailable");
   }
@@ -723,7 +748,7 @@ async function savedSignInStatus(input: Pick<ClientLoginInput, "origin" | "heade
 export async function revokeUnsavedCredential(input: { origin: string; credential: string; headers?: Record<string, string>; fetch?: typeof fetch }): Promise<boolean> {
   for (let attempt = 1; ; attempt += 1) {
     try {
-      const response = await requestJson(input.fetch ?? fetch, `${input.origin}/api/r5dctl/auth/logout`, {
+      const response = await requestJson(input.fetch ?? fetch, `${input.origin}/api/otti/auth/logout`, {
         method: "POST",
         body: {},
         headers: { ...(input.headers ?? {}), authorization: `Bearer ${input.credential}` },
@@ -825,7 +850,7 @@ export async function loginClient(input: ClientLoginInput): Promise<ClientLoginR
   const serves = input.flags.access || input.client === "r5dctl" ? "" : ` (what ${input.client} start${input.flags.remote ? " --remote" : ""} needs${input.flags.secrets ? ", with your secrets" : ""})`;
 
   // This machine's sign-in may already allow what this client asks for, or get it added in place.
-  const saved = savedClientSignIn(input.configPath, input.origin);
+  const saved = await currentSavedSignIn(input, fetchImpl);
   const before = saved ? await savedSignInStatus(input, fetchImpl, saved) : null;
   const beforeScopes = before ? statusScopes(before) : [];
   // An enrollment's sign-in connects one worker, and no approval adds
@@ -1216,7 +1241,7 @@ export async function startClientLogin(input: ClientLoginInput): Promise<ClientL
   const allowsRequested = (scopes: readonly CredentialScope[]) => requested.every((scope) => credentialAllows(scopes, scope));
   const serves = input.flags.access || input.client === "r5dctl" ? "" : ` (what ${input.client} start${input.flags.remote ? " --remote" : ""} needs${input.flags.secrets ? ", with your secrets" : ""})`;
 
-  const saved = savedClientSignIn(input.configPath, input.origin);
+  const saved = await currentSavedSignIn(input, fetchImpl);
   const before = saved ? await savedSignInStatus(input, fetchImpl, saved) : null;
   const beforeScopes = before ? statusScopes(before) : [];
   if (before?.workerLabel) {
@@ -1485,7 +1510,7 @@ async function enrollClient(input: ClientLoginInput, token: string): Promise<Cli
   const stdout = input.stdout ?? process.stdout;
   const write = (data: unknown, human: string) => stdout.write(input.json ? `${JSON.stringify(data, null, 2)}\n` : withCommandNames(human, installedCommandNames(currentClientLaunch(input.client))));
   const deviceName = input.flags.deviceName ?? defaultClientDeviceName();
-  const saved = savedClientSignIn(input.configPath, input.origin);
+  const saved = await currentSavedSignIn(input, fetchImpl);
   const before = saved ? await savedSignInStatus(input, fetchImpl, saved) : null;
   // A machine without a live sign-in here is given one for the token, saved to
   // configPath: a file that can't be saved fails here, before the token is used.
@@ -1615,7 +1640,12 @@ type AuthRequestOptions = { headers?: Record<string, string>; fetch?: typeof fet
 
 /** Who the connection's credential signs in as, and what it allows. */
 export async function clientAuthStatus(connection: ClientConnection, options: AuthRequestOptions = {}): Promise<ClientAuthStatus> {
-  const response = await requestJson(options.fetch ?? fetch, `${connection.origin}/api/r5dctl/auth/status`, { method: "GET", headers: { ...(options.headers ?? {}), ...bearer(connection, options.client ?? "r5dctl") } });
+  // A saved sign-in of the earlier format is swapped for the current one first, once the server issues it.
+  const swap = await swapEarlierFormatCredential(connection, options);
+  const notice = credentialSwapNotice(swap);
+  if (notice) process.stderr.write(`${notice[0]!.toUpperCase()}${notice.slice(1)}.\n`);
+  connection = swap.connection;
+  const response = await requestJson(options.fetch ?? fetch, `${connection.origin}/api/otti/auth/status`, { method: "GET", headers: { ...(options.headers ?? {}), ...bearer(connection, options.client ?? "r5dctl") } });
   const source = describeCredentialSource(connection.credential!.source);
   // A server that failed refused nothing: the credential may well be fine.
   if (response.status >= 500) throw new ClientLoginError(`${connection.origin} couldn't check the credential from ${source}: ${response.status} ${serverFailureText(response)}`, "unavailable");
@@ -1627,11 +1657,185 @@ export async function clientAuthStatus(connection: ClientConnection, options: Au
  * signed in with it must sign in again; a configuration file that held it is
  * cleared by the caller (`clearClientConfigCredential`). */
 export async function clientLogout(connection: ClientConnection, options: AuthRequestOptions = {}): Promise<ClientLogoutResult> {
-  const response = await requestJson(options.fetch ?? fetch, `${connection.origin}/api/r5dctl/auth/logout`, { method: "POST", body: {}, headers: { ...(options.headers ?? {}), ...bearer(connection, options.client ?? "r5dctl") } });
+  const response = await requestJson(options.fetch ?? fetch, `${connection.origin}/api/otti/auth/logout`, { method: "POST", body: {}, headers: { ...(options.headers ?? {}), ...bearer(connection, options.client ?? "r5dctl") } });
   const source = describeCredentialSource(connection.credential!.source);
   if (response.status >= 500) throw new ClientLoginError(`${connection.origin} couldn't sign out the credential from ${source}: ${response.status} ${serverFailureText(response)}`, "unavailable");
   if (response.status !== 200) throw new ClientLoginError(`${connection.origin} refused the credential from ${source}: ${response.status} ${errorText(response.payload, response.status)}`, "refused");
   return response.payload as ClientLogoutResult;
+}
+
+/**
+ * A machine's saved sign-in in its earlier format, swapped for the current one.
+ *
+ * Account credentials (a device sign-in or an API key) were issued as `r5d_<20 hex>_<64 hex>`; a server issues
+ * `otti_<20 hex>_<64 hex>` once it has switched to the current format, and accepts both until a later release stops
+ * taking the earlier one. A client whose sign-in, saved in its configuration file, still has the earlier format asks
+ * the server for a new secret of the same credential (`POST /api/otti/auth/rekey`) and saves it there: the same
+ * credential, with its name, its access and the worker label an enrollment binds it to, so nothing signs in again and
+ * what was issued under it keeps working. The earlier token keeps working until the cut, so another client on the
+ * machine that holds it in memory goes on until its next start, when it reads the file again.
+ *
+ * Only a sign-in saved in a configuration file is swapped: a credential given with a flag or a variable is the
+ * caller's to replace. The swap runs under a lock beside the file (its real path, so clients that reach it through a
+ * link share the lock), which every client of the machine takes: one client swaps, and the others find the new
+ * sign-in in the file. Anything that keeps it from swapping (a server that hasn't switched, or predates the swap;
+ * another client holding the lock; an unreachable server) leaves the sign-in as it is: the client goes on with it and
+ * tries again at its next start.
+ */
+export function isEarlierFormatAccountCredential(value: string): boolean {
+  return /^r5d_[a-f0-9]{20}_[a-f0-9]{64}$/.test(value);
+}
+
+/** Whether a credential value is an account credential in the current format. */
+export function isCurrentFormatAccountCredential(value: string): boolean {
+  return /^otti_[a-f0-9]{20}_[a-f0-9]{64}$/.test(value);
+}
+
+/** What a swap needs of a client's connection: its server and its credential. */
+export type SwappableConnection = { origin: string; credential?: ClientCredential };
+
+export type CredentialSwapOutcome<T extends SwappableConnection = ClientConnection> =
+  /** Swapped, by this client now or by another one since this one read the file: `connection` has the new secret. */
+  | { swapped: true; by: "this" | "another"; configPath: string; connection: T }
+  /** Nothing to swap (no saved sign-in, or one in the current format), or nothing to swap for yet: the server still
+   * issues the earlier format, or predates the swap. */
+  | { swapped: false; reason: "not_saved" | "current" | "unavailable"; connection: T }
+  /** Left as it is: another client swapped this sign-in (a copy of it elsewhere) and uses the new secret, another
+   * client of this machine holds the lock, or the swap failed. `detail` says which. */
+  | { swapped: false; reason: "elsewhere" | "busy" | "failed"; detail: string; connection: T };
+
+const SWAP_LOCK_WAIT_MS = 10_000;
+const SWAP_LOCK_STALE_MS = 60_000;
+const SWAP_REQUEST_TIMEOUT_MS = 15_000;
+
+/** Takes the lock beside `file`, or null when another process holds it for longer than SWAP_LOCK_WAIT_MS. A lock
+ * whose process is gone, or older than a minute, is taken over. */
+async function takeSwapLock(file: string): Promise<(() => void) | null> {
+  const lock = path.join(path.dirname(file), `.${path.basename(file)}.swap.lock`);
+  const deadline = Date.now() + SWAP_LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      const descriptor = fs.openSync(lock, "wx", 0o600);
+      fs.writeFileSync(descriptor, JSON.stringify({ pid: process.pid, at: Date.now() }));
+      fs.closeSync(descriptor);
+      return () => {
+        try {
+          const held = JSON.parse(fs.readFileSync(lock, "utf8")) as { pid?: unknown };
+          if (held.pid === process.pid) fs.unlinkSync(lock);
+        } catch {
+          // Gone already.
+        }
+      };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") return null;
+    }
+    let stale = false;
+    try {
+      const held = JSON.parse(fs.readFileSync(lock, "utf8")) as { pid?: unknown; at?: unknown };
+      const pid = typeof held.pid === "number" ? held.pid : 0;
+      const at = typeof held.at === "number" ? held.at : 0;
+      let running = pid > 0;
+      if (running)
+        try {
+          process.kill(pid, 0);
+        } catch (error) {
+          running = (error as NodeJS.ErrnoException).code === "EPERM";
+        }
+      stale = !running || Date.now() - at > SWAP_LOCK_STALE_MS;
+    } catch {
+      // Being written, or gone: look again.
+      stale = false;
+    }
+    if (stale) {
+      try {
+        fs.unlinkSync(lock);
+      } catch {
+        // Another client took it over first.
+      }
+      continue;
+    }
+    if (Date.now() > deadline) return null;
+    await sleep(200);
+  }
+}
+
+const withCredentialValue = <T extends SwappableConnection>(connection: T, value: string): T =>
+  connection.credential ? { ...connection, credential: { ...connection.credential, value } } : connection;
+
+/** Swaps the connection's saved sign-in when it has the earlier format (above). `headers` go with the request, as
+ * every request of the calling client sends them. */
+export async function swapEarlierFormatCredential<T extends SwappableConnection>(
+  connection: T,
+  options: { headers?: Record<string, string>; fetch?: typeof fetch } = {},
+): Promise<CredentialSwapOutcome<T>> {
+  const credential = connection.credential;
+  if (!credential || credential.source.kind !== "config") return { swapped: false, reason: "not_saved", connection };
+  if (!isEarlierFormatAccountCredential(credential.value)) return { swapped: false, reason: "current", connection };
+  let file: string;
+  try {
+    file = fs.realpathSync(credential.source.path);
+  } catch (error) {
+    return { swapped: false, reason: "failed", detail: `${credential.source.path} can't be read (${fileFailure(error)})`, connection };
+  }
+  // A file saving can't replace (one mounted on its own, another user's) would lose the new secret: nothing is asked.
+  const unsaveable = unreplaceable(file) ?? unwritableDirectory(path.dirname(file));
+  if (unsaveable) return { swapped: false, reason: "failed", detail: `${file} can't be saved: ${unsaveable}`, connection };
+  const release = await takeSwapLock(file);
+  if (!release) return { swapped: false, reason: "busy", detail: `another client is swapping the sign-in in ${file}`, connection };
+  try {
+    // Another client may have swapped it, or the machine signed in again, since this one read the file.
+    const saved = clientConfigSignIn(readClientConfigFile(file), file, connection.origin);
+    const current = saved?.[credential.type];
+    if (!saved || !current) return { swapped: false, reason: "not_saved", connection };
+    if (current !== credential.value)
+      return isCurrentFormatAccountCredential(current)
+        ? { swapped: true, by: "another", configPath: file, connection: withCredentialValue(connection, current) }
+        : { swapped: false, reason: "current", connection: withCredentialValue(connection, current) };
+    let response: Response;
+    try {
+      response = await (options.fetch ?? fetch)(`${connection.origin}/api/otti/auth/rekey`, {
+        method: "POST",
+        headers: { ...(options.headers ?? {}), authorization: `Bearer ${credential.value}`, "content-type": "application/json" },
+        body: "{}",
+        redirect: "error",
+        signal: AbortSignal.timeout(SWAP_REQUEST_TIMEOUT_MS),
+      });
+    } catch (error) {
+      return { swapped: false, reason: "failed", detail: `${connection.origin} couldn't be reached (${error instanceof Error ? error.message : String(error)})`, connection };
+    }
+    const body = (await response.json().catch(() => null)) as { token?: unknown; code?: unknown; error?: unknown } | null;
+    if (!response.ok) {
+      const detail = typeof body?.error === "string" ? body.error : `${connection.origin} answered ${response.status}`;
+      if (response.status === 409 && body?.code === "credential_swapped_elsewhere") return { swapped: false, reason: "elsewhere", detail, connection };
+      // A server that failed, or was busy: the next start asks again.
+      if (response.status >= 500 || response.status === 408 || response.status === 429) return { swapped: false, reason: "failed", detail, connection };
+      // The server still issues the earlier format (409), or predates the swap (404, or 403 for a sign-in that may not
+      // manage credentials there), or refuses the sign-in (401), which the client's own requests then say: the
+      // sign-in stays as it is, and nothing is worth saying.
+      return { swapped: false, reason: "unavailable", connection };
+    }
+    const token = typeof body?.token === "string" ? body.token : "";
+    if (!isCurrentFormatAccountCredential(token)) return { swapped: false, reason: "failed", detail: `${connection.origin} answered without a credential`, connection };
+    // Read again inside the lock, so a change another writer made meanwhile (a sign-in for another server) stays.
+    const config = readClientConfigFile(file);
+    writeClientConfig(file, withClientSignIn(config, file, connection.origin, { ...saved, [credential.type]: token }).config);
+    return { swapped: true, by: "this", configPath: file, connection: withCredentialValue(connection, token) };
+  } catch (error) {
+    // The new secret is lost when it couldn't be saved: the earlier one keeps working, and the next start asks again.
+    return { swapped: false, reason: "failed", detail: error instanceof ClientConfigWriteError ? error.detail : error instanceof Error ? error.message : String(error), connection };
+  } finally {
+    release();
+  }
+}
+
+/** The line a client logs for a swap's outcome, or null when there is nothing to say. */
+export function credentialSwapNotice(outcome: CredentialSwapOutcome<SwappableConnection>): string | null {
+  const origin = outcome.connection.origin;
+  if (outcome.swapped) return outcome.by === "this" ? `swapped this machine's sign-in to ${origin} for one in the current format (otti_…), saved in ${outcome.configPath}: the same sign-in, with the same access` : null;
+  if (outcome.reason === "elsewhere") return `warning: ${outcome.detail}`;
+  if (outcome.reason === "busy" || outcome.reason === "failed")
+    return `couldn't swap this machine's sign-in to ${origin} for one in the current format (${outcome.detail}): it goes on with it, and tries again at its next start`;
+  return null;
 }
 
 /** Whose the credential is, what it allows, for which worker when it

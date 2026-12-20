@@ -3347,14 +3347,14 @@ export class R5dctlClient {
     logout: () =>
       this.request<{ success: boolean; revokedCredential: boolean }>({
         method: "POST",
-        path: "/api/r5dctl/auth/logout",
+        path: "/api/otti/auth/logout",
         body: {},
       }),
 
     status: () =>
       this.request<R5dctlAuthStatusResponse>({
         method: "GET",
-        path: "/api/r5dctl/auth/status",
+        path: "/api/otti/auth/status",
       }),
 
     apiKeys: {
@@ -3362,20 +3362,20 @@ export class R5dctlClient {
       create: (input: { name: string; scopes?: CredentialScope[] }) =>
         this.request<{ id: string; apiKey: string; name: string; createdAt: string; scopes: CredentialScope[] }>({
           method: "POST",
-          path: "/api/r5dctl/auth/api-keys",
+          path: "/api/otti/auth/api-keys",
           body: input,
         }),
 
       list: () =>
         this.request<R5dctlApiKey[]>({
           method: "GET",
-          path: "/api/r5dctl/auth/api-keys",
+          path: "/api/otti/auth/api-keys",
         }),
 
       revoke: (keyId: string) =>
         this.request<{ success: boolean }>({
           method: "DELETE",
-          path: `/api/r5dctl/auth/api-keys/${encodeURIComponent(keyId)}`,
+          path: `/api/otti/auth/api-keys/${encodeURIComponent(keyId)}`,
         }),
     },
 
@@ -3385,7 +3385,7 @@ export class R5dctlClient {
       update: (id: string, input: { scopes: CredentialScope[] }) =>
         this.request<{ id: string; scopes: CredentialScope[] }>({
           method: "PATCH",
-          path: `/api/r5dctl/auth/credentials/${encodeURIComponent(id)}`,
+          path: `/api/otti/auth/credentials/${encodeURIComponent(id)}`,
           body: input,
         }),
     },
@@ -3442,7 +3442,7 @@ export class R5dctlClient {
   }
 
   readonly account = {
-    status: () => this.request<R5dctlAccountStatus>({ method: "GET", path: "/api/r5dctl/account/status" }),
+    status: () => this.request<R5dctlAccountStatus>({ method: "GET", path: "/api/otti/account/status" }),
     browsers: {
       list: () => this.request<{ browsers: R5dctlBrowserSummary[]; serverTime: string }>({ method: "GET", path: "/api/user/browsers" }),
       /** Makes a browser, by its id or label, the account's default: the browser of the chats that haven't chosen one. */
@@ -3565,14 +3565,14 @@ export class R5dctlClient {
   readonly processes = {
     /** Explicit partial inventory. Missing workers never imply zero active effects. */
     inventory: (input: R5dctlProcessListInput = {}) =>
-      this.request<R5dctlProcessInventory>({ method: "GET", path: "/api/r5dctl/processes", query: { project: input.project, branch: input.branch, session: input.session, ...(input.subagents ? { subagents: "true" } : {}), worker: input.worker, includeUnavailable: "true" } }),
+      this.request<R5dctlProcessInventory>({ method: "GET", path: "/api/otti/processes", query: { project: input.project, branch: input.branch, session: input.session, ...(input.subagents ? { subagents: "true" } : {}), worker: input.worker, includeUnavailable: "true" } }),
     historyInventory: (input: R5dctlProcessListInput = {}) =>
-      this.request<R5dctlProcessInventory>({ method: "GET", path: "/api/r5dctl/processes/history", query: { project: input.project, branch: input.branch, session: input.session, worker: input.worker, limit: input.limit?.toString(), includeUnavailable: "true" } }),
+      this.request<R5dctlProcessInventory>({ method: "GET", path: "/api/otti/processes/history", query: { project: input.project, branch: input.branch, session: input.session, worker: input.worker, limit: input.limit?.toString(), includeUnavailable: "true" } }),
 
     list: (input: R5dctlProcessListInput = {}) =>
       this.request<R5dctlProcessRun[]>({
         method: "GET",
-        path: "/api/r5dctl/processes",
+        path: "/api/otti/processes",
         query: {
           project: input.project,
           branch: input.branch,
@@ -3585,7 +3585,7 @@ export class R5dctlClient {
     history: (input: R5dctlProcessListInput = {}) =>
       this.request<R5dctlProcessRun[]>({
         method: "GET",
-        path: "/api/r5dctl/processes/history",
+        path: "/api/otti/processes/history",
         query: {
           project: input.project,
           branch: input.branch,
@@ -3598,13 +3598,13 @@ export class R5dctlClient {
     inspect: (runId: string) =>
       this.request<R5dctlProcessInspection>({
         method: "GET",
-        path: `/api/r5dctl/processes/${encodeURIComponent(runId)}`,
+        path: `/api/otti/processes/${encodeURIComponent(runId)}`,
       }),
 
     log: (runId: string, input: R5dctlProcessLogInput = {}) =>
       this.request<R5dctlProcessLog>({
         method: "GET",
-        path: `/api/r5dctl/processes/${encodeURIComponent(runId)}/log`,
+        path: `/api/otti/processes/${encodeURIComponent(runId)}/log`,
         query: {
           tail: input.tail?.toString(),
           grep: input.grep,
@@ -3614,7 +3614,7 @@ export class R5dctlClient {
     stop: (runId: string) =>
       this.request<R5dctlProcessRun>({
         method: "POST",
-        path: `/api/r5dctl/processes/${encodeURIComponent(runId)}/stop`,
+        path: `/api/otti/processes/${encodeURIComponent(runId)}/stop`,
         body: {},
       }),
 
@@ -3624,7 +3624,7 @@ export class R5dctlClient {
     release: (runId: string) =>
       this.request<R5dctlProcessRelease>({
         method: "POST",
-        path: `/api/r5dctl/processes/${encodeURIComponent(runId)}/release`,
+        path: `/api/otti/processes/${encodeURIComponent(runId)}/release`,
         body: { confirm: true },
       }),
 
@@ -3633,7 +3633,7 @@ export class R5dctlClient {
     stopSession: (sessionId: string, input: { subagents?: boolean } = {}) =>
       this.request<R5dctlSessionProcessesStop>({
         method: "POST",
-        path: `/api/r5dctl/sessions/${encodeURIComponent(sessionId)}/processes/stop`,
+        path: `/api/otti/sessions/${encodeURIComponent(sessionId)}/processes/stop`,
         body: input.subagents ? { subagents: true } : {},
       }),
   };
@@ -3642,27 +3642,27 @@ export class R5dctlClient {
     status: () =>
       this.request<R5dctlWorkspaceStatus>({
         method: "GET",
-        path: "/api/r5dctl/workspace",
+        path: "/api/otti/workspace",
       }),
 
     sync: (input: { worker?: string } = {}) =>
       this.request<R5dctlWorkspaceSyncResult>({
         method: "POST",
-        path: "/api/r5dctl/workspace/sync",
+        path: "/api/otti/workspace/sync",
         body: input,
       }),
 
     recoverHydration: (input: { worker: string; transactionId: string; confirmed: true }) =>
       this.request<R5dctlWorkspaceSyncResult>({
         method: "POST",
-        path: "/api/r5dctl/workspace/recover-hydration",
+        path: "/api/otti/workspace/recover-hydration",
         body: input,
       }),
 
     reset: (input: { worker?: string; confirmed: true }) =>
       this.request<R5dctlWorkspaceSyncResult>({
         method: "POST",
-        path: "/api/r5dctl/workspace/reset",
+        path: "/api/otti/workspace/reset",
         body: input,
       }),
 
@@ -3675,21 +3675,21 @@ export class R5dctlClient {
     startOperation: (input: R5dctlWorkspaceOperationStartInput) =>
       this.request<R5dctlWorkspaceOperationStartResponse>({
         method: "POST",
-        path: "/api/r5dctl/workspace/operations",
+        path: "/api/otti/workspace/operations",
         body: input,
       }),
 
     operation: (operationId: string) =>
       this.request<R5dctlWorkspaceOperationResponse>({
         method: "GET",
-        path: `/api/r5dctl/workspace/operations/${encodeURIComponent(operationId)}`,
+        path: `/api/otti/workspace/operations/${encodeURIComponent(operationId)}`,
       }),
 
     sessions: {
       start: (input: R5dctlWorkspaceSessionStartInput) =>
         this.request<R5dctlWorkspaceSessionStartResponse>({
           method: "POST",
-          path: "/api/r5dctl/workspace/sessions/start",
+          path: "/api/otti/workspace/sessions/start",
           body: input,
         }),
     },
@@ -3699,7 +3699,7 @@ export class R5dctlClient {
     list: () =>
       this.request<R5dctlProject[]>({
         method: "GET",
-        path: "/api/r5dctl/projects",
+        path: "/api/otti/projects",
       }),
 
     create: (input: R5dctlProjectCreateInput) =>
@@ -3712,7 +3712,7 @@ export class R5dctlClient {
     describe: (projectRef: string) =>
       this.request<R5dctlProjectDescription>({
         method: "GET",
-        path: `/api/r5dctl/projects/${encodeURIComponent(projectRef)}`,
+        path: `/api/otti/projects/${encodeURIComponent(projectRef)}`,
       }),
 
     /** The project's private AGENTS.md, by the project's slug or ID, as `account.instructions` manages the
@@ -3748,21 +3748,21 @@ export class R5dctlClient {
     update: (projectRef: string, input: R5dctlProjectUpdateInput) =>
       this.request<R5dctlProjectDescription>({
         method: "PUT",
-        path: `/api/r5dctl/projects/${encodeURIComponent(projectRef)}`,
+        path: `/api/otti/projects/${encodeURIComponent(projectRef)}`,
         body: input,
       }),
 
     rename: (projectRef: string, input: { slug: string; wait?: R5dctlOperationWait }) =>
       this.request<R5dctlProjectDescription | R5dctlOperationQueued>({
         method: "POST",
-        path: `/api/r5dctl/projects/${encodeURIComponent(projectRef)}/rename`,
+        path: `/api/otti/projects/${encodeURIComponent(projectRef)}/rename`,
         body: input,
       }),
 
     delete: (projectRef: string, input: { wait?: R5dctlOperationWait } = {}) =>
       this.request<{ success: boolean } | R5dctlOperationQueued>({
         method: "DELETE",
-        path: `/api/r5dctl/projects/${encodeURIComponent(projectRef)}`,
+        path: `/api/otti/projects/${encodeURIComponent(projectRef)}`,
         query: { wait: input.wait === undefined ? undefined : String(input.wait) },
       }),
 
@@ -3770,7 +3770,7 @@ export class R5dctlClient {
     archive: (projectRef: string, input: { wait?: R5dctlOperationWait } = {}) =>
       this.request<R5dctlProjectArchiveResponse>({
         method: "POST",
-        path: `/api/r5dctl/projects/${encodeURIComponent(projectRef)}/archive`,
+        path: `/api/otti/projects/${encodeURIComponent(projectRef)}/archive`,
         body: input,
       }),
 
@@ -3778,7 +3778,7 @@ export class R5dctlClient {
     unarchive: (projectRef: string, input: { onlyPrimary?: boolean; branches?: R5dctlBranchDeletionTarget[] } = {}) =>
       this.request<R5dctlProjectUnarchiveResponse>({
         method: "POST",
-        path: `/api/r5dctl/projects/${encodeURIComponent(projectRef)}/unarchive`,
+        path: `/api/otti/projects/${encodeURIComponent(projectRef)}/unarchive`,
         body: input,
       }),
 
@@ -3853,14 +3853,14 @@ export class R5dctlClient {
       list: (projectRef: string, input: { archived?: "exclude" | "include" | "only" } = {}) =>
         this.request<R5dctlBranch[]>({
           method: "GET",
-          path: `/api/r5dctl/projects/${encodeURIComponent(projectRef)}/branches`,
+          path: `/api/otti/projects/${encodeURIComponent(projectRef)}/branches`,
           query: { archived: input.archived },
         }),
 
       describe: (projectRef: string, branch: string) =>
         this.request<R5dctlBranchDescription>({
           method: "GET",
-          path: `/api/r5dctl/projects/${encodeURIComponent(projectRef)}/branches/${encodeURIComponent(branch)}`,
+          path: `/api/otti/projects/${encodeURIComponent(projectRef)}/branches/${encodeURIComponent(branch)}`,
         }),
 
       /** The branches of the project's remote r5d has no branch of, as the server last read them:
@@ -3895,7 +3895,7 @@ export class R5dctlClient {
       create: (projectRef: string, input: R5dctlBranchCreateInput) =>
         this.request<R5dctlBranchOperation | R5dctlOperationQueued>({
           method: "POST",
-          path: `/api/r5dctl/projects/${encodeURIComponent(projectRef)}/branches`,
+          path: `/api/otti/projects/${encodeURIComponent(projectRef)}/branches`,
           body: input,
         }),
 
@@ -3903,21 +3903,21 @@ export class R5dctlClient {
       delete: (projectRef: string, input: R5dctlBranchDeletionsInput) =>
         this.request<R5dctlBranchDeletionsResponse>({
           method: "POST",
-          path: `/api/r5dctl/projects/${encodeURIComponent(projectRef)}/branches/deletions`,
+          path: `/api/otti/projects/${encodeURIComponent(projectRef)}/branches/deletions`,
           body: input,
         }),
 
       describeDeletion: (projectRef: string, branchId: string) =>
         this.request<R5dctlBranchDeletionStatus>({
           method: "GET",
-          path: `/api/r5dctl/projects/${encodeURIComponent(projectRef)}/branches/deletions/${encodeURIComponent(branchId)}`,
+          path: `/api/otti/projects/${encodeURIComponent(projectRef)}/branches/deletions/${encodeURIComponent(branchId)}`,
         }),
 
       /** Archives the selected branches with one request, in the request; see R5dctlBranchArchiveAnswer. */
       archive: (projectRef: string, input: R5dctlBranchDeletionsInput) =>
         this.request<R5dctlBranchArchivesResponse>({
           method: "POST",
-          path: `/api/r5dctl/projects/${encodeURIComponent(projectRef)}/branches/archives`,
+          path: `/api/otti/projects/${encodeURIComponent(projectRef)}/branches/archives`,
           body: input,
         }),
 
@@ -3925,7 +3925,7 @@ export class R5dctlClient {
       previewArchive: (projectRef: string, input: R5dctlBranchDeletionsInput) =>
         this.request<R5dctlBranchArchivePreview>({
           method: "POST",
-          path: `/api/r5dctl/projects/${encodeURIComponent(projectRef)}/branches/archives/preview`,
+          path: `/api/otti/projects/${encodeURIComponent(projectRef)}/branches/archives/preview`,
           body: input,
         }),
 
@@ -3933,7 +3933,7 @@ export class R5dctlClient {
       unarchive: (projectRef: string, input: { branches: R5dctlBranchDeletionTarget[] }) =>
         this.request<R5dctlBranchRestoresResponse>({
           method: "POST",
-          path: `/api/r5dctl/projects/${encodeURIComponent(projectRef)}/branches/archives/restore`,
+          path: `/api/otti/projects/${encodeURIComponent(projectRef)}/branches/archives/restore`,
           body: input,
         }),
 
@@ -3941,7 +3941,7 @@ export class R5dctlClient {
       files: (projectRef: string, branch: string, input: { path?: string } = {}) =>
         this.request<R5dctlBranchFiles>({
           method: "GET",
-          path: `/api/r5dctl/projects/${encodeURIComponent(projectRef)}/branches/${encodeURIComponent(branch)}/files`,
+          path: `/api/otti/projects/${encodeURIComponent(projectRef)}/branches/${encodeURIComponent(branch)}/files`,
           query: { path: input.path },
         }),
 
@@ -3949,7 +3949,7 @@ export class R5dctlClient {
       fileContent: (projectRef: string, branch: string, path: string) =>
         this.request<R5dctlBranchFileContent>({
           method: "GET",
-          path: `/api/r5dctl/projects/${encodeURIComponent(projectRef)}/branches/${encodeURIComponent(branch)}/files/content`,
+          path: `/api/otti/projects/${encodeURIComponent(projectRef)}/branches/${encodeURIComponent(branch)}/files/content`,
           query: { path },
         }),
     },
@@ -3980,7 +3980,7 @@ export class R5dctlClient {
       list: (projectRef: string, input?: { branch?: string; mine?: boolean }) =>
         this.request<R5dctlSessionListEntry[]>({
           method: "GET",
-          path: `/api/r5dctl/projects/${encodeURIComponent(projectRef)}/sessions`,
+          path: `/api/otti/projects/${encodeURIComponent(projectRef)}/sessions`,
           query: {
             branch: input?.branch,
             // Without it, teammates' top-level sessions on the project's repository come too.
@@ -3991,14 +3991,14 @@ export class R5dctlClient {
       create: (projectRef: string, input: R5dctlSessionCreateInput) =>
         this.request<R5dctlSessionDescription>({
           method: "POST",
-          path: `/api/r5dctl/projects/${encodeURIComponent(projectRef)}/sessions`,
+          path: `/api/otti/projects/${encodeURIComponent(projectRef)}/sessions`,
           body: input,
         }),
 
       start: (projectRef: string, input: R5dctlSessionStartInput) =>
         this.request<R5dctlSessionStartResponse | R5dctlOperationQueued>({
           method: "POST",
-          path: `/api/r5dctl/projects/${encodeURIComponent(projectRef)}/sessions/start`,
+          path: `/api/otti/projects/${encodeURIComponent(projectRef)}/sessions/start`,
           body: input,
         }),
     },
@@ -4016,7 +4016,7 @@ export class R5dctlClient {
     wait: (operationId: string, input: { waitMs?: number; signal?: AbortSignal } = {}) =>
       this.request<R5dctlOperationStatus>({
         method: "GET",
-        path: `/api/r5dctl/operations/${encodeURIComponent(operationId)}`,
+        path: `/api/otti/operations/${encodeURIComponent(operationId)}`,
         query: { waitMs: input.waitMs === undefined ? undefined : String(input.waitMs) },
         signal: input.signal,
       }),
@@ -4025,17 +4025,17 @@ export class R5dctlClient {
     cancel: (operationId: string) =>
       this.request<{ cancelled: boolean }>({
         method: "DELETE",
-        path: `/api/r5dctl/operations/${encodeURIComponent(operationId)}`,
+        path: `/api/otti/operations/${encodeURIComponent(operationId)}`,
       }),
   };
 
   readonly schedules = {
     create: (projectRef: string, input: R5dctlScheduleCreateInput) =>
-      this.request<R5dctlSchedule>({ method: "POST", path: `/api/r5dctl/projects/${encodeURIComponent(projectRef)}/schedules`, body: input }),
+      this.request<R5dctlSchedule>({ method: "POST", path: `/api/otti/projects/${encodeURIComponent(projectRef)}/schedules`, body: input }),
     list: (filters: { project?: string; worker?: string } = {}) =>
-      this.request<{ schedules: R5dctlSchedule[] }>({ method: "GET", path: "/api/r5dctl/schedules", query: filters }),
+      this.request<{ schedules: R5dctlSchedule[] }>({ method: "GET", path: "/api/otti/schedules", query: filters }),
     remove: (scheduleId: string) =>
-      this.request<{ id: string; status: "removed" }>({ method: "DELETE", path: `/api/r5dctl/schedules/${encodeURIComponent(scheduleId)}` }),
+      this.request<{ id: string; status: "removed" }>({ method: "DELETE", path: `/api/otti/schedules/${encodeURIComponent(scheduleId)}` }),
   };
 
   /** Git provider repositories the account is connected to (e.g. GitHub). */
@@ -4057,26 +4057,26 @@ export class R5dctlClient {
   /** The models the account's enabled providers offer, with their efforts; with a project (and branch), its default is marked. */
   readonly models = {
     list: (filters: { project?: string; branch?: string } = {}) =>
-      this.request<R5dctlModelList>({ method: "GET", path: "/api/r5dctl/models", query: filters }),
+      this.request<R5dctlModelList>({ method: "GET", path: "/api/otti/models", query: filters }),
   };
 
   /** The skills a conversation can use: a session's, a project branch's (the primary branch without one), or the account's alone. */
   readonly skills = {
     list: (scope: { session?: string; project?: string; branch?: string } = {}) =>
-      this.request<R5dctlSkillList>({ method: "GET", path: "/api/r5dctl/skills", query: scope }),
+      this.request<R5dctlSkillList>({ method: "GET", path: "/api/otti/skills", query: scope }),
   };
 
   /** The MCP servers a conversation can use: a session's, a project's conversations', or account workspace conversations'. */
   readonly mcpServers = {
     list: (scope: { session?: string; project?: string } = {}) =>
-      this.request<R5dctlMcpServerList>({ method: "GET", path: "/api/r5dctl/mcp-servers", query: scope }),
+      this.request<R5dctlMcpServerList>({ method: "GET", path: "/api/otti/mcp-servers", query: scope }),
   };
 
   /** Conversation search: messages, tool calls and errors of the conversations you read, newest first. */
   search(input: R5dctlSearchInput) {
     return this.request<R5dctlSearchPage>({
       method: "GET",
-      path: "/api/r5dctl/search",
+      path: "/api/otti/search",
       query: {
         q: input.q,
         project: input.project,
@@ -4096,18 +4096,18 @@ export class R5dctlClient {
 
   readonly claims = {
     acquire: (input: R5dctlSessionClaimAcquireInput) =>
-      this.request<R5dctlSessionClaimAcquireResponse>({ method: "POST", path: "/api/r5dctl/claims", body: input }),
+      this.request<R5dctlSessionClaimAcquireResponse>({ method: "POST", path: "/api/otti/claims", body: input }),
 
     renew: (input: R5dctlSessionClaimRenewInput) =>
-      this.request<R5dctlSessionClaimRenewResponse>({ method: "POST", path: "/api/r5dctl/claims/renew", body: input }),
+      this.request<R5dctlSessionClaimRenewResponse>({ method: "POST", path: "/api/otti/claims/renew", body: input }),
 
     release: (input: R5dctlSessionClaimReleaseInput) =>
-      this.request<R5dctlSessionClaimReleaseResponse>({ method: "POST", path: "/api/r5dctl/claims/release", body: input }),
+      this.request<R5dctlSessionClaimReleaseResponse>({ method: "POST", path: "/api/otti/claims/release", body: input }),
 
     list: (input: R5dctlSessionClaimListInput = {}) =>
       this.request<R5dctlSessionClaimListResponse>({
         method: "GET",
-        path: "/api/r5dctl/claims",
+        path: "/api/otti/claims",
         query: { sessionId: input.sessionId, topic: input.topic, projectId: input.scope?.projectId, branchName: input.scope?.branchName },
       }),
   };
@@ -4116,7 +4116,7 @@ export class R5dctlClient {
     path: (input: R5dctlCheckoutPathInput) =>
       this.request<R5dctlCheckoutPathResponse>({
         method: "GET",
-        path: "/api/r5dctl/checkout-path",
+        path: "/api/otti/checkout-path",
         query: { sessionId: input.sessionId, projectId: input.projectId, branchName: input.branchName },
       }),
   };
@@ -4125,13 +4125,13 @@ export class R5dctlClient {
     children: (sessionId: string) =>
       this.request<R5dctlSessionListEntry[]>({
         method: "GET",
-        path: `/api/r5dctl/sessions/${encodeURIComponent(sessionId)}/children`,
+        path: `/api/otti/sessions/${encodeURIComponent(sessionId)}/children`,
       }),
 
     recent: (input: { limit?: number; worker?: string } = {}) =>
       this.request<R5dctlSessionDescription[]>({
         method: "GET",
-        path: "/api/r5dctl/sessions/recent",
+        path: "/api/otti/sessions/recent",
         query: {
           limit: input.limit?.toString(),
           ...(input.worker ? { worker: input.worker } : {}),
@@ -4141,20 +4141,20 @@ export class R5dctlClient {
     describe: (sessionId: string) =>
       this.request<R5dctlSessionDescription>({
         method: "GET",
-        path: `/api/r5dctl/sessions/${encodeURIComponent(sessionId)}`,
+        path: `/api/otti/sessions/${encodeURIComponent(sessionId)}`,
       }),
 
     update: (sessionId: string, input: R5dctlSessionUpdateInput) =>
       this.request<R5dctlSessionDescription>({
         method: "PUT",
-        path: `/api/r5dctl/sessions/${encodeURIComponent(sessionId)}`,
+        path: `/api/otti/sessions/${encodeURIComponent(sessionId)}`,
         body: input,
       }),
 
     delete: (sessionId: string) =>
       this.request<{ success: boolean }>({
         method: "DELETE",
-        path: `/api/r5dctl/sessions/${encodeURIComponent(sessionId)}`,
+        path: `/api/otti/sessions/${encodeURIComponent(sessionId)}`,
       }),
 
     /** Archives the session's conversation: your own at once when nothing of it is at work;
@@ -4164,7 +4164,7 @@ export class R5dctlClient {
     archive: (sessionId: string, input: { confirm?: boolean; team?: string } = {}) =>
       this.request<R5dctlSessionArchiveResult>({
         method: "POST",
-        path: `/api/r5dctl/sessions/${encodeURIComponent(sessionId)}/archive`,
+        path: `/api/otti/sessions/${encodeURIComponent(sessionId)}/archive`,
         body: { ...(input.confirm ? { confirm: true } : {}), ...(input.team ? { team: input.team } : {}) },
       }),
 
@@ -4172,7 +4172,7 @@ export class R5dctlClient {
     unarchive: (sessionId: string, input: { team?: string } = {}) =>
       this.request<R5dctlSessionUnarchiveResult>({
         method: "POST",
-        path: `/api/r5dctl/sessions/${encodeURIComponent(sessionId)}/unarchive`,
+        path: `/api/otti/sessions/${encodeURIComponent(sessionId)}/unarchive`,
         body: input.team ? { team: input.team } : {},
       }),
 
@@ -4181,7 +4181,7 @@ export class R5dctlClient {
     archived: (input: { project?: string } = {}) =>
       this.request<{ sessions: R5dctlArchivedSession[]; total: number; teammates?: R5dctlArchivedTeammateSession[] }>({
         method: "GET",
-        path: "/api/r5dctl/sessions/archived",
+        path: "/api/otti/sessions/archived",
         query: { project: input.project },
       }),
 
@@ -4189,7 +4189,7 @@ export class R5dctlClient {
     status: (sessionId: string) =>
       this.request<R5dctlSessionStatusResponse>({
         method: "GET",
-        path: `/api/r5dctl/sessions/${encodeURIComponent(sessionId)}/status`,
+        path: `/api/otti/sessions/${encodeURIComponent(sessionId)}/status`,
       }),
 
     events: (sessionId: string, input: { signal?: AbortSignal } = {}) => this.events(sessionId, input),
@@ -4197,7 +4197,7 @@ export class R5dctlClient {
     conversation: (sessionId: string, input: R5dctlConversationRenderOptions = {}) =>
       this.request<R5dctlConversationResponse>({
         method: "GET",
-        path: `/api/r5dctl/sessions/${encodeURIComponent(sessionId)}/conversation`,
+        path: `/api/otti/sessions/${encodeURIComponent(sessionId)}/conversation`,
         query: {
           format: input.format,
           tools: input.includeTools === undefined ? undefined : input.includeTools ? "include" : "exclude",
@@ -4208,7 +4208,7 @@ export class R5dctlClient {
     conversationOverview: (sessionId: string, input: { view?: R5dctlConversationOverviewView; tail?: number } = {}) =>
       this.request<R5dctlConversationOverviewResponse>({
         method: "GET",
-        path: `/api/r5dctl/sessions/${encodeURIComponent(sessionId)}/conversation/overview`,
+        path: `/api/otti/sessions/${encodeURIComponent(sessionId)}/conversation/overview`,
         query: {
           view: input.view,
           tail: input.tail?.toString(),
@@ -4218,13 +4218,13 @@ export class R5dctlClient {
     inspectConversationNode: (sessionId: string, nodeId: string) =>
       this.request<R5dctlConversationNodeResponse>({
         method: "GET",
-        path: `/api/r5dctl/sessions/${encodeURIComponent(sessionId)}/conversation/nodes/${encodeURIComponent(nodeId)}`,
+        path: `/api/otti/sessions/${encodeURIComponent(sessionId)}/conversation/nodes/${encodeURIComponent(nodeId)}`,
       }),
 
     lastConversationMessage: (sessionId: string) =>
       this.request<R5dctlConversationLastMessageResponse>({
         method: "GET",
-        path: `/api/r5dctl/sessions/${encodeURIComponent(sessionId)}/conversation/last`,
+        path: `/api/otti/sessions/${encodeURIComponent(sessionId)}/conversation/last`,
       }),
 
     inspectConversationWork: (
@@ -4234,7 +4234,7 @@ export class R5dctlClient {
     ) =>
       this.request<R5dctlConversationWorkResponse>({
         method: "GET",
-        path: `/api/r5dctl/sessions/${encodeURIComponent(sessionId)}/conversation/work/${encodeURIComponent(workId)}`,
+        path: `/api/otti/sessions/${encodeURIComponent(sessionId)}/conversation/work/${encodeURIComponent(workId)}`,
         query: {
           detail: input.detail,
           calls: input.calls,
@@ -4251,14 +4251,14 @@ export class R5dctlClient {
     moveConversationHead: (sessionId: string, nodeId: string, input: { subagents?: R5dctlSubagentChoice; branch?: R5dctlBranchChoice } = {}) =>
       this.request<R5dctlConversationHeadResponse>({
         method: "POST",
-        path: `/api/r5dctl/sessions/${encodeURIComponent(sessionId)}/conversation/head`,
+        path: `/api/otti/sessions/${encodeURIComponent(sessionId)}/conversation/head`,
         body: { nodeId, ...(input.subagents ? { subagents: input.subagents } : {}), ...(input.branch ? { branch: input.branch } : {}) },
       }),
 
     forkConversation: (sessionId: string, nodeId: string, input: { name?: string } = {}) =>
       this.request<R5dctlConversationForkResponse>({
         method: "POST",
-        path: `/api/r5dctl/sessions/${encodeURIComponent(sessionId)}/conversation/fork`,
+        path: `/api/otti/sessions/${encodeURIComponent(sessionId)}/conversation/fork`,
         body: { nodeId, ...(input.name ? { name: input.name } : {}) },
       }),
 
@@ -4284,7 +4284,7 @@ export class R5dctlClient {
     ) =>
       this.request<R5dctlSessionPromptResponse>({
         method: "POST",
-        path: `/api/r5dctl/sessions/${encodeURIComponent(sessionId)}/prompt`,
+        path: `/api/otti/sessions/${encodeURIComponent(sessionId)}/prompt`,
         body: input,
       }),
 
@@ -4296,7 +4296,7 @@ export class R5dctlClient {
     resume: (sessionId: string, input: { requestId: string; confirm: true; group?: R5dctlGroupChoice }) =>
       this.request<R5dctlSessionResumeResponse>({
         method: "POST",
-        path: `/api/r5dctl/sessions/${encodeURIComponent(sessionId)}/resume`,
+        path: `/api/otti/sessions/${encodeURIComponent(sessionId)}/resume`,
         body: input,
       }),
 
@@ -4308,7 +4308,7 @@ export class R5dctlClient {
     stop: (sessionId: string, input: { subagents?: R5dctlSubagentChoice; parent?: R5dctlParentChoice; reason?: string } = {}) =>
       this.request<R5dctlSessionStopResponse>({
         method: "POST",
-        path: `/api/r5dctl/sessions/${encodeURIComponent(sessionId)}/stop`,
+        path: `/api/otti/sessions/${encodeURIComponent(sessionId)}/stop`,
         body: input,
       }),
 
@@ -4319,7 +4319,7 @@ export class R5dctlClient {
     compact: (sessionId: string, input: { requestId: string; instructions?: string }) =>
       this.request<SessionCompactionReceipt>({
         method: "POST",
-        path: `/api/r5dctl/sessions/${encodeURIComponent(sessionId)}/compact`,
+        path: `/api/otti/sessions/${encodeURIComponent(sessionId)}/compact`,
         body: input,
       }),
 
@@ -4338,7 +4338,7 @@ export class R5dctlClient {
     setWorker: (sessionId: string, input: { worker: string; wait?: R5dctlOperationWait }) =>
       this.request<R5dctlSessionSetWorkerResponse | R5dctlOperationQueued>({
         method: "POST",
-        path: `/api/r5dctl/sessions/${encodeURIComponent(sessionId)}/worker`,
+        path: `/api/otti/sessions/${encodeURIComponent(sessionId)}/worker`,
         body: input,
       }),
 
@@ -4356,7 +4356,7 @@ export class R5dctlClient {
     ) =>
       this.request<R5dctlSessionPromptResponse>({
         method: "POST",
-        path: `/api/r5dctl/sessions/${encodeURIComponent(sessionId)}/answer-questions`,
+        path: `/api/otti/sessions/${encodeURIComponent(sessionId)}/answer-questions`,
         body: input,
       }),
 
@@ -4375,7 +4375,7 @@ export class R5dctlClient {
     ) =>
       this.request<R5dctlSessionPromptResponse>({
         method: "POST",
-        path: `/api/r5dctl/sessions/${encodeURIComponent(sessionId)}/answer-env-request`,
+        path: `/api/otti/sessions/${encodeURIComponent(sessionId)}/answer-env-request`,
         body: input,
       }),
 
@@ -4400,7 +4400,7 @@ export class R5dctlClient {
     ) =>
       this.request<R5dctlSessionDismissResponse>({
         method: "POST",
-        path: `/api/r5dctl/sessions/${encodeURIComponent(sessionId)}/dismiss-request`,
+        path: `/api/otti/sessions/${encodeURIComponent(sessionId)}/dismiss-request`,
         body: input,
       }),
 
@@ -4410,7 +4410,7 @@ export class R5dctlClient {
     requests: (sessionId: string) =>
       this.request<R5dctlSessionRequestsResponse>({
         method: "GET",
-        path: `/api/r5dctl/sessions/${encodeURIComponent(sessionId)}/requests`,
+        path: `/api/otti/sessions/${encodeURIComponent(sessionId)}/requests`,
       }),
 
     /** The conversation's drafts, newest first: messages saved instead of sent, which the chat shows in its Drafts
@@ -4418,7 +4418,7 @@ export class R5dctlClient {
     drafts: (sessionId: string) =>
       this.request<R5dctlSessionDraftsResponse>({
         method: "GET",
-        path: `/api/r5dctl/sessions/${encodeURIComponent(sessionId)}/drafts`,
+        path: `/api/otti/sessions/${encodeURIComponent(sessionId)}/drafts`,
       }),
 
     /** Saves one of the conversation's drafts (`R5dctlSessionDraftSaveInput`): a new one, or a new revision of one.
@@ -4429,7 +4429,7 @@ export class R5dctlClient {
     saveDraft: (sessionId: string, input: R5dctlSessionDraftSaveInput) =>
       this.request<R5dctlSessionDraftSaveResponse>({
         method: "PUT",
-        path: `/api/r5dctl/sessions/${encodeURIComponent(sessionId)}/drafts`,
+        path: `/api/otti/sessions/${encodeURIComponent(sessionId)}/drafts`,
         body: input,
       }),
 
@@ -4439,7 +4439,7 @@ export class R5dctlClient {
     discardDraft: (sessionId: string, draftId: string) =>
       this.request<R5dctlSessionDraftDiscardResponse>({
         method: "DELETE",
-        path: `/api/r5dctl/sessions/${encodeURIComponent(sessionId)}/drafts/${encodeURIComponent(draftId)}`,
+        path: `/api/otti/sessions/${encodeURIComponent(sessionId)}/drafts/${encodeURIComponent(draftId)}`,
       }),
 
     /** The tracker items a session works on, which r5d shows as badges on it.
@@ -4467,7 +4467,7 @@ export class R5dctlClient {
         }),
       /** The recorded bytes, pinned to the record's SHA-256; a file nothing can serve now throws R5dctlApiError with its `code` (R5dctlConversationFileUnavailable). */
       read: (sessionId: string, target: R5dctlConversationFileTarget, input: { signal?: AbortSignal } = {}) =>
-        this.readConversationFile(`/api/r5dctl/sessions/${encodeURIComponent(sessionId)}/file`, target, input.signal),
+        this.readConversationFile(`/api/otti/sessions/${encodeURIComponent(sessionId)}/file`, target, input.signal),
     },
 
     /** One of your conversations published to the web: anyone with its link (`url`,

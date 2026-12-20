@@ -1,6 +1,6 @@
 /**
  * Asking a session to compact its context (`r5dctl session compact`, the
- * product API's `POST /api/r5dctl/sessions/:id/compact`, and the web app's
+ * product API's `POST /api/otti/sessions/:id/compact`, and the web app's
  * `POST /api/sessions/:id/compact`): the compaction a full context window
  * forces (a summary of the conversation, written by the session's model and
  * retried until it is, then a fresh context that starts from it), started on

@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
-import { assertClientConfigWritable, clearClientConfigCredential, clientAuthStatusLocal, loginClient, PAIR_FLAG_HELP, parseClientLoginArgs, readClientConfigFile, renderClientAuthStatus, renderClientLogout, saveIssuedCredential } from "@ricsam/r5d-api/client-login";
+import { assertClientConfigWritable, clearClientConfigCredential, clientAuthStatusLocal, credentialSwapNotice, loginClient, PAIR_FLAG_HELP, parseClientLoginArgs, readClientConfigFile, renderClientAuthStatus, renderClientLogout, saveIssuedCredential, swapEarlierFormatCredential } from "@ricsam/r5d-api/client-login";
 import { parse as parseDotenv } from "dotenv";
 import { r5dctlIdentityHeaders, ShellName } from "@ricsam/r5d-api/client-identity";
 import { clientCommandName, currentClientLaunch, takeClientLaunch } from "@ricsam/r5d-api/client-launch";
@@ -2100,7 +2100,7 @@ export function describeApiRefusal(error: R5dctlApiError): string {
   return withCode(extractApiErrorMessage(error), r5dctlErrorCode(error));
 }
 
-/** One wait of `GET /r5dctl/operations/:id`: below the server's 75 s and the HTTP edge's 100 s limit. */
+/** One wait of `GET /otti/operations/:id`: below the server's 75 s and the HTTP edge's 100 s limit. */
 export const OPERATION_WAIT_MS = 55_000;
 /** A person's reader lease on the operation it waits for (the server's
  * READER_LEASE_MS): each read renews it, and once no read renewed it for this
@@ -2146,9 +2146,9 @@ const lostOutcomeNote = (what: string, operationId: string) =>
  * wait for a condition that clears by itself (a conversation to stop, a
  * worker to be ready) outlasted the request, and it runs as soon as that
  * changes. One line on stderr names the condition; then
- * `GET /r5dctl/operations/:id` waits, OPERATION_WAIT_MS at a time, until it
+ * `GET /otti/operations/:id` waits, OPERATION_WAIT_MS at a time, until it
  * settles. Ctrl-C cancels the operation (best effort,
- * `DELETE /r5dctl/operations/:id`) and says whether that worked.
+ * `DELETE /otti/operations/:id`) and says whether that worked.
  *
  * A person's command is the operation's reader (`reader`, see
  * R5dctlOperationReader): it reads again at once after each answer and
@@ -10452,7 +10452,15 @@ async function runCommand(argv: string[], diagnostic: CliInvocationDiagnostic, c
   }
 
   diagnostic.failure_phase = "configuration";
-  const { connection } = resolveR5dctlConnection(options);
+  let { connection } = resolveR5dctlConnection(options);
+  // `auth status` swaps a saved sign-in of the earlier format for the current one first, once the server issues it
+  // (`swapEarlierFormatCredential`), as `auth login`, the worker's start and the browser's start do.
+  if (rest[0] === "auth" && rest[1] === "status") {
+    const swap = await swapEarlierFormatCredential(connection, { headers: r5dctlIdentityHeaders(getR5dctlVersion(), clientCommandName("r5dctl")) });
+    const notice = credentialSwapNotice(swap);
+    if (notice) process.stderr.write(`${notice[0]!.toUpperCase()}${notice.slice(1)}.\n`);
+    connection = swap.connection;
+  }
   context.connection = connection;
   const clientOptions = clientOptionsFor(connection);
   const client = new R5dctlClient(clientOptions);

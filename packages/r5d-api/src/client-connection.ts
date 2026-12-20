@@ -397,14 +397,14 @@ export function describeCredentialSource(source: ClientCredentialSource): string
 export type ClientCredentialKind = "agent" | "team" | "account";
 
 /** What kind of credential a value is, from its documented prefix: an agent
- * conversation credential (`r5da1.`), a team API key (`otti_team_…`, or
- * `r5d_team_…` for one created before the keys took Octomerge's names) or an
- * account credential (`r5d_<public id>_<secret>`: a device sign-in or an API
- * key). */
+ * conversation credential (`otti_agent_…`, or `r5da1.…` in the earlier
+ * format), a team API key (`otti_team_…`, or `r5d_team_…`) or an account
+ * credential (`otti_<public id>_<secret>`, or `r5d_<public id>_<secret>`: a
+ * device sign-in or an API key). */
 export function clientCredentialKind(value: string): ClientCredentialKind | undefined {
-  if (value.startsWith("r5da1.")) return "agent";
+  if (value.startsWith("otti_agent_") || value.startsWith("r5da1.")) return "agent";
   if (value.startsWith("otti_team_") || value.startsWith("r5d_team_")) return "team";
-  return /^r5d_[a-f0-9]{20}_[a-f0-9]{64}$/.test(value) ? "account" : undefined;
+  return /^(?:otti|r5d)_[a-f0-9]{20}_[a-f0-9]{64}$/.test(value) ? "account" : undefined;
 }
 
 /** The relay's refusal of a label that belongs to a worker with a workspace
