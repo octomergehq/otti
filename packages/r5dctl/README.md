@@ -1072,7 +1072,9 @@ otti queue remove <queue>#<n> [--reason <text>]
 ```
 
 A work queue is a named shared resource of the account, such as a deployment or a machine, that one job at a time
-holds. A job is a turn: **`queue add`** adds one that wakes the acting session (`-s`, else `OTTI_SESSION_ID`) with an
+holds. Use one to orchestrate several big tasks, across sessions, that compete for that thing or must follow each other.
+It is not for ordinary sequencing within one task: there, do the next step yourself, wait for your own command or
+subagent, or message the other session with `session prompt`. Nothing uses a queue by itself. A job is a turn: **`queue add`** adds one that wakes the acting session (`-s`, else `OTTI_SESSION_ID`) with an
 optional message, and **`session start --queue`** one that starts a new session from the prompt, with the target, model
 and parent flags of a scheduled start. A job added to a free queue is in progress at once; otherwise it waits in line,
 at the back or where `--to-front`, `--ahead-of` or `--behind` put it. Jobs are named `<queue>#<number>`, such as

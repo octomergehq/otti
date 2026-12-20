@@ -544,7 +544,8 @@ const SESSION_RUN_HELP_TEXT = [
   "effort. An effort alone keeps the session's model (start: the default model) at that effort. --provider <name> (a unique start",
   "of a name is enough) is needed only when two enabled providers offer the same model ID.",
   "Schedule an existing --worktree with --delay <10m> | --schedule <ISO timestamp> | --cron <expression> [--timezone <IANA zone>].",
-  "Or add it to a work queue with --queue <queue> --note <text>: the session starts at the job's turn (r5dctl queue --help).",
+  "Or add it to a work queue with --queue <queue> --note <text>, to orchestrate several big tasks that share one thing or must follow",
+  "each other (not to sequence the steps of one task): the session starts at the job's turn (r5dctl queue --help).",
   "Scheduling rejects --new-worktree, --follow/--watch/-f and --tools; UTC is the default cron timezone.",
   "Manage: r5dctl [--json] [-p <project>] schedule list [--worker <label>] | r5dctl [--json] schedule remove <schedule-id>",
   "Session start, prompt and answers accept --request-id <UUID>; after an uncertain response, retry the identical command with the same ID",
@@ -850,7 +851,7 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
     usage:
       '-p <project> session start --worker <label> (--worktree <branch>|--new-worktree <branch> --source worktree:<branch>|remote:<branch> [--working-tree carry|clean] [--wait|--no-wait]) [--model <id>] [--effort <effort>] [--provider <name>] [-f|--follow|--watch] [--tools] [--parent-session <session-id>] [--draft] ("<prompt>"|-|--prompt-file <path>)',
     description:
-      "Start an ordinary agent session on an explicit existing or new worktree. Schedule an existing worktree with --delay <10m>, --schedule <ISO timestamp>, or --cron <expression> [--timezone <IANA zone>]. Scheduled starts reject follow/tools and new worktrees. --queue <queue> --note <text> [--ttl <duration>] [--to-front|--ahead-of <job>|--behind <job>] adds a job to that work queue instead, whose turn starts the session on an existing worktree (see queue --help); it rejects follow/tools, new worktrees and timing. A new worktree is created in the request first, like `create branch`: from --source worktree:<branch>, that branch as the server last synchronized it (from an agent's shell, as the agent's worker has it now), with its uncommitted changes unless --working-tree clean is passed; --source remote:<branch> is fetched from the remote when the branch is created. " +
+      "Start an ordinary agent session on an explicit existing or new worktree. Schedule an existing worktree with --delay <10m>, --schedule <ISO timestamp>, or --cron <expression> [--timezone <IANA zone>]. Scheduled starts reject follow/tools and new worktrees. --queue <queue> --note <text> [--ttl <duration>] [--to-front|--ahead-of <job>|--behind <job>] adds a job to that work queue instead, whose turn starts the session on an existing worktree: for orchestrating several big tasks that share one thing or must follow each other, not for the steps of one task (see queue --help); it rejects follow/tools, new worktrees and timing. A new worktree is created in the request first, like `create branch`: from --source worktree:<branch>, that branch as the server last synchronized it (from an agent's shell, as the agent's worker has it now), with its uncommitted changes unless --working-tree clean is passed; --source remote:<branch> is fetched from the remote when the branch is created. " +
       `--new-worktree names the branch it creates. When its source never synchronized yet or storage restarts: ${WAIT_FLAGS_HELP} ${BRANCH_NAME_RULE} ` +
       "--parent-session links it like start_subagent: the parent is notified when the run finishes. " +
       "--model <id> names a model that get models lists (else the project and branch's default model runs it), --effort <effort> one of its efforts (else its default effort), and --provider <name> its provider, needed only when two enabled providers offer the same model ID. " +
@@ -1155,6 +1156,7 @@ const GROUP_HELP_TEXTS: ReadonlyMap<string, string> = new Map([
     ...QUEUE_HELP_ENTRIES.flatMap((entry) => [`  r5dctl ${entry.usage}`, `    ${entry.description}`]),
     "  r5dctl -p <project> session start --worker <label> --worktree <branch> --queue <queue> --note <text> [--ttl <duration>] [--to-front|--ahead-of <job>|--behind <job>] [--model <id>] [--effort <effort>] [--provider <name>] [--parent-session <session-id>] (\"<prompt>\"|-|--prompt-file <path>)",
     "    Add a job whose turn starts a new session from the prompt, as a scheduled start does: the same target, model and parent flags.",
+    "    Like queue add, it is for orchestrating several big tasks, not for the steps of one.",
     "",
     ...QUEUE_HELP_NOTES,
     "",

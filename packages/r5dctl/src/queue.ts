@@ -68,7 +68,7 @@ export const QUEUE_HELP_ENTRIES = [
     usage:
       "[--json] [-s <session-id>] queue add <queue> --note <text> [--ttl <duration>] [--to-front|--ahead-of <job>|--behind <job>] [--kind <kind>] [--request-id <uuid>] [\"<message>\"|-|--prompt-file <path>]",
     description:
-      "Add a job that wakes a session when it's the job's turn: the acting session (-s, else OTTI_SESSION_ID: an agent shell's own session), with the optional message, which it reads at its turn (--kind says what it asks: direction, question, answer, report or notification). When the queue is free, the job is in progress at once: for the acting session's own job, this answer is its turn. Otherwise it waits at the back of the line, or where --to-front, --ahead-of or --behind put it, and its session is woken (wake reason queue_turn) when the job before it is marked done: an agent ends its turn or calls wait meanwhile. To add a job that starts a new session, use session start --queue. --request-id makes a retry add nothing twice.",
+      "For orchestrating several big tasks that share one thing or must follow each other (see queue --help), not for the steps of one task. Add a job that wakes a session when it's the job's turn: the acting session (-s, else OTTI_SESSION_ID: an agent shell's own session), with the optional message, which it reads at its turn (--kind says what it asks: direction, question, answer, report or notification). When the queue is free, the job is in progress at once: for the acting session's own job, this answer is its turn. Otherwise it waits at the back of the line, or where --to-front, --ahead-of or --behind put it, and its session is woken (wake reason queue_turn) when the job before it is marked done: an agent ends its turn or calls wait meanwhile. To add a job that starts a new session, use session start --queue. --request-id makes a retry add nothing twice.",
   },
   {
     usage: "[--json] queue done <job> [--note <text>]",
@@ -91,6 +91,9 @@ export const QUEUE_HELP_ENTRIES = [
 
 /** Notes `queue --help` adds to its commands. */
 export const QUEUE_HELP_NOTES = [
+  "What it's for: orchestrating several big tasks, across sessions, that compete for one shared thing (such as a deployment or a",
+  "machine) or must follow each other. It is not for ordinary sequencing within one task: there, do the next step yourself, wait for",
+  "your own command or subagent, or message the other session directly with session prompt. Nothing uses a queue by itself.",
   "A work queue holds jobs in order. One job at a time is in progress, and its session holds the queue until someone marks the job done; that",
   "hands the queue at once to the next waiting job whose session can take work. A job whose session is stopped or archived, or whose worker",
   "is offline, keeps its place, and the jobs behind it go first meanwhile. Nothing else moves a queue: no timer, lease or outcome.",
