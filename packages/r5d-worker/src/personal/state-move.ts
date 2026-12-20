@@ -445,7 +445,9 @@ function releaseRefusal(state: string, key: string, root: string, version: strin
 /** Whether a file renames from the directory `source` into `target` and
  * back: a move only renames, and the same `st_dev` doesn't promise that it
  * can (a bind mount of the same file system refuses a rename across it with
- * EXDEV). It leaves nothing behind. */
+ * EXDEV). It leaves nothing behind, but the scratch file it renames changes
+ * both directories' modification times, so a dry run asks `sameMount`
+ * instead. */
 function probeRename(source: string, target: string) {
   const name = `.otti-move-probe-${randomBytes(6).toString("hex")}`;
   const here = path.join(source, name), there = path.join(target, name);
@@ -456,13 +458,51 @@ function probeRename(source: string, target: string) {
   } catch (error) {
     throw new Refusal(
       errorCode(error) === "EXDEV"
-        ? `${target} is on another file system or mount than ${source}: a rename between them fails (EXDEV), and a move only renames, so that every file keeps its identity. Choose a directory on the same mount, or move it by other means.`
+        ? exdevRefusal(source, target)
         : `A rename from ${source} into ${target} fails (${errorCode(error) ?? errorText(error)}), and a move only renames.`,
     );
   } finally {
     quietly(() => unlinkSync(here));
     quietly(() => unlinkSync(there));
   }
+}
+const exdevRefusal = (source: string, target: string) =>
+  `${target} is on another file system or mount than ${source}: a rename between them fails (EXDEV), and a move only renames, so that every file keeps its identity. Choose a directory on the same mount, or move it by other means.`;
+
+/**
+ * The dry run's `probeRename`, which writes nothing: the two directories are
+ * on one file system (`st_dev`) and, on Linux, on one mount, the one that
+ * holds each in `/proc/self/mountinfo` (a bind mount of the same file system
+ * is another mount, across which a rename fails with EXDEV). Where the mount
+ * table can't be read, the file system alone is compared; the move itself
+ * still renames its scratch file first.
+ */
+function sameMount(source: string, target: string) {
+  if (statSync(source).dev !== statSync(target).dev) throw new Refusal(exdevRefusal(source, target));
+  if (process.platform !== "linux") return;
+  let table: string;
+  try {
+    table = readFileSync("/proc/self/mountinfo", "utf8");
+  } catch {
+    return;
+  }
+  // Each line: mount ID, parent ID, major:minor, root, mount point (octal escapes such as \040), ...
+  const mounts = table
+    .split("\n")
+    .map((line) => line.split(" "))
+    .filter((fields) => fields.length > 4)
+    .map((fields) => ({ id: fields[0]!, point: fields[4]!.replace(/\\([0-7]{3})/g, (_, octal: string) => String.fromCharCode(parseInt(octal, 8))) }));
+  /** The mount that holds `directory`: the one at the longest mount point above it, the last of those listed there (the top one). */
+  const holder = (directory: string) => {
+    const real = realPathOrNull(directory) ?? directory;
+    let found: { id: string; point: string } | null = null;
+    for (const mount of mounts)
+      if (mount.point === "/" || within(real, mount.point))
+        if (!found || mount.point.length >= found.point.length) found = mount;
+    return found?.id ?? null;
+  };
+  const here = holder(source), there = holder(target);
+  if (here !== null && there !== null && here !== there) throw new Refusal(exdevRefusal(source, target));
 }
 
 /**
@@ -1465,13 +1505,14 @@ export async function runWorkerMove(args: string[], context: { version: string; 
         ? `Until it is finished, a start of this release refuses the root. Run the move again to finish it: ${again}`
         : `Nothing of the worker's state is at ${old} now. Don't start the worker, and keep its service from starting: a start there, by a launcher installed earlier or a service that names that path, would make fresh state with a new identity, which takes the label from this worker. Run the move again to finish it: ${again}`;
   // Before anything changes: a rename really works between the two places
-  // (the same file system is not enough across a bind mount). A dry run tries
-  // it too, which leaves nothing behind.
+  // (the same file system is not enough across a bind mount). A dry run, which
+  // changes nothing (not even a directory's modification time), compares their
+  // mounts instead.
   if (moving) {
     const { from, to, direction, method } = moving.journal;
     try {
       const [source, target] = method === "rename" ? [path.dirname(from), path.dirname(to)] : method === "merge" || direction === "forward" ? [from, to] : [from, path.dirname(to)];
-      if (isRealDirectory(source) && isRealDirectory(target)) probeRename(source, target);
+      if (isRealDirectory(source) && isRealDirectory(target)) (dryRun ? sameMount : probeRename)(source, target);
     } catch (error) {
       out(moving.resumed ? `Not finished: ${errorText(error)}\nNothing was changed: the move stays where it stopped. ${unfinished()}` : `Not moved: ${errorText(error)}\nNothing was changed.`);
       return MOVE_EXIT.refused;
