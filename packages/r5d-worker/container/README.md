@@ -40,7 +40,9 @@ enrollment token. The image, the entrypoint, the examples and the chart depend o
   starts it again when it exits or hangs. Neither the worker nor what agents run inherits the token. tini keeps the
   environment the container started with, and the container's settings keep the token too, until it's removed there
   once the worker is enrolled. Without a sign-in and without a token it says how to get one and exits 78, as a
-  refused sign-in does (`CLIENT_CREDENTIAL_EXIT_CODE`). Arguments run a command in the image instead.
+  refused sign-in does (`CLIENT_CREDENTIAL_EXIT_CODE`). A volume mounted at `/home/r5d`, the home of earlier images,
+  with none at `/home/otti`, isn't used: the container says so and exits 78; give it a new volume at `/home/otti`
+  and a new enrollment token. Arguments run a command in the image instead.
 - **Stop timeout:** 90 s: `docker run --stop-timeout 90`, Compose's `stop_grace_period: 90s`, Kubernetes'
   `terminationGracePeriodSeconds: 90`.
 - **One container per volume**, never two at once: a second container on the volume can't tell that the first one

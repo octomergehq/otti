@@ -52,6 +52,19 @@ fail() {
   exit "$CONFIG_ERROR"
 }
 
+# Whether a file system is mounted at $1 in this container.
+mounted() {
+  while read -r _ _ _ _ point _; do [ "$point" = "$1" ] && return 0; done </proc/self/mountinfo
+  return 1
+}
+
+# Images from before Octomerge's names kept the worker's home, with its sign-in
+# and state, in /home/r5d. A volume still mounted there isn't read: say so,
+# instead of the missing sign-in that follows from it.
+if mounted /home/r5d && ! mounted /home/otti; then
+  fail "a volume is mounted at /home/r5d, the worker's home in earlier images. This image keeps the worker's sign-in and state in /home/otti and doesn't use a volume made for /home/r5d: start the container with a new volume at /home/otti and a new enrollment token (Settings → Workers → Enrollment tokens). The worker that used the old volume stays in Settings, offline, until you remove it there."
+fi
+
 [ -n "${OTTI_BASE_URL:-}" ] || fail "set OTTI_BASE_URL to your server's address, such as https://octomerge.dev (Settings → Workers shows it)."
 [ -n "${OTTI_WORKER_LABEL:-}" ] || fail "set OTTI_WORKER_LABEL to the worker label the enrollment token was made for."
 

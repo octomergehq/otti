@@ -33,6 +33,12 @@ fail() {
   exit "$CONFIG_ERROR"
 }
 
+# Whether a file system is mounted at $1 in this container.
+mounted() {
+  while read -r _ _ _ _ point _; do [ "$point" = "$1" ] && return 0; done </proc/self/mountinfo
+  return 1
+}
+
 start_display() {
   [ -z "${DISPLAY:-}" ] || return 0
   number=99
@@ -56,6 +62,13 @@ start_display() {
 if [ "$#" -gt 0 ]; then
   if [ "$1" = otti-browser ] && [ "${2:-}" = start ]; then start_display; fi
   exec "$@"
+fi
+
+# Images from before Octomerge's names kept the browser's home, with its sign-in,
+# Chrome's profiles and its state, in /home/r5d. A volume still mounted there
+# isn't read: say so, instead of the missing sign-in that follows from it.
+if mounted /home/r5d && ! mounted /home/otti; then
+  fail "a volume is mounted at /home/r5d, the browser's home in earlier images. This image keeps the browser's sign-in, Chrome's profiles and its state in /home/otti and doesn't use a volume made for /home/r5d: start the container with a new volume at /home/otti and sign it in again with the command Settings → Browser shows. The browser that used the old volume stays in Settings, offline, until you forget it there."
 fi
 
 [ -n "${OTTI_BASE_URL:-}" ] || fail "set OTTI_BASE_URL to your Octomerge's address, such as https://octomerge.dev (Settings → Browser shows it)."

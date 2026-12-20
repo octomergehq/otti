@@ -41,7 +41,9 @@ itself is described in [the package's README](../README.md).
 - **Entry:** tini is PID 1. Without arguments, the entrypoint starts Xvfb on `:99` unless `DISPLAY` names a display,
   then runs `exec otti-browser start --close-browser-on-exit`, so that a stop closes Chrome cleanly. Without
   `OTTI_BASE_URL`, or without a sign-in or credential, it says what is missing and exits with code 78, as the client
-  does when the server refuses its credential. Arguments run that command instead (`otti-browser auth …`,
+  does when the server refuses its credential. A volume mounted at `/home/r5d`, the home of earlier images, with none
+  at `/home/otti`, isn't used: the container says so and exits 78; give it a new volume at `/home/otti` and sign it in
+  again. Arguments run that command instead (`otti-browser auth …`,
   `otti-browser --version`); `otti-browser start …` gets the display too.
 - **Sign-in:** once per volume, with `otti-browser auth` in a throwaway container on the same volume ([Run](#run)), as
   on any machine.
