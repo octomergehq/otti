@@ -1,9 +1,9 @@
 /**
  * The clients a sign-in serves, and what taking its access away does:
- * one place for the machine and browser settings' Disconnect, Remove and
- * Forget, Settings → CLI & API's Change access, `otti account browsers forget`
- * and the server's removal of a worker or remote (which `otti account workers
- * remove` asks for), so they take the same access
+ * one place for the machine and browser settings' Shut down or remove,
+ * Settings → CLI & API's Change access, `otti account browsers shutdown` and
+ * `remove`, and the server's removal of a worker or remote (which `otti
+ * account workers remove` asks for), so they take the same access
  * away and say the same about it.
  *
  * A sign-in (a device sign-in or an API key) lists the browsers, workers and

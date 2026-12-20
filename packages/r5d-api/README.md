@@ -151,8 +151,9 @@ the approved credential in the configuration file), `clientAuthStatus`, `clientL
 - `account`: `status()` (setup readiness: models, workers, browsers, plan and access), `getSettings()`,
   `instructions.get()`, `instructions.set(content)`, `instructions.delete()`, `environment.save(entry)`,
   `environment.revoke(id)`, `environment.delete(id)`, `gitIdentity.get()`, `gitIdentity.set({ identity?, coAuthor? })`,
-  `browsers.list()`, `browsers.setDefault(browser)`, `browsers.forget(browser, defaultBrowser?)`, `workers.list()`,
-  `workers.setDescription(label, description)`, `workers.setCommandSlots(label, commandSlots)`,
+  `browsers.list()`, `browsers.setDefault(browser)`, `browsers.shutdown(browser)`, `browsers.forget(browser,
+  defaultBrowser?)`, `workers.list()`, `workers.setDescription(label, description)`,
+  `workers.setCommandSlots(label, commandSlots)`, `workers.shutdown(label, { requestId, signIn })`,
   `workers.remove(label, { requestId, signIn, deleteFiles, force? })`, `workers.removal(id)`; and
   `agentFiles.readAccountInstructions()` and `agentFiles.readProjectInstructions(projectRef)` (the account's AGENTS.md,
   or a project's private one, with its `sha256`).
@@ -517,10 +518,19 @@ call answers once the removal is persisted (or 409 with a `code` such as `keep_n
 and `account.workers.removal(id)` follows it to its end: `status` `succeeded`, or `failed` with `phase` `paused` when
 the worker couldn't publish everything and nothing changed.
 
+`account.browsers.shutdown(browser)` asks a connected browser, by its ID or label, to shut down: it takes the request
+with its next poll, stops after its current browser action as Ctrl+C stops it, and exits with code 78; it stays on the
+account's lists, disconnected, and nothing else changes. The browser's summary in `account.browsers.list()` says
+whether its release takes the request (`shutdownSupported`) and holds the request while it is under way (`shutdown`,
+null once that process reported its stop or another one registered); a browser that is offline, or whose release can't
+be asked to stop, is refused (409 `client_offline`, `shutdown_needs_update`).
+
 `account.browsers.forget(browser, defaultBrowser?)` forgets an offline browser, by its ID or label: it leaves the
 account's lists until it registers again, and conversations that chose it use the default browser again. Forgetting
 the default browser while others remain needs `defaultBrowser`, the new default (409 `default_browser_required`); a
-connected browser is refused (409 `client_live`). Its sign-in stays: revoke it under Settings → CLI & API.
+connected browser is refused (409 `client_live`): shut it down first. Its sign-in stays: change it with
+`auth.credentials.update`, `auth.devices.revoke` or `auth.apiKeys.revoke`, or it can come back. `otti account
+browsers shutdown` and `remove` do these steps in that order.
 
 ## Conversations published to the web
 

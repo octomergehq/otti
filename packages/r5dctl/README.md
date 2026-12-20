@@ -261,7 +261,8 @@ otti account workers shutdown <label> [--sign-out|--sign-out-machine]
 otti account workers remove <label> [--keep-files] [--sign-out-machine|--keep-sign-in] [--force]
 otti account browsers list
 otti account browsers default <label-or-id>
-otti account browsers forget <label-or-id> [--default <label-or-id>] [--sign-out-machine|--keep-sign-in]
+otti account browsers shutdown <label-or-id> [--sign-out|--sign-out-machine]
+otti account browsers remove <label-or-id> [--default <label-or-id>] [--sign-out-machine|--keep-sign-in]
 otti account instructions get
 otti account instructions set (--file <path>|--stdin)
 otti account instructions delete
@@ -305,8 +306,19 @@ don't narrow them. They work the same for people and agents.
 - **`account browsers list`** shows each browser's connection state, which one is the account's default (and, run by an
   agent, which one its conversation uses), its version, source revision, update policy, label and host.
   **`account browsers default`** makes a browser the default of chats that haven't chosen one, from their next browser
-  action. **`account browsers forget`** forgets an offline browser; forgetting the default needs `--default` naming the
-  next one, unless it is your only browser. The sign-in flags work as for `account workers remove`.
+  action.
+- **`account browsers shutdown`** shuts a connected browser down, as its settings' Shut down does: `otti-browser` stops
+  on its computer after its current browser action, as Ctrl+C stops it, and exits with code 78, and it stays on the
+  account's lists, disconnected, until it starts again there. By default its sign-in stays as it is; once it stopped,
+  `--sign-out` takes away only its Browser access and `--sign-out-machine` revokes the whole sign-in. **`account
+  browsers remove`** removes a browser, connected or not, as its settings' Remove does: a connected one is shut down
+  first, then it leaves the account's lists, chats that chose it use the default browser again, and its sign-in loses
+  Browser access (the sign-in flags work as for `account workers remove`). Removing the default needs `--default`
+  naming the next one, unless it is your only browser. Both wait until a connected browser stopped, for up to two
+  minutes, and print what became of it and of its sign-in (`--json`: `signIn`). One that stops answering is offline
+  45 seconds after its last check-in: they go on then, and say that it may still run there (`stopConfirmed` false).
+  Ctrl+C stops waiting, and the browser still stops, but nothing else changes. A service that restarts it whatever its
+  exit code starts it again, and it connects if its sign-in still allows it.
 - **`account instructions get`** writes the account's AGENTS.md exactly as saved, with no added newline, and nothing when
   there is none; `--json` gives `content`, `updatedAt` and `exists`. **`set`** takes exactly one of `--file` or
   `--stdin`: input must be UTF-8 and is saved exactly (whitespace, line endings and a BOM included), and empty input

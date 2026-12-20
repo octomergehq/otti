@@ -249,7 +249,7 @@ async function runWorker(options: PersonalWorkerOptions, version: string, update
       const subject = options.remote ? "remote" : "worker";
       console.error(
         outcome.removal.shutdown
-          ? `${WORKER_LOG} Shut down from your account's settings: this ${subject} stops; its files stay in ${runtime.root}`
+          ? `${WORKER_LOG} Shut down from your account: this ${subject} stops; its files stay in ${runtime.root}`
           : `${WORKER_LOG} Removed from your account: this ${subject} stops for good${outcome.removal.deleteFiles ? ` and deletes its files in ${runtime.root}` : `; its files stay in ${runtime.root}`}`,
       );
       const report = await runtime.close({ consoleClosed });

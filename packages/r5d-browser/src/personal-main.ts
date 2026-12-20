@@ -777,13 +777,13 @@ export async function startPersonalBrowser(
         result.resourceId !== resourceId
       )
         throw new Error("Browser relay identity mismatch");
-      // Its settings shut it down (client-shutdown.ts): it stops as Ctrl+C stops it, Chrome left as that leaves it,
-      // and reports the stop last. The server gives it no new work meanwhile.
+      // Its settings or otti shut it down (client-shutdown.ts): it stops as Ctrl+C stops it, Chrome left as that leaves
+      // it, and reports the stop last. The server gives it no new work meanwhile.
       const asked = ClientShutdownRequest.safeParse(result.shutdown);
       if (asked.success && !shutdownRequested) {
         shutdownRequested = asked.data.id;
         userStopped = true;
-        log("Shut down from your account's settings: this browser stops after the current browser action finishes.");
+        log("Shut down from your account: this browser stops after the current browser action finishes.");
         shutdown.stop();
       }
       if (!shutdown.stopping && sequence > appliedPollSequence) {

@@ -1927,6 +1927,12 @@ export type R5dctlBrowserSummary = {
   hostInfo: Record<string, unknown> | null;
   /** Absent from servers that predate it. */
   identity?: R5dctlClientIdentity;
+  /** Whether its release stops when it is asked to shut down (`account.browsers.shutdown`); absent from servers that
+   * predate shutdowns. */
+  shutdownSupported?: boolean;
+  /** The shutdown asked of the connected browser while it is under way: null once that process reported its stop or
+   * another one registered, and absent from servers that predate shutdowns. */
+  shutdown?: { id: string; requestedAt: string } | null;
 };
 
 export type R5dctlWorkerSummary = {
@@ -3457,6 +3463,14 @@ export class R5dctlClient {
        * `client_live`). Its sign-in stays: revoke it under Settings → CLI & API, or it can come back. */
       forget: (browser: string, defaultBrowser?: string) => this.request<{ kind: "browser"; id: string; label: string; forgottenAt: string; defaultBrowser: { id: string; label: string } | null }>({
         method: "POST", path: `/api/user/clients/browser/${encodeURIComponent(browser)}/forget`, body: defaultBrowser ? { defaultBrowserId: defaultBrowser } : {},
+      }),
+      /** Asks a connected browser, by its id or label, to shut down: it takes the request with its next poll, stops
+       * after its current browser action as Ctrl+C stops it, and exits with code 78; it stays on the account's lists,
+       * disconnected. Nothing else changes: its sign-in stays, and a removal forgets it (`forget`) once it is
+       * offline. Asking again before it took the request answers the same request. Refused (409 `code`):
+       * `client_offline`, `shutdown_needs_update` (its release can't be asked to stop); 404 `browser_not_found`. */
+      shutdown: (browser: string) => this.request<{ browserId: string; label: string; shutdown: { id: string; requestedAt: string } }>({
+        method: "POST", path: `/api/user/browsers/${encodeURIComponent(browser)}/shutdown`, body: {},
       }),
     },
     workers: {

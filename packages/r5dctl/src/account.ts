@@ -47,8 +47,13 @@ export const ACCOUNT_HELP_ENTRIES = [
     description: "Make a browser the account's default: chats that haven't chosen a browser in their composer use it from their next browser action. Nothing already started moves.",
   },
   {
-    usage: "account browsers forget <label-or-id> [--default <label-or-id>] [--sign-out-machine|--keep-sign-in]",
-    description: "Forget a browser that is offline: it leaves your lists, its registration history is deleted (chats keep what ran there, and those that chose it use the default again), and its sign-in loses Browser access, as the browser's settings do. By default only that access goes, so otti and anything else on the computer stay signed in; a sign-in nothing else uses is revoked. --sign-out-machine revokes the sign-in, signing out everything on the computer; --keep-sign-in leaves it as it is. Forgetting the default browser needs --default naming the browser that becomes the default, unless it is your only one. Changing the sign-in takes Full access.",
+    usage: "account browsers shutdown <label-or-id> [--sign-out|--sign-out-machine]",
+    description: `Shut a connected browser down, as its settings' Shut down does: ${OTTI_COMMANDS.browser} stops on its computer after its current browser action, as Ctrl+C stops it, and exits with code 78; it stays on your lists, disconnected, until it starts again there, and chats that use it fail their browser actions meanwhile. Its Chrome profile, with its sign-ins and downloads, stays on that computer. By default its sign-in stays as it is, so it connects again when it starts; once it stopped, --sign-out takes away only its Browser access (otti and anything else on the computer stay signed in, and a sign-in nothing else uses is revoked), and --sign-out-machine revokes the sign-in, signing out everything on the computer. A browser that is offline, or whose release can't be asked to stop, is refused, and nothing changes. Changing the sign-in takes Full access.`,
+  },
+  {
+    usage: "account browsers remove <label-or-id> [--default <label-or-id>] [--sign-out-machine|--keep-sign-in]",
+    description:
+      "Remove a browser from your account, as its settings' Remove does: a connected one is shut down first, as account browsers shutdown does, and the command waits until it stopped. Then it leaves your lists, its registration history is deleted (chats keep what ran there, and those that chose it use the default browser again), and its sign-in loses Browser access. By default only that access goes, so otti and anything else on the computer stay signed in; a sign-in nothing else uses is revoked. --sign-out-machine revokes the sign-in, signing out everything on the computer; --keep-sign-in leaves it as it is, so the browser comes back if it starts again. Removing the default browser needs --default naming the browser that becomes the default, unless it is your only one: without it, nothing changes and the command lists the browsers to choose from. Changing the sign-in takes Full access.",
   },
   { usage: "account instructions get", description: "Write account AGENTS.md exactly to stdout, nothing when there is none; --json prints its content, updatedAt and exists (false when there is no file)." },
   {
@@ -77,8 +82,9 @@ export const ACCOUNT_HELP_ENTRIES = [
 ] as const;
 
 type ValueSource = { kind: "value"; value: string } | { kind: "file"; path: string } | { kind: "stdin" };
-/** What `account workers remove` and `account browsers forget` do to the machine's sign-in: take away only that
- * machine's access (the default), sign the whole machine out (`--sign-out-machine`), or leave it (`--keep-sign-in`). */
+/** What shutting down or removing a worker or browser does to the machine's sign-in: take away only that machine's
+ * access (`--sign-out`, and the default of a removal), sign the whole machine out (`--sign-out-machine`), or leave it
+ * (`--keep-sign-in`, and the default of a shutdown). */
 type ForgetSignIn = "only" | "whole" | "keep";
 export type AccountCommand =
   | { group: "status" }
@@ -88,7 +94,8 @@ export type AccountCommand =
   | { group: "workers"; action: "shutdown"; label: string; signIn: ForgetSignIn }
   | { group: "browsers"; action: "list" }
   | { group: "browsers"; action: "default"; browser: string }
-  | { group: "browsers"; action: "forget"; browser: string; defaultBrowser?: string; signIn: ForgetSignIn }
+  | { group: "browsers"; action: "shutdown"; browser: string; signIn: ForgetSignIn }
+  | { group: "browsers"; action: "remove"; browser: string; defaultBrowser?: string; signIn: ForgetSignIn }
   | { group: "instructions"; action: "get" }
   | { group: "instructions"; action: "set"; source: ValueSource }
   | { group: "instructions"; action: "delete" }
@@ -118,8 +125,11 @@ export function parseAccountCommand(args: string[]): AccountCommand {
     if (action === "list" && !operands.length) return { group, action };
     if (action === "default" && operands.length === 1 && operands[0]?.trim() && !operands[0].startsWith("--"))
       return { group, action, browser: operands[0].trim() };
-    if (action === "forget") return parseBrowserForget(operands);
-    throw new CliValidationError("Use account browsers list, account browsers default <label-or-id> or account browsers forget <label-or-id> [--default <label-or-id>] [--sign-out-machine|--keep-sign-in]");
+    if (action === "shutdown") return parseBrowserShutdown(operands);
+    if (action === "remove") return parseBrowserRemove(operands);
+    throw new CliValidationError(
+      "Use account browsers list, account browsers default <label-or-id>, account browsers shutdown <label-or-id> [--sign-out|--sign-out-machine] or account browsers remove <label-or-id> [--default <label-or-id>] [--sign-out-machine|--keep-sign-in]",
+    );
   }
   if (group === "git-identity") return { group, command: parseGitIdentityCommand("account", action, operands) };
   if (group !== "instructions" && group !== "env" && group !== "secrets") throw new Error("Unknown account command");
@@ -207,9 +217,20 @@ export function parseAccountCommand(args: string[]): AccountCommand {
   };
 }
 
-/** `account browsers forget <label-or-id> [--default <label-or-id>] [--sign-out-machine|--keep-sign-in]`. */
-function parseBrowserForget(operands: string[]): AccountCommand {
-  const usage = "Use account browsers forget <label-or-id> [--default <label-or-id>] [--sign-out-machine|--keep-sign-in]";
+/** `account browsers shutdown <label-or-id> [--sign-out|--sign-out-machine]`: by default the sign-in stays. */
+function parseBrowserShutdown(operands: string[]): AccountCommand {
+  const [browser, ...flags] = operands;
+  if (!browser?.trim() || browser.startsWith("--")) throw new CliValidationError("Use account browsers shutdown <label-or-id> [--sign-out|--sign-out-machine]");
+  if (flags.some((flag) => flag !== "--sign-out" && flag !== "--sign-out-machine"))
+    throw new CliValidationError("account browsers shutdown takes the browser's label or id and one of --sign-out or --sign-out-machine");
+  if (flags.length > 1) throw new CliValidationError("Choose one of --sign-out or --sign-out-machine");
+  return { group: "browsers", action: "shutdown", browser: browser.trim(), signIn: flags[0] === "--sign-out-machine" ? "whole" : flags[0] === "--sign-out" ? "only" : "keep" };
+}
+
+/** `account browsers remove <label-or-id> [--default <label-or-id>] [--sign-out-machine|--keep-sign-in]`: by default
+ * only Browser access goes. */
+function parseBrowserRemove(operands: string[]): AccountCommand {
+  const usage = "Use account browsers remove <label-or-id> [--default <label-or-id>] [--sign-out-machine|--keep-sign-in]";
   const [browser, ...flags] = operands;
   if (!browser?.trim() || browser.startsWith("--")) throw new CliValidationError(usage);
   let defaultBrowser: string | undefined;
@@ -227,7 +248,7 @@ function parseBrowserForget(operands: string[]): AccountCommand {
     if (!value?.trim() || value.startsWith("--")) throw new CliValidationError("Missing value for --default: the label or id of the browser that becomes the default");
     defaultBrowser = value.trim();
   }
-  return { group: "browsers", action: "forget", browser: browser.trim(), signIn: signIn ?? "only", ...(defaultBrowser ? { defaultBrowser } : {}) };
+  return { group: "browsers", action: "remove", browser: browser.trim(), signIn: signIn ?? "only", ...(defaultBrowser ? { defaultBrowser } : {}) };
 }
 
 /** `account workers list`, `account workers set <label> [--description <text>] [--command-slots <n|default>]`, `account workers shutdown <label> [--sign-out|--sign-out-machine]` and `account workers remove <label> [--keep-files] [--sign-out-machine|--keep-sign-in] [--force]`. */
@@ -309,7 +330,7 @@ export function getAccountHelp(args: string[]): string {
     ] : args[0] === "browsers" ? [
       "Each chat uses its own browser, chosen in its composer's browser menu. Chats that haven't chosen one use the account's default, and a subagent starts with its parent's. Agents can name another browser for a single browser tool call. There is no automatic failover when a browser disconnects.",
       "Name a browser by its label or resource ID from the list. If setting the default is uncertain, list browsers before retrying.",
-      "Forget works only once the browser is offline, which it is at most 45 s after its last check-in. A browser you forget comes back if it connects again with its sign-in.",
+      `Shutdown and remove wait until a connected browser has stopped, for up to ${BROWSER_STOP_WAIT_MS / 60_000} minutes: it takes the request within seconds and finishes its current browser action first. One that stops answering is offline 45 s after its last check-in: they go on then, and say that it may still run on its computer and takes the request if it answers again. Ctrl+C stops waiting: the browser still stops, but nothing else changes, so a removal leaves it on your lists and its sign-in stays as it is (remove takes an offline browser too). A browser they stop exits with code 78 and doesn't start again by itself; a service that restarts it whatever its exit code (launchd, a container's restart policy) starts it again, and it connects, back on your lists, if its sign-in still allows it. They warn when the sign-in they change is the one this otti runs on.`,
     ] : [
       "New entries require a description and value source. Omit the value source to preserve an existing value.",
       "Files and stdin are read only when explicitly selected. Input is preserved exactly; empty input saves an empty AGENTS.md (instructions delete removes it) or sets an empty value.",
@@ -481,8 +502,8 @@ const useText = (use: Pick<CredentialUse, "kind" | "label">) => `${use.kind} ${u
 /** "a, b and c". */
 const listText = (items: readonly string[]) => (items.length <= 1 ? (items[0] ?? "") : `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`);
 
-/** What `account browsers forget` did to the computer's sign-in, as `--json` reports it. */
-type ForgetSignInReport =
+/** What shutting down or removing a browser did to its computer's sign-in, as `--json` reports it (`signIn`). */
+type BrowserSignInReport =
   | { change: "kept" }
   | { change: "not_found" }
   | {
@@ -506,14 +527,18 @@ type ForgetSignInReport =
     };
 
 type MachineSignInEntry = SignInAccess & { id: string; name: string; scopes: CredentialScope[]; usedBy: CredentialUse[] };
+/** A browser's sign-in (null when none is listed) and what the chosen change does to it, worked out before anything
+ * changes; `thisCli` whether this CLI runs on it. */
+type PlannedSignIn = { signIn: MachineSignInEntry | null; plan: MachineSignOutPlan | null; thisCli: boolean };
 
 /**
- * The first step of a machine's Forget, before anything changes: find the
- * sign-in `use` registered with and work out what the chosen change does
- * (`machineSignOutPlan`, the dialog's). Reading sign-ins takes Full access:
- * without it this stops, so nothing is forgotten either.
+ * The first step of a browser's shutdown or removal, before anything
+ * changes: find the sign-in `use` registered with and work out what the
+ * chosen change does (`machineSignOutPlan`, the settings form's). Reading
+ * sign-ins takes Full access: without it this stops, so nothing changes, and
+ * `keepHint` says how to go on without changing the sign-in.
  */
-async function planMachineSignIn(client: R5dctlClient, use: MachineUse, way: ForgetSignIn, label: string): Promise<{ signIn: MachineSignInEntry | null; plan: MachineSignOutPlan | null; thisCli: boolean }> {
+async function planMachineSignIn(client: R5dctlClient, use: MachineUse, way: ForgetSignIn, keepHint: string): Promise<PlannedSignIn> {
   if (way === "keep") return { signIn: null, plan: null, thisCli: false };
   let signIn: MachineSignInEntry | null = null;
   try {
@@ -526,9 +551,7 @@ async function planMachineSignIn(client: R5dctlClient, use: MachineUse, way: For
   } catch (error) {
     // Reading sign-ins takes Full access: the server's refusal says how to get it.
     const refusal = error instanceof R5dctlApiError ? credentialScopeRefusal(error) : undefined;
-    throw new Error(
-      `${refusal ?? `Could not read your sign-ins${error instanceof R5dctlApiError ? ` (HTTP ${error.status})` : ""}.`} Nothing changed. To forget ${label} without changing its sign-in, add --keep-sign-in.`,
-    );
+    throw new Error(`${refusal ?? `Could not read your sign-ins${error instanceof R5dctlApiError ? ` (HTTP ${error.status})` : ""}.`} Nothing changed. ${keepHint}`);
   }
   if (!signIn) return { signIn: null, plan: null, thisCli: false };
   const status = await client.auth.status().catch(() => null);
@@ -536,15 +559,17 @@ async function planMachineSignIn(client: R5dctlClient, use: MachineUse, way: For
 }
 
 /**
- * The last step, once the machine is forgotten: narrow or revoke its sign-in
- * as planned, and return the plan it applied. A server whose database doesn't
- * take Remote with secrets yet (the database change that allows it comes
- * after the release that offers it) refuses a narrowing that keeps it
- * (409 `credential_scope_unavailable`) and changes nothing: the plan is made
- * again without it, so a remote on the sign-in keeps Remote alone, as on a
- * server without that level.
+ * The last step, once the browser stopped (and, for a removal, left your
+ * lists): narrow or revoke its sign-in as planned, and return the plan it
+ * applied. A server whose database doesn't take Remote with secrets yet (the
+ * database change that allows it comes after the release that offers it)
+ * refuses a narrowing that keeps it (409 `credential_scope_unavailable`) and
+ * changes nothing: the plan is made again without it, so a remote on the
+ * sign-in keeps Remote alone, as on a server without that level. `done` says
+ * what happened before, for the text of a failure ("Removed chrome-1").
  */
-async function changeMachineSignIn(client: R5dctlClient, use: MachineUse, way: ForgetSignIn, signIn: MachineSignInEntry | null, plan: MachineSignOutPlan | null, label: string): Promise<MachineSignOutPlan | null> {
+async function changeMachineSignIn(client: R5dctlClient, use: MachineUse, way: ForgetSignIn, planned: PlannedSignIn, done: string): Promise<MachineSignOutPlan | null> {
+  const { signIn, plan } = planned;
   if (!signIn || !plan) return plan;
   const apply = (next: MachineSignOutPlan) =>
     next.action === "narrow"
@@ -565,65 +590,64 @@ async function changeMachineSignIn(client: R5dctlClient, use: MachineUse, way: F
     }
   } catch (error) {
     throw new Error(
-      `Forgot ${label}, but could not change its sign-in “${signIn.name}”${error instanceof R5dctlApiError ? ` (HTTP ${error.status})` : ""}, so the machine can still connect: revoke the sign-in under Settings → CLI & API.`,
+      `${done}, but could not change its sign-in “${signIn.name}”${error instanceof R5dctlApiError ? ` (HTTP ${error.status})` : ""}, so it can still connect: revoke the sign-in under Settings → CLI & API.`,
     );
   }
 }
 
-/**
- * What a Forget did to the sign-in, for `--json`, and its lines for people:
- * what it lost or that it was revoked, who was signed out and who stays
- * signed in. A warning on stderr follows when this CLI ran on it.
- */
-function writeForgetResult(json: boolean, forgotten: object, first: string, way: ForgetSignIn, planned: { signIn: MachineSignInEntry | null; plan: MachineSignOutPlan | null; thisCli: boolean }) {
+/** What the change did to the sign-in, for `--json`: kept, none listed, or what it lost or that it was revoked, who
+ * was signed out and who stays signed in. */
+function browserSignInReport(way: ForgetSignIn, planned: PlannedSignIn): BrowserSignInReport {
   const { signIn, plan, thisCli } = planned;
+  const pick = (uses: readonly CredentialUse[]) => uses.map(({ kind, label }) => ({ kind, label }));
+  if (way === "keep") return { change: "kept" };
+  if (!signIn || !plan) return { change: "not_found" };
+  return {
+    change: plan.action === "narrow" ? "narrowed" : "revoked",
+    id: signIn.id,
+    type: signIn.type,
+    name: signIn.name,
+    scopesBefore: signIn.scopes,
+    scopesAfter: plan.keeps,
+    lost: plan.losses,
+    signedOut: pick(plan.signedOut),
+    staySignedIn: pick(plan.staySignedIn),
+    restricted: pick(plan.restricted),
+    keepSecrets: pick(plan.keepSecrets),
+    otti: plan.otti,
+    thisCli,
+  };
+}
+
+/** The report in lines for people: `label` names the browser, and `kept` says what a sign-in left as it was means. */
+function browserSignInLines(report: BrowserSignInReport, label: string, kept: string): string[] {
   const cli = OTTI_COMMANDS.cli;
-  const pick = (uses: readonly CredentialUse[]) => uses.map(({ kind, label: other }) => ({ kind, label: other }));
-  const report: ForgetSignInReport =
-    way === "keep"
-      ? { change: "kept" }
-      : !signIn || !plan
-        ? { change: "not_found" }
-        : {
-            change: plan.action === "narrow" ? "narrowed" : "revoked",
-            id: signIn.id,
-            type: signIn.type,
-            name: signIn.name,
-            scopesBefore: signIn.scopes,
-            scopesAfter: plan.keeps,
-            lost: plan.losses,
-            signedOut: pick(plan.signedOut),
-            staySignedIn: pick(plan.staySignedIn),
-            restricted: pick(plan.restricted),
-            keepSecrets: pick(plan.keepSecrets),
-            otti: plan.otti,
-            thisCli,
-          };
-  const lines = [first];
-  if (report.change === "kept") lines.push("Its sign-in is unchanged, so it can connect again; revoke the sign-in under Settings → CLI & API if it shouldn't.");
-  else if (report.change === "not_found") lines.push("Its sign-in isn't listed: it may have been revoked already.");
-  else {
-    const staying = [...report.staySignedIn.map(useText), ...(report.otti === "stays" ? [`${cli} on ${report.name}`] : [])];
-    const signedOut = [...report.signedOut.map(useText), ...(report.otti === "signed_out" ? [`${cli} on ${report.name}`] : [])];
-    if (report.change === "narrowed") {
-      lines.push(`Its sign-in “${report.name}” lost what ${"label" in forgotten ? String(forgotten.label) : "it"} needs; it keeps ${describeCredentialScopes(report.scopesAfter)}.`);
-      for (const scope of report.lost) lines.push(`  ${LOSS_TEXT[scope]}`);
-    } else lines.push(`Revoked its sign-in “${report.name}”.`);
-    if (signedOut.length) lines.push(`Signed out too: ${listText(signedOut)}.`);
-    if (report.restricted.length) lines.push(`Restricted now, none of your credentials reach ${report.restricted.length === 1 ? "it" : "them"}: ${listText(report.restricted.map(useText))}.`);
-    if (report.keepSecrets.length)
-      lines.push(
-        `With your secrets now, no longer Full access (${cli} doesn't work in ${report.keepSecrets.length === 1 ? "its" : "their"} commands): ${listText(report.keepSecrets.map(useText))}.`,
-      );
-    if (staying.length) lines.push(`Still signed in: ${listText(staying)}.`);
-  }
-  process.stdout.write(json ? `${JSON.stringify({ ...forgotten, signIn: report }, null, 2)}\n` : `${lines.join("\n")}\n`);
-  if ("thisCli" in report && report.thisCli)
-    process.stderr.write(
-      report.change === "revoked" || report.otti === "signed_out"
-        ? `Warning: this ${cli} ran on the sign-in “${report.name}”, which no longer lets it in: sign in again with ${cli} auth login.\n`
-        : `Warning: this ${cli} runs on the sign-in “${report.name}”, which now allows ${describeCredentialScopes(report.scopesAfter)}.\n`,
-    );
+  if (report.change === "kept") return [kept];
+  if (report.change === "not_found") return ["Its sign-in isn't listed: it may have been revoked already."];
+  const staying = [...report.staySignedIn.map(useText), ...(report.otti === "stays" ? [`${cli} on ${report.name}`] : [])];
+  const signedOut = [...report.signedOut.map(useText), ...(report.otti === "signed_out" ? [`${cli} on ${report.name}`] : [])];
+  const lines: string[] = [];
+  if (report.change === "narrowed") {
+    lines.push(`Its sign-in “${report.name}” lost what ${label} needs; it keeps ${describeCredentialScopes(report.scopesAfter)}.`);
+    for (const scope of report.lost) lines.push(`  ${LOSS_TEXT[scope]}`);
+  } else lines.push(`Revoked its sign-in “${report.name}”.`);
+  if (signedOut.length) lines.push(`Signed out too: ${listText(signedOut)}.`);
+  if (report.restricted.length) lines.push(`Restricted now, none of your credentials reach ${report.restricted.length === 1 ? "it" : "them"}: ${listText(report.restricted.map(useText))}.`);
+  if (report.keepSecrets.length)
+    lines.push(`With your secrets now, no longer Full access (${cli} doesn't work in ${report.keepSecrets.length === 1 ? "its" : "their"} commands): ${listText(report.keepSecrets.map(useText))}.`);
+  if (staying.length) lines.push(`Still signed in: ${listText(staying)}.`);
+  return lines;
+}
+
+/** Warns on stderr when this CLI ran on the sign-in the report changed. */
+function warnOwnBrowserSignIn(report: BrowserSignInReport) {
+  const cli = OTTI_COMMANDS.cli;
+  if (!("thisCli" in report) || !report.thisCli) return;
+  process.stderr.write(
+    report.change === "revoked" || report.otti === "signed_out"
+      ? `Warning: this ${cli} ran on the sign-in “${report.name}”, which no longer lets it in: sign in again with ${cli} auth login.\n`
+      : `Warning: this ${cli} runs on the sign-in “${report.name}”, which now allows ${describeCredentialScopes(report.scopesAfter)}.\n`,
+  );
 }
 
 /** A command that deletes `directory` on its machine, in the shell people use there: PowerShell on Windows. */
@@ -827,58 +851,296 @@ async function shutdownWorker(client: R5dctlClient, command: Extract<AccountComm
   warnOwnSignIn(removal.signInChange, status?.credentialId ?? null);
 }
 
+/** How long `account browsers shutdown` and `remove` wait for a connected browser to stop once it was asked: it takes
+ * the request with its next poll, within seconds, and stops after its current browser action, which ends within a
+ * minute; one that stops answering is offline 45 s after its last check-in. */
+const BROWSER_STOP_WAIT_MS = 120_000;
+/** How often they read the browser while they wait. */
+const BROWSER_STOP_POLL_MS = 1_000;
+/** Reads of the browser that may fail in a row before they stop waiting. */
+const BROWSER_READ_FAILURES = 10;
+
+/** A browser's host as it reported it (`hostInfo.hostname`), when it is a plain host name; the client's own text. */
+function browserHost(browser: Pick<R5dctlBrowserSummary, "hostInfo">): string | null {
+  const host = browser.hostInfo?.hostname;
+  return typeof host === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(host) ? host : null;
+}
+
+/** One of the account's browsers by what a person or an agent calls it, as the server finds it: its id, its label
+ * (exactly, else ignoring case when only one browser has it) or a host only one browser reports. */
+function findBrowser(browsers: readonly R5dctlBrowserSummary[], name: string): R5dctlBrowserSummary | undefined {
+  const wanted = name.trim();
+  if (!wanted) return undefined;
+  const exact = browsers.find((browser) => browser.id === wanted) ?? browsers.find((browser) => browser.label === wanted);
+  if (exact) return exact;
+  const lower = wanted.toLowerCase();
+  const byLabel = browsers.filter((browser) => browser.label.toLowerCase() === lower);
+  if (byLabel.length === 1) return byLabel[0];
+  const byHost = browsers.filter((browser) => browserHost(browser)?.toLowerCase() === lower);
+  return byHost.length === 1 ? byHost[0] : undefined;
+}
+
+/** The browsers to choose a new default from, as the server names them, connected ones first:
+ * "chrome-2 (mac-mini, disconnected)". */
+function browserChoices(browsers: readonly R5dctlBrowserSummary[]): string {
+  return [...browsers]
+    .sort((left, right) => Number(right.live) - Number(left.live))
+    .map((browser) => {
+      const host = browserHost(browser);
+      return `${browser.label}${host ? ` (${host}${browser.live ? "" : ", disconnected"})` : browser.live ? "" : " (disconnected)"}`;
+    })
+    .join(", ");
+}
+
+/** A refused request in words: the server's own text (no such browser, a refusal and why, or the access it takes),
+ * else `fallback` with what went wrong. `definite` when the server refused it, so it changed nothing. */
+function browserRefusal(error: unknown, fallback: string): { text: string; definite: boolean } {
+  if (error instanceof R5dctlApiError && [403, 404, 409].includes(error.status)) {
+    const message = credentialScopeRefusal(error) ?? (error.body as { error?: unknown } | null)?.error;
+    return { text: typeof message === "string" ? plain(message).slice(0, 1000) : `${fallback} (HTTP ${error.status}).`, definite: true };
+  }
+  return { text: `${fallback} (${error instanceof R5dctlApiError ? `HTTP ${error.status}` : "no answer"}).`, definite: false };
+}
+
+/** A pause that Ctrl+C (`signal`) ends early. */
+function pause(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener("abort", done, { once: true });
+  });
+}
+
+/** Why a wait for a browser to stop ended before it stopped: the time ran out, Ctrl+C, or its reads kept failing. */
+type UnfinishedStop = "timeout" | "interrupted" | { lost: string };
+
 /**
- * `account browsers forget`, in the browser settings' order: find the
- * browser's sign-in and work out what changes (`machineSignOutPlan`, the
- * dialog's), forget the browser (refused while it is connected, and then
- * nothing changed), then narrow or revoke the sign-in (its sign-in loses
- * Browser access, or is revoked, or with `--keep-sign-in` stays), as the
- * browser's settings do: chats that chose
- * it follow the default again, and forgetting the default names the browser
- * that becomes the default (`--default`), unless no other browser remains.
+ * Waits until the browser `id` stopped after `shutdownId` was asked of it.
+ * It stopped when the request no longer waits for the process it was asked
+ * of: that process reported its stop, or another one registered since
+ * (`confirmed`). One that went offline with the request still waiting
+ * stopped answering, and its connection ran out 45 s after its last
+ * check-in: it may still run, and it takes the request when it answers again
+ * (not `confirmed`). One that is no longer listed counts as stopped. Answers
+ * the browser as read last (undefined once it isn't listed), or why it
+ * stopped waiting before.
  */
-async function forgetBrowser(client: R5dctlClient, command: Extract<AccountCommand, { group: "browsers"; action: "forget" }>, json: boolean): Promise<void> {
-  // The browser by its id or label, as the server finds it; a credential that can't read your browsers changes nothing.
+async function waitForBrowserStop(client: R5dctlClient, id: string, shutdownId: string): Promise<{ browser: R5dctlBrowserSummary | undefined; confirmed: boolean } | { unfinished: UnfinishedStop }> {
+  const controller = new AbortController();
+  const interrupt = () => controller.abort();
+  process.once("SIGINT", interrupt);
+  const deadline = Date.now() + BROWSER_STOP_WAIT_MS;
+  let failures = 0, lastFailure = "";
+  try {
+    for (;;) {
+      await pause(BROWSER_STOP_POLL_MS, controller.signal);
+      if (controller.signal.aborted) return { unfinished: "interrupted" };
+      let browsers: R5dctlBrowserSummary[] | null = null;
+      try {
+        browsers = (await client.account.browsers.list()).browsers;
+        failures = 0;
+      } catch (error) {
+        failures += 1;
+        lastFailure = error instanceof R5dctlApiError ? `HTTP ${error.status}` : "no answer";
+      }
+      // Ctrl+C during a read stops waiting all the same.
+      if (controller.signal.aborted) return { unfinished: "interrupted" };
+      const browser = browsers?.find((candidate) => candidate.id === id);
+      if (browsers && !browser) return { browser, confirmed: true };
+      // A server that doesn't report the request can't tell the two apart: disconnected is stopped there.
+      if (browser && browser.shutdown !== undefined && browser.shutdown?.id !== shutdownId) return { browser, confirmed: true };
+      if (browser?.liveness === "disconnected") return { browser, confirmed: browser.shutdown === undefined };
+      if (failures >= BROWSER_READ_FAILURES || (failures && Date.now() >= deadline)) return { unfinished: { lost: lastFailure } };
+      if (Date.now() >= deadline) return { unfinished: "timeout" };
+    }
+  } finally {
+    // bun-types 1.4.0 shadows Process's inherited listener-removal overloads;
+    // remove via the generic EventEmitter surface.
+    const processEvents: NodeJS.EventEmitter = process;
+    processEvents.removeListener("SIGINT", interrupt);
+  }
+}
+
+/** What a wait that ended before the browser stopped leaves, for its error: the browser still stops once it takes
+ * the request, but nothing that comes after its stop happened. */
+function unfinishedStopText(label: string, how: UnfinishedStop, removing: boolean, way: ForgetSignIn): string {
+  const cli = OTTI_COMMANDS.cli;
+  const what =
+    how === "timeout"
+      ? `${label} hasn't stopped within ${BROWSER_STOP_WAIT_MS / 1000} s`
+      : how === "interrupted"
+        ? `Stopped waiting for ${label} to stop`
+        : `Lost track of ${label} while it stops (${how.lost})`;
+  const left = removing ? ", so it wasn't removed and its sign-in is unchanged" : way === "keep" ? "" : ", so its sign-in is unchanged";
+  const then = removing
+    ? "; then run this command again, which removes an offline browser too"
+    : way === "keep"
+      ? `: ${cli} account browsers list shows it disconnected then`
+      : "; then change its sign-in under Settings → CLI & API";
+  return `${what}${left}. It ${how === "timeout" ? "" : "still "}stops once it takes the request, after its current browser action${then}. If it doesn't respond, stop it on its computer.`;
+}
+
+/**
+ * `account browsers shutdown` and `remove`, in the order of the browser
+ * settings' Shut down or remove: find the browser (and, removing the default,
+ * the browser that becomes the default) and plan its sign-in's change
+ * (`machineSignOutPlan`, the form's); ask a connected browser to shut down and
+ * wait until it stopped; forget it for a removal, so chats that chose it
+ * follow the default again; then narrow or revoke its sign-in. A refusal
+ * before the browser is asked to stop changes nothing. Once it was asked, it
+ * stops whatever happens next, and a later step that doesn't happen leaves
+ * the ones after it undone: the error says what happened.
+ */
+async function shutDownOrRemoveBrowser(client: R5dctlClient, command: Extract<AccountCommand, { group: "browsers"; action: "shutdown" | "remove" }>, json: boolean): Promise<void> {
+  const cli = OTTI_COMMANDS.cli;
+  const removing = command.action === "remove";
+  const step = (text: string) => {
+    if (!json) process.stderr.write(`${text}…\n`);
+  };
+  // The browser and the others, as the server lists them; a credential that can't read them changes nothing.
   let browsers: R5dctlBrowserSummary[];
   try {
     browsers = (await accountRequest(() => client.account.browsers.list())).browsers;
   } catch (error) {
     throw new Error(`${error instanceof Error ? error.message : String(error)} Nothing changed.`);
   }
-  const wanted = command.browser.toLowerCase();
-  const byLabel = browsers.filter((browser) => browser.label.toLowerCase() === wanted);
-  const listed = browsers.find((browser) => browser.id === command.browser) ?? browsers.find((browser) => browser.label === command.browser) ?? (byLabel.length === 1 ? byLabel[0] : undefined);
-  if (!listed) throw new Error(`No browser called ${command.browser} is listed for your account. Run ${OTTI_COMMANDS.cli} account browsers list for their labels.`);
-  const use: MachineUse = { kind: "browser", label: listed.label };
+  const listed = findBrowser(browsers, command.browser);
+  if (!listed) throw new Error(`No browser called ${command.browser} is listed for your account, so nothing changed. Run ${cli} account browsers list for their labels.`);
+  const { label } = listed;
+  // Offline, it has nothing to shut down: a removal only takes it off your lists.
+  const connected = listed.live;
+  if (!connected && !removing)
+    throw new Error(`${label} is offline, so there is nothing to shut down and nothing changed. To take it off your lists, run ${cli} account browsers remove ${label}.`);
+  if (connected && listed.shutdownSupported === false)
+    throw new Error(
+      `${label} runs a release of ${OTTI_COMMANDS.browser} that can't be asked to stop, so nothing changed. Update it, or stop it on its computer${removing ? " and remove it once it is offline" : ""}.`,
+    );
+  // Removing the default: the browser that becomes the default, named before anything changes.
+  const others = browsers.filter((browser) => browser.id !== listed.id);
+  const successor = removing && command.defaultBrowser !== undefined ? findBrowser(others, command.defaultBrowser) : undefined;
+  if (removing && command.defaultBrowser !== undefined && !successor)
+    throw new Error(
+      others.length
+        ? `${command.defaultBrowser} is not another of your browsers, so nothing changed. Choose one of ${browserChoices(others)}.`
+        : `${label} is your only browser, so no other browser can become the default and nothing changed: leave out --default.`,
+    );
+  if (removing && listed.default && others.length && !successor)
+    throw new Error(`${label} is your default browser, so nothing changed: name the browser that becomes the default with --default <label-or-id>, one of ${browserChoices(others)}.`);
 
   // Its sign-in and what changes, before anything changes.
-  const planned = await planMachineSignIn(client, use, command.signIn, listed.label);
+  const use: MachineUse = { kind: "browser", label };
+  const planned = await planMachineSignIn(
+    client,
+    use,
+    command.signIn,
+    removing ? `To remove ${label} without changing its sign-in, add --keep-sign-in.` : `To shut ${label} down without changing its sign-in, leave out ${command.signIn === "whole" ? "--sign-out-machine" : "--sign-out"}.`,
+  );
 
-  // Forget it: refused while it is connected, or when it is the default and no other is named; then nothing changed.
-  let forgotten: Awaited<ReturnType<R5dctlClient["account"]["browsers"]["forget"]>>;
-  try {
-    forgotten = await client.account.browsers.forget(listed.id, command.defaultBrowser);
-  } catch (error) {
-    if (error instanceof R5dctlApiError && (error.status === 404 || error.status === 409)) {
-      // The server's own text: no such browser, it is connected, or which browser should become the default.
-      const message = (error.body as { error?: unknown } | null)?.error;
-      throw new Error(typeof message === "string" ? plain(message).slice(0, 1000) : error.status === 404 ? `No browser called ${command.browser} is listed for your account` : `${listed.label} is connected; stop it first`);
+  // A connected browser stops first: it takes the request with its next poll and stops after its current action.
+  let shutdown: { id: string; requestedAt: string } | null = null;
+  let afterStop: R5dctlBrowserSummary | undefined;
+  // Whether it confirmed its stop; null when it wasn't asked (it was offline).
+  let stopConfirmed: boolean | null = null;
+  if (connected) {
+    step(`Asking ${label} to shut down`);
+    try {
+      shutdown = (await client.account.browsers.shutdown(listed.id)).shutdown;
+    } catch (error) {
+      // Gone offline meanwhile: a removal goes on as for any browser that is offline.
+      const code = error instanceof R5dctlApiError ? (error.body as { code?: unknown } | null)?.code : undefined;
+      if (!removing || code !== "client_offline") {
+        const refusal = browserRefusal(error, `Could not ask ${label} to shut down`);
+        throw new Error(refusal.definite ? `${refusal.text} Nothing changed.` : `${refusal.text} Run ${cli} account browsers list to see whether it is stopping before trying again.`);
+      }
     }
-    if (error instanceof R5dctlApiError && error.status === 403) throw new Error(credentialScopeRefusal(error) ?? `Could not forget ${listed.label}: ${error.message}`);
-    throw new Error(`Could not forget ${listed.label}${error instanceof R5dctlApiError ? ` (HTTP ${error.status})` : ""}. Run ${OTTI_COMMANDS.cli} account browsers list before retrying.`);
+    if (shutdown) {
+      step(`Waiting for ${label} to stop: it finishes its current browser action first`);
+      const waited = await waitForBrowserStop(client, listed.id, shutdown.id);
+      if ("unfinished" in waited) throw new Error(unfinishedStopText(label, waited.unfinished, removing, command.signIn));
+      afterStop = waited.browser;
+      stopConfirmed = waited.confirmed;
+    }
+  }
+
+  // A removal takes it off your lists, and chats that chose it follow the default again.
+  let forgotten: Awaited<ReturnType<R5dctlClient["account"]["browsers"]["forget"]>> | null = null;
+  if (removing) {
+    step(`Taking ${label} off your lists`);
+    try {
+      forgotten = await client.account.browsers.forget(listed.id, successor?.id);
+    } catch (error) {
+      const code = error instanceof R5dctlApiError ? (error.body as { code?: unknown } | null)?.code : undefined;
+      if (code === "client_live")
+        throw new Error(
+          shutdown
+            ? `${label} stopped, but it started again at once and connected, so it wasn't removed and its sign-in is unchanged: a service on its computer starts it again (launchd, a container's restart policy). Stop that service, then run this command again.`
+            : `${label} connected again meanwhile, so nothing changed. Run this command again to shut it down and remove it.`,
+        );
+      const refusal = browserRefusal(error, `Could not remove ${label}`);
+      if (!refusal.definite) throw new Error(`${refusal.text} Run ${cli} account browsers list to see whether it is still listed before trying again.`);
+      throw new Error(`${refusal.text} ${shutdown ? `${label} was shut down, but it wasn't removed and its sign-in is unchanged.` : "Nothing changed."}`);
+    }
   }
 
   // Then its sign-in, and what that did.
-  const plan = await changeMachineSignIn(client, use, command.signIn, planned.signIn, planned.plan, listed.label);
-  writeForgetResult(
-    json,
-    forgotten,
-    `Forgot ${forgotten.label}: it left your lists, its registration history was deleted, and chats that chose it use the default browser again${
-      forgotten.defaultBrowser ? ` (${forgotten.defaultBrowser.label})` : " (none: you have no other browser)"
-    }.`,
-    command.signIn,
-    { ...planned, plan },
-  );
+  if (planned.plan) step(planned.plan.action === "narrow" ? "Taking away its access" : "Revoking its sign-in");
+  const applied = await changeMachineSignIn(client, use, command.signIn, planned, removing ? `Removed ${label}` : `Shut down ${label}`);
+  const report = browserSignInReport(command.signIn, { ...planned, plan: applied });
+  const kept = report.change === "kept";
+  // Started again at once: a service on its computer starts it whatever its exit code.
+  const connectedAgain = !removing && !!afterStop && afterStop.liveness !== "disconnected";
+  // Offline without its stop confirmed: its connection ran out, and it may still run there.
+  const unconfirmed = stopConfirmed === false;
+  const stillRuns = `It went offline before it confirmed that it stopped: its connection ran out, so it may still run on that computer. If it answers again, ${
+    kept ? `it shuts down then${removing ? ", and is back on your lists, disconnected" : ""}` : "its sign-in refuses it"
+  }.`;
+  const defaultBrowser = forgotten?.defaultBrowser ?? null;
+  const profile = "Its Chrome profile, with its sign-ins and downloads, stays on that computer.";
+  const lines = removing
+    ? [
+        `Removed ${label}: it ${connected && !unconfirmed ? "stopped and " : ""}left your lists, and its registration history was deleted. Chats that chose it use the default browser again${
+          defaultBrowser ? ` (${defaultBrowser.label})` : others.length ? "" : " (none: you have no other browser)"
+        }, and keep what ran there.`,
+        ...(unconfirmed ? [stillRuns] : []),
+        profile,
+        ...browserSignInLines(report, label, "Its sign-in is unchanged, so it comes back if it starts again; revoke the sign-in under Settings → CLI & API if it shouldn't."),
+        kept
+          ? "If a service starts it on that computer (launchd, a container's restart policy), remove that too: otherwise it connects again and is back on your lists."
+          : "If a service starts it on that computer (launchd, a container's restart policy), remove that too: otherwise it keeps trying to connect and is refused.",
+      ]
+    : [
+        connectedAgain
+          ? `Shut down ${label}: it stopped, but it started again at once and is connected: a service on its computer starts it again (launchd, a container's restart policy).`
+          : unconfirmed
+            ? `Shut down ${label}: it stays on your lists, disconnected. ${stillRuns}`
+            : `Shut down ${label}: it stopped and stays on your lists, disconnected, until ${OTTI_COMMANDS.browser} starts again on its computer. Chats that use it fail their browser actions until then, or until they switch browsers.`,
+        profile,
+        ...browserSignInLines(report, label, "Its sign-in is unchanged, so it connects again when it starts."),
+        connectedAgain
+          ? kept
+            ? "Stop that service to keep it stopped."
+            : "Now that its sign-in changed, it is refused: stop that service too."
+          : kept
+            ? "If a service keeps it running on that computer (launchd, a container's restart policy), it starts again there and connects: stop that service too."
+            : "If a service starts it on that computer (launchd, a container's restart policy), remove that too: otherwise it keeps trying to connect and is refused.",
+      ];
+  const result = {
+    kind: "browser" as const,
+    action: command.action,
+    id: listed.id,
+    label,
+    connected,
+    shutdown,
+    stopConfirmed,
+    ...(removing ? { forgottenAt: forgotten!.forgottenAt, defaultBrowser } : { connectedAgain }),
+    signIn: report,
+  };
+  process.stdout.write(json ? `${JSON.stringify(result, null, 2)}\n` : `${lines.join("\n")}\n`);
+  warnOwnBrowserSignIn(report);
 }
 
 function renderAccountStatus(status: R5dctlAccountStatus): string {
@@ -1006,8 +1268,8 @@ export async function executeAccountCommand(client: R5dctlClient, command: Accou
       write(result, result.browsers.length
         ? `${result.browsers.map(browserLine).join("\n")}\n`
         : "No browsers registered.\n");
-    } else if (command.action === "forget") {
-      await forgetBrowser(client, command, json);
+    } else if (command.action === "shutdown" || command.action === "remove") {
+      await shutDownOrRemoveBrowser(client, command, json);
     } else {
       try {
         const result = await client.account.browsers.setDefault(command.browser);
