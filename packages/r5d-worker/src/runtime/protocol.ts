@@ -521,3 +521,11 @@ export function isStartNonAdmissionCode(code: unknown): code is "stale_fence" | 
 export function isDefiniteStartRejection(error: unknown): error is ExecutorError {
   return error instanceof ExecutorError && error.rejectedBeforeAdmission === true && isStartNonAdmissionCode(error.code);
 }
+/** A start the executor refused for its directory (`forbidden_cwd`): the
+ * directory is not under the principal's `cwdRoots`. Every executor release
+ * refuses it before it admits anything, but none flags it on the wire as it
+ * flags `isStartNonAdmissionCode`'s codes, so a caller relies on the code
+ * itself: nothing was started. */
+export function isStartDirectoryRefusal(error: unknown): error is ExecutorError {
+  return error instanceof ExecutorError && error.code === "forbidden_cwd";
+}

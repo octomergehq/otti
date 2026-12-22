@@ -1,7 +1,7 @@
 import path from "node:path";
 import os from "node:os";
 import { createHash, randomUUID } from "node:crypto";
-import { constants, promises as fs } from "node:fs";
+import { constants, promises as fs, realpathSync } from "node:fs";
 import { Database } from "bun:sqlite";
 import { z } from "zod";
 import { ArtifactRequest } from "@ricsam/r5d-api/artifact-transfer";
@@ -10,7 +10,7 @@ import { selectWorkerShell, shellCommandProblem, shellName, ShellName, WINDOWS_S
 import { currentLockProcess, lockProcessRunning, type LockProcess } from "@ricsam/r5d-api/client-update";
 import { WorkerStateSnapshot } from "@ricsam/r5d-api/worker-state";
 import type { WorkerRemovalProblem } from "@ricsam/r5d-api/worker-removal";
-import { ExecutorError, EXECUTOR_PTY_CAPABILITY, EXECUTOR_TERMINAL_CAPABILITY, EXECUTOR_WINDOWS_SHELLS_CAPABILITY, isDefiniteStartRejection, ShellPayload, WINDOWS_SHELLS_UNSUPPORTED_MESSAGE, type PollResult, type RunReceipt } from "../runtime/protocol";
+import { ExecutorError, EXECUTOR_PTY_CAPABILITY, EXECUTOR_TERMINAL_CAPABILITY, EXECUTOR_WINDOWS_SHELLS_CAPABILITY, isDefiniteStartRejection, isStartDirectoryRefusal, ShellPayload, WINDOWS_SHELLS_UNSUPPORTED_MESSAGE, type PollResult, type RunReceipt } from "../runtime/protocol";
 import { interactiveShellArgv } from "../runtime/shell-command";
 import { terminalsUnavailableReason } from "../runtime/pty-support";
 import { privateDirectory, renamePatiently } from "../runtime/storage";
@@ -26,7 +26,7 @@ import { durableJson, readHostRegular, readRegular } from "../runtime/workspace/
 import { definiteControlRefusal, fileToolWriteRefusal } from "../runtime/workspace/authority";
 import { RESERVED_ARTIFACT_ENV } from "../runtime/workspace/artifacts";
 import { isPortablePath, PORTABLE_ROOT, portablePath, refuseRetiredPortableRoot } from "../runtime/workspace/portable-paths";
-import { commandLimitMessage, keeperRefusalMessage, openPersonalExecutorHost, PersonalWorkerGrant, TERMINAL_LANE, terminalLimitMessage, terminalOpenPayload } from "./executor-host";
+import { commandLimitMessage, keeperRefusalMessage, openPersonalExecutorHost, PersonalWorkerGrant, startDirectoryRefusalMessage, TERMINAL_LANE, terminalLimitMessage, terminalOpenPayload } from "./executor-host";
 import { resolveWorkerShell } from "./shell";
 import { PersonalRemoteRequest, WORKER_WITHOUT_WORKSPACE } from "./remote-protocol";
 import { WORKER_COMMAND } from "../log-prefix";
@@ -101,7 +101,13 @@ export async function openPersonalRemoteRuntime(options: {
     shell = options.shell ?? resolveWorkerShell(),
     home = os.homedir();
   privateDirectory(root);
-  const cwd = await fs.realpath(options.cwd).catch(() => {
+  // On Windows the working directory keeps its drive, as the root does
+  // (`canonicalPath`) and as the keeper resolves where a command starts:
+  // `fs.realpath` would name a folder on a `subst` drive by its target, and one
+  // on a mapped drive by its UNC path, where cmd.exe can't start. Links are
+  // followed either way.
+  const realpath = process.platform === "win32" ? async (value: string) => realpathSync(value) : fs.realpath;
+  const cwd = await realpath(options.cwd).catch(() => {
     throw new WorkspaceError("invalid_cwd", `The remote's working directory ${options.cwd} does not exist`);
   });
   if (!(await fs.stat(cwd)).isDirectory()) throw new WorkspaceError("invalid_cwd", `The remote's working directory ${cwd} is not a directory`);
@@ -235,8 +241,9 @@ export async function openPersonalRemoteRuntime(options: {
         return receipt;
       } catch (error) {
         // Only the keeper can prove that nothing was admitted; then the record
-        // goes, and the relay's own receipt keeps the refusal for a retry.
-        if (!isDefiniteStartRejection(error)) throw error;
+        // goes, and the relay's own receipt keeps the refusal for a retry. A
+        // start directory it refused admitted nothing either.
+        if (!(isDefiniteStartRejection(error) || isStartDirectoryRefusal(error))) throw error;
         if (error.code !== "stale_fence" || attempt === 2) {
           ledger.query("DELETE FROM runs WHERE operation_id=?").run(operation.operationId);
           throw error;
@@ -374,6 +381,7 @@ export async function openPersonalRemoteRuntime(options: {
             // A keeper that refuses every start says why.
             if (isDefiniteStartRejection(error) && error.code === "reconciliation_required")
               throw new WorkspaceError("reconciliation_required", keeperRefusalMessage(error, keeper.capabilities), true);
+            if (isStartDirectoryRefusal(error)) throw new WorkspaceError(error.code, startDirectoryRefusalMessage(cwd), true);
             throw error;
           }
         }, true);
@@ -408,6 +416,7 @@ export async function openPersonalRemoteRuntime(options: {
               throw new WorkspaceError("capacity_busy", terminalLimitMessage(keeper.capabilities.includes(EXECUTOR_TERMINAL_CAPABILITY), keeper.lanes?.unresolved?.[TERMINAL_LANE]), true);
             if (isDefiniteStartRejection(error) && error.code === "reconciliation_required")
               throw new WorkspaceError("reconciliation_required", keeperRefusalMessage(error, keeper.capabilities), true);
+            if (isStartDirectoryRefusal(error)) throw new WorkspaceError(error.code, startDirectoryRefusalMessage(cwd), true);
             throw error;
           }
         }, true);

@@ -1,7 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { realpathSync, rmSync, writeFileSync, lstatSync, readFileSync, closeSync } from "node:fs";
-import { basename, isAbsolute, join, relative } from "node:path";
+import { basename, join } from "node:path";
 import { windowsCloseHandle, windowsExitCode, windowsOpenProcess, type WindowsHandle } from "@ricsam/r5d-api/windows-native";
 import { PtySession } from "./pty";
 import { shellSpawnArguments } from "./shell-command";
@@ -62,6 +62,7 @@ import {
 import { ExecutorStore, openPrivateFile, privateDirectory, type OutputChunk, type OutputWrite } from "./storage";
 import { compactSqliteStore, describeSqliteCompaction, type SqliteCompactionLimits } from "./sqlite-compaction";
 import { AdapterGrantRegistry, digest } from "./releases/grants";
+import { underCwdRoot } from "./cwd-roots";
 import { hostEnvironment, mergeEnvironment } from "./host-environment";
 
 const windows = process.platform === "win32";
@@ -745,13 +746,8 @@ export class HostExecutor {
       if (payload.pty && !this.nativePty) throw new ExecutorError("pty_unavailable");
       if (payload.pty && !payload.interactive) throw new ExecutorError("pty_requires_interactive");
       const cwd = realpathSync(payload.cwd);
-      if (
-        !principal.cwdRoots.some((root) => {
-          const rel = relative(realpathSync(root), cwd);
-          return rel === "" || (!rel.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`) && rel !== ".." && !isAbsolute(rel));
-        })
-      )
-        throw new ExecutorError("forbidden_cwd");
+      // Refused before anything is admitted (`isStartDirectoryRefusal`).
+      if (!principal.cwdRoots.some((root) => underCwdRoot(root, cwd))) throw new ExecutorError("forbidden_cwd");
       const credentials = payload.credentials.map((reference) => {
         let credential = this.config.credentials.find(
           (c) => c.id === reference.id && c.generation === reference.generation && c.userId === operation.userId,

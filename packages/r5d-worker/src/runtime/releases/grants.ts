@@ -1,8 +1,8 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
-import { isAbsolute, relative } from "node:path";
 import { canonicalJson, negotiateProtocol, type RuntimeHello } from "@ricsam/r5d-api/runtime-protocol";
+import { underCwdRoot } from "../cwd-roots";
 import {
   AdapterGrant,
   ExecutorError,
@@ -88,17 +88,21 @@ export class AdapterGrantRegistry {
     negotiateProtocol(keeperHello, grant.hello, [EXECUTOR_CAPABILITY]);
     if (grant.hello.role !== "worker-adapter" || grant.hello.instanceId !== p.ownerId) throw new ExecutorError("wrong_principal");
     // Controller provisioning grants bound the delegation; registering an adapter is not an escalation API.
+    // Each of the adapter's roots must lie under one of the controller's, by real paths and by the rule
+    // that admits a start (`underCwdRoot`, with the host's separator); one that can't be resolved exceeds it.
     if (
       p.userIds.some((id) => !controller.userIds.includes(id)) ||
       p.lanes.some((lane) => !controller.lanes.includes(lane)) ||
       p.credentialIds.some((id) => !controller.credentialIds.includes(id)) ||
-      p.cwdRoots.some(
-        (root) =>
-          !controller.cwdRoots.some((allowed) => {
-            const rel = relative(realpathSync(allowed), realpathSync(root));
-            return rel === "" || (!isAbsolute(rel) && rel !== ".." && !rel.startsWith("../"));
-          }),
-      )
+      p.cwdRoots.some((root) => {
+        let real: string;
+        try {
+          real = realpathSync(root);
+        } catch {
+          return true;
+        }
+        return !controller.cwdRoots.some((allowed) => underCwdRoot(allowed, real));
+      })
     )
       throw new ExecutorError("grant_scope_exceeded");
     const hash = digest(grant),

@@ -59,6 +59,11 @@ type Generation = {
   refused: { reason: string; since: number; stale: boolean; logged: boolean } | null;
   /** It is being retired: its authority is no longer renewed. */
   retiring?: boolean;
+  /** Where its adapter may start commands, as its last registration granted
+   * it: every start directory (`keeperStartDirectories`), or the root's file
+   * system alone where its keeper was started for another working directory
+   * (`register`). */
+  grantRoots: string[];
 };
 
 export const PersonalWorkerGrant = z
@@ -263,6 +268,32 @@ export function agentSearchPath(cliDirectory: string, environment: Record<string
   return { PATH: [cliDirectory, ...AGENT_COMMAND_DIRECTORIES].join(":") };
 }
 
+/**
+ * Where a personal keeper lets commands start: its principals' `cwdRoots`.
+ * The keeper admits a command only in a directory under one of them, by real
+ * paths, and the controller's bound what the worker may grant its adapter, the
+ * principal every command starts with, so the list says deliberately where the
+ * worker runs things. It holds the root's file system, anywhere, as it always
+ * has: `/` on macOS and Linux, the root's drive on Windows. A remote's working
+ * directory elsewhere (on another drive, a `subst` or mapped drive, or a
+ * share) is added itself, not its drive: commands may start there or in a
+ * folder under it, and nowhere else there. `paths` is the platform's path
+ * module.
+ */
+export function keeperStartDirectories(root: string, cwd?: string, paths: path.PlatformPath = path): string[] {
+  const hostRoot = paths.parse(paths.resolve(root)).root;
+  if (cwd === undefined) return [hostRoot];
+  const directory = paths.resolve(cwd);
+  // From a root, `relative` answers an absolute path only for another drive or share.
+  return paths.isAbsolute(paths.relative(hostRoot, directory)) ? [hostRoot, directory] : [hostRoot];
+}
+
+/** What an agent or a person reads when the worker's keeper refuses to start
+ * a command in the remote's working directory (`forbidden_cwd`). */
+export function startDirectoryRefusalMessage(cwd: string) {
+  return `Nothing was started: this remote's keeper doesn't let commands start in ${cwd}, the remote's working directory, which isn't among the folders it was started for. Stop the remote and start it again to give it a keeper for this working directory; stopping it ends the commands it still runs.`;
+}
+
 /** The keeper process that owns a personal client's shells and PTYs, and the
  * authority this worker process holds over it. Shared by a worker with a
  * workspace and a remote: both run every command through it, so its
@@ -272,7 +303,7 @@ export function agentSearchPath(cliDirectory: string, environment: Record<string
  * Agents' shells get the worker's bundled CLI in `<root>/bin` as `otti`
  * (`agentOttiWrapper`), and only as `otti`; on
  * Windows also as `otti.cmd` (`agentOttiCmdWrapper`). `cwd`: a remote's
- * working directory, whose drive commands may start on too (Windows). */
+ * working directory, where its commands start (`keeperStartDirectories`). */
 export async function openPersonalExecutorHost(options: {
   root: string;
   grant: PersonalWorkerGrant;
@@ -291,9 +322,9 @@ export async function openPersonalExecutorHost(options: {
   )
     throw new Error("Invalid personal worker grant");
   const credentialsRoot = path.join(root, "credentials"), hostRoot = path.parse(root).root;
-  // Where commands may start: anywhere on the host, which on Windows is each
-  // drive's root, the root's and the remote's working directory's.
-  const cwdRoots = [...new Set([hostRoot, ...(options.cwd ? [path.parse(path.resolve(options.cwd)).root] : [])])];
+  // Where commands may start: what every keeper this process starts allows,
+  // and what it grants its adapter where the keeper allows it.
+  const cwdRoots = keeperStartDirectories(root, options.cwd);
   privateDirectory(credentialsRoot);
   const token = await personalExecutorToken(root, grant),
     controllerId = `controller-${createHash("sha256").update(grant.instanceId).digest("hex").slice(0, 24)}`,
@@ -345,7 +376,7 @@ export async function openPersonalExecutorHost(options: {
         ],
       },
     });
-    return { name, socketPath, controller, keeper, client: null, hello: null, renewal: null, nextGrant: null, refused: null };
+    return { name, socketPath, controller, keeper, client: null, hello: null, renewal: null, nextGrant: null, refused: null, grantRoots: cwdRoots };
   }
 
   let generations = readKeeperGenerations(root);
@@ -470,9 +501,9 @@ export async function openPersonalExecutorHost(options: {
       .update(await fs.readFile(new URL(import.meta.url)))
       .digest("hex");
     /** The grant the keeper registers for a lease's adapter: the identity the
-     * server minted, the artifact this process attests and the controller's
-     * own scope. */
-    const adapterGrant = (next: PersonalWorkerGrant): AdapterGrant => ({
+     * server minted, the artifact this process attests and the scope `register`
+     * gives it: where it may start commands. */
+    const adapterGrant = (next: PersonalWorkerGrant, startRoots: string[]): AdapterGrant => ({
       installationId: grant.installationId,
       workerId: grant.workerFence.resourceId,
       hello: next.workerHello,
@@ -483,11 +514,28 @@ export async function openPersonalExecutorHost(options: {
         ownerId: next.workerHello.instanceId,
         tokenHash: tokenHash(token),
         userIds: [grant.userId],
-        cwdRoots: [hostRoot],
+        cwdRoots: startRoots,
         lanes: ["general", "utility"],
         credentialIds: [],
       },
     });
+    /** Registers the adapter's grant with a generation's keeper, or restates
+     * it: every start directory. A keeper that an earlier start of this remote
+     * left running for another working directory refuses this one
+     * (`grant_scope_exceeded`: its controller was not given it). Its adapter
+     * then gets the root's file system alone, which every keeper allows, and
+     * answers for the processes it runs, while a successor starts new commands
+     * (after the first renewal, below). */
+    async function register(generation: Generation, next: PersonalWorkerGrant) {
+      try {
+        await generation.controller.registerAdapter(adapterGrant(next, cwdRoots));
+        generation.grantRoots = cwdRoots;
+      } catch (error) {
+        if (!(error instanceof ExecutorError && error.code === "grant_scope_exceeded") || cwdRoots.length === 1) throw error;
+        await generation.controller.registerAdapter(adapterGrant(next, [hostRoot]));
+        generation.grantRoots = [hostRoot];
+      }
+    }
     /** Gives a generation's keeper the authority of the adapter `next` names.
      *
      * The server mints a worker's adapter from the admitted release, and the
@@ -520,7 +568,7 @@ export async function openPersonalExecutorHost(options: {
         throw new ExecutorError("adapter_retired", `The keeper retired this worker's adapter of release ${releaseId} when the worker left that release, and a retired adapter never serves again: the worker takes work again once the server admits another release.`);
       if (known) {
         await controller.setAuthority(next.workerFence, next.leaseExpiresAt);
-        await controller.registerAdapter(adapterGrant(next));
+        await register(generation, next);
         return;
       }
       // The keeper would refuse the registration: it never retires anything for it.
@@ -528,7 +576,7 @@ export async function openPersonalExecutorHost(options: {
         throw new ExecutorError("grant_identity_conflict", `The keeper bound release ${releaseId} to another adapter of this worker, so it cannot register the one the server granted: the worker takes work again once the server admits another release.`);
       for (const adapter of adapters)
         if (adapter.state === "registered" && adapter.ownerId !== status.authority?.fence.ownerId) await controller.retireAdapter(adapter.principalId);
-      await controller.registerAdapter(adapterGrant(next));
+      await register(generation, next);
       await controller.setAuthority(next.workerFence, next.leaseExpiresAt);
     }
     /** Renews one generation's authority with `next`: the adapter's grant
@@ -841,6 +889,12 @@ export async function openPersonalExecutorHost(options: {
     }, KEEPER_MAINTENANCE_MS);
     maintenance.unref?.();
     await renew(grant);
+    // An adopted keeper that an earlier start left running for another working
+    // directory starts no command in this one: a successor does, and it keeps
+    // the processes it runs. Where none can start, the remote refuses commands
+    // and says why (`startDirectoryRefusalMessage`).
+    if (current.grantRoots.length < cwdRoots.length && (await succeed(`keeper ${current.keeper.pid} was started for another working directory than ${options.cwd}`)))
+      await renew(grant);
     /** An earlier generation's client once its keeper took this process's
      * authority: right after a start its renewal is still in flight, and a
      * request about one of its runs waits for it, at most
