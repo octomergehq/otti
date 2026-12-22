@@ -5,7 +5,7 @@ import { z } from "zod";
  * use, lowest first. A model accepts some of them, in this order, and r5d
  * sends the chosen one with every request in its connection kind's own
  * parameter; a model without efforts (a pinned ID such as
- * `claude-opus-5-5-max`) takes none. The names follow the providers' own
+ * `claude-opus-5-6-max`) takes none. The names follow the providers' own
  * parameters: OpenAI `none`…`xhigh`, Anthropic and Bedrock `low`…`max`.
  */
 export const MODEL_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;

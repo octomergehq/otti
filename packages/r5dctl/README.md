@@ -996,7 +996,7 @@ sessions stopped together, what `--group all` does to each and why one can't con
 ```bash
 otti -p my-project session start --worker WORKER_LABEL --worktree main "Explore the failure"
 otti -p my-project session start --worker WORKER_LABEL --new-worktree fix/tests --source worktree:main \
-  --model claude-opus-5-5 --effort high -f "Fix the failing tests"
+  --model claude-opus-5-6 --effort high -f "Fix the failing tests"
 otti session start --workspace "Check which workers are connected and summarize disk usage"
 otti session prompt --delivery steer SESSION_ID "Also check the migration"
 otti session prompt --kind report PARENT_SESSION_ID "Previs 2 is rendered: renders/previs-2.mp4"
