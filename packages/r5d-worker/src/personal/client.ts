@@ -857,6 +857,9 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     // Uploads its agents' command output once a command ended, while the
     // server announces that it keeps it (`commandOutput`).
     [COMMAND_OUTPUT_UPLOAD_CAPABILITY]: true,
+    // A remote request's `release`: a run whose processes could not be
+    // confirmed stopped is released on request (`otti ps release`).
+    [RUN_RELEASE_CAPABILITY]: true,
   } as Record<string, boolean> : { [ARTIFACT_TRANSFER_FAST_CHUNKS_CAPABILITY]: true, [ARTIFACT_TRANSFER_LARGE_CHUNKS_CAPABILITY]: true, transientReads: true, workerState: true, updateClis: true, durableWorkspace: true, fileWalk: true, fileSearch: true, agentFileReads: true, gitReceipts: true, publishReceipts: true, workerDrain: true, [CLIENT_CUTOVER_CAPABILITY]: true, [CLIENT_REGISTRY_CAPABILITY]: true, [TERMINAL_STREAM_CAPABILITY]: true, artifactTransfers: true, ownedArtifacts: true, artifactSource: true, artifactSync: true, artifactZstd: ARTIFACT_ZSTD_SUPPORTED,
     // Applies the command slots its owner chooses and reports its load.
     [WORKER_COMMAND_SLOTS_CAPABILITY]: true,

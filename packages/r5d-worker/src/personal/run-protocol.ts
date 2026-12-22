@@ -74,8 +74,8 @@ export type PersonalRunRequest = z.infer<typeof PersonalRunRequest>;
 export const RUN_REQUESTS_CAPABILITY = "runRequests";
 /** The capability a worker reports when it releases a run whose processes
  * could not be confirmed stopped: `processRelease` for a terminal
- * request, `release` for a `kind: "run"` one. The server sends neither to a
- * worker without it. */
+ * request, `release` for a `kind: "run"` one, and a remote `release` for a
+ * `kind: "remote"` one. The server sends none of them to a worker without it. */
 export const RUN_RELEASE_CAPABILITY = "runRelease";
 /** The capability a worker reports when a run request's `poll` takes
  * `ordered` and `tail`: the output in the order it was written, which its

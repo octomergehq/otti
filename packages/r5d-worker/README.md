@@ -167,7 +167,8 @@ start repairs those records too, for a root moved by hand.
 `otti-worker start --remote --label <label> [--cwd <dir>]` connects a machine as a remote: the same keeper,
 registration, updates and terminal stream, but no workspace. Agents run commands and file tools there with their
 `worker` parameter while the conversation stays on its worker; the Shell page opens terminals there. Commands,
-terminals and relative paths start in `--cwd`, else the home directory.
+terminals and relative paths start in `--cwd`, else the home directory. `otti ps` lists, inspects, stops and releases
+its commands and terminals as a worker's.
 
 What its shells and terminals receive follows its sign-in: with Full access, what a worker's get; with Remote with
 secrets (`auth --remote --secrets`), your account and project environment, secret files, GitHub token, git keys and

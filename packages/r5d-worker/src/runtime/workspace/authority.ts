@@ -232,6 +232,14 @@ const RELEASE_REFUSALS: Record<string, string> = {
   stale_fence: "The worker's executor authority changed before the release was accepted; nothing was released. Try again.",
   executor_unavailable: "The executor is shutting down, or an earlier keeper of this worker that holds the run does not answer yet; nothing was released. Try again.",
 };
+/** A release's refusal by the executor as its caller's error, with the reason it can act on: every refusal is
+ * definite, since nothing was released; null for a release whose outcome is unknown. A remote's releases answer the
+ * same way. */
+export function definiteReleaseRefusal(error: unknown): WorkspaceError | null {
+  return error instanceof ExecutorError && error.code !== "transport_outcome_unknown"
+    ? new WorkspaceError(error.code, RELEASE_REFUSALS[error.code] ?? `The worker's keeper refused the release (${error.code}); nothing was released.`, true)
+    : null;
+}
 /** `reconcileAction`'s request: the blocked control and, for a write, a
  * receipt of its run recorded before the write was issued. The run itself is
  * the request's run identity. */
@@ -4177,9 +4185,7 @@ export class WorkspaceAuthority {
       try {
         result = await route.client.release({ ...run, fence: route.workerFence });
       } catch (error) {
-        if (error instanceof ExecutorError && error.code !== "transport_outcome_unknown")
-          throw new WorkspaceError(error.code, RELEASE_REFUSALS[error.code] ?? `The worker's keeper refused the release (${error.code}); nothing was released.`, true);
-        throw error;
+        throw definiteReleaseRefusal(error) ?? error;
       }
       await this.recordRunState(b, run.operationId, result.receipt);
       return result;

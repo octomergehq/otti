@@ -10,7 +10,7 @@ import { selectWorkerShell, shellCommandProblem, shellName, ShellName, WINDOWS_S
 import { currentLockProcess, lockProcessRunning, type LockProcess } from "@ricsam/r5d-api/client-update";
 import { WorkerStateSnapshot } from "@ricsam/r5d-api/worker-state";
 import type { WorkerRemovalProblem } from "@ricsam/r5d-api/worker-removal";
-import { ExecutorError, EXECUTOR_PTY_CAPABILITY, EXECUTOR_TERMINAL_CAPABILITY, EXECUTOR_WINDOWS_SHELLS_CAPABILITY, isDefiniteStartRejection, isStartDirectoryRefusal, ShellPayload, WINDOWS_SHELLS_UNSUPPORTED_MESSAGE, type PollResult, type RunReceipt } from "../runtime/protocol";
+import { ExecutorError, EXECUTOR_PTY_CAPABILITY, EXECUTOR_TERMINAL_CAPABILITY, EXECUTOR_WINDOWS_SHELLS_CAPABILITY, isDefiniteStartRejection, isStartDirectoryRefusal, ShellPayload, WINDOWS_SHELLS_UNSUPPORTED_MESSAGE, type PollResult, type ReleaseResult, type RunReceipt } from "../runtime/protocol";
 import { interactiveShellArgv } from "../runtime/shell-command";
 import { terminalsUnavailableReason } from "../runtime/pty-support";
 import { privateDirectory, renamePatiently } from "../runtime/storage";
@@ -23,7 +23,7 @@ import { readAgentFile, listAgentDirectory, agentFileError } from "../runtime/wo
 import { walkDirectoryTree } from "../runtime/workspace/walk";
 import { searchDirectoryTree } from "../runtime/workspace/search";
 import { durableJson, readHostRegular, readRegular } from "../runtime/workspace/files";
-import { definiteControlRefusal, fileToolWriteRefusal } from "../runtime/workspace/authority";
+import { definiteControlRefusal, definiteReleaseRefusal, fileToolWriteRefusal } from "../runtime/workspace/authority";
 import { RESERVED_ARTIFACT_ENV } from "../runtime/workspace/artifacts";
 import { isPortablePath, PORTABLE_ROOT, portablePath, refuseRetiredPortableRoot } from "../runtime/workspace/portable-paths";
 import { commandLimitMessage, keeperRefusalMessage, openPersonalExecutorHost, PersonalWorkerGrant, startDirectoryRefusalMessage, TERMINAL_LANE, terminalLimitMessage, terminalOpenPayload } from "./executor-host";
@@ -456,6 +456,22 @@ export async function openPersonalRemoteRuntime(options: {
             // journal boundary.
             throw definiteControlRefusal(error) ?? error;
           }
+        });
+      case "release":
+        // A run whose processes could not be confirmed stopped, on its user's
+        // explicit request (`otti ps release`): it frees its slot. A release
+        // changes nothing a repeat would undo, and every refusal is definite.
+        return track(async () => {
+          const run = RunRef.parse(command.run);
+          ownedRun(sessionId, run.operationId);
+          let result: ReleaseResult;
+          try {
+            result = await host.client.release(runIdentity(sessionId, run.operationId));
+          } catch (error) {
+            throw definiteReleaseRefusal(error) ?? error;
+          }
+          recordReceipt(result.receipt);
+          return result;
         });
       case "read": {
         const target = resolvePath(command.path), display = displayPath(target);
