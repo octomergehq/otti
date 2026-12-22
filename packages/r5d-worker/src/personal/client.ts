@@ -23,6 +23,7 @@ import { EXECUTOR_CAPABILITY, ExecutorError } from "../runtime/protocol";
 import { openPersonalWorkerRuntime, PersonalWorkerGrant, type PersonalWorkerRuntime } from "./runtime";
 import { openPersonalRemoteRuntime, type PersonalRemoteRuntime } from "./remote";
 import { personalExecutorSocketPath } from "./executor-host";
+import { inWindowsKeeperFolder, prepareWindowsKeeperFolder } from "./keeper-socket";
 import { deleteWorkerData, interruptedRemoval, REMOVAL_MARKER, writeRemovalMarker, type DataDeletion, type RemovalMarker } from "./removal";
 import { FRONT_DOOR_UPDATE_COMMANDS, installCliUpdate, R5D_UPDATE_COMMANDS } from "../cli-update";
 import { WorkspaceError } from "../runtime/workspace/contracts";
@@ -397,12 +398,15 @@ export function parsePersonalWorkerOptions(
   const root = resolvePersonalWorkerRoot(values.root, environment, personalWorkerKey(connection.origin, label), (link) => {
     stateLink = link;
   });
-  // A Windows keeper's socket is `<root>\personal\<key>.sock`, and AF_UNIX
-  // takes at most WINDOWS_SOCKET_PATH_MAX bytes of path there: a longer root
-  // is refused before anything registers.
+  // A Windows keeper's socket takes at most WINDOWS_SOCKET_PATH_MAX bytes of
+  // path: `<root>\personal\<key>.sock`, or a socket in this account's folder
+  // in %ProgramData% when that is longer (keeper-socket.ts). A socket that fits
+  // neither, or a folder there that isn't this account's alone, is refused
+  // before anything registers.
   if (process.platform === "win32") {
     try {
-      personalExecutorSocketPath(personalWorkerStateDirectory({ baseUrl: connection.origin, label, root }));
+      const socketPath = personalExecutorSocketPath(personalWorkerStateDirectory({ baseUrl: connection.origin, label, root }));
+      if (inWindowsKeeperFolder(socketPath)) prepareWindowsKeeperFolder();
     } catch (error) {
       throw new WorkerSettingError(error instanceof Error ? error.message : String(error));
     }

@@ -126,6 +126,11 @@ server, its workspace (`workspace/<installation>`, which agents' shells get as `
 repositories (`workspace-authority/<installation>`). A root is used at its real path, so a root that is a symbolic
 link works.
 
+On Windows the keeper's socket is in the root too (`personal\<key>.sock`), unless its path would be longer than the
+107 bytes Windows takes for one, as in a profile folder with a long name: then it is in a folder of your account's own
+in `%ProgramData%` (`otti-<16 hex digits>`), which only your account, SYSTEM and Administrators can open. Only the
+socket goes there, while the keeper runs; the state stays in the root.
+
 `otti-worker move --to <dir>` moves a stopped worker's root, with everything in it, to another directory on the same
 file system and mount, and the worker keeps its identity and workspace there:
 

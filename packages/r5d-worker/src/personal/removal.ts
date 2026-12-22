@@ -4,6 +4,7 @@ import path from "node:path";
 import { z } from "zod";
 import { readPrivateJson, renamePatiently } from "../runtime/storage";
 import { durableJson, removeTree } from "../runtime/workspace/files";
+import { windowsKeeperFolderSockets } from "./keeper-socket";
 
 /**
  * The end of a worker's removal from its account:
@@ -110,13 +111,13 @@ async function deleteMarkerLast(target: string): Promise<unknown> {
 
 /**
  * Deletes a worker's data directory and what an earlier removal left of it
- * (its renamed copies), and on Windows the keepers' sockets beside it
- * (`<key>.sock` and a later generation's `<key>-<n>.sock`,
- * `keeperSocketPath`), which belong to no other
- * worker. `personal/` and the root above it go too when nothing else is left
- * in them: other workers on the same root (another label, another server)
- * keep theirs, and nothing outside them is touched. Never throws: what could
- * not be deleted is the answer.
+ * (its renamed copies), and on Windows the keepers' sockets, which belong to
+ * no other worker: beside it (`<key>.sock` and a later generation's
+ * `<key>-<n>.sock`), and those in this account's folder in %ProgramData%
+ * (`keeperSocketPath`). `personal/` and the root above it go too when nothing
+ * else is left in them, and so does that folder: other workers on the same
+ * root (another label, another server) keep theirs, and nothing outside them
+ * is touched. Never throws: what could not be deleted is the answer.
  */
 export async function deleteWorkerData(directory: string): Promise<DataDeletion> {
   const parent = path.dirname(directory), name = path.basename(directory);
@@ -136,10 +137,20 @@ export async function deleteWorkerData(directory: string): Promise<DataDeletion>
     if (failure && !leftover) leftover = { path: target, detail: failureLine(failure) };
   }
   if (process.platform === "win32") {
-    // Every keeper generation's socket (`keeperSocketPath`): `<key>.sock`, `<key>-<n>.sock`.
-    const sockets = await fs.readdir(parent).catch(() => [] as string[]);
-    for (const socket of sockets.filter((entry) => entry.startsWith(name) && /^(?:-[1-9][0-9]{0,5})?\.sock$/.test(entry.slice(name.length))))
-      await fs.rm(path.join(parent, socket), { force: true }).catch(() => undefined);
+    // Every keeper generation's socket (`keeperSocketPath`): `<name>.sock`, `<name>-<n>.sock`.
+    const places = [{ folder: parent, name }];
+    try {
+      places.push(windowsKeeperFolderSockets(directory));
+    } catch {
+      // Windows can't say which account this is: no folder of its own to look in.
+    }
+    for (const place of places) {
+      const sockets = await fs.readdir(place.folder).catch(() => [] as string[]);
+      for (const socket of sockets.filter((entry) => entry.startsWith(place.name) && /^(?:-[1-9][0-9]{0,5})?\.sock$/.test(entry.slice(place.name.length))))
+        await fs.rm(path.join(place.folder, socket), { force: true }).catch(() => undefined);
+    }
+    // The account's folder, when no other root's sockets are in it.
+    if (places[1]) await fs.rmdir(places[1].folder).catch(() => undefined);
   }
   // Only empty directories: rmdir deletes nothing else, and the first one
   // that holds something keeps the one above it too.

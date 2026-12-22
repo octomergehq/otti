@@ -3,9 +3,10 @@
  * (`bun:ffi`), which loads Windows DLLs: what a process runs (its command
  * line and executable), when it started, whether it still runs and how it
  * exited; the processes of this machine; which boot this is; who owns a file
- * and who may access it; which process is in front, and letting another come
- * to the front; whether anyone sees this session's desktop; and the job
- * objects and consoles a native Windows remote runs its commands in.
+ * and who may access it, and a directory only this account may enter; which
+ * process is in front, and letting another come to the front; whether anyone
+ * sees this session's desktop; and the job objects and consoles a native
+ * Windows remote runs its commands in.
  *
  * Elsewhere, and under Node, nothing here loads: `loadWindowsNative` answers
  * false and the other functions throw. The functions are synchronous, as the
@@ -28,6 +29,7 @@ const KERNEL32 = {
   QueryFullProcessImageNameW: { args: ["ptr", "u32", "ptr", "ptr"], returns: "i32" },
   K32EnumProcesses: { args: ["ptr", "u32", "ptr"], returns: "i32" },
   LocalFree: { args: ["ptr"], returns: "ptr" },
+  CreateDirectoryW: { args: ["ptr", "ptr"], returns: "i32" },
   CreateJobObjectW: { args: ["ptr", "ptr"], returns: "ptr" },
   OpenJobObjectW: { args: ["u32", "i32", "ptr"], returns: "ptr" },
   AssignProcessToJobObject: { args: ["ptr", "ptr"], returns: "i32" },
@@ -493,18 +495,11 @@ const SDDL_REVISION_1 = 1;
  * joined: whoever made it controls it.
  */
 export function windowsCreateJob(name: string): WindowsHandle {
-  const { kernel32, advapi32 } = loaded();
-  const descriptor = new BigUint64Array(1);
+  const { kernel32 } = loaded();
   // P: no entries inherited from above; GA: every right; SY: SYSTEM.
-  if (!advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(wide(`D:P(A;;GA;;;${windowsUserSid()})(A;;GA;;;SY)`), SDDL_REVISION_1, descriptor, null))
-    throw new WindowsApiError("ConvertStringSecurityDescriptorToSecurityDescriptor", kernel32.GetLastError());
+  const descriptor = securityDescriptor(`D:P(A;;GA;;;${windowsUserSid()})(A;;GA;;;SY)`);
   try {
-    // SECURITY_ATTRIBUTES: { DWORD nLength; LPVOID lpSecurityDescriptor; BOOL bInheritHandle }, 24 bytes on 64-bit Windows.
-    const attributes = new Uint8Array(24);
-    const view = new DataView(attributes.buffer);
-    view.setUint32(0, 24, true);
-    view.setBigUint64(8, descriptor[0]!, true);
-    const job = kernel32.CreateJobObjectW(attributes, wide(name));
+    const job = kernel32.CreateJobObjectW(securityAttributes(descriptor), wide(name));
     const code = kernel32.GetLastError();
     if (!job) throw new WindowsApiError(`CreateJobObject(${name})`, code);
     if (code === ERROR_ALREADY_EXISTS) {
@@ -513,8 +508,50 @@ export function windowsCreateJob(name: string): WindowsHandle {
     }
     return job;
   } finally {
-    kernel32.LocalFree(address(descriptor[0]!));
+    kernel32.LocalFree(address(descriptor));
   }
+}
+
+/**
+ * Creates the directory `directory` with an access list of its own that lets only this account, SYSTEM and
+ * Administrators in, which everything made inside it takes too: private wherever it is, also in a directory every
+ * account may add to, such as `%ProgramData%`, where a directory made otherwise lets every account read it. Answers
+ * false, changing nothing, when something exists at that path already: its caller checks whose it is and what it
+ * lets in. Throws a WindowsApiError otherwise (3: the directory above it is missing; 5: this account may not add one
+ * there).
+ */
+export function windowsCreatePrivateDirectory(directory: string): boolean {
+  const { kernel32 } = loaded();
+  // P: no entries inherited from above; OICI: passed on to the files and directories inside it; FA: every right on a
+  // file or directory; SY: SYSTEM; BA: Administrators.
+  const descriptor = securityDescriptor(`D:P(A;OICI;FA;;;${windowsUserSid()})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`);
+  try {
+    if (kernel32.CreateDirectoryW(wide(directory), securityAttributes(descriptor))) return true;
+    const code = kernel32.GetLastError();
+    if (code === ERROR_ALREADY_EXISTS) return false;
+    throw new WindowsApiError(`CreateDirectory(${directory})`, code);
+  } finally {
+    kernel32.LocalFree(address(descriptor));
+  }
+}
+
+/** The security descriptor `sddl` describes, in memory its caller frees with LocalFree. */
+function securityDescriptor(sddl: string): bigint {
+  const { kernel32, advapi32 } = loaded();
+  const descriptor = new BigUint64Array(1);
+  if (!advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(wide(sddl), SDDL_REVISION_1, descriptor, null))
+    throw new WindowsApiError("ConvertStringSecurityDescriptorToSecurityDescriptor", kernel32.GetLastError());
+  return descriptor[0]!;
+}
+
+/** A SECURITY_ATTRIBUTES with `descriptor` and handles not inherited: { DWORD nLength; LPVOID lpSecurityDescriptor;
+ * BOOL bInheritHandle }, 24 bytes on 64-bit Windows. */
+function securityAttributes(descriptor: bigint): Uint8Array {
+  const attributes = new Uint8Array(24);
+  const view = new DataView(attributes.buffer);
+  view.setUint32(0, 24, true);
+  view.setBigUint64(8, descriptor, true);
+  return attributes;
 }
 
 /** The named job `name` with `access`, or null when no job has that name: it

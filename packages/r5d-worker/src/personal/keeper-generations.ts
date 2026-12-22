@@ -5,7 +5,7 @@ import { z } from "zod";
 import { syncDirectory } from "@ricsam/r5d-api/private-access";
 import type { OperationEnvelope } from "@ricsam/r5d-api/runtime-protocol";
 import type { ExecutorStreamHandlers, HostExecutorClient } from "../runtime/client";
-import { EXECUTOR_DISCARD_CAPABILITY, EXECUTOR_OUTPUT_BATCHED_CAPABILITY, ExecutorError, WINDOWS_SOCKET_PATH_MAX, type DiscardResult, type RunIdentity, type StopReason } from "../runtime/protocol";
+import { EXECUTOR_DISCARD_CAPABILITY, EXECUTOR_OUTPUT_BATCHED_CAPABILITY, ExecutorError, type DiscardResult, type RunIdentity, type StopReason } from "../runtime/protocol";
 import { readPrivateJson, renamePatiently } from "../runtime/storage";
 
 /**
@@ -26,7 +26,8 @@ import { readPrivateJson, renamePatiently } from "../runtime/storage";
  * `<root>/executor` is the first generation and a successor is
  * `<root>/executor-<n>`. `<root>/executor-generations.json` names the current
  * one and the earlier ones the worker still keeps, newest first; without it,
- * `executor` is the only one. An earlier generation whose keeper of this
+ * `executor` is the only one. Each generation's keeper listens on a socket of
+ * its own (keeper-socket.ts). An earlier generation whose keeper of this
  * release holds no run any more (every run's output went to the server and
  * was forgotten, `discard`) is retired: its keeper stops, the file no longer
  * names it, and its directory is deleted (executor-host.ts).
@@ -97,23 +98,6 @@ export function writeKeeperGenerations(root: string, generations: KeeperGenerati
 export function nextKeeperGeneration(generations: KeeperGenerations): string {
   const numbers = [generations.current, ...generations.previous].map((name) => (name === FIRST_KEEPER_GENERATION ? 0 : Number(name.slice("executor-".length))));
   return `executor-${Math.max(...numbers) + 1}`;
-}
-
-/** Where a generation's keeper listens. On macOS and Linux, `<state>/<generation>/
- * executor.sock`. On Windows AF_UNIX takes at most 107 bytes of path, which
- * that layout exceeds for many roots (117 for a root in `%LOCALAPPDATA%\…`),
- * so the socket is `<root>\personal\<worker key>.sock` beside the worker's
- * state directory, in the root's private directory as well, and a later
- * generation's `<worker key>-<n>.sock`. */
-export function keeperSocketPath(stateRoot: string, generation: string = FIRST_KEEPER_GENERATION): string {
-  if (process.platform !== "win32") return path.join(stateRoot, generation, "executor.sock");
-  const suffix = generation === FIRST_KEEPER_GENERATION ? "" : generation.slice("executor".length);
-  const socketPath = path.join(path.dirname(stateRoot), `${path.basename(stateRoot)}${suffix}.sock`);
-  if (Buffer.byteLength(socketPath) > WINDOWS_SOCKET_PATH_MAX)
-    throw new Error(
-      `The keeper's socket ${socketPath} is ${Buffer.byteLength(socketPath)} bytes long, and Windows takes at most ${WINDOWS_SOCKET_PATH_MAX}: start the remote with a shorter --root (at most ${WINDOWS_SOCKET_PATH_MAX - (Buffer.byteLength(socketPath) - Buffer.byteLength(path.dirname(path.dirname(stateRoot))))} bytes).`,
-    );
-  return socketPath;
 }
 
 /** A keeper's state directory, by its configuration file in a command line:

@@ -307,9 +307,9 @@ export const ExecutorConfig = z
     releaseId: RuntimeId,
     stateDir: absolutePath,
     /** Where the executor listens: `<stateDir>/executor.sock` when absent. A
-     * native Windows remote names a shorter path (`executorSocketPath`):
-     * AF_UNIX takes at most 107 bytes there, and Bun has no way around that
-     * on Windows. Only a Windows worker sends it. */
+     * native Windows remote names a shorter path (`keeperSocketPath` in
+     * personal/keeper-socket.ts): AF_UNIX takes at most 107 bytes there, and
+     * Bun has no way around that on Windows. Only a Windows worker sends it. */
     socketPath: absolutePath.optional(),
     /** Private immutable credential snapshots the personal worker materializes (`installCredentials` in `personal/executor-host.ts`). */
     productCredentialDirectory: absolutePath.optional(),

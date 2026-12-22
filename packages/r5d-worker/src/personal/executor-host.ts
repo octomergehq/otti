@@ -14,7 +14,6 @@ import { othersMayChange } from "@ricsam/r5d-api/private-access";
 import { GitIdentity, ProjectGitAttribution } from "../runtime/workspace/git-identity";
 import { openPersonalKeeper, type PersonalKeeper } from "./keeper";
 import {
-  keeperSocketPath,
   missingKeeperCapabilities,
   nextKeeperGeneration,
   readKeeperGenerations,
@@ -22,6 +21,7 @@ import {
   writeKeeperGenerations,
   type KeeperGenerations,
 } from "./keeper-generations";
+import { keeperSocketPath, prepareKeeperSocketDirectory } from "./keeper-socket";
 import { untrustedPackageFile } from "./cli-entrypoint";
 import { WORKER_LOG } from "../log-prefix";
 
@@ -242,7 +242,7 @@ export function msysPath(windowsPath: string): string {
 }
 
 /** Where a personal keeper listens: the first generation's socket
- * (`keeperSocketPath` in keeper-generations.ts, which names every
+ * (`keeperSocketPath` in keeper-socket.ts, which names every
  * generation's). */
 export function personalExecutorSocketPath(stateRoot: string): string {
   return keeperSocketPath(stateRoot);
@@ -309,8 +309,9 @@ export async function openPersonalExecutorHost(options: {
    * idle one replaced, a missing one started (keeper.ts). */
   async function openGeneration(name: string): Promise<Generation> {
     const socketPath = keeperSocketPath(root, name);
-    // The Windows socket sits beside the state directory, in the root's own private directory.
-    if (process.platform === "win32") privateDirectory(path.dirname(socketPath));
+    // On Windows the socket is beside the state directory, in the root's own private directory, or in this
+    // account's folder in %ProgramData% when that path would be too long (keeper-socket.ts).
+    prepareKeeperSocketDirectory(socketPath);
     const controller = new HostExecutorClient({
       socketPath,
       principalId: controllerId,
@@ -700,13 +701,14 @@ export async function openPersonalExecutorHost(options: {
      */
     let maintaining = false;
     const order = (name: string) => generations.previous.indexOf(name);
-    /** Retired generations' sockets beside the root (Windows) whose deletion
-     * failed, tried again every pass. */
+    /** Retired generations' sockets (Windows, where they are outside the
+     * generations' directories: keeper-socket.ts) whose deletion failed,
+     * tried again every pass. */
     const retiredSockets = new Set<string>();
     /** Deletes a retired generation's directory: renamed aside first
      * (`RETIRED_GENERATION_PREFIX`), so that a deletion that does not finish
      * is finished by a later pass, whichever process makes it. On Windows
-     * its socket beside the root goes too. */
+     * its socket goes too. */
     function removeGenerationFiles(name: string) {
       const aside = path.join(root, `${RETIRED_GENERATION_PREFIX}${name}-${randomBytes(4).toString("hex")}`);
       try {
@@ -746,7 +748,7 @@ export async function openPersonalExecutorHost(options: {
      * was forgotten once its output was with the server
      * (`personal/command-output.ts`). Its keeper stops, the generations file
      * stops naming it (made durable before anything is deleted), and its
-     * directory is deleted (on Windows also its socket beside the root).
+     * directory is deleted (on Windows also its socket).
      * Answers whether it retired it. A keeper that does not stop is opened
      * again by the next pass, and a file that cannot be written leaves the
      * generation named, to be retired by a later pass: nothing of it is
