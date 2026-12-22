@@ -7117,7 +7117,7 @@ function formatSessionChoiceLines(session: R5dctlCommandResponse): string[] {
     if (group.sessions.length > STOPPED_GROUP_LISTED) lines.push(`      and ${group.sessions.length - STOPPED_GROUP_LISTED} more (--json lists every one)`);
     lines.push(
       "    --group this continues only this one, and it reads that the others stay stopped.",
-      "    session resume needs it, and so do session prompt, answer-questions, answer-env-request and dismiss-request while a Stop holds the session.",
+      "    session resume needs it, and so do session prompt, answer-questions, answer-env-request and dismiss-request while a Stop holds the session or when a safety check stopped it.",
     );
     if (group.requiresToolReplayConfirmation)
       lines.push("    --group all runs interrupted tool calls again: session resume --confirm --group all confirms that, and a prompt or an answer with --group all is refused.");
@@ -7896,6 +7896,12 @@ function assistantNodeText(node: unknown): string | undefined {
   return record?.type === "assistant_message" && typeof record.content === "string" ? record.content : undefined;
 }
 
+/** What a model failure that stopped the session says, as the chat shows it. */
+function modelFailureNodeText(node: unknown): string | undefined {
+  const record = recordValue(node);
+  return record?.type === "user_message" && recordValue(record.modelFailure) && typeof record.content === "string" ? record.content : undefined;
+}
+
 function conversationRevision(read: R5dctlConversationResponse): number {
   const revision = recordValue(read.conversation)?.revision;
   return typeof revision === "number" ? revision : 0;
@@ -8001,6 +8007,13 @@ export async function followR5dctlSession(client: R5dctlFollowClient, sessionId:
         const toolCalls = recordValue(node)?.toolCalls;
         if (Array.isArray(toolCalls) && toolCalls.length > 0) writeErr(`[tools] ${JSON.stringify(toolCalls)}\n`);
       }
+      return;
+    }
+    const stopped = modelFailureNodeText(node);
+    if (stopped !== undefined) {
+      // The text that streamed before it is no answer: the failed response is discarded.
+      writeErr(`${streamedAssistantText ? "\n" : ""}[stopped] ${stopped}\n`);
+      streamedAssistantText = "";
       return;
     }
     if (options.includeTools && nodeType(node) === "tool_result") writeErr(`[tool results] ${JSON.stringify(node)}\n`);

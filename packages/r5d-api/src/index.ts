@@ -1284,6 +1284,10 @@ export type R5dctlSessionObservation = {
       | "interactive_input"
       | "passive";
     action: string;
+    /** `model_failure`: the model provider's safety check stopped the last response, with its token for the policy area
+     * and its explanation, each null when it gave none. A message continues the session; after any other failure
+     * messages wait for a resume. */
+    refusal?: { category: string | null; explanation: string | null };
     incidentId?: string;
     remediationSessionId?: string;
     incidentKind?: string;
