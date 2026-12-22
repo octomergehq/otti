@@ -42,6 +42,7 @@ import {
   EXECUTOR_STREAM_CAPABILITY,
   EXECUTOR_TERMINAL_CAPABILITY,
   EXECUTOR_WINDOWS_SHELLS_CAPABILITY,
+  KEEPER_STORE_FAILED_MESSAGE,
   PROCESS_STOP_GRACE_MS,
   STREAM_CHUNK_BYTES,
   ShellPayload,
@@ -728,12 +729,7 @@ export class HostExecutor {
       }
       // A keeper whose store failed (it could not record a run's output or
       // final state) starts nothing until it is replaced.
-      if (this.poisoned)
-        throw new ExecutorError(
-          "reconciliation_required",
-          "This worker's keeper could not record a process's output or state (its disk may be full or failing), so it starts no new process. Processes already running are unaffected. The worker replaces the keeper the next time it starts with no process running.",
-          true,
-        );
+      if (this.poisoned) throw new ExecutorError("reconciliation_required", KEEPER_STORE_FAILED_MESSAGE, true);
       if (!principal.lanes.includes(payload.lane)) throw new ExecutorError("forbidden_lane");
       // A run whose processes could not be confirmed stopped holds its slot
       // until they are gone or it is released: the keeper never runs

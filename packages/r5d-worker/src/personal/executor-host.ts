@@ -7,7 +7,7 @@ import { AGENT_COMMAND_DIRECTORIES, type KeeperIdentity } from "@ricsam/r5d-api/
 import { CommandSlots, DEFAULT_COMMAND_SLOTS } from "@ricsam/r5d-api/worker-capacity";
 import { HostExecutorClient } from "../runtime/client";
 import { tokenHash } from "../runtime/executor";
-import { EXECUTOR_CAPABILITY, EXECUTOR_CAPACITY_CAPABILITY, EXECUTOR_PIPE_TERMINAL_CAPABILITY, EXECUTOR_RELEASE_CAPABILITY, ExecutorCredential, ExecutorError, type AdapterGrant, type ExecutorStatus } from "../runtime/protocol";
+import { EXECUTOR_CAPABILITY, EXECUTOR_CAPACITY_CAPABILITY, EXECUTOR_PIPE_TERMINAL_CAPABILITY, EXECUTOR_RELEASE_CAPABILITY, ExecutorCredential, ExecutorError, KEEPER_STORE_FAILED_MESSAGE, type AdapterGrant, type ExecutorStatus } from "../runtime/protocol";
 import { privateDirectory, readPrivateJson, removePatiently, renamePatiently } from "../runtime/storage";
 import { environmentName } from "../runtime/host-environment";
 import { othersMayChange } from "@ricsam/r5d-api/private-access";
@@ -140,12 +140,15 @@ function unresolvedSlotsNotice(unresolved: number, kind: "command" | "terminal")
     ? ` One of them is a ${kind} whose processes could not be confirmed stopped: it keeps its slot until they are gone. otti ps list shows it as unresolved; otti ps stop tries to stop it again, and otti ps release --confirm releases it.`
     : ` ${unresolved} of them are ${kind}s whose processes could not be confirmed stopped: each keeps its slot until they are gone. otti ps list shows them as unresolved; otti ps stop tries to stop one again, and otti ps release --confirm releases one.`;
 }
-/** Why a keeper refuses every start (`reconciliation_required`): a current
- * keeper refuses only when its store failed, and its refusal says
- * so; an older one, which the worker keeps while its processes run, also
- * refuses while one of its runs could not be confirmed stopped. */
+/** Why a keeper refuses every start (`reconciliation_required`). A keeper
+ * with `EXECUTOR_RELEASE_CAPABILITY` refuses only when its store failed; its
+ * reply over the socket carries only the code, so its own words
+ * (`KEEPER_STORE_FAILED_MESSAGE`) are given for it, unless the refusal
+ * carries a reason of its own (a repeated start's). An older one, which the
+ * worker keeps while its processes run, also refuses while one of its
+ * processes could not be confirmed stopped. */
 export function keeperRefusalMessage(error: ExecutorError, keeperCapabilities: readonly string[]) {
-  if (keeperCapabilities.includes(EXECUTOR_RELEASE_CAPABILITY) && error.message && error.message !== error.code) return error.message;
+  if (keeperCapabilities.includes(EXECUTOR_RELEASE_CAPABILITY)) return error.message && error.message !== error.code ? error.message : KEEPER_STORE_FAILED_MESSAGE;
   return "This worker's keeper, of an earlier release that the worker keeps while its processes run, starts no new process while one of its processes could not be confirmed stopped: otti ps list shows that process as unresolved. It starts processes again once that process has ended, and the worker replaces the keeper the next time it starts with no process running.";
 }
 /** What a terminal `open` starts: the person's shell or command in a PTY, or,

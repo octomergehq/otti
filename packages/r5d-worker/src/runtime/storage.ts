@@ -421,13 +421,15 @@ export class ExecutorStore {
    * worker meanwhile however long the disk takes. A file that is gone (a
    * later rotation replaced it) needs nothing. Windows opens no directory for
    * an fsync (EPERM), and NTFS journals its directories (`syncDirectory` in
-   * private-access.ts).
+   * private-access.ts). An fsync of a file there (`FlushFileBuffers`) needs a
+   * handle that may write: on a read-only one it fails (EPERM), so there each
+   * file is opened for writing, without creating, truncating or appending.
    */
   async syncOutputFiles(files: Iterable<string>, directory: boolean): Promise<void> {
     const sync = async (path: string) => {
       let handle: Awaited<ReturnType<typeof fsp.open>> | undefined;
       try {
-        handle = await fsp.open(path, constants.O_RDONLY | (windows ? 0 : constants.O_NOFOLLOW));
+        handle = await fsp.open(path, windows ? constants.O_WRONLY : constants.O_RDONLY | constants.O_NOFOLLOW);
         await handle.sync();
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;

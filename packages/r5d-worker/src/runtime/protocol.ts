@@ -73,6 +73,13 @@ export const WINDOWS_SHELLS_UNSUPPORTED_MESSAGE =
  * an earlier release, which a start replaces once it is idle. */
 export const RELEASE_UNSUPPORTED_MESSAGE =
   "This worker's keeper predates releasing a run, so nothing was released. It is replaced the next time the worker starts with no process running; until then the run is released only when its processes end or a stop succeeds.";
+/** Why a keeper whose store failed refuses every start
+ * (`reconciliation_required`): it could not record a run's output or final
+ * receipt. A keeper with `EXECUTOR_RELEASE_CAPABILITY` refuses every start
+ * for no other reason, and its reply over the socket carries only the code,
+ * so the worker says this for it (`keeperRefusalMessage`). */
+export const KEEPER_STORE_FAILED_MESSAGE =
+  "This worker's keeper could not record a process's output or state (its disk may be full or failing), so it starts no new process. Processes already running are unaffected. Once none of them runs (otti ps list shows them, and otti ps stop stops one), restart the worker (a remote: stop it and start it again): it replaces the keeper as it starts.";
 /** Run lifetimes: a run lasts as long as its command. A command
  * has no runtime limit of its own (only an explicit `timeoutMs`); a lapsed
  * authority ends no run; runs end once no worker process has contacted the
