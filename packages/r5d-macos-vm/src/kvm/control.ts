@@ -21,9 +21,15 @@ export type InputEvent =
   | { type: "scroll"; deltaX: number; deltaY: number }
   | { type: "wait"; milliseconds: number };
 
+/** A part of the screen, in its pixels from the top left. */
+export type ScreenRegion = { x?: number; y?: number; width?: number; height?: number };
+
+/** A line of text the runner read on the screen (with Vision, on the Mac), and its box in the screen's pixels. */
+export type TextLine = { text: string; x: number; y: number; width: number; height: number; confidence: number };
+
 export type RuntimeRequest = {
   command: string;
-  kvm?: { input?: InputEvent[]; screenshot?: { path: string; maxWidth?: number; maxHeight?: number } };
+  kvm?: { input?: InputEvent[]; screenshot?: { path: string; maxWidth?: number; maxHeight?: number }; text?: ScreenRegion };
 };
 
 export type RuntimeResponse = {
@@ -34,6 +40,7 @@ export type RuntimeResponse = {
   kvm?: boolean;
   screen?: ScreenSize;
   image?: { path: string; width: number; height: number };
+  text?: TextLine[];
 };
 
 /** The per-user temporary directory macOS gives every process ($TMPDIR, else confstr's DARWIN_USER_TEMP_DIR), where the

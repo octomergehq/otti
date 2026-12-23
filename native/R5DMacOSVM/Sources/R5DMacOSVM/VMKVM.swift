@@ -5,6 +5,7 @@ import IOSurface
 import ObjectiveC
 import UniformTypeIdentifiers
 @preconcurrency import Virtualization
+import Vision
 
 /// A size in pixels.
 struct KVMSize: Codable, Sendable, Equatable {
@@ -46,10 +47,30 @@ struct KVMScreenshotRequest: Codable, Sendable, Equatable {
     var maxHeight: Int?
 }
 
-/// What a `kvm` control request asks: input events to send in order, then a screenshot.
+/// The part of the screen to read text in, in the screen's pixels from the top left: all of it by default.
+struct KVMTextRequest: Codable, Sendable, Equatable {
+    var x: Int?
+    var y: Int?
+    var width: Int?
+    var height: Int?
+}
+
+/// A line of text the KVM read on the screen, and its box in the screen's pixels from the top left.
+struct KVMTextLine: Codable, Sendable, Equatable {
+    var text: String
+    var x: Int
+    var y: Int
+    var width: Int
+    var height: Int
+    /// From 0 to 1.
+    var confidence: Double
+}
+
+/// What a `kvm` control request asks: input events to send in order, then a screenshot and the text on the screen.
 struct KVMRequest: Codable, Sendable, Equatable {
     var input: [KVMInputEvent]?
     var screenshot: KVMScreenshotRequest?
+    var text: KVMTextRequest?
 }
 
 /// The VM's KVM: its screen, keyboard and pointer, for the CLI's `kvm` commands and the agents that use them.
@@ -234,6 +255,48 @@ final class VMKVM {
             throw VMError.runtime("Could not write the screenshot to \(request.path): \(reason).")
         }
         return (screen, KVMImage(path: destination.path, width: width, height: height))
+    }
+
+    /// The most lines `readText` returns, which keeps an answer within the control socket's size.
+    static let maximumTextLines = 300
+
+    /// The text on the screen, or in a part of it, read on this Mac with Vision's text recognition (in English),
+    /// line by line from the top.
+    func readText(_ request: KVMTextRequest) throws -> [KVMTextLine] {
+        let image = try screenImage()
+        let screen = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        let region = CGRect(
+            x: request.x ?? 0,
+            y: request.y ?? 0,
+            width: request.width ?? image.width,
+            height: request.height ?? image.height
+        ).intersection(screen).integral
+        guard !region.isEmpty, let part = image.cropping(to: region) else {
+            throw VMError.usage("The text region is outside the VM's screen.")
+        }
+        let recognition = VNRecognizeTextRequest()
+        recognition.recognitionLevel = .accurate
+        recognition.recognitionLanguages = ["en-US"]
+        recognition.usesLanguageCorrection = true
+        do {
+            try VNImageRequestHandler(cgImage: part, options: [:]).perform([recognition])
+        } catch {
+            throw VMError.runtime("Could not read the text on the VM's screen: \(error.localizedDescription)")
+        }
+        let lines = (recognition.results ?? []).compactMap { observation -> KVMTextLine? in
+            guard let candidate = observation.topCandidates(1).first, !candidate.string.isEmpty else { return nil }
+            // Vision's box is a fraction of the image, from its bottom left.
+            let box = observation.boundingBox
+            return KVMTextLine(
+                text: String(candidate.string.prefix(300)),
+                x: Int((region.minX + box.minX * region.width).rounded()),
+                y: Int((region.minY + (1 - box.maxY) * region.height).rounded()),
+                width: Int((box.width * region.width).rounded()),
+                height: Int((box.height * region.height).rounded()),
+                confidence: (Double(candidate.confidence) * 100).rounded() / 100
+            )
+        }
+        return Array(lines.sorted { ($0.y, $0.x) < ($1.y, $1.x) }.prefix(Self.maximumTextLines))
     }
 
     // MARK: - Input

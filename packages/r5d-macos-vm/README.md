@@ -28,7 +28,51 @@ To run a command without a global install:
 npx --registry https://npm.octomerge.dev @octomerge/otti-macos-vm doctor
 ```
 
-## Create a VM and connect its worker
+## Set up a VM without anyone at its screen
+
+```bash
+otti-macos-vm setup
+```
+
+`setup` takes an Apple silicon Mac from nothing to a running VM whose worker is signed in, without anyone at the VM's screen. Run it again after an interruption: it goes on where it stopped. It works through these steps, printing each one (with `--json`, as events for automation; [below](#setup-events)):
+
+1. **Check this Mac** (as `doctor`).
+2. **Download and install macOS** in a new VM, as `create --no-start` does, with the same options (`--cpus`, `--memory-bytes`, `--disk-bytes`, `--ipsw`, `--keep-ipsw`, `--worker-label`, `--base-url`, `--registry`, `--cli-version`).
+3. **Start macOS once**, so that it writes its first-boot state, and stop it once it has a network address.
+4. **Create the account.** With the VM stopped, the runner writes into the VM's disk an administrator account (`otti`, full name `Otti`; `--account` and `--full-name` choose others), plus:
+   - automatic login;
+   - Setup Assistant marked done;
+   - no sleep or screen saver;
+   - Remote Login (SSH) switched on;
+   - the privacy permissions of Terminal, where the worker runs: Full Disk Access, Accessibility, Screen & System Audio Recording, Input Monitoring, App Management and Developer Tools.
+
+   The account's password is generated, 24 letters and digits, and kept in this Mac's login keychain (service `dev.octomerge.macos-vm`). `otti-macos-vm password [name]` prints it.
+5. **Start the VM** in its window, where it logs in by itself.
+6. **Prepare macOS.** Setup connects to the VM over SSH with the password, then:
+   - gives the account `sudo` without a password;
+   - sets this Mac's time zone;
+   - installs this Mac's own SSH key for the VM (kept in the VM's folder);
+   - switches off password logins over SSH, so only this Mac's key gets in;
+   - answers the questions macOS asks at the account's first login, with the [KVM](#the-kvm-a-vms-screen-keyboard-and-pointer) and its text recognition: no Apple Account (sign in later in System Settings), no FileVault (it would stop the automatic login), and updates downloaded but not installed by themselves. Analytics are off.
+
+   Remote Login stays on afterwards, reachable only from this Mac (the VM is on its own NAT network), so the VM can be updated and repaired without its screen.
+7. **Install the tools** over SSH: Apple's Command Line Tools and Homebrew, then `gh`, Node.js, Bun and the CLIs (`otti`, `otti-worker`, `otti-browser`), from the server's registry.
+8. **Check the privacy permissions.** Setup opens `check-privacy.command` in Terminal in the VM, which reports what Terminal may do. Setup then names any permission that is missing, so you can switch it on in System Settings → Privacy & Security.
+9. **Sign the worker in.** The VM's sign-in shows a code: approve it with Full access in a browser, as for `auth login`. Otti Desktop approves the sign-in of a VM it set up by itself.
+10. **Start the worker** in a Terminal window in the VM, which opens again at each login, as after `Install Octomerge.command`.
+
+A VM made by `setup` is for agents alone: they get `sudo`, automatic login and no screen lock, as with [full access](#full-access-for-agents). `delete --purge` removes its password from the keychain too. A VM moved to the Trash keeps it, since it can be put back.
+
+### Setup events
+
+With `--json`, `setup` prints one JSON object per line, each with the VM's name in `vm`:
+
+- `{"event":"step","step":"download","state":"running","title":"Download macOS","message":"…","fraction":0.42}`: a step starts, makes progress (`fraction` from 0 to 1, when known), is `done`, is `skipped` (already done) or `failed`. The steps, in order: `check`, `download`, `install`, `first-boot`, `account`, `start`, `system`, `tools`, `permissions`, `sign-in`, `worker`.
+- `{"event":"sign-in","userCode":"…","verificationUri":"…","verificationUriComplete":"…","expiresAt":"…"}`: the worker's sign-in waits for this code's approval.
+- `{"event":"output","step":"tools","line":"…"}`: a line printed by a command in the VM.
+- `{"event":"warning","message":"…"}`, then at the end `{"event":"result","ok":true,"account":"otti","workerLabel":"macos-vm","address":"192.168.64.2"}` or `{"event":"error","ok":false,"step":"…","message":"…"}`.
+
+## Create a VM and set it up yourself
 
 ```bash
 otti-macos-vm create
@@ -91,6 +135,8 @@ A VM keeps the server it was created for; for another server, create another VM.
 
 ```text
 otti-macos-vm doctor [--json]                 Check the host and its virtualization support
+otti-macos-vm setup [name] [options]          Set up a VM without anyone at its screen (above)
+otti-macos-vm password [name]                 Print the password setup gave the VM's account
 otti-macos-vm create [name] [options]         Download macOS from Apple and create a VM
 otti-macos-vm list [--json]                   List the VMs on this Mac
 otti-macos-vm status [name] [--json]          Show a VM's state
@@ -141,6 +187,7 @@ Actions:
 - `scroll <x> <y> up|down|left|right [<steps>]`: scrolls what is under the point, a line or so per step (default 5); `down` shows what is below. A guest with natural scrolling turned off may swap up and down.
 - `type <text>`, or `type --stdin` for text on standard input (for passwords and long text): types the text with the keys of a U.S. keyboard (letters, digits, punctuation, space, tab and newline), so the guest should use the U.S. or ABC layout.
 - `key <combination>...`: presses keys one combination at a time, such as `return`, `escape`, `tab`, `delete` (backwards), `forwarddelete`, `up`, `pageup`, `f5`, `cmd+space`, `cmd+shift+4`, `ctrl+c` or `option+e`. Modifiers are `cmd`, `option` (or `alt`), `control` (or `ctrl`) and `shift`.
+- `text [--region <x>,<y>,<width>,<height>]`: reads the text on the screen, or in a part of it, with on-device text recognition on the Mac (in English). It prints one line for each line of text, after its box (`x y width height`), from the top; with `--json`, `lines` holds each line's text, box and confidence (0 to 1). Click a line's middle to press a button by its label.
 
 Every action takes `--name <name>` (default `otti-macos`), `--json` and `--state-root`. Coordinates are the screen's pixels from the top left. `--max-width <pixels>` and `--max-height <pixels>` scale screenshots down to fit, and make the pointer actions read coordinates in that scaled space: give every command the same values. The screen's size follows the VM's window: resizing the window changes it.
 

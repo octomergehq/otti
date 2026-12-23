@@ -98,9 +98,16 @@ enum GuestSetup {
         return true
     }
 
-    /// What the VM's window asks a person to do in the guest. A VM without this version's setup folder keeps the folder
-    /// it has, which the text then doesn't name.
-    static func instructions(sharedDirectory: URL) -> String {
+    /// What the VM's window asks a person to do in the guest. A VM that the host CLI's `setup` sets up needs nothing
+    /// from a person: the line says where its account's password is, or that setup hasn't finished. A VM without this
+    /// version's setup folder keeps the folder it has, which the text then doesn't name.
+    static func instructions(bundle: URL, sharedDirectory: URL, vmName: String) -> String {
+        if let setup = AutomatedSetup.read(bundle: bundle) {
+            guard setup.finished else {
+                return "\(HostCommand.name) setup is setting up this VM. If it stopped, run it again."
+            }
+            return "Set up by \(HostCommand.name) setup. The password of \(setup.account): \(HostCommand.name) password \(vmName)"
+        }
         let installer = sharedDirectory
             .appendingPathComponent(folderName, isDirectory: true)
             .appendingPathComponent(installerName)
@@ -161,5 +168,25 @@ enum GuestSetup {
     private static func isRealDirectory(_ url: URL) -> Bool {
         var info = stat()
         return lstat(url.path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR
+    }
+}
+
+/// What the host CLI's `setup` wrote into the VM's bundle (setup.json): the account it created and the steps it has
+/// finished. The window's line reads it; the CLI owns the file.
+struct AutomatedSetup {
+    static let fileName = "setup.json"
+
+    var account: String
+    var finished: Bool
+
+    static func read(bundle: URL) -> AutomatedSetup? {
+        guard let data = try? Data(contentsOf: bundle.appendingPathComponent(fileName)),
+              let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let account = value["account"] as? String,
+              account.range(of: "^[a-z_][a-z0-9_.-]{0,30}$", options: .regularExpression) != nil else {
+            return nil
+        }
+        let done = value["done"] as? [String] ?? []
+        return AutomatedSetup(account: account, finished: done.contains("worker"))
     }
 }

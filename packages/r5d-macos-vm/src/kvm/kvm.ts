@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { withCommandNames, type CommandNames } from "@ricsam/r5d-api/command-names";
-import { controlSocketPath, requestRuntime, VmNotRunningError, type InputEvent, type RuntimeRequest, type RuntimeResponse, type ScreenSize } from "./control";
+import { controlSocketPath, requestRuntime, VmNotRunningError, type InputEvent, type RuntimeRequest, type RuntimeResponse, type ScreenRegion, type ScreenSize } from "./control";
 import { KEY_CODE, KeyError, MODIFIER_CODES, parseCombination, strokesFor, type Combination } from "./keys";
 
 export const KVM_HELP = `Usage: r5d-macos-vm kvm <action> [arguments] [options]
@@ -27,6 +27,10 @@ Actions:
   type <text> | --stdin                  Type text (U.S. keyboard layout)
   key <combination>...                   Press keys: return, escape, tab,
                                          cmd+space, cmd+shift+4, ctrl+c, f5…
+  text [--region <x>,<y>,<width>,<height>]
+                                         Read the text on the screen, on this
+                                         Mac (English): one line each, after
+                                         its box (x y width height)
 
 Options:
   --name <name>          The VM (default otti-macos)
@@ -41,7 +45,7 @@ Coordinates are screen pixels from the top left, as screenshots show them.
 
 const DEFAULT_VM = "otti-macos";
 const VM_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
-const ACTIONS = ["screenshot", "click", "move", "drag", "scroll", "type", "key"];
+const ACTIONS = ["screenshot", "click", "move", "drag", "scroll", "type", "key", "text"];
 /** Pointer buttons, as the VM's pointing device takes them. */
 const BUTTONS = { left: 1, right: 2, middle: 4 } as const;
 /** The most characters one request to the runner types (about 15 seconds of typing). */
@@ -59,6 +63,7 @@ type KvmRequest = {
   maxWidth?: number;
   maxHeight?: number;
   out?: string;
+  region?: string;
   button: keyof typeof BUTTONS;
   count: number;
   stdin: boolean;
@@ -74,7 +79,7 @@ function positiveInteger(value: string | undefined, option: string): number {
 /** Reads `kvm`'s arguments (without the word kvm). Options may come anywhere; `--` ends them. */
 export function parseKvmArguments(args: readonly string[]): KvmRequest {
   const request: KvmRequest = { action: "", name: DEFAULT_VM, json: false, button: "left", count: 1, stdin: false, positionals: [] };
-  const values = ["--name", "--state-root", "--max-width", "--max-height", "--out", "--button", "--count"];
+  const values = ["--name", "--state-root", "--max-width", "--max-height", "--out", "--button", "--count", "--region"];
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
     if (arg === "--") {
@@ -90,6 +95,7 @@ export function parseKvmArguments(args: readonly string[]): KvmRequest {
       else if (arg === "--max-width") request.maxWidth = positiveInteger(value, arg);
       else if (arg === "--max-height") request.maxHeight = positiveInteger(value, arg);
       else if (arg === "--out") request.out = value;
+      else if (arg === "--region") request.region = value;
       else if (arg === "--count") request.count = positiveInteger(value, arg);
       else if (arg === "--button") {
         if (value !== "left" && value !== "right" && value !== "middle") throw new KvmUsageError("--button is left, right or middle.");
@@ -280,10 +286,40 @@ async function runAction(request: KvmRequest, names: CommandNames, stdout: Outpu
     return { text: `Pressed ${request.positionals.join(", ")}.`, json: { keys: request.positionals } };
   }
 
-  // The pointer's actions read coordinates in the space --max-width and --max-height give the current screen.
+  // The pointer's actions and text read coordinates in the space --max-width and --max-height give the current screen.
   const screen = (await kvmRequest(request, names, {})).screen!;
   const space: Space = { ...coordinateSpace(screen.width, screen.height, request.maxWidth, request.maxHeight), screen };
   const scaled = space.scale !== 1 ? ` (screen ${screen.width}×${screen.height})` : "";
+
+  if (request.action === "text") {
+    expectPositionals(request, 0, "text [--region <x>,<y>,<width>,<height>]");
+    let region: ScreenRegion = {};
+    if (request.region !== undefined) {
+      const parts = request.region.split(",");
+      if (parts.length !== 4) throw new KvmUsageError("--region is <x>,<y>,<width>,<height>.");
+      const from = point(space, parts[0], parts[1]);
+      const size = [parts[2], parts[3]].map((value, index) => {
+        const parsed = Number(value);
+        if (!Number.isFinite(parsed) || parsed <= 0) throw new KvmUsageError(`--region's ${index === 0 ? "width" : "height"} isn't a positive number.`);
+        return Math.round(parsed * space.scale);
+      });
+      region = { x: from.x, y: from.y, width: size[0], height: size[1] };
+    }
+    const response = await kvmRequest(request, names, { text: region }, 60_000);
+    // Boxes in the coordinates the other actions take.
+    const lines = (response.text ?? []).map((line) => ({
+      text: line.text,
+      x: Math.round(line.x / space.scale),
+      y: Math.round(line.y / space.scale),
+      width: Math.round(line.width / space.scale),
+      height: Math.round(line.height / space.scale),
+      confidence: line.confidence,
+    }));
+    return {
+      text: lines.length ? lines.map((line) => `${line.x} ${line.y} ${line.width} ${line.height}  ${line.text}`).join("\n") : `No text on the screen${scaled}.`,
+      json: { lines, screen },
+    };
+  }
   const send = async (events: InputEvent[]) => {
     await kvmRequest(request, names, { input: events }, timeoutFor(events));
   };

@@ -9,9 +9,10 @@ struct RuntimeResponse: Codable, Sendable {
     var message: String?
     /// Whether the VM has a KVM: `status` reports it; a runner from before the KVM omits it.
     var kvm: Bool?
-    /// In answer to `kvm`: the screen's size, and the screenshot written.
+    /// In answer to `kvm`: the screen's size, the screenshot written and the text read.
     var screen: KVMSize?
     var image: KVMImage?
+    var text: [KVMTextLine]?
 }
 
 struct RuntimeRequest: Codable, Sendable {

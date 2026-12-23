@@ -167,6 +167,63 @@ final class VMManager {
         reporter.result(vm: name, fields: ["state": response.state ?? "stopping", "accepted": response.accepted ?? true])
     }
 
+    /// Writes setup's account into a stopped VM's disk (GuestProvisioner), with the password read from standard input.
+    /// A saved state is discarded first: macOS resumed from it wouldn't know the changes and could write over them.
+    func provision(_ options: ProvisionOptions) throws {
+        let password = try PasswordInput.read(prompt: "Password for \(options.account.name) in \(options.name): ")
+        try paths.prepareRoots()
+        let bundle = try paths.bundle(for: options.name)
+        guard FileManager.default.fileExists(atPath: bundle.path) else {
+            throw missing(options.name)
+        }
+        let lock = try VMExclusiveLock(url: paths.lockFile(for: options.name), vmName: options.name)
+        defer { lock.release() }
+        let manifest = try VMManifest.load(from: paths.manifest(forBundle: bundle))
+        guard manifest.installState == .installed else {
+            throw VMError.invalidVM("macOS isn't installed in VM \(options.name): its installation is \(manifest.installState.rawValue).")
+        }
+        let savedState = paths.savedState(forBundle: bundle)
+        if FileManager.default.fileExists(atPath: savedState.path) {
+            try FileManager.default.removeItem(at: savedState)
+            reporter.emit(
+                "warning",
+                vm: options.name,
+                phase: "provision",
+                message: "Discarded the VM's saved state: macOS in it starts up again, with setup's changes."
+            )
+        }
+        reporter.emit("progress", vm: options.name, phase: "provision", message: "Mounting the VM's disk…")
+        let disk = try GuestDisk.attach(image: paths.disk(forBundle: bundle))
+        let version: GuestOSVersion
+        let result: GuestProvisioner.Result
+        do {
+            version = disk.systemMountPoint.flatMap(GuestOSVersion.read(systemRoot:))
+                ?? GuestOSVersion(product: manifest.restoreImage.version, build: manifest.restoreImage.build)
+            reporter.emit("progress", vm: options.name, phase: "provision", message: "Writing the account \(options.account.name)…")
+            result = try GuestProvisioner(
+                root: disk.dataMountPoint,
+                systemRoot: disk.systemMountPoint,
+                account: options.account,
+                password: password,
+                osVersion: version
+            ).run()
+        } catch {
+            try? disk.detach()
+            throw error
+        }
+        try disk.detach()
+        reporter.result(vm: options.name, fields: [
+            "provisioned": true,
+            "account": options.account.name,
+            "uid": result.uid,
+            "home": result.home,
+            "createdAccount": result.createdAccount,
+            "privacy": result.privacy,
+            "guestVersion": version.product,
+            "guestBuild": version.build,
+        ])
+    }
+
     func deleteCheck(name: String) throws {
         try paths.prepareRoots()
         let bundle = try validatedDeletableBundle(name: name)

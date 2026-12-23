@@ -12,6 +12,7 @@ import {
 import { readHostInformation, validateHostInformation, type HostInformation } from "./host";
 import { defaultCacheRoot, ensureNativeRuntime, pruneObsoleteNativeRuntimes, type RuntimeDependencies } from "./native-runtime";
 import { runKvm } from "./kvm/kvm";
+import { deletePassword, passwordItemOf, runPasswordCommand, runSetupCommand } from "./setup/command";
 import { R5D_COMMANDS, withCommandNames, type CommandNames } from "@ricsam/r5d-api/command-names";
 
 declare const __filename: string | undefined;
@@ -25,7 +26,14 @@ const HELP = `Usage: r5d-macos-vm <command> [options]
 
 Commands:
   doctor [--json]                 Check host and native virtualization support
+  setup [name] [...]              Set up a VM without anyone at its screen:
+                                  download and install macOS, create the
+                                  administrator otti (password in the login
+                                  keychain), install the tools and start a
+                                  signed-in worker (setup --help)
+  password [name]                 Print the password setup gave the VM's account
   create [name] [...]             Download macOS from Apple and create a VM
+                                  whose Setup Assistant you finish yourself
   list [--json]                   List locally managed VMs
   status [name] [--json]          Show VM state
   start [name] [--json]           Start a VM in its window
@@ -38,7 +46,7 @@ Commands:
   cache prune                     Remove restore images and old native runners
   --version                       Show the package version
 
-The VM's worker serves Octomerge (https://octomerge.dev) unless create names another environment:
+The VM's worker serves Octomerge (https://octomerge.dev) unless setup or create names another environment:
   --base-url <origin>             Its https origin, such as https://octomerge.example.com
   --registry <origin>             Its npm registry's https origin (with --base-url)
   --cli-version <version>         The CLI release to install (default: latest)
@@ -167,8 +175,8 @@ export function extractGuestEnvironment(args: readonly string[]): { args: string
     index += 1;
   }
   if (values.size === 0) return { args: remaining, environment: null };
-  if (remaining[findCommandIndex(remaining)] !== "create") {
-    throw new Error("--base-url, --registry and --cli-version apply only to create.");
+  if (!["create", "setup"].includes(remaining[findCommandIndex(remaining)] ?? "")) {
+    throw new Error("--base-url, --registry and --cli-version apply only to setup and create.");
   }
   const baseUrl = values.get("--base-url");
   const registry = values.get("--registry");
@@ -365,17 +373,37 @@ export async function runCli(args: readonly string[], dependencies: CliDependenc
   const manifest = readNativeArtifactManifest(resolveManifestPath(modulePath, dependencies.manifestPath), packageVersion);
   const executable = await (dependencies.ensureRuntime ?? ensureNativeRuntime)(manifest, dependencies.runtime);
   const bootstrapDir = dependencies.bootstrapDir ?? findBootstrapDirectory(modulePath);
+  const nativeEnv = { ...process.env, [NATIVE_COMMAND_ENV]: names.macosVm, [NATIVE_BOOTSTRAP_ENV]: path.resolve(bootstrapDir) };
+  const requestedCommand = request.args[findCommandIndex(request.args)];
+  if (requestedCommand === "setup" || requestedCommand === "password") {
+    const context = { executable, env: nativeEnv, bootstrapDir, environment: request.environment, names, stdout };
+    return requestedCommand === "setup" ? runSetupCommand(request.args, context) : runPasswordCommand(request.args, context);
+  }
   const nativeArgs = normalizeNativeArguments(request.args, bootstrapDir);
   const environmentBootstrap = request.environment ? useEnvironmentBootstrap(nativeArgs, request.environment, names.macosVm) : null;
+  // A VM that setup made keeps its account's password in the login keychain until it is purged.
+  const purgedName = requestedCommand === "delete" && nativeArgs.includes("--purge") && nativeArgs.includes("--yes")
+    ? nativeArgs[nativeArgs.indexOf("--name") + 1]
+    : undefined;
+  const stateRootIndex = nativeArgs.indexOf("--state-root");
+  const purgedPassword = purgedName
+    ? await passwordItemOf(
+        { executable, env: nativeEnv, ...(stateRootIndex >= 0 && nativeArgs[stateRootIndex + 1] ? { stateRoot: nativeArgs[stateRootIndex + 1] } : {}) },
+        purgedName,
+      )
+    : null;
   let exitCode: number;
   try {
-    exitCode = await (dependencies.invokeNative ?? invokeNativeProcess)(executable, nativeArgs, {
-      ...process.env,
-      [NATIVE_COMMAND_ENV]: names.macosVm,
-      [NATIVE_BOOTSTRAP_ENV]: path.resolve(bootstrapDir),
-    });
+    exitCode = await (dependencies.invokeNative ?? invokeNativeProcess)(executable, nativeArgs, nativeEnv);
   } finally {
     environmentBootstrap?.remove();
+  }
+  if (exitCode === 0 && purgedPassword) {
+    try {
+      await deletePassword(purgedPassword);
+    } catch (error) {
+      process.stderr.write(`${names.macosVm}: ${error instanceof Error ? error.message : String(error)}\n`);
+    }
   }
   const commandIndex = findCommandIndex(nativeArgs);
   if (exitCode === 0 && commandIndex >= 0 && nativeArgs[commandIndex] === "cache" && nativeArgs[commandIndex + 1] === "prune") {

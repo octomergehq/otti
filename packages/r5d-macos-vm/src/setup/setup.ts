@@ -1,0 +1,625 @@
+import fs from "node:fs";
+import path from "node:path";
+import { randomUUID } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
+import { generatePassword, readPassword, storePassword, type KeychainItem } from "./keychain";
+import { readLeaseAddress } from "./leases";
+import { eventMessage, runNative, startAttachedRunner, startDetachedRunner, type NativeEvent, type NativeRunner } from "./native";
+import { SetupReporter, type SetupStep } from "./events";
+import { answerFirstLoginAssistant } from "./assistant";
+import {
+  prepareSshDirectory,
+  publicKey,
+  runGuestCommand,
+  shellQuote,
+  waitForGuest,
+  type GuestTarget,
+} from "./ssh";
+import type { GuestEnvironment } from "../cli";
+
+/** Where the VM's shared folder, with the setup folder `create` copied into it, appears in the guest. */
+const GUEST_SETUP_FOLDER = "/Volumes/My Shared Files/Octomerge Setup";
+const DEFAULT_REGISTRY = "https://npm.octomerge.dev";
+const STATE_FILE = "setup.json";
+
+export type SetupOptions = {
+  name: string;
+  account: string;
+  fullName: string;
+  workerLabel?: string;
+  environment: GuestEnvironment | null;
+  /** create's own options (--cpus, --memory-bytes, --disk-bytes, --ipsw, --keep-ipsw, --bootstrap-dir), passed on. */
+  createArgs: string[];
+  json: boolean;
+};
+
+/** What setup has done for a VM, in its bundle, so that running it again goes on where it stopped. */
+type SetupState = {
+  schema: 1;
+  account: string;
+  keychainAccount: string;
+  environment: GuestEnvironment | null;
+  done: SetupStep[];
+};
+
+type Manifest = { installState?: string; workerLabel?: string; macAddress?: string };
+
+class SetupFailure extends Error {}
+
+/** `setup`: takes this Mac from nothing to a running macOS VM with an administrator account, the tools and a signed-in
+ * worker, without anyone at the VM's screen (README: "Set up a VM without anyone at its screen"). */
+export async function runSetup(options: SetupOptions, runner: NativeRunner, output: { write: (value: string | Uint8Array) => unknown }): Promise<number> {
+  const report = new SetupReporter(options.name, options.json, output);
+  // The step in progress, which a failure names (closures below change it).
+  let current = null as SetupStep | null;
+  const begin = (step: SetupStep, message?: string) => {
+    current = step;
+    report.step(step, "running", message);
+  };
+  const finish = (step: SetupStep, message?: string) => {
+    report.step(step, "done", message);
+    current = null;
+  };
+  try {
+    begin("check", "Checking this Mac…");
+    const doctor = await runNative(runner, ["doctor"], { onEvent: (event) => warnings(report, event) });
+    if (doctor.code !== 0) throw new SetupFailure(eventMessage(doctor.error) ?? "This Mac can't run macOS VMs.");
+    finish("check", "This Mac can run macOS VMs");
+
+    let status = await vmStatus(runner, options.name);
+    if (!status.exists) {
+      await createVM(options, runner, report, (step) => (current = step));
+      current = null;
+      status = await vmStatus(runner, options.name);
+      if (!status.exists) throw new SetupFailure(`VM ${options.name} wasn't created.`);
+    } else {
+      report.step("download", "skipped", `VM ${options.name} exists`);
+      report.step("install", "skipped", "macOS is installed");
+    }
+    const bundle = status.path;
+    const manifest = readManifest(bundle);
+    if (manifest.installState !== "installed") {
+      throw new SetupFailure(`macOS isn't installed in VM ${options.name} (its installation is ${manifest.installState ?? "unknown"}): delete the VM, then run setup again.`);
+    }
+    const state = loadState(bundle) ?? newState(options);
+    if (state.account !== options.account) {
+      throw new SetupFailure(`Setup of VM ${options.name} started with the account ${state.account}: run it again with --account ${state.account}.`);
+    }
+    saveState(bundle, state);
+    const keychainItem: KeychainItem = { account: state.keychainAccount, label: `Octomerge macOS VM ${options.name} (${state.account})` };
+    const done = (step: SetupStep) => state.done.includes(step);
+    const markDone = (step: SetupStep) => {
+      if (!done(step)) state.done.push(step);
+      saveState(bundle, state);
+    };
+
+    let password = await readPassword(keychainItem);
+    if (!password) {
+      if (done("account")) {
+        throw new SetupFailure(`The password of ${state.account} in VM ${options.name} is no longer in the login keychain.`);
+      }
+      password = generatePassword();
+      await storePassword(keychainItem, password);
+    }
+
+    if (!done("account")) {
+      if (status.running) await forceStop(runner, options.name);
+      begin("first-boot", "Starting macOS for the first time…");
+      await firstBoot(runner, options.name, bundle, 30_000);
+      finish("first-boot", "macOS started for the first time");
+      begin("account", `Creating the account ${state.account}…`);
+      const provisionArgs = ["provision", "--name", options.name, "--account", state.account, "--full-name", options.fullName];
+      const provisionOptions = { input: `${password}\n`, onEvent: (event: NativeEvent) => warnings(report, event) };
+      let provision = await runNative(runner, provisionArgs, provisionOptions);
+      if (provision.code !== 0 && provision.error?.code === "invalid_vm" && /must start once/.test(eventMessage(provision.error) ?? "")) {
+        // macOS wrote its first-boot state later than usual: give it longer.
+        report.step("first-boot", "running", "Starting macOS once more, for longer…");
+        await firstBoot(runner, options.name, bundle, 120_000);
+        provision = await runNative(runner, provisionArgs, provisionOptions);
+      }
+      if (provision.code !== 0) throw new SetupFailure(eventMessage(provision.error) ?? "Could not create the account.");
+      markDone("account");
+      finish("account", `Created the administrator ${state.account}, who logs in automatically`);
+    } else {
+      report.step("first-boot", "skipped");
+      report.step("account", "skipped", `${state.account} exists`);
+    }
+
+    begin("start", "Starting the VM…");
+    status = await vmStatus(runner, options.name);
+    if (!status.running) {
+      const windowLog = path.join(bundle, "setup-window.log");
+      const logStart = fs.existsSync(windowLog) ? fs.statSync(windowLog).size : 0;
+      startDetachedRunner(runner, options.name, windowLog);
+      await waitFor(async () => (await vmStatus(runner, options.name)).running, 60_000, "The VM's window didn't start.").catch((error) => {
+        // The window's own error, when it wrote one.
+        const errors = fs.readFileSync(windowLog, "utf8").slice(logStart).split("\n").filter((line) => line.includes('"event":"error"'));
+        const reason = errors.length ? eventMessage(JSON.parse(errors[errors.length - 1]!) as NativeEvent) : null;
+        throw reason ? new SetupFailure(withVmLimitHint(reason)) : error;
+      });
+    }
+    const mac = readManifest(bundle).macAddress;
+    if (!mac) throw new SetupFailure("The VM has no fixed network address in its manifest; this runner is too old for setup.");
+    const host = await waitFor(async () => readLeaseAddress(mac), 300_000, "The VM got no network address.");
+    finish("start", `The VM runs at ${host}`);
+
+    const sshDirectory = path.join(bundle, "ssh");
+    const target: GuestTarget = { vmName: options.name, user: state.account, host, directory: sshDirectory, keychainItem };
+    await prepareSshDirectory(target);
+
+    if (!done("system")) {
+      begin("system", "Preparing macOS…");
+      await waitForGuest(target, "password", 600_000);
+      await waitForSetupFolder(target, "password", password);
+      const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone ?? "";
+      await guest(report, target, "system", "password", `sudo -S -p '' /bin/zsh ${shellQuote(`${GUEST_SETUP_FOLDER}/setup-system.sh`)} ${shellQuote(state.account)} ${shellQuote(timeZone)}`, {
+        input: `${password}\n`,
+        timeoutMs: 300_000,
+      });
+      // This Mac's key for the VM, then Remote Login without passwords.
+      await guest(report, target, "system", "password", `umask 077 && mkdir -p ~/.ssh && touch ~/.ssh/authorized_keys && key="$(cat)" && { grep -qxF "$key" ~/.ssh/authorized_keys || print -r -- "$key" >> ~/.ssh/authorized_keys; }`, {
+        input: `${publicKey(sshDirectory)}\n`,
+        timeoutMs: 60_000,
+      });
+      await waitForGuest(target, "key", 60_000);
+      await guest(report, target, "system", "key", `sudo -n /bin/zsh -c ${shellQuote(KEY_ONLY_SSH)}`, { timeoutMs: 60_000 });
+      const passwordLogin = await runGuestCommand(target, "true", { authentication: "password", timeoutMs: 30_000 });
+      if (passwordLogin.code === 0) throw new SetupFailure("The VM still accepts the password over SSH after setup turned that off.");
+      await settleDesktop(report, target, mac, "system", { name: options.name, ...(runner.stateRoot ? { stateRoot: runner.stateRoot } : {}) }, 60_000);
+      markDone("system");
+      finish("system", "macOS is ready: sudo without a password, no sleep, Remote Login with this Mac's key only");
+    } else {
+      report.step("system", "skipped");
+      await waitForGuest(target, "key", 600_000);
+    }
+
+    const environment = state.environment;
+    if (!done("tools")) {
+      begin("tools", "Installing the tools (Command Line Tools, Homebrew, gh, node, bun and the CLIs)…");
+      const registry = environment?.registry ?? DEFAULT_REGISTRY;
+      const args = [registry, ...(environment?.cliVersion ? [environment.cliVersion] : [])].map(shellQuote).join(" ");
+      await guest(report, target, "tools", "key", `/bin/zsh ${shellQuote(`${GUEST_SETUP_FOLDER}/setup-tools.sh`)} ${args}`, {
+        timeoutMs: 3_600_000,
+        onLine: (line) => {
+          const marker = /^::otti-step (\S+)/.exec(line);
+          if (marker) report.step("tools", "running", TOOL_STEPS[marker[1]!] ?? `Installing ${marker[1]}…`);
+        },
+      });
+      markDone("tools");
+      finish("tools", "Installed the tools");
+    } else {
+      report.step("tools", "skipped");
+    }
+
+    const vmScreen = { name: options.name, ...(runner.stateRoot ? { stateRoot: runner.stateRoot } : {}) };
+    if (!done("permissions")) {
+      begin("permissions", "Checking the privacy permissions of Terminal, where the worker runs…");
+      await settleDesktop(report, target, mac, "permissions", vmScreen, 5_000);
+      const missing = await missingPrivacyPermissions(report, target);
+      if (missing.length) {
+        report.warning(
+          `Terminal, where the worker runs, lacks ${missing.join(", ")}: switch ${missing.length === 1 ? "it" : "them"} on for Terminal in System Settings → Privacy & Security in the VM.`,
+        );
+      }
+      markDone("permissions");
+      finish("permissions", missing.length ? `Terminal lacks ${missing.join(", ")}` : "Terminal has Full Disk Access, Accessibility, Screen Recording and Input Monitoring");
+    } else {
+      report.step("permissions", "skipped");
+    }
+
+    const workerLabel = manifest.workerLabel ?? "macos-vm";
+    if (!done("sign-in")) {
+      begin("sign-in", "Signing the worker in…");
+      await signIn(report, target, options.name, environment);
+      markDone("sign-in");
+      finish("sign-in", "The worker is signed in");
+    } else {
+      report.step("sign-in", "skipped");
+    }
+
+    if (!done("worker")) {
+      begin("worker", "Starting the worker…");
+      await settleDesktop(report, target, mac, "worker", vmScreen, 5_000);
+      const baseUrlOption = environment ? ` --base-url ${shellQuote(environment.baseUrl)}` : "";
+      await guest(
+        report,
+        target,
+        "worker",
+        "key",
+        `${shellQuote(`${GUEST_SETUP_FOLDER}/install-worker-launch-agent.sh`)} ${shellQuote(workerLabel)} ${shellQuote(options.name)} --no-start${baseUrlOption}` +
+          ` && /bin/zsh -c ${shellQuote(START_WORKER_WINDOW)}`,
+        { timeoutMs: 300_000 },
+      );
+      markDone("worker");
+      finish("worker", `The worker ${workerLabel} runs in a Terminal window in the VM`);
+    } else {
+      report.step("worker", "skipped");
+    }
+
+    report.result({ vm: options.name, account: state.account, workerLabel, address: host });
+    report.info(`VM ${options.name} is set up. Its account's password: ${"`"}otti-macos-vm password ${options.name}${"`"}.`);
+    return 0;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (current) report.step(current, "failed", message);
+    report.error(current, message);
+    return 1;
+  }
+}
+
+const TOOL_STEPS: Record<string, string> = {
+  homebrew: "Installing the Command Line Tools and Homebrew…",
+  packages: "Installing gh, node and bun…",
+  clis: "Installing the CLIs…",
+};
+
+/** Run in the VM's account once its worker window's login item is written: opens the window unless the worker
+ * already runs (the login item opens it at each login, a restart's included), then waits for the worker. */
+const START_WORKER_WINDOW = [
+  "label=dev.octomerge.worker-terminal",
+  'domain="gui/$(id -u)"',
+  "running() { pgrep -qf '(otti|r5d)-worker start'; }",
+  "if ! running; then",
+  '  if sudo -n launchctl print "$domain/$label" >/dev/null 2>&1; then',
+  '    sudo -n launchctl kickstart "$domain/$label"',
+  "  else",
+  '    sudo -n launchctl bootstrap "$domain" "$HOME/Library/LaunchAgents/$label.plist"',
+  "  fi",
+  "fi",
+  "for _ in {1..90}; do running && exit 0; sleep 2; done",
+  "print -u2 \"The worker didn't start in its Terminal window in the VM.\"",
+  "exit 1",
+].join("\n");
+
+/** Run as root in the VM: Remote Login accepts keys only. */
+const KEY_ONLY_SSH = [
+  "set -e",
+  "mkdir -p /etc/ssh/sshd_config.d",
+  "printf '%s\\n' '# otti-macos-vm setup: this Mac connects with its key only.' 'PasswordAuthentication no' 'KbdInteractiveAuthentication no' > /etc/ssh/sshd_config.d/100-otti-macos-vm.conf",
+  "chmod 644 /etc/ssh/sshd_config.d/100-otti-macos-vm.conf",
+  "grep -qE '^Include /etc/ssh/sshd_config.d/' /etc/ssh/sshd_config || { printf 'Include /etc/ssh/sshd_config.d/*\\n' | cat - /etc/ssh/sshd_config > /etc/ssh/sshd_config.otti && mv /etc/ssh/sshd_config.otti /etc/ssh/sshd_config; }",
+].join("\n");
+
+function warnings(report: SetupReporter, event: NativeEvent): void {
+  if (event.event === "warning" && typeof event.message === "string") report.warning(event.message);
+}
+
+async function createVM(options: SetupOptions, runner: NativeRunner, report: SetupReporter, setCurrent: (step: SetupStep) => void): Promise<void> {
+  let phase: "download" | "install" = "download";
+  setCurrent("download");
+  report.step("download", "running", "Downloading macOS…");
+  const args = ["create", "--name", options.name, "--no-start", ...(options.workerLabel ? ["--worker-label", options.workerLabel] : []), ...options.createArgs];
+  const result = await runNative(runner, args, {
+    onEvent: (event) => {
+      warnings(report, event);
+      if (event.event !== "progress") return;
+      const fraction = typeof event.fraction === "number" ? event.fraction : undefined;
+      if (event.phase === "install") {
+        if (phase === "download") {
+          report.step("download", "done", "Downloaded macOS");
+          phase = "install";
+          setCurrent("install");
+        }
+        report.step("install", "running", "Installing macOS…", fraction);
+      } else if (event.phase === "download" || event.phase === "restore_image") {
+        report.step("download", "running", typeof event.message === "string" ? event.message : "Downloading macOS…", fraction);
+      }
+    },
+  });
+  if (result.code !== 0) throw new SetupFailure(withVmLimitHint(eventMessage(result.error) ?? "Could not create the VM."));
+  if (phase === "download") report.step("download", "done", "Downloaded macOS");
+  report.step("install", "done", "Installed macOS");
+}
+
+/** macOS runs two VMs at a time at most, and says only that a third "failed to start". */
+function withVmLimitHint(message: string): string {
+  return /failed to start/i.test(message)
+    ? `${message} macOS runs at most two VMs at a time (one waiting for this Mac's unlock counts): stop one, then run setup again.`
+    : message;
+}
+
+async function vmStatus(runner: NativeRunner, name: string): Promise<{ exists: boolean; running: boolean; path: string }> {
+  const result = await runNative(runner, ["status", "--name", name]);
+  if (result.code !== 0) {
+    if (result.error?.code === "vm_not_found") return { exists: false, running: false, path: "" };
+    throw new SetupFailure(eventMessage(result.error) ?? `Could not read the state of VM ${name}.`);
+  }
+  const state = String(result.result?.state ?? "");
+  return { exists: true, running: state === "running" || state === "busy", path: String(result.result?.path ?? "") };
+}
+
+async function forceStop(runner: NativeRunner, name: string): Promise<void> {
+  const result = await runNative(runner, ["stop", "--name", name, "--force"]);
+  if (result.code !== 0) throw new SetupFailure(eventMessage(result.error) ?? `Could not stop VM ${name}.`);
+  await waitFor(async () => !(await vmStatus(runner, name)).running, 60_000, `VM ${name} didn't stop.`);
+}
+
+/** Starts macOS once, so that it writes its first-boot state (its local directory, among others), until it has had
+ * a network address for `settleMs` (Setup Assistant shows by then), then stops it: setup writes the account into the
+ * stopped VM's disk. */
+async function firstBoot(runner: NativeRunner, name: string, bundle: string, settleMs: number): Promise<void> {
+  let started = false;
+  let failure: string | null = null;
+  const window = startAttachedRunner(runner, name, (event) => {
+    if (event.event === "state" && event.state === "running") started = true;
+    if (event.event === "error") failure = eventMessage(event);
+  });
+  let exited = false;
+  void window.exited.then(() => (exited = true));
+  await waitFor(async () => {
+    if (exited) throw new SetupFailure(withVmLimitHint(failure ?? "The VM's window closed before macOS started."));
+    return started;
+  }, 120_000, "macOS didn't start.");
+  const mac = readManifest(bundle).macAddress;
+  if (!mac) throw new SetupFailure("The VM has no fixed network address in its manifest; this runner is too old for setup.");
+  await waitFor(async () => readLeaseAddress(mac), 600_000, "macOS didn't get a network address on its first start.");
+  await sleep(settleMs);
+  await forceStop(runner, name);
+  await window.exited;
+}
+
+async function waitFor<T>(check: () => Promise<T | null | false | undefined>, timeoutMs: number, failure: string): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const value = await check();
+    if (value) return value;
+    await sleep(2_000);
+  }
+  throw new SetupFailure(failure);
+}
+
+/** Waits until the VM's shared folder, with the setup folder, is mounted in the guest (macOS mounts it at login),
+ * mounting it as root when it doesn't appear. */
+async function waitForSetupFolder(target: GuestTarget, authentication: "password" | "key", password: string): Promise<void> {
+  const test = `test -f ${shellQuote(`${GUEST_SETUP_FOLDER}/setup-system.sh`)}`;
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    if ((await runGuestCommand(target, test, { authentication, timeoutMs: 30_000 })).code === 0) return;
+    await sleep(3_000);
+  }
+  await runGuestCommand(target, `sudo -S -p '' /bin/zsh -c ${shellQuote(`mkdir -p "/Volumes/My Shared Files" && mount_virtiofs com.apple.virtio-fs.automount "/Volumes/My Shared Files"`)}`, {
+    authentication,
+    input: `${password}\n`,
+    timeoutMs: 60_000,
+  });
+  if ((await runGuestCommand(target, test, { authentication, timeoutMs: 30_000 })).code !== 0) {
+    throw new SetupFailure(`The VM's setup folder isn't at ${GUEST_SETUP_FOLDER}: create the VM again with this version.`);
+  }
+}
+
+/** Makes the VM's screen ready for the worker's window: the account logged in (ensureLoggedIn), and the first login's
+ * assistant answered. macOS starts that assistant for a new account whatever its settings say, and quitting it logs
+ * the account out, so the KVM answers it. */
+async function settleDesktop(
+  report: SetupReporter,
+  target: GuestTarget,
+  mac: string,
+  step: SetupStep,
+  vm: { name: string; stateRoot?: string },
+  /** How long the assistant may take to start after the login (it starts within a minute, if at all). */
+  waitForAssistantMs: number,
+): Promise<void> {
+  await ensureLoggedIn(report, target, mac, step);
+  const assistantRunning = async () =>
+    (await runGuestCommand(target, "pgrep -xq 'Setup Assistant'", { authentication: "key", timeoutMs: 30_000 })).code === 0;
+  const deadline = Date.now() + waitForAssistantMs;
+  let running = await assistantRunning();
+  while (!running && Date.now() < deadline) {
+    await sleep(5_000);
+    running = await assistantRunning();
+  }
+  if (!running) return;
+  report.step(step, "running", "Answering the first login's assistant with the VM's KVM…");
+  await answerFirstLoginAssistant(vm, assistantRunning, (answer) => report.output(step, `First login assistant: ${answer}`));
+}
+
+/** Waits until the account is logged in at the VM's screen, where the worker's window opens: macOS logs it in
+ * automatically when it starts. If the account isn't logged in after a minute, the VM restarts once, which logs it in
+ * again. */
+async function ensureLoggedIn(report: SetupReporter, target: GuestTarget, mac: string, step: SetupStep): Promise<void> {
+  const consoleUser = async () => {
+    const result = await runGuestCommand(target, "stat -f %Su /dev/console", { authentication: "key", timeoutMs: 30_000 });
+    return result.code === 0 ? result.stdout.trim() : "";
+  };
+  const loggedIn = async (timeoutMs: number) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if ((await consoleUser()) === target.user) return true;
+      await sleep(3_000);
+    }
+    return false;
+  };
+  if (await loggedIn(60_000)) return;
+  await restartGuest(report, target, mac, step, `${target.user} isn't logged in at the VM's screen: restarting macOS in the VM…`);
+  if (!(await loggedIn(180_000))) {
+    throw new SetupFailure(`macOS in the VM didn't log ${target.user} in automatically.`);
+  }
+}
+
+/** Restarts macOS in the VM and waits until SSH answers again. */
+async function restartGuest(report: SetupReporter, target: GuestTarget, mac: string, step: SetupStep, message: string): Promise<void> {
+  report.step(step, "running", message);
+  await runGuestCommand(target, "sudo -n shutdown -r now", { authentication: "key", timeoutMs: 30_000 });
+  // Until macOS has gone down, the old session still answers.
+  await sleep(20_000);
+  target.host = await waitFor(async () => readLeaseAddress(mac), 300_000, "The VM got no network address after its restart.");
+  await waitForGuest(target, "key", 600_000);
+}
+
+/** What the runner's `provision` granted and Terminal lacks anyway, by the check Terminal runs in the VM
+ * (check-privacy.command): Full Disk Access, Accessibility, Screen Recording, Input Monitoring and posting events. */
+async function missingPrivacyPermissions(report: SetupReporter, target: GuestTarget): Promise<string[]> {
+  const result = await guest(
+    report,
+    target,
+    "permissions",
+    "key",
+    `rm -f /tmp/otti-privacy.json && open -a Terminal ${shellQuote(`${GUEST_SETUP_FOLDER}/check-privacy.command`)}` +
+      " && for _ in {1..90}; do [ -f /tmp/otti-privacy.json ] && break; sleep 1; done && cat /tmp/otti-privacy.json",
+    { timeoutMs: 180_000 },
+  );
+  let granted: { fullDiskAccess?: boolean; others?: Record<string, boolean> | null };
+  try {
+    granted = JSON.parse(result.trim().split("\n").pop() ?? "") as typeof granted;
+  } catch {
+    throw new SetupFailure("Terminal in the VM didn't report its privacy permissions.");
+  }
+  const names: Record<string, string> = {
+    accessibility: "Accessibility",
+    screenRecording: "Screen Recording",
+    inputMonitoring: "Input Monitoring",
+    postEvents: "posting input events",
+  };
+  const missing = granted.fullDiskAccess ? [] : ["Full Disk Access"];
+  for (const [key, name] of Object.entries(names)) {
+    if (granted.others && granted.others[key] === false) missing.push(name);
+  }
+  return missing;
+}
+
+/** Runs a command in the VM for a step, passing its output on, and fails the step when it fails. */
+async function guest(
+  report: SetupReporter,
+  target: GuestTarget,
+  step: SetupStep,
+  authentication: "password" | "key",
+  command: string,
+  options: { input?: string; timeoutMs: number; onLine?: (line: string) => void },
+): Promise<string> {
+  const result = await runGuestCommand(target, command, {
+    authentication,
+    input: options.input,
+    timeoutMs: options.timeoutMs,
+    onStdoutLine: (line) => {
+      report.output(step, line);
+      options.onLine?.(line);
+    },
+    onStderrLine: (line) => report.output(step, line),
+  });
+  if (result.timedOut) throw new SetupFailure(`${step} took too long in the VM.`);
+  if (result.code !== 0) {
+    const detail = (result.stderr.trim() || result.stdout.trim()).split("\n").slice(-6).join("\n");
+    throw new SetupFailure(`A command in the VM failed (status ${result.code})${detail ? `:\n${detail}` : "."}`);
+  }
+  return result.stdout;
+}
+
+/** The worker's sign-in, run in the VM with --json: its pending code becomes a `sign-in` event, and the command ends
+ * once someone approves it. */
+async function signIn(report: SetupReporter, target: GuestTarget, vmName: string, environment: GuestEnvironment | null): Promise<void> {
+  const parser = new JsonObjectStream();
+  let announced = false;
+  const options = [
+    "--access", "full", "--no-open", "--no-qr",
+    "--device-name", `macOS VM (${vmName})`,
+    ...(environment ? ["--base-url", environment.baseUrl] : []),
+  ].map(shellQuote).join(" ");
+  const command = `cli="$(command -v otti || command -v r5dctl)" && "$cli" --json auth login ${options}`;
+  const result = await runGuestCommand(target, `/bin/zsh -lc ${shellQuote(command)}`, {
+    authentication: "key",
+    timeoutMs: 3_600_000,
+    onStdoutLine: (line) => {
+      for (const value of parser.push(`${line}\n`)) {
+        if (!announced && value.status === "pending" && typeof value.userCode === "string") {
+          announced = true;
+          report.signIn({
+            userCode: value.userCode,
+            verificationUri: String(value.verificationUri ?? ""),
+            verificationUriComplete: String(value.verificationUriComplete ?? value.verificationUri ?? ""),
+            ...(typeof value.expiresAt === "string" ? { expiresAt: value.expiresAt } : {}),
+          });
+        }
+      }
+    },
+    onStderrLine: (line) => report.output("sign-in", line),
+  });
+  if (result.code !== 0) {
+    throw new SetupFailure(`The worker's sign-in didn't complete: ${(result.stderr.trim() || result.stdout.trim()).split("\n").slice(-3).join(" ")}`);
+  }
+}
+
+/** Splits a stream of JSON objects, printed one after another (pretty-printed or not), into the objects. */
+export class JsonObjectStream {
+  private buffer = "";
+
+  push(text: string): Record<string, unknown>[] {
+    this.buffer += text;
+    const values: Record<string, unknown>[] = [];
+    for (;;) {
+      const start = this.buffer.indexOf("{");
+      if (start < 0) {
+        this.buffer = "";
+        return values;
+      }
+      let depth = 0;
+      let inString = false;
+      let escaped = false;
+      let end = -1;
+      for (let index = start; index < this.buffer.length; index += 1) {
+        const character = this.buffer[index];
+        if (inString) {
+          if (escaped) escaped = false;
+          else if (character === "\\") escaped = true;
+          else if (character === '"') inString = false;
+        } else if (character === '"') inString = true;
+        else if (character === "{") depth += 1;
+        else if (character === "}") {
+          depth -= 1;
+          if (depth === 0) {
+            end = index;
+            break;
+          }
+        }
+      }
+      if (end < 0) {
+        this.buffer = this.buffer.slice(start);
+        return values;
+      }
+      try {
+        const value = JSON.parse(this.buffer.slice(start, end + 1)) as unknown;
+        if (value && typeof value === "object" && !Array.isArray(value)) values.push(value as Record<string, unknown>);
+      } catch {
+        // Not JSON after all: skip past it.
+      }
+      this.buffer = this.buffer.slice(end + 1);
+    }
+  }
+}
+
+function readManifest(bundle: string): Manifest {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(bundle, "manifest.json"), "utf8")) as Manifest;
+  } catch (error) {
+    throw new SetupFailure(`Could not read the VM's manifest: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+function newState(options: SetupOptions): SetupState {
+  return { schema: 1, account: options.account, keychainAccount: randomUUID(), environment: options.environment, done: [] };
+}
+
+export function loadState(bundle: string): SetupState | null {
+  let text: string;
+  try {
+    text = fs.readFileSync(path.join(bundle, STATE_FILE), "utf8");
+  } catch {
+    return null;
+  }
+  const value = JSON.parse(text) as Partial<SetupState>;
+  if (value.schema !== 1 || typeof value.account !== "string" || typeof value.keychainAccount !== "string" || !Array.isArray(value.done)) {
+    throw new SetupFailure(`The VM's ${STATE_FILE} isn't one this version of setup wrote.`);
+  }
+  return { schema: 1, account: value.account, keychainAccount: value.keychainAccount, environment: value.environment ?? null, done: value.done };
+}
+
+function saveState(bundle: string, state: SetupState): void {
+  const file = path.join(bundle, STATE_FILE);
+  const temporary = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(temporary, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
+  fs.renameSync(temporary, file);
+}
+
+/** The keychain item of a VM's account password, from its setup state; null for a VM setup didn't make. */
+export function keychainItemOf(bundle: string, vmName: string): KeychainItem | null {
+  const state = loadState(bundle);
+  return state ? { account: state.keychainAccount, label: `Octomerge macOS VM ${vmName} (${state.account})` } : null;
+}

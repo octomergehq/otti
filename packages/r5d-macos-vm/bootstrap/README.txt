@@ -21,6 +21,12 @@ a Terminal to set that up later.
 
 The installer is safe to run again after an interrupted step.
 
+setup-system.sh and setup-tools.sh are for a VM that otti-macos-vm setup
+sets up without anyone at its screen: setup runs them over SSH. In a VM you
+set up yourself, use “Install Octomerge.command” instead.
+check-privacy.command shows the privacy permissions Terminal has, where the
+worker runs; setup opens it to check them.
+
 In a VM that an earlier installer set up, open “Update Earlier Setup.command”
 once instead. It renames what that installer set up to the names this one
 uses (its folders, the worker window's login item and the sudo rule) and,

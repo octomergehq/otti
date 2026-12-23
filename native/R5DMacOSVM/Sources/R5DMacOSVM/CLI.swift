@@ -8,6 +8,7 @@ enum CLICommand: Equatable {
     case stop(name: String, force: Bool)
     case deleteCheck(name: String)
     case delete(name: String, confirmed: Bool, purge: Bool)
+    case provision(ProvisionOptions)
     case list
     case cachePrune
     case help
@@ -26,6 +27,12 @@ struct CreateOptions: Equatable {
     var bootstrapDirectory: URL?
     var keepIPSW = false
     var start = true
+}
+
+/// `provision`: the account setup writes into a stopped VM's disk (GuestProvisioner).
+struct ProvisionOptions: Equatable {
+    var name = CreateOptions.defaultName
+    var account = GuestAccount()
 }
 
 struct CLIOptions: Equatable {
@@ -62,6 +69,10 @@ enum CLIParser {
           stop [--name <name>] [--force]
           delete-check [--name <name>]
           delete --name <name> --yes [--purge]
+          provision [--name <name>] [--account <name>] [--full-name <name>]
+                    Writes an administrator account that logs in automatically, with Remote
+                    Login on and Setup Assistant done, into a stopped VM's disk. Reads the
+                    account's password from standard input.
           list
           cache prune
 
@@ -142,6 +153,18 @@ enum CLIParser {
                 throw VMError.usage("Deleting a VM requires an explicit --name <name>.")
             }
             command = .delete(name: explicitName, confirmed: removeFlag("--yes"), purge: removeFlag("--purge"))
+        case "provision":
+            var options = ProvisionOptions()
+            options.name = try name()
+            if let value = try removeValue("--account") { options.account.name = value }
+            if let value = try removeValue("--full-name") {
+                guard !value.isEmpty, value.count <= 64, value.rangeOfCharacter(from: .controlCharacters) == nil else {
+                    throw VMError.usage("--full-name must be 1 to 64 characters without control characters.")
+                }
+                options.account.fullName = value
+            }
+            try GuestAccount.validate(name: options.account.name)
+            command = .provision(options)
         case "list": command = .list
         case "cache":
             guard args.first == "prune" else { throw VMError.usage("Usage: \(HostCommand.name) cache prune") }

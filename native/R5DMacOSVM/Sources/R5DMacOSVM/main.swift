@@ -93,6 +93,8 @@ enum R5DMacOSVMMain {
                 try manager.deleteCheck(name: name)
             case .delete(let name, let confirmed, let purge):
                 try manager.delete(name: name, confirmed: confirmed, purge: purge)
+            case .provision(let provision):
+                try manager.provision(provision)
             case .list:
                 try manager.list()
             case .cachePrune:

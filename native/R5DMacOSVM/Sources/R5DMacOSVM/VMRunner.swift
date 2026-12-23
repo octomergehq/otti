@@ -187,7 +187,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, NSWindowDelegate, @precon
         window.delegate = self
         window.center()
         let rootView = NSView(frame: frame)
-        let banner = VMWindowInputFocus.banner(GuestSetup.instructions(sharedDirectory: paths.sharedDirectory(forBundle: bundle)))
+        let banner = VMWindowInputFocus.banner(GuestSetup.instructions(bundle: bundle, sharedDirectory: paths.sharedDirectory(forBundle: bundle), vmName: name))
         banner.font = .systemFont(ofSize: 13, weight: .medium)
         banner.alignment = .center
         banner.backgroundColor = .windowBackgroundColor
@@ -218,7 +218,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, NSWindowDelegate, @precon
 
     /// What the line above the display says: the guest setup's instructions, or `message` while the window waits.
     private func showBanner(_ message: String?) {
-        banner?.stringValue = message ?? GuestSetup.instructions(sharedDirectory: paths.sharedDirectory(forBundle: bundle))
+        banner?.stringValue = message ?? GuestSetup.instructions(bundle: bundle, sharedDirectory: paths.sharedDirectory(forBundle: bundle), vmName: name)
     }
 
     private func startOrRestore() async throws {
@@ -515,8 +515,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, NSWindowDelegate, @precon
         kvm = VMKVM(virtualMachine: virtualMachine, view: vmView, keyboardIndex: kvmKeyboardIndex, pointerIndex: kvmPointerIndex)
     }
 
-    /// A `kvm` request: its input events, then its screenshot; the answer has the screen's size. Requests run one at a
-    /// time, in the order they came.
+    /// A `kvm` request: its input events, then its screenshot and the text on the screen; the answer has the screen's
+    /// size. Requests run one at a time, in the order they came.
     private func handleKVM(_ request: KVMRequest?) async -> RuntimeResponse {
         let previous = lastKVMRequest
         let current = Task { @MainActor [weak self] () -> RuntimeResponse in
@@ -544,11 +544,16 @@ final class VMRunner: NSObject, NSApplicationDelegate, NSWindowDelegate, @precon
             if let input = request?.input, !input.isEmpty {
                 try await kvm.perform(input)
             }
+            var response = RuntimeResponse(ok: true, state: state, kvm: true, screen: try kvm.screenSize())
             if let screenshot = request?.screenshot {
                 let written = try kvm.screenshot(screenshot)
-                return RuntimeResponse(ok: true, state: state, kvm: true, screen: written.screen, image: written.image)
+                response.screen = written.screen
+                response.image = written.image
             }
-            return RuntimeResponse(ok: true, state: state, kvm: true, screen: try kvm.screenSize())
+            if let text = request?.text {
+                response.text = try kvm.readText(text)
+            }
+            return response
         } catch {
             return RuntimeResponse(ok: false, state: Self.stateName(virtualMachine.state), message: error.localizedDescription)
         }
