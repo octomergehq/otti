@@ -11,6 +11,7 @@ import {
 } from "./artifact-manifest";
 import { readHostInformation, validateHostInformation, type HostInformation } from "./host";
 import { defaultCacheRoot, ensureNativeRuntime, pruneObsoleteNativeRuntimes, type RuntimeDependencies } from "./native-runtime";
+import { runKvm } from "./kvm/kvm";
 import { R5D_COMMANDS, withCommandNames, type CommandNames } from "@ricsam/r5d-api/command-names";
 
 declare const __filename: string | undefined;
@@ -31,6 +32,9 @@ Commands:
   run [name] [--json]             Alias for start
   stop [name] [--force]           Stop a VM
   delete <name> --yes [--purge]   Move a VM to Trash, or permanently purge it
+  kvm <action> [...]              The screen, keyboard and pointer of a running
+                                  VM: screenshot, click, move, drag, scroll,
+                                  type, key (kvm --help)
   cache prune                     Remove restore images and old native runners
   --version                       Show the package version
 
@@ -53,7 +57,7 @@ type CliDependencies = {
    * native/R5DMacOSVM) and this package's guest setup folder. */
   invokeNative?: (executable: string, args: readonly string[], env: NodeJS.ProcessEnv) => Promise<number>;
   pruneRuntimes?: (currentExecutable: string, cacheRoot?: string) => Promise<string[]>;
-  stdout?: { write: (value: string) => unknown };
+  stdout?: { write: (value: string | Uint8Array) => unknown };
   /** The names its help uses: Octomerge's when its front door `otti-macos-vm`
    * started it (front-door.ts), else the working packages' own. */
   names?: CommandNames;
@@ -336,13 +340,20 @@ function resolveManifestPath(modulePath: string, explicitPath?: string): string 
 export async function runCli(args: readonly string[], dependencies: CliDependencies = {}): Promise<number> {
   const modulePath = dependencies.modulePath ?? defaultModulePath();
   const stdout = dependencies.stdout ?? process.stdout;
-  const packageVersion = dependencies.packageVersion ?? findPackageVersion(modulePath);
   const names = dependencies.names ?? R5D_COMMANDS;
 
   if (args.length === 0 || args[0] === "--help" || args[0] === "-h" || args[0] === "help") {
     stdout.write(withCommandNames(HELP, names));
     return 0;
   }
+  // The KVM talks to a running VM's runner and its VNC server: it needs
+  // neither the native app nor this host's checks.
+  const kvmIndex = findCommandIndex(args);
+  if (kvmIndex >= 0 && args[kvmIndex] === "kvm") {
+    return runKvm([...args.slice(0, kvmIndex), ...args.slice(kvmIndex + 1)], { stdout, names });
+  }
+
+  const packageVersion = dependencies.packageVersion ?? findPackageVersion(modulePath);
   // Always the package's own name: the front door answers its own (front-door.ts).
   if (args[0] === "--version" || args[0] === "-v" || args[0] === "version") {
     stdout.write(`r5d-macos-vm ${packageVersion}\n`);

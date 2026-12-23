@@ -13,6 +13,13 @@ final class VMRunner: NSObject, NSApplicationDelegate, NSWindowDelegate, @precon
     private let virtualMachine: VZVirtualMachine
     private let saveStateURL: URL
     private var controlServer: RuntimeControlServer?
+    /// The VM's KVM (screen, keyboard and pointer for the CLI's `kvm` commands): nil on a macOS without what it needs.
+    private var kvm: VMKVM?
+    /// The last KVM request: each waits for the one before, so two clients' typing never interleaves.
+    private var lastKVMRequest: Task<RuntimeResponse, Never>?
+    /// Where the KVM's keyboard and pointing device are in the VM's configuration.
+    private let kvmKeyboardIndex: Int?
+    private let kvmPointerIndex: Int?
     private var window: NSWindow?
     private var vmView: VZVirtualMachineView?
     private var terminating = false
@@ -46,6 +53,10 @@ final class VMRunner: NSObject, NSApplicationDelegate, NSWindowDelegate, @precon
             throw VMError.invalidConfiguration("This VM configuration does not support saved-state restore: \(error.localizedDescription)")
         }
         virtualMachine = VZVirtualMachine(configuration: configuration)
+        // The KVM types on the VM's first keyboard and points with its USB pointing device, which takes points on the
+        // screen (the Mac trackpad takes gestures).
+        kvmKeyboardIndex = configuration.keyboards.isEmpty ? nil : 0
+        kvmPointerIndex = configuration.pointingDevices.firstIndex { $0 is VZUSBScreenCoordinatePointingDeviceConfiguration }
         super.init()
         virtualMachine.delegate = self
     }
@@ -67,6 +78,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, NSWindowDelegate, @precon
             failAndTerminate(VMError.runtime("Could not focus the VM display for keyboard input."))
             return
         }
+        startKVM()
         Task { @MainActor in
             do {
                 try await startOrRestore()
@@ -226,11 +238,18 @@ final class VMRunner: NSObject, NSApplicationDelegate, NSWindowDelegate, @precon
     }
 
     private func startControlServer() throws {
-        let server = RuntimeControlServer(socketURL: try paths.socketFile(for: name)) { [weak self] command in
+        let server = RuntimeControlServer(socketURL: try paths.socketFile(for: name)) { [weak self] request in
             guard let self else { return RuntimeResponse(ok: false, message: "VM runner is exiting.") }
-            switch command {
+            switch request.command {
             case "status":
-                return RuntimeResponse(ok: true, state: Self.stateName(self.virtualMachine.state), pid: getpid())
+                return RuntimeResponse(
+                    ok: true,
+                    state: Self.stateName(self.virtualMachine.state),
+                    pid: getpid(),
+                    kvm: self.kvm != nil
+                )
+            case "kvm":
+                return await self.handleKVM(request.kvm)
             case "stop":
                 guard self.virtualMachine.canRequestStop else {
                     return RuntimeResponse(ok: false, state: Self.stateName(self.virtualMachine.state), message: "Guest shutdown is not currently available.")
@@ -265,7 +284,61 @@ final class VMRunner: NSObject, NSApplicationDelegate, NSWindowDelegate, @precon
         controlServer = server
     }
 
+    /// Sets up the VM's KVM on the VM's display view. A macOS without what it needs runs the VM without one.
+    private func startKVM() {
+        guard let vmView, let kvmKeyboardIndex, let kvmPointerIndex, VMKVM.isAvailable else {
+            reporter.emit(
+                "warning",
+                vm: name,
+                phase: "kvm",
+                message: "This VM has no KVM: this macOS doesn't let the app drive the VM's screen, keyboard and pointer."
+            )
+            return
+        }
+        kvm = VMKVM(virtualMachine: virtualMachine, view: vmView, keyboardIndex: kvmKeyboardIndex, pointerIndex: kvmPointerIndex)
+    }
+
+    /// A `kvm` request: its input events, then its screenshot; the answer has the screen's size. Requests run one at a
+    /// time, in the order they came.
+    private func handleKVM(_ request: KVMRequest?) async -> RuntimeResponse {
+        let previous = lastKVMRequest
+        let current = Task { @MainActor [weak self] () -> RuntimeResponse in
+            _ = await previous?.value
+            guard let self else { return RuntimeResponse(ok: false, message: "VM runner is exiting.") }
+            return await self.runKVM(request)
+        }
+        lastKVMRequest = current
+        return await current.value
+    }
+
+    private func runKVM(_ request: KVMRequest?) async -> RuntimeResponse {
+        let state = Self.stateName(virtualMachine.state)
+        guard let kvm else {
+            return RuntimeResponse(ok: false, state: state, message: "This VM has no KVM: this macOS doesn't let the app drive the VM's screen, keyboard and pointer.")
+        }
+        // The runner's window is usually in the background, where App Nap would stretch the waits between input events
+        // many times over: a KVM request runs as latency-critical work.
+        let activity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiated, .latencyCritical],
+            reason: "Sending the KVM's input to the VM"
+        )
+        defer { ProcessInfo.processInfo.endActivity(activity) }
+        do {
+            if let input = request?.input, !input.isEmpty {
+                try await kvm.perform(input)
+            }
+            if let screenshot = request?.screenshot {
+                let written = try kvm.screenshot(screenshot)
+                return RuntimeResponse(ok: true, state: state, kvm: true, screen: written.screen, image: written.image)
+            }
+            return RuntimeResponse(ok: true, state: state, kvm: true, screen: try kvm.screenSize())
+        } catch {
+            return RuntimeResponse(ok: false, state: Self.stateName(virtualMachine.state), message: error.localizedDescription)
+        }
+    }
+
     private func cleanup() {
+        kvm = nil
         controlServer?.stop()
         controlServer = nil
         lock.release()

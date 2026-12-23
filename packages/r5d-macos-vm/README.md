@@ -97,6 +97,7 @@ otti-macos-vm status [name] [--json]          Show a VM's state
 otti-macos-vm start [name] [--json]           Start a VM in its window (run is an alias)
 otti-macos-vm stop [name] [--force]           Ask the guest to shut down (--force stops the VM at once)
 otti-macos-vm delete <name> --yes [--purge]   Move a VM to Trash, or delete it permanently
+otti-macos-vm kvm <action> [...]              Use a running VM's screen, keyboard and pointer (below)
 otti-macos-vm cache prune                     Remove restore images and old native runners
 otti-macos-vm --version                       Show the version
 ```
@@ -120,6 +121,30 @@ VMs created by earlier versions keep their names: the default VM was `r5d-macos`
 Every command takes `--json`, which prints newline-delimited progress, result and error events for automation. `--state-root <path>` (every command) and `--bootstrap-dir <path>` (`create`) are development and test overrides of the VM storage folder and the guest setup.
 
 Without `--json`, `list` prints a table of VM names, states, worker labels and bundle paths (or `No managed VMs found.`), `status` prints the VM's name, state, bundle path and available process or installation details, and other commands print labeled details. Progress updates one terminal line in place; when output goes to a file or a pipe, progress prints at most one line per five percent.
+
+### The KVM: a VM's screen, keyboard and pointer
+
+`otti-macos-vm kvm` sees and uses a running VM the way a person at its window does, through a KVM (keyboard, video, mouse) built into the native runner. It works from the first boot screen on, through macOS Setup Assistant, the login window and every dialog, with nothing installed in the guest and no permission on the Mac. It is how scripts and agents use a VM's screen (computer use):
+
+```bash
+otti-macos-vm kvm screenshot --max-width 1280          # prints the PNG's path and size
+otti-macos-vm kvm click 640 410 --max-width 1280        # coordinates as the screenshot shows them
+otti-macos-vm kvm type "hello world"
+otti-macos-vm kvm key cmd+space
+otti-macos-vm kvm key return
+```
+
+Actions:
+
+- `screenshot [--out <file.png>|-]`: saves the screen as a PNG, by default to a new file in the temporary folder, and prints its path and size (`--out -` writes the PNG to standard output).
+- `click <x> <y> [--button left|right|middle] [--count 2|3]`, `move <x> <y>`, `drag <x1> <y1> <x2> <y2> [--button …]`: the pointer.
+- `scroll <x> <y> up|down|left|right [<steps>]`: scrolls what is under the point, a line or so per step (default 5); `down` shows what is below. A guest with natural scrolling turned off may swap up and down.
+- `type <text>`, or `type --stdin` for text on standard input (for passwords and long text): types the text with the keys of a U.S. keyboard (letters, digits, punctuation, space, tab and newline), so the guest should use the U.S. or ABC layout.
+- `key <combination>...`: presses keys one combination at a time, such as `return`, `escape`, `tab`, `delete` (backwards), `forwarddelete`, `up`, `pageup`, `f5`, `cmd+space`, `cmd+shift+4`, `ctrl+c` or `option+e`. Modifiers are `cmd`, `option` (or `alt`), `control` (or `ctrl`) and `shift`.
+
+Every action takes `--name <name>` (default `otti-macos`), `--json` and `--state-root`. Coordinates are the screen's pixels from the top left. `--max-width <pixels>` and `--max-height <pixels>` scale screenshots down to fit, and make the pointer actions read coordinates in that scaled space: give every command the same values. The screen's size follows the VM's window: resizing the window changes it.
+
+The runner reads the guest display from the framebuffer its window shows and sends input to the VM's own virtual keyboard and USB pointing device, as the window sends a person's typing and clicks. The commands reach it on its control socket, which only the VM's user can open, so nothing listens on the network. Virtualization has no public API for either, so the runner uses the framework's own input events and framebuffer view; on a macOS without them, VMs run as before, without a KVM. A VM started by an earlier version has no KVM until it is started again with this one.
 
 ### Environment variables
 

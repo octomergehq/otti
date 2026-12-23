@@ -131,7 +131,13 @@ final class VMManager {
             do {
                 let response = try RuntimeControlClient.request(socketURL: paths.socketFile(for: name), command: "status")
                 guard response.ok else { throw VMError.runtime(response.message ?? "VM status failed.") }
-                reporter.result(vm: name, fields: ["state": response.state ?? "running", "pid": response.pid ?? 0, "path": bundle.path])
+                reporter.result(vm: name, fields: [
+                    "state": response.state ?? "running",
+                    "pid": response.pid ?? 0,
+                    "path": bundle.path,
+                    // A runner from before the KVM doesn't say: it has none.
+                    "kvm": response.kvm ?? false,
+                ])
                 return
             } catch {
                 reporter.result(vm: name, fields: ["state": "busy", "path": bundle.path])

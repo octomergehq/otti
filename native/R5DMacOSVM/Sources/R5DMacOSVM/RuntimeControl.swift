@@ -7,10 +7,17 @@ struct RuntimeResponse: Codable, Sendable {
     var pid: Int32?
     var accepted: Bool?
     var message: String?
+    /// Whether the VM has a KVM: `status` reports it; a runner from before the KVM omits it.
+    var kvm: Bool?
+    /// In answer to `kvm`: the screen's size, and the screenshot written.
+    var screen: KVMSize?
+    var image: KVMImage?
 }
 
-private struct RuntimeRequest: Codable {
+struct RuntimeRequest: Codable, Sendable {
     var command: String
+    /// What `kvm` does.
+    var kvm: KVMRequest?
 }
 
 private final class RuntimeResponseBox: @unchecked Sendable {
@@ -31,7 +38,10 @@ private final class RuntimeResponseBox: @unchecked Sendable {
 }
 
 enum RuntimeSocketIO {
-    static let maximumMessageBytes = 4_096
+    /// The most a response to the runner's own client may hold.
+    static let maximumMessageBytes = 65_536
+    /// The most a request may hold: a KVM request carries a list of input events.
+    static let maximumRequestBytes = 1_048_576
 
     static func configure(_ descriptor: Int32, blocking: Bool, receiveTimeoutSeconds: Int = 6) throws {
         var enabled: Int32 = 1
@@ -64,11 +74,11 @@ enum RuntimeSocketIO {
         }
     }
 
-    static func readMessage(from descriptor: Int32) throws -> Data {
+    static func readMessage(from descriptor: Int32, limit: Int = maximumMessageBytes) throws -> Data {
         var response = Data()
-        var buffer = [UInt8](repeating: 0, count: 1_024)
-        while response.count < maximumMessageBytes {
-            let remaining = maximumMessageBytes - response.count
+        var buffer = [UInt8](repeating: 0, count: 16_384)
+        while response.count < limit {
+            let remaining = limit - response.count
             let count = Darwin.read(descriptor, &buffer, min(buffer.count, remaining))
             if count > 0 {
                 response.append(contentsOf: buffer.prefix(Int(count)))
@@ -78,7 +88,7 @@ enum RuntimeSocketIO {
             if errno == EINTR { continue }
             throw posix("read runtime control message")
         }
-        throw VMError.runtime("Runtime control message exceeded \(maximumMessageBytes) bytes.")
+        throw VMError.runtime("Runtime control message exceeded \(limit) bytes.")
     }
 
     static func writeMessage(_ data: Data, to descriptor: Int32) throws {
@@ -103,7 +113,7 @@ enum RuntimeSocketIO {
 }
 
 final class RuntimeControlServer: @unchecked Sendable {
-    typealias Handler = @MainActor @Sendable (String) -> RuntimeResponse
+    typealias Handler = @MainActor @Sendable (RuntimeRequest) async -> RuntimeResponse
 
     private let socketURL: URL
     private let handler: Handler
@@ -192,7 +202,9 @@ final class RuntimeControlServer: @unchecked Sendable {
                 // allowed to connect before its small request has reached the socket, so make
                 // this connection blocking with a finite timeout before attempting the read.
                 try RuntimeSocketIO.configure(client, blocking: true)
-                handle(client)
+                // A KVM request can take seconds (its input waits between events): each
+                // connection has its own thread, so a status or stop request never waits behind it.
+                DispatchQueue.global(qos: .userInitiated).async { [self] in handle(client) }
             } catch {
                 close(client)
             }
@@ -203,7 +215,7 @@ final class RuntimeControlServer: @unchecked Sendable {
         defer { close(client) }
         let request: RuntimeRequest
         do {
-            let data = try RuntimeSocketIO.readMessage(from: client)
+            let data = try RuntimeSocketIO.readMessage(from: client, limit: RuntimeSocketIO.maximumRequestBytes)
             guard !data.isEmpty else { return }
             request = try JSONDecoder().decode(RuntimeRequest.self, from: data)
         } catch {
@@ -213,10 +225,12 @@ final class RuntimeControlServer: @unchecked Sendable {
         let semaphore = DispatchSemaphore(value: 0)
         let box = RuntimeResponseBox()
         Task { @MainActor [handler] in
-            box.store(handler(request.command))
+            box.store(await handler(request))
             semaphore.signal()
         }
-        if semaphore.wait(timeout: .now() + 5) == .success, let response = box.load() {
+        // A KVM request's input may wait up to ten seconds per event; give it longer.
+        let timeout: DispatchTime = .now() + (request.command == "kvm" ? 300 : 5)
+        if semaphore.wait(timeout: timeout) == .success, let response = box.load() {
             write(response, to: client)
         } else {
             write(RuntimeResponse(ok: false, message: "Control request timed out."), to: client)
