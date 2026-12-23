@@ -600,12 +600,13 @@ otti unarchive session <session-id> [--team <team>]
 - **`get sessions <project>`** (or `-p <project> get sessions`, or `projects sessions list`) lists only top-level
   sessions, including those without children, with direct-child counts; archived sessions are left out. `--branch`
   filters them without promoting children from other branches. Teammates' top-level sessions on the project's
-  repository that your teams share with you are listed too, as `@<owner>/<their project>`; `--mine` leaves them out.
+  repository that are shared with your teams or with you are listed too, as `@<owner>/<their project>`; `--mine` leaves
+  them out.
 - **`get sessions --archived`** lists the sessions archived for you, newest archive first, with why.
 - **`sessions children`** lists one generation of children across projects, branches and workers, ignoring `-p`, `-b`
   and `-s`; repeat with a child's ID to go deeper. A missing or inaccessible parent fails with
-  `Conversation not found` (404). For a session a team shares with you, or one published to the web, it lists the
-  children you can read, and a line on stderr says whose it is.
+  `Conversation not found` (404). For a session a teammate shares with you, or one published to the web, it lists
+  the children you can read, and a line on stderr says whose it is.
 - **`sessions recent`** lists the most recently active sessions, project and workspace chats, with their worker and run
   state (`--limit` 1 to 200).
 - **`describe session`** shows a session's details, including the model, effort and provider it runs on now.
@@ -695,7 +696,7 @@ Reading never wakes or resumes an agent, and needs no worker online. `conversati
 
   Nothing is chosen by default: a move that needs one of these flags and lacks it is refused, nothing moved
   (`continue_choice_required`), and the refusal names the subagents or the branches it concerns.
-- **`search`** searches every conversation you read, your own and those your teams share with you (`--mine` leaves
+- **`search`** searches every conversation you read, your own and those teammates share with you (`--mine` leaves
   those out), newest first: messages, tool calls with their input, and tool errors and model failures (`--kind`). Every
   word must match, in any order, and the last word of each matches as a prefix (`fail` finds `failed`, a short commit
   hash its full one); punctuation separates words, so a path, ID or branch name matches as a phrase, and so do words
@@ -729,11 +730,11 @@ unless `--include-polls` is given. When nothing knows the outcome, rows add `out
 An unavailable outcome doesn't mean that a command failed or still runs, and is never a reason to start it again.
 
 **Someone else's conversation.** The reading commands (`conversation` with `--last`, `--raw` and `-f`, `overview`,
-`inspect-node`, `inspect-work`, `files`, `file` and `sessions children`) also read a session a team of yours shares with
-you, through the team, as its agent's model saw it, and a conversation published to the web, as anyone with its link
-reads it, also without signing in. A line on stderr says whose it is and gives the team page or the link (`shared` or
-`published` in `--json`). Nothing reaches its owner's workers, and only the files its owner shares are listed.
-`move-head` and `fork` refuse a conversation that isn't yours.
+`inspect-node`, `inspect-work`, `files`, `file` and `sessions children`) also read a session a teammate shares with a
+team of yours, or with you as one of its members, through the team, as its agent's model saw it, and a conversation
+published to the web, as anyone with its link reads it, also without signing in. A line on stderr says whose it is and
+gives the team page or the link (`shared` or `published` in `--json`). Nothing reaches its owner's workers, and only the
+files its owner shares are listed. `move-head` and `fork` refuse a conversation that isn't yours.
 
 **Links.** These commands take a conversation's link in place of its ID, as a URL or a path: `/p/<id>` (published to the
 web), `/t/<team>/s/<id>` (a team's page), `/b/<project>/<branch>/chat/<id>` or `/workspace/chat/<id>` (its owner's chat),
@@ -895,7 +896,8 @@ accepted. When the input was accepted but the status can't be read afterwards, t
   which: see **Stop and continue choices** below. The session's processes keep running: stop them with `ps stop`.
 - **`session detach`** makes a subagent a top-level conversation: its turns and questions no longer wake or reach the
   session that started it, which is told once if it is working. Its conversation, checkout, worker and own subagents
-  stay; teams that read it through the session that started it keep reading it. It can't be undone.
+  stay; teams, and teammates it is shared with, that read it through the session that started it keep reading it. It
+  can't be undone.
 - **`session set-worker`** moves a stopped session to another connected worker, as the composer's worker selector does:
   it publishes the current worker's workspace, synchronizes the target and switches, and the session resumes there on
   its next prompt. Commands and terminals started earlier stay on their worker. A running agent moves itself with its
@@ -1110,7 +1112,7 @@ with holder, origin branch, generation and expiry. See [coordination claims](htt
 ### Sharing, teams and work items
 
 ```text
-otti share session [<session-id>] --team <team>
+otti share session [<session-id>] --team <team> [--member <member>... [--no-email]]
 otti share branch --team <team> [-p <project> -b <branch>]
 otti share project --team <team> [-p <project>]
 otti share list [<session-id>]
@@ -1129,9 +1131,13 @@ otti [-s <session-id>] session work-items remove --url <url>
   account workspace chat has no branch or project: share it by session. Sharing what is already shared adds nothing.
   Revoke a share in the app (the session's Share… dialog, or the team's Members and shares page), and publish or
   unpublish a conversation in its Share… dialog.
+- **`share session --member`** shares the session with specific members of the team instead of the whole team, by handle
+  or account ID, comma-separated or repeated (`--member priya,sam`). They read it as a member reads what the team reads;
+  the rest of the team doesn't, nor do the team's API key, event feed and webhooks. Each is told by email, unless they
+  turned these emails off; `--no-email` tells nobody.
 - **`share list`** lists the shares that cover a session (its own, its branch's, its project's and those of the session
-  that started it) with each team's page of its branch, which a pull request description can link, and says whether
-  the session is published to the web, with its link.
+  that started it) with each team's page of its branch, which a pull request description can link, names the specific
+  members it is shared with, and says whether the session is published to the web, with its link.
 - **`teams sidebar`** lists a team's projects with whether your sidebar shows each, or shows or hides some: by repository
   key (`github.com/acme/api`), owner and name (`acme/api`), name (`api`) where it is unique, a member's account
   workspace chats as `priya/workspace`, or `--all`. Only you see your choice.

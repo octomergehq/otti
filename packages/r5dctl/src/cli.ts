@@ -118,6 +118,7 @@ import {
   type R5dctlArchivedSession,
   type R5dctlArchivedTeammateSession,
   type R5dctlReaderPlace,
+  type R5dctlReadingTeam,
   type R5dctlSessionUnarchiveResult,
   type R5dctlSessionArchivePreview,
   type R5dctlSessionArchiveResult,
@@ -152,6 +153,8 @@ import {
   type R5dctlShareCoverage,
   type R5dctlShareCreateResponse,
   type R5dctlShareList,
+  type R5dctlShareWithMembersResponse,
+  type R5dctlSharedMember,
   type R5dctlSharedSession,
   type R5dctlPublicSessionInfo,
   type R5dctlSessionPublication,
@@ -308,18 +311,18 @@ const CONVERSATION_LINK_HELP =
 
 /** `search`: conversation search. */
 const SEARCH_HELP_DESCRIPTION = [
-  "Search the conversations you read, your own and those your teams share with you, for a text or an ID, newest first:",
+  "Search the conversations you read, your own and those teammates share with you, for a text or an ID, newest first:",
   "prompts and agents' replies (message), tool calls with their input (tool), and tool errors and model failures (error).",
   "Every word must match, in any order, and the last word of each matches as a prefix (fail finds failed, a short commit hash its full one).",
   "Punctuation separates words, so a path, a UUID, a run ID or a branch name matches as a phrase; quote words to match them as a phrase.",
   "A sign before a word must be there too: !4 finds !4, not every 4, and a number after a sign matches whole (#12 doesn't find #123).",
   "-p (a project's slug or ID), -b and -s narrow it to a project, a branch or one session; --kind to some kinds (comma-separated);",
-  "--since and --until take an ISO time or a duration back from now (30m, 12h, 7d, 2w); --mine leaves out what teams share with you;",
+  "--since and --until take an ISO time or a duration back from now (30m, 12h, 7d, 2w); --mine leaves out what teammates share with you;",
   "--from me keeps only your own messages, what you typed or answered a question with in your sessions (the Search page's From me);",
   "--no-subagents leaves out sub-agents, the sessions another session started, as the Search page's Without sub-agents does",
   "(a detached sub-agent is a session of its own); --query <text> searches a text that starts with a dash.",
   "Each hit names its session, project, branch and node, and for a sub-agent the session that started it (when you read that one too):",
-  "open it with r5dctl conversation inspect-node <session-id> <node-id>, also for a session a team shares with you, whose owner and team page it names",
+  "open it with r5dctl conversation inspect-node <session-id> <node-id>, also for a session a teammate shares with you, whose owner and team page it names",
   "(read such a session with conversation, its overview, inspect-node and inspect-work, as your own). The first page",
   "also lists the session whose ID you searched for and, as the Search page does, sessions whose name holds every word,",
   "each at the start of a word in the name (search doesn't find research), unless you give --kind or --from me; with",
@@ -355,7 +358,7 @@ const WORK_ITEMS_HELP_TEXT = [
 /** `share`: read-only shares with a team. */
 const SHARE_HELP_TEXT = [
   "Usage:",
-  "  r5dctl share session [<session-id>] --team <team>",
+  "  r5dctl share session [<session-id>] --team <team> [--member <member>... [--no-email]]",
   "  r5dctl share branch --team <team> [-p <project> -b <branch>]",
   "  r5dctl share project --team <team> [-p <project>]",
   "  r5dctl share list [<session-id>]",
@@ -369,11 +372,16 @@ const SHARE_HELP_TEXT = [
   "share session shares the acting session unless a session ID is given; share branch and share project share its branch or its",
   "project unless -p (and -b) name one. The acting session is -s, else OTTI_SESSION_ID (an agent shell's own session). An account",
   "workspace conversation is shared by session alone: it has no branch or project. Sharing",
-  "what is already shared adds nothing. share list lists the shares that cover a session: its own, its branch's and its",
-  "project's, and those of the session that started it, with each team's page of its branch, which lists every session shared",
+  "what is already shared adds nothing.",
+  "--member shares the session with specific members of the team instead of the whole team: each by handle (priya) or account ID,",
+  "comma-separated or repeated. They read it as a member reads what the team reads, and the rest of the team doesn't, nor do the",
+  "team's API key and event feed. Each is told by email, unless they turned these emails off, or you pass --no-email. A branch or",
+  "a project is shared with whole teams alone.",
+  "share list lists the shares that cover a session: its own, its branch's and its project's, and those of the session that",
+  "started it, with teams and with specific members, with each team's page of its branch, which lists every session shared",
   "with the team on the branch (link it in a pull request description), and says whether the session is published to the web,",
-  "with its link (anyone with the link reads it without signing in). Revoke a share in the app (the session's Share… dialog, or the team's",
-  "Members and shares page); publish and unpublish a conversation in its Share… dialog.",
+  "with its link (anyone with the link reads it without signing in). Revoke a share in the app (the session's Share… dialog, or",
+  "the team's Members and shares page); publish and unpublish a conversation in its Share… dialog.",
   "",
 ].join("\n");
 
@@ -752,7 +760,7 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
     section: "sessions",
     usage: "archive session <session-id> [--confirm] [--team <team>]",
     description:
-      "Archive a session: its conversation, the main session with all of its sub-agents (a sub-agent stands for its conversation), leaves your lists and counts, sends no email or push and turns read-only; its transcript, files, branch and shares are kept, and every link still opens it. Its schedules pause and its open questions stay open, silent. A conversation at work (a session running, queued or waiting, or a process still running) is only previewed: what would stop and pause; nothing changes until you run it again with --confirm, which stops its sessions and gives each process 10 s, then archives it. An agent can't archive its own session or a session above it. A teammate's session (one a team of yours reads) is archived for you: out of your lists only, whatever your teams do; nobody else's list changes and nothing is frozen. --team <team> archives the conversation for that team instead: off its page's Active and out of its members' lists by default (each keeps it with unarchive session); it never stops, freezes or notifies anything, nor touches its owner's own lists. Only the team's admins and the conversation's owner may.",
+      "Archive a session: its conversation, the main session with all of its sub-agents (a sub-agent stands for its conversation), leaves your lists and counts, sends no email or push and turns read-only; its transcript, files, branch and shares are kept, and every link still opens it. Its schedules pause and its open questions stay open, silent. A conversation at work (a session running, queued or waiting, or a process still running) is only previewed: what would stop and pause; nothing changes until you run it again with --confirm, which stops its sessions and gives each process 10 s, then archives it. An agent can't archive its own session or a session above it. A teammate's session (one you read through a team of yours) is archived for you: out of your lists only, whatever your teams do; nobody else's list changes and nothing is frozen. --team <team> archives the conversation for that team instead: off its page's Active and out of its members' lists by default (each keeps it with unarchive session); it never stops, freezes or notifies anything, nor touches its owner's own lists. Only the team's admins and the conversation's owner may.",
   },
   {
     section: "sessions",
@@ -768,7 +776,7 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
   {
     section: "sessions",
     usage: "get sessions <project> [--branch <branch>] [--mine] [--tsv] [--no-headers]",
-    description: "List only top-level sessions (or select the project with -p), including direct-child counts. Archived sessions are left out (--archived lists them). Ordered by the session's own UPDATED_AT in UTC, newest first, then ID ascending. Teammates' top-level sessions on the project's repository that your teams share with you are listed too, as your sidebar lists them: their PROJECT is @<owner>/<their project> (--json: owner and shared, with the team you read them through); --mine leaves them out. Use --tsv for tab-separated fields and --no-headers for records only; --json preserves structured data. Drill down with sessions children <id>, then read with conversation <id> --last (its latest message), conversation overview <id> --skeleton --tail 12 or conversation <id>. These commands never wake agents.",
+    description: "List only top-level sessions (or select the project with -p), including direct-child counts. Archived sessions are left out (--archived lists them). Ordered by the session's own UPDATED_AT in UTC, newest first, then ID ascending. Teammates' top-level sessions on the project's repository that are shared with your teams or with you are listed too, as your sidebar lists them: their PROJECT is @<owner>/<their project> (--json: owner and shared, with the team you read them through); --mine leaves them out. Use --tsv for tab-separated fields and --no-headers for records only; --json preserves structured data. Drill down with sessions children <id>, then read with conversation <id> --last (its latest message), conversation overview <id> --skeleton --tail 12 or conversation <id>. These commands never wake agents.",
   },
   {
     section: "sessions",
@@ -778,7 +786,7 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
   {
     section: "sessions",
     usage: "sessions children <session-id> [--tsv] [--no-headers]",
-    description: "List only direct children across authorized projects and branches, ignoring current -p/-b/-s context. Repeat with any child ID to descend another generation. Same columns and ordering as get sessions; an empty list succeeds, an invalid/inaccessible parent fails. For a session a team shares with you, its subagents the team reads, and for a conversation published to the web, those its publication covers: a line on stderr says whose session it is, and PROJECT is @<owner>/<project>, or @<owner>/(workspace) for their account workspace chat. <session-id> may be the session's link, as for conversation. Read without resuming: conversation <id> --last; conversation overview <id> --skeleton --tail 12; conversation <id>.",
+    description: "List only direct children across authorized projects and branches, ignoring current -p/-b/-s context. Repeat with any child ID to descend another generation. Same columns and ordering as get sessions; an empty list succeeds, an invalid/inaccessible parent fails. For a session a teammate shares with you, its subagents you read, and for a conversation published to the web, those its publication covers: a line on stderr says whose session it is, and PROJECT is @<owner>/<project>, or @<owner>/(workspace) for their account workspace chat. <session-id> may be the session's link, as for conversation. Read without resuming: conversation <id> --last; conversation overview <id> --skeleton --tail 12; conversation <id>.",
   },
   {
     section: "sessions",
@@ -797,19 +805,19 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
     section: "sessions",
     usage: "conversation <session-id> [--last] [--raw] [--tools] [--system] [-f|--follow|--watch]",
     description:
-      "Read the transcript of the conversation's active branch as the agent's model sees it, without waking or resuming the agent: its latest model request, then what came after it. Alternatively select the session with -s <session-id>. Human-readable by default; --raw prints every message part as JSON, --tools adds the request's tool definitions and --system its system prompt. --last prints only the agent's latest message with text; a note on stderr says when the conversation did not end with it, the session was stopped or it is still running. It also reads a session a team shares with you, as its agent's model saw it (--tools and --system included), and -f follows it on its team's live stream; a line on stderr says whose it is. It reads a conversation published to the web too, as anyone with its link reads it (as a teammate does, --tools and --system included), also without signing in, and -f follows it on its public live stream; a line on stderr says whose it is and gives its link (published in --json). " +
+      "Read the transcript of the conversation's active branch as the agent's model sees it, without waking or resuming the agent: its latest model request, then what came after it. Alternatively select the session with -s <session-id>. Human-readable by default; --raw prints every message part as JSON, --tools adds the request's tool definitions and --system its system prompt. --last prints only the agent's latest message with text; a note on stderr says when the conversation did not end with it, the session was stopped or it is still running. It also reads a session a teammate shares with you, as its agent's model saw it (--tools and --system included), and -f follows it on its team's live stream; a line on stderr says whose it is. It reads a conversation published to the web too, as anyone with its link reads it (as a teammate does, --tools and --system included), also without signing in, and -f follows it on its public live stream; a line on stderr says whose it is and gives its link (published in --json). " +
       CONVERSATION_LINK_HELP,
   },
   {
     section: "sessions",
     usage: "conversation overview <session-id> [--skeleton] [--tail <turns>]",
     description:
-      "Read attributed dialogue and inspectable work ranges; --skeleton keeps bounded commentary and decisions. --tail N shows recent turns in order, capped at 48 KB with explicit omissions; redirect the full overview for earlier history. It also reads a session a team shares with you, read-only, as conversation (with --last and -f), inspect-node and inspect-work do: a line on stderr says whose session it is and the team it is read through (shared in --json), and nothing reaches its owner's workers. They read a conversation published to the web the same way, as anyone with its link reads it, also without signing in: the line on stderr says whose it is and gives its link (published in --json). <session-id> may be the session's link, as for conversation.",
+      "Read attributed dialogue and inspectable work ranges; --skeleton keeps bounded commentary and decisions. --tail N shows recent turns in order, capped at 48 KB with explicit omissions; redirect the full overview for earlier history. It also reads a session a teammate shares with you, read-only, as conversation (with --last and -f), inspect-node and inspect-work do: a line on stderr says whose session it is and the team it is read through (shared in --json), and nothing reaches its owner's workers. They read a conversation published to the web the same way, as anyone with its link reads it, also without signing in: the line on stderr says whose it is and gives its link (published in --json). <session-id> may be the session's link, as for conversation.",
   },
   {
     section: "sessions",
     usage: "conversation inspect-node <session-id> <node-id>",
-    description: "Read one raw conversation node with previous, next, and containing work IDs. A message's link names both its session and its node: give it alone, as a chat's Copy reference copies it (the chat's link with ?item=<node-id>; a search match's ?match=<node-id> names one too), also from a session a team shares with you or a conversation published to the web. <session-id> may be the session's link, as for conversation.",
+    description: "Read one raw conversation node with previous, next, and containing work IDs. A message's link names both its session and its node: give it alone, as a chat's Copy reference copies it (the chat's link with ?item=<node-id>; a search match's ?match=<node-id> names one too), also from a session a teammate shares with you or a conversation published to the web. <session-id> may be the session's link, as for conversation.",
   },
   {
     section: "sessions",
@@ -821,19 +829,19 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
     section: "sessions",
     usage: "conversation inspect-work <session-id> <work-id> [--compact|--summary|--full] [--calls <n[-m]>] [--include-polls]",
     description:
-      "Inspect one turn's omitted tool work at the selected detail. A shell run the turn never saw end gets its final outcome from a later result or exit notice in the conversation, else from its worker: summary rows add final_status=, final_exitCode= and final_source=, or outcome_unavailable=<label> saying why nothing knows it, and every detail ends with a Shell run outcomes section. --full adds the end of each finished run's output, within a fixed time and size budget. Finished shell polls are folded unless --include-polls. In a session a team shares with you or a conversation published to the web, outcomes come from the conversation only (else outcome_unavailable=owner_worker) and --full has no output: its owner's workers are never asked. <session-id> may be the session's link, as for conversation.",
+      "Inspect one turn's omitted tool work at the selected detail. A shell run the turn never saw end gets its final outcome from a later result or exit notice in the conversation, else from its worker: summary rows add final_status=, final_exitCode= and final_source=, or outcome_unavailable=<label> saying why nothing knows it, and every detail ends with a Shell run outcomes section. --full adds the end of each finished run's output, within a fixed time and size budget. Finished shell polls are folded unless --include-polls. In a session a teammate shares with you or a conversation published to the web, outcomes come from the conversation only (else outcome_unavailable=owner_worker) and --full has no output: its owner's workers are never asked. <session-id> may be the session's link, as for conversation.",
   },
   {
     section: "sessions",
     usage: "conversation files <session-id> [--all] [--json]",
     description:
-      "List the files a conversation recorded, newest first: those its messages linked, attached or saved with a browser download or a page export, each with its size and SHA-256 as it was then. Each row has the file's ID, its name, kind (link, image, attachment, download or export), size, the start of its SHA-256, its state (recorded, missing, folder, unreadable, or outside: outside the conversation's own files, never read), whether its teammates may open it (yes, by-hand, withdrawn or no), when it was recorded and its path as the conversation links it. It prints the newest 100 and says when there are more; --all lists every one. --json prints every field, the whole SHA-256 among them. It also reads a session a team shares with you, read-only: only the files you may open, and a line on stderr says whose session it is and the team it is read through (shared in --json); and a conversation published to the web: the files its owner shares, as anyone with its link reads them (published in --json). <session-id> may be the session's link, as for conversation. Fetch one with conversation file.",
+      "List the files a conversation recorded, newest first: those its messages linked, attached or saved with a browser download or a page export, each with its size and SHA-256 as it was then. Each row has the file's ID, its name, kind (link, image, attachment, download or export), size, the start of its SHA-256, its state (recorded, missing, folder, unreadable, or outside: outside the conversation's own files, never read), whether its teammates may open it (yes, by-hand, withdrawn or no), when it was recorded and its path as the conversation links it. It prints the newest 100 and says when there are more; --all lists every one. --json prints every field, the whole SHA-256 among them. It also reads a session a teammate shares with you, read-only: only the files you may open, and a line on stderr says whose session it is and the team it is read through (shared in --json); and a conversation published to the web: the files its owner shares, as anyone with its link reads them (published in --json). <session-id> may be the session's link, as for conversation. Fetch one with conversation file.",
   },
   {
     section: "sessions",
     usage: "conversation file <session-id> <path-or-file-id> [--node <node-id>] [--output <path>|-] [--json]",
     description:
-      "Fetch one of a conversation's recorded files, exactly the bytes it recorded: by its ID (f and 40 hex digits, as conversation files lists it), or by its path as the conversation links it, such as '$OTTI_ROOT/artifacts/<session-id>/clip.mp4' in single quotes, so the shell leaves $OTTI_ROOT as written (a path the shell expanded is looked up as written too): its newest record, or that of the message --node names. The bytes are hashed while they are written to a temporary file, which is moved into place only when its size and SHA-256 are the recorded file's; otherwise it is deleted and nothing is saved. In an agent's shell the file goes to its own artifacts folder ($OTTI_ROOT/artifacts/$OTTI_SESSION_ID), elsewhere to the current directory, under its name; a different file of that name is never replaced: the new one is saved as <name>-1<ext> (or -2, …), and a file of the same bytes is kept as it is. --output <path> names the file to write, which replaces one already there, or a directory to save it in; --output - writes it to stdout once it is verified. It prints where it saved the file, its size and SHA-256; --json prints them with the record's ID, path, kind and node, and where the server read the bytes (source: cache, synchronized or worker). A file the server can't give is refused with the reason, such as Not shared: <owner> stopped sharing this file, or Available when <owner>'s worker is online, and the command exits 1. It also fetches the files of a session a team shares with you or of a conversation published to the web, those conversation files lists, read as conversation files reads them.",
+      "Fetch one of a conversation's recorded files, exactly the bytes it recorded: by its ID (f and 40 hex digits, as conversation files lists it), or by its path as the conversation links it, such as '$OTTI_ROOT/artifacts/<session-id>/clip.mp4' in single quotes, so the shell leaves $OTTI_ROOT as written (a path the shell expanded is looked up as written too): its newest record, or that of the message --node names. The bytes are hashed while they are written to a temporary file, which is moved into place only when its size and SHA-256 are the recorded file's; otherwise it is deleted and nothing is saved. In an agent's shell the file goes to its own artifacts folder ($OTTI_ROOT/artifacts/$OTTI_SESSION_ID), elsewhere to the current directory, under its name; a different file of that name is never replaced: the new one is saved as <name>-1<ext> (or -2, …), and a file of the same bytes is kept as it is. --output <path> names the file to write, which replaces one already there, or a directory to save it in; --output - writes it to stdout once it is verified. It prints where it saved the file, its size and SHA-256; --json prints them with the record's ID, path, kind and node, and where the server read the bytes (source: cache, synchronized or worker). A file the server can't give is refused with the reason, such as Not shared: <owner> stopped sharing this file, or Available when <owner>'s worker is online, and the command exits 1. It also fetches the files of a session a teammate shares with you or of a conversation published to the web, those conversation files lists, read as conversation files reads them.",
   },
   {
     section: "sessions",
@@ -952,7 +960,7 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
     section: "sessions",
     usage: "session detach <session-id>",
     description:
-      "Detach a subagent from the session that started it: it becomes a top-level conversation. Its turns and questions no longer wake or reach that session, which is told once if it is working (not when it asked for the detach itself), and session lists show it on its own. Its conversation, checkout, worker and own subagents stay as they are; teams that read it through the session that started it keep reading it, through a share of its own. The user and any agent can detach a subagent, for example a parent whose child the user takes over. A session that was never a subagent is refused; detaching one again changes nothing. It can't be undone.",
+      "Detach a subagent from the session that started it: it becomes a top-level conversation. Its turns and questions no longer wake or reach that session, which is told once if it is working (not when it asked for the detach itself), and session lists show it on its own. Its conversation, checkout, worker and own subagents stay as they are; teams, and teammates it is shared with, that read it through the session that started it keep reading it, through a share of its own. The user and any agent can detach a subagent, for example a parent whose child the user takes over. A session that was never a subagent is refused; detaching one again changes nothing. It can't be undone.",
   },
   {
     section: "sessions",
@@ -1010,9 +1018,9 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
   },
   {
     section: "sharing",
-    usage: "share session [<session-id>] --team <team>",
+    usage: "share session [<session-id>] --team <team> [--member <member>... [--no-email]]",
     description:
-      "Share a session read-only with a team you are a member of, with the subagents it starts: the acting session (-s, else OTTI_SESSION_ID: an agent shell's own session) unless a session ID is given, a project's conversation or an account workspace one. The team's members can then read the whole transcript, including tool output, and follow it live; they can't prompt, stop or fork it, answer its questions or reach your workers. Sharing what is already shared adds nothing.",
+      "Share a session read-only with a team you are a member of, with the subagents it starts: the acting session (-s, else OTTI_SESSION_ID: an agent shell's own session) unless a session ID is given, a project's conversation or an account workspace one. The team's members can then read the whole transcript, including tool output, and follow it live; they can't prompt, stop or fork it, answer its questions or reach your workers. Sharing what is already shared adds nothing. --member shares it with specific members of the team instead (by handle or account ID, comma-separated or repeated): the rest of the team doesn't read it, nor do the team's API key and event feed. Each is told by email, unless they turned these emails off; --no-email tells nobody.",
   },
   {
     section: "sharing",
@@ -3546,14 +3554,15 @@ const ACTING_SESSION_REQUIRED = "Name the session with -s <session-id>; an agent
 
 /** `share session|branch|project|list`: what to share, or whose shares to list. */
 export type R5dctlShareCommand =
-  | { action: "session"; team: string; sessionId: string }
+  | { action: "session"; team: string; sessionId: string; members?: string[]; email?: boolean }
   | { action: "branch" | "project"; team: string; sessionId?: string; projectId?: string; branchName?: string }
   | { action: "list"; sessionId: string };
 
 /** The session is positional (`share session`, `share list`), else -s, else
  * OTTI_SESSION_ID: an agent shell's own session. `share branch` and `share
  * project` share the acting session's branch or project unless -p (and -b)
- * name one. */
+ * name one. `--member`, comma-separated or repeated, names members of the team
+ * to share the session with instead of all of it. */
 export function parseShareArgs(
   args: string[],
   options: Pick<GlobalOptions, "session" | "project" | "branch"> = {},
@@ -3561,7 +3570,11 @@ export function parseShareArgs(
 ): R5dctlShareCommand {
   const action = args[0];
   if (action !== "session" && action !== "branch" && action !== "project" && action !== "list") throw unknownCommandError(["share", ...args]);
-  const parsed = parseCommandOperands(args.slice(1), new Set(["--team", "--session", "--project", "--branch"]), new Map(), `share ${action}`);
+  const { members, rest } = takeShareMembers(args.slice(1));
+  const parsed = parseCommandOperands(rest, new Set(["--team", "--session", "--project", "--branch"]), new Map([["--no-email", "--no-email"]]), `share ${action}`);
+  if (action !== "session" && (members.length || parsed.booleans.has("--no-email")))
+    throw new CliValidationError(action === "list" ? "share list takes no --member or --no-email" : `share ${action} takes no --member or --no-email: a ${action} is shared with a whole team, and a session with specific members of one`);
+  if (parsed.booleans.has("--no-email") && !members.length) throw new CliValidationError("--no-email goes with --member: sharing with a whole team emails nobody");
   const takesSession = action === "session" || action === "list";
   if (parsed.positionals.length > (takesSession ? 1 : 0)) throw new CliValidationError(`Unexpected share ${action} argument: ${parsed.positionals[takesSession ? 1 : 0]}`);
   const positional = parsed.positionals[0]?.trim() || undefined;
@@ -3574,7 +3587,7 @@ export function parseShareArgs(
   const branchName = parsed.values.get("--branch")?.trim() || options.branch?.trim() || undefined;
   if (action === "session") {
     if (projectId || branchName) throw new CliValidationError("share session takes no -p or -b: name the session, or share its branch or project with share branch or share project");
-    return { action, team, sessionId: requireValue(sessionId, ACTING_SESSION_REQUIRED) };
+    return { action, team, sessionId: requireValue(sessionId, ACTING_SESSION_REQUIRED), ...(members.length ? { members, email: !parsed.booleans.has("--no-email") } : {}) };
   }
   if (action === "project" && branchName) throw new CliValidationError("share project takes no -b: it shares every branch of the project");
   if (action === "branch" && Boolean(projectId) !== Boolean(branchName))
@@ -3583,9 +3596,32 @@ export function parseShareArgs(
   return { action, team, sessionId: requireValue(sessionId, `${ACTING_SESSION_REQUIRED}, or name the ${action} with -p${action === "branch" ? " and -b" : ""}`) };
 }
 
+/** The members `--member` names, comma-separated or repeated, each once, and the other arguments. */
+function takeShareMembers(args: string[]): { members: string[]; rest: string[] } {
+  const members = new Set<string>(), rest: string[] = [];
+  for (let index = 0; index < args.length; index += 1) {
+    const match = /^--member(?:=(.*))?$/s.exec(args[index]!);
+    if (!match) {
+      rest.push(args[index]!);
+      continue;
+    }
+    const value = match[1] ?? args[++index];
+    const named = value === undefined || (match[1] === undefined && value.startsWith("-")) ? [] : value.split(",").map((member) => member.trim()).filter(Boolean);
+    if (!named.length) throw new CliValidationError("Missing value for --member: a team member's handle or account ID");
+    for (const member of named) members.add(member);
+  }
+  return { members: [...members], rest };
+}
+
+/** How a share of a session above one it started reaches it, as the share dialog says it. */
+const asPartOf = (sessionName: string | null) => `as part of ${sessionName ? JSON.stringify(sessionName) : "the session that started it"}`;
+
+/** How a share with a member of a team reaches a session: it is of a session alone. */
+const memberShareReach = (share: Pick<R5dctlSharedMember, "depth" | "sharedSessionName">) => (share.depth > 0 ? asPartOf(share.sharedSessionName) : "this session");
+
 /** How a share reaches a session, as the share dialog says it. */
 function shareReach(share: R5dctlShareCoverage, projectSlug: string): string {
-  if (share.depth > 0) return `as part of ${share.sharedSessionName ? JSON.stringify(share.sharedSessionName) : "the session that started it"}`;
+  if (share.depth > 0) return asPartOf(share.sharedSessionName);
   if (share.kind === "branch") return `all sessions on ${share.branchName ?? "the branch"}`;
   if (share.kind === "project") return `all sessions of project ${projectSlug}`;
   return "this session";
@@ -3601,19 +3637,53 @@ export function renderShareCreated(result: R5dctlShareCreateResponse, what: stri
     : `Already shared read-only with ${team}: ${what}. Nothing changed.\n${SHARE_READERS}\n`;
 }
 
+/** Why a member wasn't emailed about a session shared with them, by the server's reason. */
+const NOT_EMAILED: Readonly<Record<string, string>> = {
+  mail_off: "this server sends no email",
+  rate_limited: "the daily email limit is reached",
+  no_email: "no verified email address",
+  disabled: "they turned these emails off",
+  emailed_recently: "they got one about this session in the last 24 hours",
+};
+
+/** What `share session --member` did: with whom it is shared now, and who was told. */
+export function renderSharedWithMembers(result: R5dctlShareWithMembersResponse, what: string): string {
+  const names = (shares: R5dctlShareWithMembersResponse["shares"]) => listOfNames(shares.map((share) => personLabel(share.member)));
+  const made = result.shares.filter((share) => share.created), known = result.shares.filter((share) => !share.created);
+  const { name, slug } = result.shares[0]!.team;
+  const team = `team ${name} (${slug})`;
+  const lines: string[] = [];
+  if (made.length) lines.push(`Shared read-only with ${names(made)} in ${team}: ${what}.`);
+  if (known.length) lines.push(`Already shared read-only with ${names(known)} in ${team}${made.length ? "" : `: ${what}`}. Nothing changed for them.`);
+  const emailed = made.filter((share) => share.emailDelivery && share.emailDelivery.status !== "not_sent");
+  if (emailed.length) lines.push(`${names(emailed)} ${emailed.length === 1 ? "is" : "are"} told by email.`);
+  for (const share of made)
+    if (share.emailDelivery?.status === "not_sent") lines.push(`Not told by email: ${personLabel(share.member)} (${NOT_EMAILED[share.emailDelivery.reason ?? ""] ?? "it couldn't be sent"}).`);
+  lines.push("They can read the whole transcript, including tool output, and follow it live; the rest of the team can't. They can't prompt, stop or fork a session, answer its questions or reach your workers.");
+  return `${lines.join("\n")}\n`;
+}
+const listOfNames = (names: string[]) => (names.length <= 1 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`);
+
 export function renderShareList(sessionId: string, list: R5dctlShareList, publication: R5dctlSessionPublication | null = null): string {
   // An account workspace conversation has no project or branch: it is shared by session alone.
   const where = list.project ? `project ${list.project.slug}${list.branch ? `, branch ${list.branch.name}` : ""}` : "account workspace";
   const published = publication ? renderSessionPublication(publication) : "";
-  if (!list.shares.length) return `Session ${sessionId} (${where}) is not shared with any team.\n${published}`;
-  const lines = list.shares.map((share) =>
-    `- team ${share.team.name} (${share.team.slug}): ${shareReach(share, list.project?.slug ?? "")}${share.sharedBy ? `, shared by ${share.sharedBy.name}` : ""} on ${share.createdAt.slice(0, 10)} (share ${share.id})`);
+  // The members of a team it is shared with instead of the team; a server that predates them names none.
+  const members = list.members ?? [];
+  if (!list.shares.length && !members.length) return `Session ${sessionId} (${where}) is not shared with any team or teammate.\n${published}`;
+  const lines = [
+    ...list.shares.map((share) =>
+      `- team ${share.team.name} (${share.team.slug}): ${shareReach(share, list.project?.slug ?? "")}${share.sharedBy ? `, shared by ${share.sharedBy.name}` : ""} on ${share.createdAt.slice(0, 10)} (share ${share.id})`),
+    ...members.map((share) =>
+      `- ${personLabel(share.member)} in team ${share.team.name} (${share.team.slug}): ${memberShareReach(share)}, shared by ${share.sharedBy.name} on ${share.createdAt.slice(0, 10)} (share ${share.id})`),
+  ];
+  const who = !members.length ? "Their members can" : list.shares.length ? "The teams' members and the people named can" : `${members.length === 1 ? "That member" : "Those members"} can`;
   // The page a pull request description links: it lists every session shared with the team on the branch.
   const branchPages = list.branchPages ?? [];
   const pages = branchPages.length
     ? `Team branch pages, which list every session shared with the team on the branch (link them in a pull request description):\n${branchPages.map((page) => `- team ${page.team.name} (${page.team.slug}): ${page.url}`).join("\n")}\n`
     : "";
-  return `Session ${sessionId} (${where}) is shared read-only with:\n${lines.join("\n")}\nTheir members can read the whole transcript, including tool output.\n${pages}${published}`;
+  return `Session ${sessionId} (${where}) is shared read-only with:\n${lines.join("\n")}\n${who} read the whole transcript, including tool output${list.shares.length ? "" : "; the rest of the team can't"}.\n${pages}${published}`;
 }
 
 /** A session's publication to the web, as `share list` says it: its link, and whether its
@@ -3653,8 +3723,19 @@ export async function executeShareCommand(client: Pick<R5dctlClient, "shares" | 
     return { data: { sessionId: command.sessionId, ...list, publication }, human: renderShareList(command.sessionId, list, publication) };
   }
   if (command.action === "session") {
+    const what = `session ${command.sessionId} and the subagents it starts`;
+    if (command.members?.length) {
+      const members = command.members.map((member) => ({ team: command.team, member }));
+      try {
+        const result = await client.shares.createForMembers({ sessionId: command.sessionId, members, email: command.email ?? true });
+        return { data: result, human: renderSharedWithMembers(result, what) };
+      } catch (error) {
+        if (isUnknownServerRoute(error)) throw new Error("This server can't share a session with specific members of a team yet, so nothing was shared. Without --member it is shared with the whole team.");
+        throw error;
+      }
+    }
     const result = await client.shares.create({ scope: "session", team: command.team, sessionId: command.sessionId });
-    return { data: result, human: renderShareCreated(result, `session ${command.sessionId} and the subagents it starts`) };
+    return { data: result, human: renderShareCreated(result, what) };
   }
   const target = command.projectId
     ? await client.shares.list({ projectId: command.projectId, ...(command.branchName ? { branchName: command.branchName } : {}) })
@@ -5763,7 +5844,7 @@ export function renderSearchPage(page: R5dctlSearchPage, input: R5dctlSearchInpu
   const archived = (hit: { archived?: boolean }) => (hit.archived ? "  [archived]" : "");
   const subagentOf = (hit: { parentSessionId?: string | null }) => (hit.parentSessionId ? `  (sub-agent of ${hit.parentSessionId})` : "");
   const sharedLine = (shared: NonNullable<R5dctlSearchPage["results"][number]["shared"]>) =>
-    `shared by ${shared.ownerHandle ? `@${shared.ownerHandle}` : "its owner"} with team ${shared.teamSlug}: ${origin ? `${origin.replace(/\/$/, "")}${shared.path}` : shared.path}`;
+    `shared by ${shared.ownerHandle ? `@${shared.ownerHandle}` : "its owner"} in team ${shared.teamSlug}: ${origin ? `${origin.replace(/\/$/, "")}${shared.path}` : shared.path}`;
   if (page.sessions.length) {
     lines.push("Sessions:");
     for (const session of page.sessions)
@@ -7696,6 +7777,8 @@ export function renderSessionDetach(response: R5dctlSessionDetachResponse): stri
   ];
   if (response.sharedWith.length)
     lines.push(`Teams that read it through the session that started it keep reading it, through a share of its own: ${response.sharedWith.map((team) => `${team.name} (${team.slug})`).join(", ")}.`);
+  if (response.sharedWithMembers?.length)
+    lines.push(`Teammates it was shared with through the session that started it keep reading it, through a share of its own: ${response.sharedWithMembers.map(personLabel).join(", ")}.`);
   return `${lines.join("\n")}\n`;
 }
 
@@ -8543,11 +8626,11 @@ async function otherSessionBehind(client: R5dctlConversationReadClient, sessionI
 
 /**
  * A conversation read by session ID: the caller's own session, else another member's
- * session that one of the caller's teams reads, read on the team's route in the same format, else a conversation
+ * session the caller reads through one of their teams, read on the team's route in the same format, else a conversation
  * published to the web, read on its public routes as anyone reads it, without a credential (so also without signing
  * in). The owner's routes never serve someone else's session; the team's check the membership and the share on every
  * request, the public ones the publication, and none asks the owner's workers. `shared` or `published` says whose
- * session it is and how it is read. A session no team of the caller's reads and nobody published keeps the owner
+ * session it is and how it is read. A session the caller reads through no team and nobody published keeps the owner
  * route's refusal. A published conversation reads as a team member reads a shared one, its system prompt and tool
  * definitions included.
  */
@@ -8572,10 +8655,13 @@ const personLabel = (person: { name: string; handle: string }) => (person.handle
 const sharedSessionLink = (shared: R5dctlSharedSession, origin?: string) => (origin ? `${origin.replace(/\/$/, "")}${shared.path}` : shared.path);
 const publishedSessionLink = (published: R5dctlPublishedSession, origin?: string) => (origin ? `${origin.replace(/\/$/, "")}${published.path}` : published.path);
 
+/** With whom a teammate shares a session you read: the team, or you, one of its members (`wholeTeam` false). */
+const sharedWithWhom = ({ name, slug, wholeTeam }: R5dctlReadingTeam) => `${wholeTeam === false ? "you, in" : ""} team ${name} (${slug})`.trimStart();
+
 /** What a read of a teammate's session says first, on stderr: whose
  * session it is, the team it is read through, and its page there. */
 export function renderSharedSessionNote(shared: R5dctlSharedSession, origin?: string): string {
-  return `${personLabel(shared.owner)} shares this session read-only with team ${shared.team.name} (${shared.team.slug}): ${sharedSessionLink(shared, origin)}\n`;
+  return `${personLabel(shared.owner)} shares this session read-only with ${sharedWithWhom(shared.team)}: ${sharedSessionLink(shared, origin)}\n`;
 }
 
 /** What a read of a conversation published to the web says first, on stderr: whose it is,
@@ -8604,7 +8690,7 @@ function withConversationReader<T extends object>(read: T, reader: R5dctlConvers
  * whose it is, and the reads that work. `refused` is a sentence. */
 export function renderSharedSessionRefusal(shared: R5dctlSharedSession, refused: string, origin?: string): string {
   const id = shared.id;
-  return `Session ${id} belongs to ${personLabel(shared.owner)}, who shares it read-only with team ${shared.team.name} (${shared.team.slug}). ${refused} ` +
+  return `Session ${id} belongs to ${personLabel(shared.owner)}, who shares it read-only with ${sharedWithWhom(shared.team)}. ${refused} ` +
     `Read it with ${cli()} conversation overview ${id} --skeleton, conversation ${id} (the transcript; --last, -f), conversation inspect-node ${id} <node-id> ` +
     `and conversation inspect-work ${id} <work-id>, list the files it shares with conversation files ${id}, or open ${sharedSessionLink(shared, origin)}`;
 }

@@ -349,8 +349,8 @@ could not give its checkout is listed by `workspace.status()` (`accountWorkspace
 
 ### Sessions
 
-`projects.sessions.list(...)` returns only top-level sessions: yours, and those your teams share with you on the
-project's repository, each with its `owner` and `shared` (`mine: true` leaves them out). `sessions.children(id)`
+`projects.sessions.list(...)` returns only top-level sessions: yours, and those shared with your teams or with you
+on the project's repository, each with its `owner` and `shared` (`mine: true` leaves them out). `sessions.children(id)`
 returns a session's direct subagents, across projects, branches and workers. Both answer `OctomergeSessionListEntry[]`
 with `projectId`, `projectPath`, `branchName` (null for account workspace children), `parentSessionId`, `childCount`,
 the live `runState` and timestamps, sorted by `updatedAt`, newest first, then by ID. Counts leave out hidden, deleted
@@ -387,7 +387,7 @@ order, each from what the one before it left.
 questions no longer reach that session. It answers `detachedFrom` (the former parent, its name and when), `changed`
 (false for a retry of an accepted detach), `parentNotified` (the former parent was working and was told once) and
 `sharedWith` (teams that read the session only through a session above it, which now read it through a share of its
-own). A session that was never a subagent answers 409 `not_a_subagent`.
+own; `sharedWithMembers` names the teammates it was shared with that way). A session that was never a subagent answers 409 `not_a_subagent`.
 
 `sessions.dismissRequest(...)` dismisses an open question or environment request without answering it, as the chat's
 Dismiss does: the one `toolCallId` names, else the newest. Its `note` reaches the asking agent; `quiet` closes it
@@ -505,6 +505,9 @@ or branch (`shares.list({ sessionId })` answers `project: null` for it). `shares
 cover a session (`{ sessionId }`), or those of a project and one of its branches (`{ projectId, branchName? }`), with
 the branch's page on each team (`branchPages`). An agent's own credential (`OTTI_TOKEN` in its shell) does all of this
 for any of the user's sessions, branches and projects, and reaches the team routes, as the user's own credentials do.
+`shares.createForMembers({ sessionId, members: [{ team, member }], email })` shares a session with specific members of
+teams instead of a whole team, each by handle or account ID, all or none of them (404 `member_not_found`); `email` tells
+those it is newly shared with. `shares.list({ sessionId })` names them as `members`, apart from the teams' `shares`.
 The manual describes sharing in [Teams](https://docs.octomerge.dev/platform/teams).
 
 ### Workers and browsers
@@ -582,9 +585,10 @@ legacy host (`r5d.dev` for `octomerge.dev`, `stage.r5d.dev` for `stage.octomerge
 ## Team integrations
 
 `client.teams.*` reads what is shared with a team: with a team API key (`otti_team_…`, which a team admin creates on the
-team's Integrations page, `/t/<team>/integrations`), which reads exactly what a member of the team reads and is refused
-(403) on every write and every route outside the team, or with a member's own credentials, an agent's (`OTTI_TOKEN`)
-included. `team` is the team's URL name (`acme` in `/t/acme`) or its ID.
+team's Integrations page, `/t/<team>/integrations`), which reads exactly what the whole team reads (never a session
+shared with some of its members alone) and is refused (403) on every write and every route outside the team, or with a
+member's own credentials, an agent's (`OTTI_TOKEN`) included. `team` is the team's URL name (`acme` in `/t/acme`) or its
+ID.
 
 ```ts
 const client = new OctomergeClient({ baseUrl: "https://octomerge.dev", apiKey: process.env.OCTOMERGE_TEAM_KEY });
@@ -607,8 +611,8 @@ for await (const event of client.teams.events.follow("acme", { after: cursor }))
   `workItem` and `status` (one status or several).
 - `teams.sessions.get(team, sessionId)` (with its subagents and its branch's pull request) and
   `teams.sessions.overview(team, sessionId, { view?, tail? })`.
-- `teams.sessions.find(sessionId)`: which of your teams read another member's session, nearest share first, and whose
-  it is.
+- `teams.sessions.find(sessionId)`: through which of your teams you read another member's session, nearest share first,
+  and whose it is. Each has `wholeTeam`: false where its owner shares it there with you, not with the team.
 - The reads of `sessions.*` for a shared session, in the same format, each with `team` and `sessionId` first:
   `teams.sessions.conversation`, `conversationOverview`, `lastConversationMessage`, `inspectConversationNode`,
   `inspectConversationWork`, `status`, `events`, `children` and `files.list`/`files.read`. A shell run's outcome comes

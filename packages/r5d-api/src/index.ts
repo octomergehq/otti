@@ -942,10 +942,10 @@ export type R5dctlReaderPlace = {
 export type R5dctlArchivedTeammateSession = {
   session: {
     id: string; name: string | null; projectSlug: string | null; branchName: string | null; workspace: boolean; repositoryKey: string; owner: R5dctlTeamPerson; path: string;
-    team: { slug: string; name: string }; teams: Array<{ slug: string; name: string }>; place: R5dctlReaderPlace;
+    team: R5dctlReadingTeam; teams: R5dctlReadingTeam[]; place: R5dctlReaderPlace;
   };
-  /** Your project for its repository. */
-  readerProjectId: string;
+  /** Your project for its repository; null where you have none, for one shared with you and not with the team. */
+  readerProjectId: string | null;
   subagents: number;
   lastActiveAt: string;
 };
@@ -968,7 +968,7 @@ export type R5dctlSearchInput = {
   since?: string;
   until?: string;
   kinds?: R5dctlSearchKind[];
-  /** Only your own conversations, not those your teams share with you. */
+  /** Only your own conversations, not those shared with your teams, or with you as a member of one. */
   mine?: boolean;
   /** `me`: only your own messages, what you typed or answered a question with in your own conversations (the search page's From me). */
   from?: R5dctlSearchFrom;
@@ -978,7 +978,7 @@ export type R5dctlSearchInput = {
   cursor?: string;
 };
 
-/** A conversation someone shares with one of your teams: its team page path. */
+/** A conversation someone shares with one of your teams, or with you as a member of it: its page there. */
 export type R5dctlSearchShared = { teamSlug: string; ownerHandle: string; path: string };
 
 export type R5dctlSearchHit = {
@@ -1682,14 +1682,16 @@ export type R5dctlSessionSetWorkerResponse = { sessionId: string; worker: string
 /** What `sessions.detach` did: the session it was detached from (its name, null
  * once deleted), `changed` false for a retry of an accepted detach,
  * `parentNotified` whether that session was busy and was told, and
- * `sharedWith` the teams that read it through a session above it and now read
- * it through a share of its own. */
+ * `sharedWith` the teams, and `sharedWithMembers` the members of a team it was
+ * shared with (absent from a server that predates them), that read it through
+ * a session above it and now read it through a share of its own. */
 export type R5dctlSessionDetachResponse = {
   sessionId: string;
   detachedFrom: { sessionId: string; name: string | null; at: string };
   changed: boolean;
   parentNotified: boolean;
   sharedWith: Array<{ id: string; slug: string; name: string }>;
+  sharedWithMembers?: R5dctlTeamPerson[];
 };
 
 type R5dctlSessionStartBaseInput = {
@@ -2910,13 +2912,17 @@ export type R5dctlTeamEvent =
 /** One page of the feed. Pass `cursor` as the next `after`; with `hasMore`, ask again at once. `truncated`: events after `after` were older than the retention window and are gone. */
 export type R5dctlTeamEventsPage = { events: R5dctlTeamEvent[]; cursor: string; hasMore: boolean; truncated: boolean };
 
+/** One of your teams through which you read another member's session. `wholeTeam`: the team reads it; false: its owner
+ * shares it there with you, not with the team. A server that predates such shares omits it: the team reads it. */
+export type R5dctlReadingTeam = { slug: string; name: string; wholeTeam?: boolean };
+
 /**
- * Another member's session that one of your teams reads, as
+ * Another member's session you read through your teams, as
  * `teams.sessions.find` answers. `team` is the team of the nearest share: its
  * routes read the session (`teams.sessions.conversationOverview` and the
  * others), and `path` (`/t/<team>/s/<id>`) opens it there, as your sidebar
- * does. `teams` names every team of yours that reads it, nearest first. Their
- * account workspace chat (`workspace`) has no project or branch
+ * does. `teams` names every team of yours you read it through, nearest first.
+ * Their account workspace chat (`workspace`) has no project or branch
  * (`projectSlug` and `branchName` null).
  */
 export type R5dctlSharedSession = {
@@ -2936,8 +2942,8 @@ export type R5dctlSharedSession = {
   createdAt: string;
   updatedAt: string;
   path: string;
-  team: { slug: string; name: string };
-  teams: Array<{ slug: string; name: string }>;
+  team: R5dctlReadingTeam;
+  teams: R5dctlReadingTeam[];
 };
 
 /**
@@ -2966,12 +2972,35 @@ export type R5dctlShareCoverage = {
   sharedBy: R5dctlTeamPerson | null;
   createdAt: string;
 };
+/** A member of one of your teams (`team`) your session is shared with, instead of the whole team: the session itself
+ * (`depth` 0), or the one that started it. `emailDelivery` is what became of the email that told them, null where none
+ * was asked for. */
+export type R5dctlSharedMember = {
+  id: string;
+  team: R5dctlTeamRef;
+  member: R5dctlTeamPerson;
+  sharedSessionId: string;
+  sharedSessionName: string | null;
+  depth: number;
+  sharedBy: R5dctlTeamPerson;
+  createdAt: string;
+  emailDelivery: { status: "queued" | "sent" | "unknown" | "failed" | "not_sent"; reason: string | null; requestedAt: string; finishedAt: string | null } | null;
+};
+/** Specific members of the user's teams to share a session with, each by the team (its URL name or ID) and their handle
+ * or account ID. `email`: tell those it is newly shared with by email, unless they turned these emails off. */
+export type R5dctlShareWithMembersInput = { sessionId: string; members: Array<{ team: string; member: string }>; email: boolean };
+/** Each member's share, as asked for. `created`: false for one that existed already, which emails nobody. */
+export type R5dctlShareWithMembersResponse = { shares: Array<R5dctlSharedMember & { created: boolean }> };
 export type R5dctlShareList = {
   /** `repositoryKey` names the project in team paths. Null for an account workspace conversation, which has no project
    * or branch and is shared by session alone. */
   project: { id: string; slug: string; repositoryKey: string } | null;
   branch: { id: string; name: string } | null;
+  /** Those with whole teams. */
   shares: R5dctlShareCoverage[];
+  /** The members of your teams a session is shared with instead, nearest first; none for a project or branch, and
+   * absent from a server that predates them. */
+  members?: R5dctlSharedMember[];
   /** The branch's page on each team the shares name, which a pull request description links; none without a branch. */
   branchPages: Array<{ team: R5dctlTeamRef; url: string }>;
 };
@@ -4616,10 +4645,14 @@ export class R5dctlClient {
     },
   };
 
-  /** Read-only shares with a team. */
+  /** Read-only shares with a team, or with specific members of one. */
   readonly shares = {
     /** Shares a session, a branch or a project with a team the user is a member of; an existing share answers `created: false`. */
     create: (input: R5dctlShareCreateInput) => this.request<R5dctlShareCreateResponse>({ method: "POST", path: "/api/shares", body: input }),
+    /** Shares a session with specific members of the user's teams instead of a whole team, all or none of them: one who
+     * isn't in the team refuses with 404 `member_not_found`. The rest of the team doesn't read it. */
+    createForMembers: ({ sessionId, ...body }: R5dctlShareWithMembersInput) =>
+      this.request<R5dctlShareWithMembersResponse>({ method: "POST", path: `/api/sessions/${encodeURIComponent(sessionId)}/members`, body }),
     /** The shares that cover a session (`sessionId`), or those of a project and one of its branches. */
     list: (input: { sessionId: string } | { projectId: string; branchName?: string }) =>
       this.request<R5dctlShareList>({ method: "GET", path: "/api/shares", query: input }),
@@ -4671,8 +4704,8 @@ export class R5dctlClient {
           query: { view: input.view, tail: input.tail?.toString() },
         }),
 
-      /** Which of your teams read another member's session, nearest share first, and whose it is. A session
-       * none of them reads throws R5dctlApiError 404 `conversation_not_found`; a team API key reads through its team. */
+      /** Through which of your teams you read another member's session, nearest share first, and whose it is. One you
+       * read through none of them throws R5dctlApiError 404 `conversation_not_found`; a team API key reads through its team. */
       find: (sessionId: string) =>
         this.request<{ session: R5dctlSharedSession }>({
           method: "GET",
