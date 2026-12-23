@@ -93,7 +93,8 @@ final class VMInstaller {
                     version: Self.versionString(resolved.image.operatingSystemVersion),
                     build: resolved.image.buildVersion,
                     sourceURL: resolved.sourceURL?.absoluteString
-                )
+                ),
+                macAddress: VMConfigurationFactory.newMACAddress()
             )
             try manifest.write(to: paths.manifest(forBundle: creatingBundle))
             let configuration = try VMConfigurationFactory.configuration(

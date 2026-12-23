@@ -25,6 +25,9 @@ struct VMManifest: Codable, Equatable, Sendable {
     var diskBytes: UInt64
     var installState: InstallState
     var restoreImage: RestoreImage
+    /// The MAC address of the VM's network device, the same at every start: Virtualization restores a saved state only
+    /// into the configuration it was saved from. A VM made by a version that didn't keep one gets it at its next start.
+    var macAddress: String?
 
     init(
         name: String,
@@ -34,6 +37,7 @@ struct VMManifest: Codable, Equatable, Sendable {
         diskBytes: UInt64,
         installState: InstallState,
         restoreImage: RestoreImage,
+        macAddress: String?,
         now: Date = Date()
     ) {
         schemaVersion = Self.currentSchemaVersion
@@ -46,6 +50,7 @@ struct VMManifest: Codable, Equatable, Sendable {
         self.diskBytes = diskBytes
         self.installState = installState
         self.restoreImage = restoreImage
+        self.macAddress = macAddress
     }
 
     static func load(from url: URL) throws -> VMManifest {

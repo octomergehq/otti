@@ -112,7 +112,7 @@ enum VMConfigurationFactory {
         configuration.cpuCount = manifest.cpuCount
         configuration.memorySize = manifest.memoryBytes
         configuration.storageDevices = [try blockDevice(at: paths.disk(forBundle: bundle))]
-        configuration.networkDevices = [networkDevice()]
+        configuration.networkDevices = [try networkDevice(macAddress: manifest.macAddress)]
         configuration.graphicsDevices = [graphicsDevice()]
         configuration.keyboards = [VZMacKeyboardConfiguration(), VZUSBKeyboardConfiguration()]
         configuration.pointingDevices = [VZMacTrackpadConfiguration(), VZUSBScreenCoordinatePointingDeviceConfiguration()]
@@ -153,8 +153,22 @@ enum VMConfigurationFactory {
         return VZVirtioBlockDeviceConfiguration(attachment: attachment)
     }
 
-    private static func networkDevice() -> VZVirtioNetworkDeviceConfiguration {
+    /// A new MAC address for a VM's network device, which the VM's manifest keeps from then on.
+    static func newMACAddress() -> String {
+        VZMACAddress.randomLocallyAdministered().string
+    }
+
+    /// The VM's network device, with the MAC address its manifest keeps. A device without an address gets a new random
+    /// one at every start, and Virtualization refuses to restore a state saved with another address ("invalid argument").
+    private static func networkDevice(macAddress: String?) throws -> VZVirtioNetworkDeviceConfiguration {
+        guard let macAddress else {
+            throw VMError.invalidVM("The VM's manifest has no MAC address for its network device.")
+        }
+        guard let address = VZMACAddress(string: macAddress) else {
+            throw VMError.invalidVM("The MAC address in the VM's manifest, \(macAddress), is invalid.")
+        }
         let device = VZVirtioNetworkDeviceConfiguration()
+        device.macAddress = address
         device.attachment = VZNATNetworkDeviceAttachment()
         return device
     }

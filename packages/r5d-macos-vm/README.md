@@ -152,6 +152,17 @@ The runner reads the guest display from the framebuffer its window shows and sen
 - `SENTRY_DSN`: when set, the CLI sends its error reports there instead of reading the server's settings.
 - `OTTI_MACOS_VM_BOOTSTRAP`: the guest setup folder of the native runner. The CLI sets it to its own `bootstrap/` for every command and passes `--bootstrap-dir` to `create`; set it only to run the native runner on its own.
 
+## Closing a VM's window
+
+Closing a VM's window, or quitting the app, pauses the VM and saves its state in the VM's folder, and the next `start` resumes macOS in the VM where it was. `list` and `status` show such a VM as `saved`. Shutting down macOS in the VM, or `otti-macos-vm stop`, leaves no saved state, and the next `start` starts macOS up.
+
+- macOS can read a VM's saved state only while the Mac is unlocked. A VM started while the Mac is locked waits, says so in its window and in the output of `start`, and resumes once the Mac is unlocked. Meanwhile `status` shows it as `waiting for unlock`, `kvm` commands say that it waits, and closing its window or `otti-macos-vm stop` keeps the saved state.
+- A saved state that can't be restored, for example after macOS or the app was updated, is deleted, and macOS in the VM starts up again, as after a power cut. The window and the output of `start` say why.
+- When the state can't be saved, for example because the disk is full, the window says why and offers to shut down macOS in the VM instead, or to keep it running.
+- Shut Down, like `otti-macos-vm stop`, asks macOS in the VM to shut down: in a session macOS asks to confirm it, and at its login window it ignores the request, so shut it down there. Until it has shut down, or for 90 seconds, the line above the display says so.
+
+Versions before 0.0.200 gave a VM a new network address at every start, so a state they saved never restored. A VM whose state such a version saved starts up again once, and resumes from then on. To avoid that, shut down macOS in the VM before you update.
+
 ## Storage and security
 
 - VM bundles: `~/Library/Application Support/Octomerge/macos-vms/<name>.ottivm`
