@@ -57,9 +57,11 @@ otti-macos-vm setup
 
    Remote Login stays on afterwards, reachable only from this Mac (the VM is on its own NAT network), so the VM can be updated and repaired without its screen.
 7. **Install the tools** over SSH: Apple's Command Line Tools and Homebrew, then `gh`, Node.js, Bun and the CLIs (`otti`, `otti-worker`, `otti-browser`), from the server's registry.
-8. **Check the privacy permissions.** Setup opens `check-privacy.command` in Terminal in the VM, which reports what Terminal may do. Setup then names any permission that is missing, so you can switch it on in System Settings → Privacy & Security.
+8. **Check the privacy permissions.** Setup opens `check-privacy.command` in Terminal in the VM, which reports what Terminal may do. If macOS didn't keep a permission that setup wrote into the disk, setup switches it on in System Settings → Privacy & Security with the [KVM](#the-kvm-a-vms-screen-keyboard-and-pointer), as a person would: it adds Terminal to the permission's list, answers the questions macOS asks, types the account's password, then quits Terminal and checks again. A permission still missing after that is a warning, so you can switch it on yourself.
 9. **Sign the worker in.** The VM's sign-in shows a code: approve it with Full access in a browser, as for `auth login`. Otti Desktop approves the sign-in of a VM it set up by itself.
 10. **Start the worker** in a Terminal window in the VM, which opens again at each login, as after `Install Octomerge.command`.
+
+`setup` sets up only a VM it creates, or one it started on earlier: it refuses a VM of that name made with `create`, which may have its own account. Give setup another name, or pass `--adopt` to set up that VM anyway; setup then adds the account to it, turns on its automatic login and discards its saved state.
 
 A VM made by `setup` is for agents alone: they get `sudo`, automatic login and no screen lock, as with [full access](#full-access-for-agents). `delete --purge` removes its password from the keychain too. A VM moved to the Trash keeps it, since it can be put back.
 
@@ -70,7 +72,7 @@ With `--json`, `setup` prints one JSON object per line, each with the VM's name 
 - `{"event":"step","step":"download","state":"running","title":"Download macOS","message":"…","fraction":0.42}`: a step starts, makes progress (`fraction` from 0 to 1, when known), is `done`, is `skipped` (already done) or `failed`. The steps, in order: `check`, `download`, `install`, `first-boot`, `account`, `start`, `system`, `tools`, `permissions`, `sign-in`, `worker`.
 - `{"event":"sign-in","userCode":"…","verificationUri":"…","verificationUriComplete":"…","expiresAt":"…"}`: the worker's sign-in waits for this code's approval.
 - `{"event":"output","step":"tools","line":"…"}`: a line printed by a command in the VM.
-- `{"event":"warning","message":"…"}`, then at the end `{"event":"result","ok":true,"account":"otti","workerLabel":"macos-vm","address":"192.168.64.2"}` or `{"event":"error","ok":false,"step":"…","message":"…"}`.
+- `{"event":"warning","message":"…"}`, then at the end `{"event":"result","ok":true,"account":"otti","workerLabel":"macos-vm","address":"192.168.64.2"}` or `{"event":"error","ok":false,"step":"…","message":"…"}`. An error that a program may act on has a `code`: `vm_not_made_by_setup` when the VM exists but setup didn't make it (see `--adopt` above).
 
 ## Create a VM and set it up yourself
 

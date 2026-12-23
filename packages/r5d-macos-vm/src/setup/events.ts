@@ -43,7 +43,8 @@ type Output = { write: (value: string | Uint8Array) => unknown };
  * - `{"event":"sign-in","userCode":"…","verificationUri":"…","verificationUriComplete":"…","expiresAt":"…"}`: the
  *   worker's sign-in waits for approval of this code (Otti Desktop approves it; else open the URL).
  * - `{"event":"output","step":"tools","line":"…"}`: a line a command in the VM printed.
- * - `{"event":"warning","message":"…"}`, `{"event":"result","ok":true,…}`, `{"event":"error","ok":false,"step":…}`.
+ * - `{"event":"warning","message":"…"}`, `{"event":"result","ok":true,…}`, `{"event":"error","ok":false,"step":…}`. An error a
+ *   program may act on has a `code`: `vm_not_made_by_setup` for a VM that setup didn't make (it needs --adopt).
  *
  * Every event carries `vm`. */
 export class SetupReporter {
@@ -111,8 +112,8 @@ export class SetupReporter {
     if (this.json) this.emit({ event: "result", ok: true, ...fields });
   }
 
-  error(step: SetupStep | null, message: string): void {
-    if (this.json) this.emit({ event: "error", ok: false, ...(step ? { step } : {}), message });
+  error(step: SetupStep | null, message: string, code?: string): void {
+    if (this.json) this.emit({ event: "error", ok: false, ...(step ? { step } : {}), ...(code ? { code } : {}), message });
     else this.line(`✗ ${message}`);
   }
 

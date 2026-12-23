@@ -30,13 +30,17 @@ when run again:
   3. starts it again, connects over SSH and gives the account sudo without a
      password; SSH then accepts only this Mac's key for the VM;
   4. installs the Command Line Tools, Homebrew, gh, node, bun and the CLIs;
-  5. signs the VM's worker in (approve the code it shows with Full access)
+  5. checks Terminal's privacy permissions, and switches on any that is
+     missing in System Settings with the VM's KVM;
+  6. signs the VM's worker in (approve the code it shows with Full access)
      and starts it in a Terminal window in the VM.
 
 Options:
   --account <name>        The account's short name (default: otti)
   --full-name <name>      Its full name (default: Otti)
   --worker-label <label>  The worker's label (default: macos-vm)
+  --adopt                 Set up a VM that exists but that setup didn't make
+                          (it adds the account to it and changes its login)
   --cpus <count>, --memory-bytes <bytes>, --disk-bytes <bytes>, --ipsw <path>,
   --keep-ipsw             As for create
   --base-url <origin> --registry <origin> [--cli-version <version>]
@@ -65,6 +69,7 @@ export async function runSetupCommand(args: readonly string[], context: SetupCom
   let fullName = "Otti";
   let workerLabel: string | undefined;
   let seenCommand = false;
+  let adopt = false;
   const createArgs: string[] = [];
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
@@ -110,6 +115,9 @@ export async function runSetupCommand(args: readonly string[], context: SetupCom
       case "--keep-ipsw":
         createArgs.push(arg);
         break;
+      case "--adopt":
+        adopt = true;
+        break;
       default:
         if (arg.startsWith("-") || name !== undefined) usage(`Unknown or misplaced argument for setup: ${arg}`);
         name = arg;
@@ -135,6 +143,8 @@ export async function runSetupCommand(args: readonly string[], context: SetupCom
         ...(workerLabel ? { workerLabel } : {}),
         environment: context.environment,
         createArgs,
+        bootstrapDir: context.bootstrapDir,
+        adopt,
         json,
       },
       runner,

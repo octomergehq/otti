@@ -9,7 +9,8 @@ import os from "node:os";
 import path from "node:path";
 import { withCommandNames, type CommandNames } from "@ricsam/r5d-api/command-names";
 import { controlSocketPath, requestRuntime, VmNotRunningError, type InputEvent, type RuntimeRequest, type RuntimeResponse, type ScreenRegion, type ScreenSize } from "./control";
-import { KEY_CODE, KeyError, MODIFIER_CODES, parseCombination, strokesFor, type Combination } from "./keys";
+import { KeyError, parseCombination, strokesFor } from "./keys";
+import { combinationEvents, pointer, timeoutFor, typingEvents, wait } from "./screen";
 
 export const KVM_HELP = `Usage: r5d-macos-vm kvm <action> [arguments] [options]
 
@@ -177,24 +178,6 @@ async function readStdin(): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-const wait = (milliseconds: number): InputEvent => ({ type: "wait", milliseconds });
-const pointer = (at: { x: number; y: number }, buttons: number): InputEvent => ({ type: "pointer", x: at.x, y: at.y, buttons });
-const key = (code: number, down: boolean): InputEvent => ({ type: "key", code, down });
-
-/** Modifiers down, the key down and up, the modifiers up: what pressing `combination` sends. */
-function combinationEvents(combination: Combination): InputEvent[] {
-  const events: InputEvent[] = [];
-  for (const modifier of combination.modifiers) events.push(key(MODIFIER_CODES[modifier], true), wait(15));
-  events.push(key(combination.code, true), wait(70), key(combination.code, false));
-  for (const modifier of [...combination.modifiers].reverse()) events.push(wait(15), key(MODIFIER_CODES[modifier], false));
-  return events;
-}
-
-/** How long the runner may take for `events`, with room to spare. */
-function timeoutFor(events: InputEvent[]): number {
-  return 15_000 + events.reduce((total, event) => total + (event.type === "wait" ? event.milliseconds * 3 : 20), 0);
-}
-
 function defaultScreenshotPath(name: string): string {
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   return path.join(path.resolve(os.tmpdir()), `${name}-screen-${stamp}.png`);
@@ -264,18 +247,14 @@ async function runAction(request: KvmRequest, names: CommandNames, stdout: Outpu
   if (request.action === "type") {
     if (request.stdin && request.positionals.length) throw new KvmUsageError("Give the text as arguments or on stdin (--stdin), not both.");
     if (!request.stdin && request.positionals.length === 0) throw new KvmUsageError("Usage: kvm type <text>, or kvm type --stdin");
-    const strokes = strokesFor(request.stdin ? await readStdin() : request.positionals.join(" "));
-    for (let start = 0; start < strokes.length; start += TYPED_PER_REQUEST) {
-      const events: InputEvent[] = [];
-      for (const stroke of strokes.slice(start, start + TYPED_PER_REQUEST)) {
-        if (stroke.shift) events.push(key(KEY_CODE.shift, true));
-        events.push(key(stroke.code, true), wait(10), key(stroke.code, false));
-        if (stroke.shift) events.push(key(KEY_CODE.shift, false));
-        events.push(wait(12));
-      }
+    const characters = [...(request.stdin ? await readStdin() : request.positionals.join(" "))];
+    // Checked whole before anything is typed.
+    const count = strokesFor(characters.join("")).length;
+    for (let start = 0; start < characters.length; start += TYPED_PER_REQUEST) {
+      const events = typingEvents(characters.slice(start, start + TYPED_PER_REQUEST).join(""));
       await kvmRequest(request, names, { input: events }, timeoutFor(events));
     }
-    return { text: `Typed ${strokes.length} character${strokes.length === 1 ? "" : "s"}.`, json: { characters: strokes.length } };
+    return { text: `Typed ${count} character${count === 1 ? "" : "s"}.`, json: { characters: count } };
   }
 
   if (request.action === "key") {

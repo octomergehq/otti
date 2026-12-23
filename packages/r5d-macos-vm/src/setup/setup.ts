@@ -7,6 +7,8 @@ import { readLeaseAddress } from "./leases";
 import { eventMessage, runNative, startAttachedRunner, startDetachedRunner, type NativeEvent, type NativeRunner } from "./native";
 import { SetupReporter, type SetupStep } from "./events";
 import { answerFirstLoginAssistant } from "./assistant";
+import { panesFor, switchOnInPrivacySettings } from "./privacy";
+import { VmScreen } from "../kvm/screen";
 import {
   prepareSshDirectory,
   publicKey,
@@ -17,8 +19,10 @@ import {
 } from "./ssh";
 import type { GuestEnvironment } from "../cli";
 
+/** The VM's setup folder, in its bundle's shared directory, which macOS mounts in the guest at GUEST_SETUP_FOLDER. */
+const SETUP_FOLDER_NAME = "Octomerge Setup";
 /** Where the VM's shared folder, with the setup folder `create` copied into it, appears in the guest. */
-const GUEST_SETUP_FOLDER = "/Volumes/My Shared Files/Octomerge Setup";
+const GUEST_SETUP_FOLDER = `/Volumes/My Shared Files/${SETUP_FOLDER_NAME}`;
 const DEFAULT_REGISTRY = "https://npm.octomerge.dev";
 const STATE_FILE = "setup.json";
 
@@ -30,6 +34,10 @@ export type SetupOptions = {
   environment: GuestEnvironment | null;
   /** create's own options (--cpus, --memory-bytes, --disk-bytes, --ipsw, --keep-ipsw, --bootstrap-dir), passed on. */
   createArgs: string[];
+  /** This package's guest setup folder, whose scripts setup runs in the VM. */
+  bootstrapDir: string;
+  /** Set up a VM that exists but that setup didn't create (--adopt). */
+  adopt: boolean;
   json: boolean;
 };
 
@@ -44,7 +52,15 @@ type SetupState = {
 
 type Manifest = { installState?: string; workerLabel?: string; macAddress?: string };
 
-class SetupFailure extends Error {}
+class SetupFailure extends Error {
+  constructor(
+    message: string,
+    /** For a failure a program may act on, its `error` event's `code`. */
+    readonly code?: string,
+  ) {
+    super(message);
+  }
+}
 
 /** `setup`: takes this Mac from nothing to a running macOS VM with an administrator account, the tools and a signed-in
  * worker, without anyone at the VM's screen (README: "Set up a VM without anyone at its screen"). */
@@ -67,8 +83,11 @@ export async function runSetup(options: SetupOptions, runner: NativeRunner, outp
     finish("check", "This Mac can run macOS VMs");
 
     let status = await vmStatus(runner, options.name);
+    const createdNow = !status.exists;
     if (!status.exists) {
-      await createVM(options, runner, report, (step) => (current = step));
+      // The VM is setup's own from the moment it exists: its state goes into it at once, so that setup run again
+      // after a stop at any point knows it as its own.
+      await createVM(options, runner, report, (step) => (current = step), (bundle) => saveState(bundle, newState(options)));
       current = null;
       status = await vmStatus(runner, options.name);
       if (!status.exists) throw new SetupFailure(`VM ${options.name} wasn't created.`);
@@ -81,11 +100,20 @@ export async function runSetup(options: SetupOptions, runner: NativeRunner, outp
     if (manifest.installState !== "installed") {
       throw new SetupFailure(`macOS isn't installed in VM ${options.name} (its installation is ${manifest.installState ?? "unknown"}): delete the VM, then run setup again.`);
     }
-    const state = loadState(bundle) ?? newState(options);
+    const earlierState = loadState(bundle);
+    if (!earlierState && !createdNow && !options.adopt) {
+      throw new SetupFailure(
+        `VM ${options.name} exists, and setup didn't make it: setting it up would add an administrator to it and change how it logs in. Give setup another name (setup <name>), or run setup ${options.name} --adopt to set up this VM anyway.`,
+        "vm_not_made_by_setup",
+      );
+    }
+    const state = earlierState ?? newState(options);
     if (state.account !== options.account) {
       throw new SetupFailure(`Setup of VM ${options.name} started with the account ${state.account}: run it again with --account ${state.account}.`);
     }
     saveState(bundle, state);
+    // The scripts setup runs in the VM come from this version, whichever version made the VM.
+    refreshSetupFolder(bundle, options.bootstrapDir, options.name, manifest.workerLabel ?? "macos-vm");
     const keychainItem: KeychainItem = { account: state.keychainAccount, label: `Octomerge macOS VM ${options.name} (${state.account})` };
     const done = (step: SetupStep) => state.done.includes(step);
     const markDone = (step: SetupStep) => {
@@ -195,14 +223,37 @@ export async function runSetup(options: SetupOptions, runner: NativeRunner, outp
     if (!done("permissions")) {
       begin("permissions", "Checking the privacy permissions of Terminal, where the worker runs…");
       await settleDesktop(report, target, mac, "permissions", vmScreen, 5_000);
-      const missing = await missingPrivacyPermissions(report, target);
+      let missing = await missingPrivacyPermissions(report, target);
+      if (missing.length) {
+        // What setup wrote into the VM's disk didn't hold: switch them on in System Settings, as a person would.
+        report.step("permissions", "running", `Switching on ${permissionNames(missing)} for Terminal in System Settings, with the VM's KVM…`);
+        try {
+          await switchOnInPrivacySettings(
+            {
+              screen: new VmScreen(vmScreen),
+              run: async (command) => {
+                await guest(report, target, "permissions", "key", command, { timeoutMs: 60_000 });
+              },
+              password,
+              log: (message) => report.output("permissions", `Privacy & Security: ${message}`),
+            },
+            panesFor(missing),
+          );
+        } catch (error) {
+          report.warning(`The KVM didn't switch every permission on: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        // Terminal has the new permissions from its next start on.
+        await runGuestCommand(target, "killall Terminal >/dev/null 2>&1; true", { authentication: "key", timeoutMs: 30_000 });
+        await sleep(2_000);
+        missing = await missingPrivacyPermissions(report, target);
+      }
       if (missing.length) {
         report.warning(
-          `Terminal, where the worker runs, lacks ${missing.join(", ")}: switch ${missing.length === 1 ? "it" : "them"} on for Terminal in System Settings → Privacy & Security in the VM.`,
+          `Terminal, where the worker runs, lacks ${permissionNames(missing)}: switch ${missing.length === 1 ? "it" : "them"} on for Terminal in System Settings → Privacy & Security in the VM.`,
         );
       }
       markDone("permissions");
-      finish("permissions", missing.length ? `Terminal lacks ${missing.join(", ")}` : "Terminal has Full Disk Access, Accessibility, Screen Recording and Input Monitoring");
+      finish("permissions", missing.length ? `Terminal lacks ${permissionNames(missing)}` : "Terminal has Full Disk Access, Accessibility, Screen Recording and Input Monitoring");
     } else {
       report.step("permissions", "skipped");
     }
@@ -242,7 +293,7 @@ export async function runSetup(options: SetupOptions, runner: NativeRunner, outp
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (current) report.step(current, "failed", message);
-    report.error(current, message);
+    report.error(current, message, error instanceof SetupFailure ? error.code : undefined);
     return 1;
   }
 }
@@ -284,7 +335,14 @@ function warnings(report: SetupReporter, event: NativeEvent): void {
   if (event.event === "warning" && typeof event.message === "string") report.warning(event.message);
 }
 
-async function createVM(options: SetupOptions, runner: NativeRunner, report: SetupReporter, setCurrent: (step: SetupStep) => void): Promise<void> {
+/** Creates the VM as `create --no-start` does, calling `onCreated` with its folder as soon as the runner reports it. */
+async function createVM(
+  options: SetupOptions,
+  runner: NativeRunner,
+  report: SetupReporter,
+  setCurrent: (step: SetupStep) => void,
+  onCreated: (bundle: string) => void,
+): Promise<void> {
   let phase: "download" | "install" = "download";
   setCurrent("download");
   report.step("download", "running", "Downloading macOS…");
@@ -292,6 +350,13 @@ async function createVM(options: SetupOptions, runner: NativeRunner, report: Set
   const result = await runNative(runner, args, {
     onEvent: (event) => {
       warnings(report, event);
+      if (event.event === "result" && typeof event.path === "string" && event.path) {
+        try {
+          onCreated(event.path);
+        } catch {
+          // Saved again below, once create has ended.
+        }
+      }
       if (event.event !== "progress") return;
       const fraction = typeof event.fraction === "number" ? event.fraction : undefined;
       if (event.phase === "install") {
@@ -382,7 +447,7 @@ async function waitForSetupFolder(target: GuestTarget, authentication: "password
     timeoutMs: 60_000,
   });
   if ((await runGuestCommand(target, test, { authentication, timeoutMs: 30_000 })).code !== 0) {
-    throw new SetupFailure(`The VM's setup folder isn't at ${GUEST_SETUP_FOLDER}: create the VM again with this version.`);
+    throw new SetupFailure(`The VM's setup folder isn't at ${GUEST_SETUP_FOLDER}: macOS in the VM didn't mount the VM's shared folder.`);
   }
 }
 
@@ -445,8 +510,19 @@ async function restartGuest(report: SetupReporter, target: GuestTarget, mac: str
   await waitForGuest(target, "key", 600_000);
 }
 
+const PERMISSION_NAMES: Record<string, string> = {
+  fullDiskAccess: "Full Disk Access",
+  accessibility: "Accessibility",
+  screenRecording: "Screen Recording",
+  inputMonitoring: "Input Monitoring",
+  postEvents: "posting input events",
+};
+
+const permissionNames = (keys: readonly string[]) => keys.map((key) => PERMISSION_NAMES[key] ?? key).join(", ");
+
 /** What the runner's `provision` granted and Terminal lacks anyway, by the check Terminal runs in the VM
- * (check-privacy.command): Full Disk Access, Accessibility, Screen Recording, Input Monitoring and posting events. */
+ * (check-privacy.command), by its keys: fullDiskAccess, accessibility, screenRecording, inputMonitoring and
+ * postEvents. */
 async function missingPrivacyPermissions(report: SetupReporter, target: GuestTarget): Promise<string[]> {
   const result = await guest(
     report,
@@ -463,15 +539,9 @@ async function missingPrivacyPermissions(report: SetupReporter, target: GuestTar
   } catch {
     throw new SetupFailure("Terminal in the VM didn't report its privacy permissions.");
   }
-  const names: Record<string, string> = {
-    accessibility: "Accessibility",
-    screenRecording: "Screen Recording",
-    inputMonitoring: "Input Monitoring",
-    postEvents: "posting input events",
-  };
-  const missing = granted.fullDiskAccess ? [] : ["Full Disk Access"];
-  for (const [key, name] of Object.entries(names)) {
-    if (granted.others && granted.others[key] === false) missing.push(name);
+  const missing = granted.fullDiskAccess ? [] : ["fullDiskAccess"];
+  for (const key of ["accessibility", "screenRecording", "inputMonitoring", "postEvents"]) {
+    if (granted.others && granted.others[key] === false) missing.push(key);
   }
   return missing;
 }
@@ -595,6 +665,31 @@ function readManifest(bundle: string): Manifest {
 
 function newState(options: SetupOptions): SetupState {
   return { schema: 1, account: options.account, keychainAccount: randomUUID(), environment: options.environment, done: [] };
+}
+
+/** Gives the VM's setup folder this package's guest files: a VM made by an earlier version has that version's, which
+ * may lack scripts setup runs or differ from them. Each file is replaced whole; the folder's hidden files (the VM's
+ * name, its worker's label and its server) stay, and are written when missing. */
+function refreshSetupFolder(bundle: string, bootstrapDir: string, vmName: string, workerLabel: string): void {
+  const folder = path.join(bundle, "Shared", SETUP_FOLDER_NAME);
+  try {
+    fs.mkdirSync(folder, { recursive: true, mode: 0o755 });
+    for (const entry of fs.readdirSync(bootstrapDir, { withFileTypes: true })) {
+      if (!entry.isFile() || entry.name.startsWith(".")) continue;
+      const source = path.join(bootstrapDir, entry.name);
+      const executable = /\.(command|sh)$/.test(entry.name) || (fs.statSync(source).mode & 0o111) !== 0;
+      const temporary = path.join(folder, `.${entry.name}.${process.pid}.tmp`);
+      fs.copyFileSync(source, temporary);
+      fs.chmodSync(temporary, executable ? 0o755 : 0o644);
+      fs.renameSync(temporary, path.join(folder, entry.name));
+    }
+    for (const [file, value] of [[".otti-vm-name", vmName], [".otti-worker-label", workerLabel]] as const) {
+      const target = path.join(folder, file);
+      if (!fs.existsSync(target)) fs.writeFileSync(target, `${value}\n`, { mode: 0o644 });
+    }
+  } catch (error) {
+    throw new SetupFailure(`Could not update the VM's setup folder at ${folder}: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 export function loadState(bundle: string): SetupState | null {
