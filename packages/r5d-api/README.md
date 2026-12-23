@@ -158,11 +158,10 @@ the approved credential in the configuration file), `clientAuthStatus`, `clientL
   `agentFiles.readAccountInstructions()` and `agentFiles.readProjectInstructions(projectRef)` (the account's AGENTS.md,
   or a project's private one, with its `sha256`).
 - `projects`: `list()`, `create({ slug, remote })`, `describe(projectRef)`,
-  `update(projectRef, { mode?, gitIdentity?, gitCoAuthorEnabled? })`, `rename(projectRef, { slug, wait? })`,
+  `update(projectRef, { gitIdentity?, gitCoAuthorEnabled? })`, `rename(projectRef, { slug, wait? })`,
   `delete(projectRef, { wait? })`, `archive(projectRef, { wait? })`, `unarchive(projectRef, { onlyPrimary?, branches? })`,
   `instructions.get(projectRef)`, `instructions.set(projectRef, content)`, `instructions.delete(projectRef)` (the
   project's private AGENTS.md, [below](#account-instructions-and-environment)).
-  A project's `mode` is `greenfield`, or `prod` for a project that keeps backwards compatibility.
 - `projects.remote`: `get(projectRef)`, `connect(projectRef, { remote })`, `sync(projectRef, { use? })`,
   `checkAccess(projectRef)`, `importRepository(projectRef)`, `retryImport(projectRef)`, `setUrl(projectRef, url)`,
   `remove(projectRef)`. A `remote` is `{ type: "none" }`, `{ type: "ssh", url, key }`,

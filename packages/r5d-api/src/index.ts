@@ -154,7 +154,6 @@ export type R5dctlProject = {
   slug: string;
   /** The repository's name when the project was added. */
   name: string;
-  mode: "greenfield" | "prod";
   /** Set while the project is archived, or its branches are being archived. */
   archive?: R5dctlProjectArchive | null;
   /** The project's own Git author and committer; null: the account's. A server from before Git identities sends none. */
@@ -207,7 +206,6 @@ export type R5dctlProjectCreateResponse = {
   slug: string;
   name: string;
   folderPath: string | null;
-  backwardsCompatible: boolean;
   agentRunning: boolean;
   repositoryConnectionSummary: R5dctlProjectRepositoryConnectionSummary;
   archive?: R5dctlProjectArchive | null;
@@ -2545,7 +2543,6 @@ export type R5dctlProcessLog = {
 };
 
 export type R5dctlProjectUpdateInput = {
-  mode?: "greenfield" | "prod";
   /** The project's own Git identity; null goes back to the account's. */
   gitIdentity?: R5dctlGitIdentity | null;
   /** The project's co-author credit; null goes back to the account's choice. */

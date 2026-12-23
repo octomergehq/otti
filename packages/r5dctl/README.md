@@ -398,7 +398,7 @@ otti get projects [--archived|--all]
 otti create project <slug> (--no-remote | --github <owner/repo|id> | --provider <provider> --repo <owner/repo|id> | --create-github [--repo-name <name>] [--private|--public] [--description <text>] | --ssh <url> [--key <deploy|account>] | --https <url> [--username <user>] [--https-token <token> | --https-token-stdin | --https-token-file <path>])
 otti describe project <project>
 otti rename project <project> <new-slug> [--wait|--no-wait]
-otti update project <project> [--mode <greenfield|prod>] [--slug <new-slug>] [--wait|--no-wait]
+otti update project <project> --slug <new-slug> [--wait|--no-wait]
 otti delete project <project> [--wait|--no-wait]
 otti archive project <project> [--confirm] [--wait|--no-wait]
 otti unarchive project <project> [--only-primary]
@@ -426,8 +426,6 @@ otti -p <project> instructions delete
 - **`rename project`** (or `update project --slug`) renames a project's slug across storage and connected workers,
   moving `projects/<old-slug>` to `projects/<new-slug>` and keeping its conversations, branches and settings. It is
   refused while commands run in the project or a workspace worker needs an update.
-- **`update project --mode`** sets the project's mode, which agents read: `greenfield` (breaking or reset-style changes
-  are fine) or `prod` (keep changes backwards compatible).
 - **`delete project`** deletes a project with its branches, checkouts and conversations, in the request.
 - **`archive project`** archives a whole project, its primary branch included, as `archive branch` describes; it takes no
   new branch or conversation until it is unarchived. Without `--confirm` it only previews. **`unarchive project`** brings

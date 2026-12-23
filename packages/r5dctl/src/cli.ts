@@ -630,8 +630,8 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
   },
   {
     section: "projects",
-    usage: "update project <slug|id> [--mode <greenfield|prod>] [--slug <new-slug>] [--wait|--no-wait]",
-    description: `Update project settings (--mode) and/or rename the project (--slug). When renaming while a conversation runs: ${WAIT_FLAGS_HELP}`,
+    usage: "update project <slug|id> --slug <new-slug> [--wait|--no-wait]",
+    description: `Rename the project (--slug), as rename project does. While a conversation of the project runs: ${WAIT_FLAGS_HELP}`,
   },
   ...PROJECT_GIT_IDENTITY_HELP_ENTRIES.map((entry) => ({ ...entry, section: "projects" as const })),
   ...PROJECT_INSTRUCTIONS_HELP_ENTRIES.map((entry) => ({ ...entry, section: "projects" as const })),
@@ -1966,7 +1966,7 @@ export function parseProjectRenameArgs(args: string[], defaultProjectRef?: strin
 function isProjectDescription(value: unknown): value is R5dctlProjectDescription {
   const project = value as Partial<R5dctlProjectDescription> | null;
   return !!project && typeof project === "object" && typeof project.id === "string" && typeof project.slug === "string" &&
-    typeof project.name === "string" && (project.mode === "greenfield" || project.mode === "prod");
+    typeof project.name === "string";
 }
 
 function hasAsciiControlChar(value: string): boolean {
@@ -5364,7 +5364,7 @@ export function renderApiKeyLine(key: R5dctlApiKey): string {
 }
 
 function renderProjectDescription(project: Awaited<ReturnType<R5dctlClient["projects"]["describe"]>>): string {
-  return [`Project: ${project.slug}`, `Repository: ${project.name}`, `ID: ${project.id}`, `Mode: ${project.mode}`, ...projectGitLines(project), ...projectArchiveLines(project)].join("\n") + "\n";
+  return [`Project: ${project.slug}`, `Repository: ${project.name}`, `ID: ${project.id}`, ...projectGitLines(project), ...projectArchiveLines(project)].join("\n") + "\n";
 }
 
 /** The project's own Git identity and co-author credit, as a server with Git identities describes them. */
@@ -5379,7 +5379,6 @@ function renderProjectCreated(project: R5dctlProjectCreateResponse, remoteView?:
     `Project: ${project.slug}`,
     `Repository: ${project.name}`,
     `ID: ${project.id}`,
-    `Mode: ${project.backwardsCompatible ? "prod" : "greenfield"}`,
   ];
   const summary = project.repositoryConnectionSummary;
   if (summary.provider) {
@@ -5572,7 +5571,7 @@ function renderProjectList(projects: R5dctlProject[]): string {
   if (projects.length === 0) {
     return "No projects found.\n";
   }
-  return `${projects.map((project) => [`${project.slug}`, `  Repository: ${project.name}`, `  ID: ${project.id}`, `  Mode: ${project.mode}`, ...projectArchiveLines(project).map((line) => `  ${line}`)].join("\n")).join("\n\n")}\n`;
+  return `${projects.map((project) => [`${project.slug}`, `  Repository: ${project.name}`, `  ID: ${project.id}`, ...projectArchiveLines(project).map((line) => `  ${line}`)].join("\n")).join("\n\n")}\n`;
 }
 
 type SessionListOptions = { tsv: boolean; noHeaders: boolean };
@@ -7808,26 +7807,13 @@ export async function waitForSessionProvisioning(
   return current;
 }
 
-function parseProjectUpdateArgs(args: string[]): { mode?: "greenfield" | "prod"; slug?: string; wait?: boolean } {
-  const parsed = parseCommandOperands(args, new Set(["--mode", "--slug"]), WAIT_FLAGS, "update project");
+function parseProjectUpdateArgs(args: string[]): { slug: string; wait?: boolean } {
+  const parsed = parseCommandOperands(args, new Set(["--slug"]), WAIT_FLAGS, "update project");
   if (parsed.positionals.length > 0) throw new CliValidationError(`Unknown project update argument: ${parsed.positionals[0]}`);
-  const mode = parsed.values.get("--mode");
-  if (mode !== undefined && mode !== "greenfield" && mode !== "prod") {
-    throw new CliValidationError("Invalid value for --mode: expected greenfield or prod");
-  }
   const slug = parsed.values.get("--slug");
+  if (slug === undefined) throw new CliValidationError("--slug <new-slug> is required for `update project`");
   const { wait } = waitOption(parsed.booleans);
-  if (wait !== undefined && slug === undefined) {
-    throw new CliValidationError("--wait and --no-wait can only be used with --slug");
-  }
-  if (mode === undefined && slug === undefined) {
-    throw new CliValidationError("At least one project update flag (--mode or --slug) is required");
-  }
-  return {
-    ...(mode !== undefined ? { mode } : {}),
-    ...(slug !== undefined ? { slug } : {}),
-    ...(wait !== undefined ? { wait } : {}),
-  };
+  return { slug, ...(wait !== undefined ? { wait } : {}) };
 }
 
 function parseSessionCreateArgs(args: string[]): Parameters<R5dctlClient["projects"]["sessions"]["create"]>[1] {
@@ -9166,26 +9152,12 @@ async function executeR5dctlCommand(client: R5dctlClient, json: boolean, args: s
   if ((first === "projects" && second === "update") || (first === "update" && second === "project")) {
     const projectRef = requireValue(args[2], "Missing project reference");
     const parsed = parseProjectUpdateArgs(args.slice(3));
-    let project: R5dctlProjectDescription;
-    if (parsed.mode !== undefined && parsed.slug !== undefined) {
-      const current = await client.projects.describe(projectRef);
-      await client.projects.update(current.id, { mode: parsed.mode });
-      const stderr = (text: string) => void process.stderr.write(text);
-      project = await renameProjectThroughPlatform(client, current.id, parsed.slug, {
-        ...(parsed.wait !== undefined ? { wait: parsed.wait } : {}),
-        reader: operationReaderOf(connection),
-        stderr,
-      });
-    } else if (parsed.slug !== undefined) {
-      const stderr = (text: string) => void process.stderr.write(text);
-      project = await renameProjectThroughPlatform(client, projectRef, parsed.slug, {
-        ...(parsed.wait !== undefined ? { wait: parsed.wait } : {}),
-        reader: operationReaderOf(connection),
-        stderr,
-      });
-    } else {
-      project = await client.projects.update(projectRef, { mode: parsed.mode! });
-    }
+    const stderr = (text: string) => void process.stderr.write(text);
+    const project = await renameProjectThroughPlatform(client, projectRef, parsed.slug, {
+      ...(parsed.wait !== undefined ? { wait: parsed.wait } : {}),
+      reader: operationReaderOf(connection),
+      stderr,
+    });
     write(project, renderProjectDescription(project));
     return;
   }
