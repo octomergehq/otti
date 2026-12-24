@@ -14,7 +14,7 @@ import { resolveWorkerShell } from "./shell";
 import { ExecutorCredential, EXECUTOR_PTY_CAPABILITY, EXECUTOR_TERMINAL_CAPABILITY, isDefiniteStartRejection } from "../runtime/protocol";
 import { terminalsUnavailableReason } from "../runtime/pty-support";
 import { privateDirectory, readPrivateJson } from "../runtime/storage";
-import { commandLimitMessage, keeperRefusalMessage, openPersonalExecutorHost, PersonalWorkerGrant, TERMINAL_LANE, terminalLimitMessage, terminalOpenPayload } from "./executor-host";
+import { commandLimitMessage, degradedKeeperMessage, keeperRefusalMessage, openPersonalExecutorHost, PersonalWorkerGrant, TERMINAL_LANE, terminalLimitMessage, terminalOpenPayload } from "./executor-host";
 import { remoteProcessHolder } from "./remote";
 import { PersonalRunRequest } from "./run-protocol";
 import { WorkspaceAuthority, checkoutRelocation, slugRenameTransition, CHECKOUT_NOT_IN_SNAPSHOT_CODE, WORKSPACE_SYNC_STARTING_CODE, WORKSPACE_SYNC_UNAVAILABLE_CODE, workspaceSyncStarting, workspaceSyncUnavailable, workspaceSyncUnavailableReason, type WorkspaceSyncFailure } from "../runtime/workspace/authority";
@@ -1085,19 +1085,16 @@ export async function openPersonalWorkerRuntime(options: {
     async function workspaceStatus(identity: { userId: string; sessionId: string }) {
       const workspace = await authority.status(identity);
       const executor = await keeper.status();
-      // A keeper refuses every new command only when its store failed; an
-      // older one also did while any run was unresolved (and says so in
-      // `degraded`). A current keeper lets each such run hold its slot.
-      const current = executor.unresolved !== undefined;
+      // A keeper that refuses every new command says so in `degraded`: its
+      // store failed, or an older one holds an unresolved run. A current
+      // keeper lets each such run hold its slot.
       return {
         ...workspace, workerLabel: grant.label ?? grant.resourceId,
         execution: {
           state: executor.degraded ? "reconciliation_required" : "ready",
           unknownRuns: executor.unknown,
           message: executor.degraded
-            ? current
-              ? "This worker is refusing new commands: its keeper could not record a process's output or state. The worker replaces the keeper the next time it starts with no process running."
-              : "This worker is refusing new commands. Inspect its original unresolved process receipts; resuming a chat alone does not repair the worker."
+            ? degradedKeeperMessage(executor.hello.capabilities)
             : executor.unknown > 0
               ? `${executor.unknown === 1 ? "One process" : `${executor.unknown} processes`} on this worker could not be confirmed stopped; each keeps its slot until it is gone, and other commands still start.`
               : null,
