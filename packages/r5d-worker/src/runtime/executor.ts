@@ -60,7 +60,7 @@ import {
   type StreamSink,
   type SubscribeResult,
 } from "./protocol";
-import { ExecutorStore, openPrivateFile, privateDirectory, type OutputChunk, type OutputWrite } from "./storage";
+import { ExecutorStore, openPrivateFile, privateDirectory, storeBusy, type OutputChunk, type OutputWrite } from "./storage";
 import { compactSqliteStore, describeSqliteCompaction, type SqliteCompactionLimits } from "./sqlite-compaction";
 import { AdapterGrantRegistry, digest } from "./releases/grants";
 import { underCwdRoot } from "./cwd-roots";
@@ -1230,6 +1230,13 @@ export class HostExecutor {
    * (`syncOutput`). A run whose output cannot be recorded ends
    * (`output_persistence_failed`) and the keeper refuses new starts
    * (`degraded`), as before.
+   *
+   * The transaction takes the store's write lock before it reads anything
+   * (`immediate`), and waits there while another process holds it
+   * (`STORE_BUSY_TIMEOUT_MS`): SQLite never waits when a transaction that read
+   * first, as each run's write does, turns to writing. One that still finds
+   * the store locked took nothing from the queue, so the output waits for the
+   * next batch, except a settling run's (`only`), which gets no other.
    */
   private flushOutput(only?: ActiveRun): void {
     if (this.storeClosed) return;
@@ -1240,9 +1247,11 @@ export class HostExecutor {
     const written: Array<{ run: ActiveRun; write: OutputWrite }> = [];
     const failed: ActiveRun[] = [];
     let budget = only ? Number.POSITIVE_INFINITY : OUTPUT_FLUSH_MAX_BYTES;
+    let begun = false;
     try {
       this.store.relaxed(() =>
         this.store.db.transaction(() => {
+          begun = true;
           for (const run of runs) {
             if (budget <= 0) break;
             let count = 0, bytes = 0;
@@ -1259,11 +1268,12 @@ export class HostExecutor {
               failed.push(run);
             }
           }
-        })(),
+        }).immediate(),
       );
-    } catch {
+    } catch (error) {
       // The batch did not commit: none of its output is recorded.
-      failed.push(...written.splice(0).map((item) => item.run));
+      if (begun) failed.push(...written.splice(0).map((item) => item.run));
+      else if (only || !storeBusy(error)) failed.push(...runs);
     }
     for (const { run, write } of written) {
       for (const file of write.files) this.unsynced.set(file, run.receipt.operationId);

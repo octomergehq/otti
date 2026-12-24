@@ -186,14 +186,15 @@ export class HostExecutorClient {
           const response = JSON.parse(buffer.toString("utf8")) as {
             ok: boolean;
             result?: T;
-            error?: { code: string; rejectedBeforeAdmission?: boolean };
+            /** `detail`: SQLite's reason, with `store_failed`. */
+            error?: { code: string; detail?: string; rejectedBeforeAdmission?: boolean };
           };
           if (response.ok === true) finish(undefined, response.result);
           else
             finish(
               new ExecutorError(
                 response.error?.code ?? "invalid_response",
-                undefined,
+                response.error?.detail,
                 response.ok === false &&
                   command.method === "start" &&
                   isStartNonAdmissionCode(response.error?.code) &&

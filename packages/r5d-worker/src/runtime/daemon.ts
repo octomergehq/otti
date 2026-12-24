@@ -7,8 +7,13 @@ import { HostExecutor, type HostExecutorHooks } from "./executor";
 import { ExecutorConfig, ExecutorError, isStartNonAdmissionCode, MAX_FRAME_BYTES, type ExecutorConfig as Config, type StreamFrame, type StreamSink } from "./protocol";
 import { preflightNativePty } from "./pty";
 import { nativePtyBlockedOnMusl } from "./pty-support";
+import { storeFailure } from "./storage";
 
 const windows = process.platform === "win32";
+/** The run controls. One that fails before anything was sent to its process
+ * answers `invalid_request` whatever failed: every worker release reads that
+ * as "nothing was sent" (`definiteControlRefusal`). */
+const RUN_CONTROLS: readonly unknown[] = ["write", "resize", "cancel"];
 
 /** Removes the socket file a previous keeper left. Its store lock (held by
  * the caller) already excludes a second live keeper; the file must be this
@@ -155,12 +160,18 @@ export async function startHostExecutor(input: Config, hooks: HostExecutorHooks 
             socket.write(JSON.stringify({ ok: true, result }) + "\n");
             ready!();
           },
-          (error: unknown) =>
+          (error: unknown) => {
+            // A request the store failed (a full disk, a lock that outlasted
+            // the wait for it) is not an invalid one: it answers
+            // `store_failed` with SQLite's reason, which the worker's log
+            // repeats (`renewalFailure`).
+            const failure = RUN_CONTROLS.includes(method) ? null : storeFailure(error);
             socket.end(
               JSON.stringify({
                 ok: false,
                 error: {
-                  code: error instanceof ExecutorError ? error.code : "invalid_request",
+                  code: error instanceof ExecutorError ? error.code : failure ? "store_failed" : "invalid_request",
+                  ...(failure ? { detail: failure } : {}),
                   ...((request as { command?: { method?: unknown } } | null)?.command?.method === "start" &&
                   error instanceof ExecutorError &&
                   error.rejectedBeforeAdmission &&
@@ -169,7 +180,8 @@ export async function startHostExecutor(input: Config, hooks: HostExecutorHooks 
                     : {}),
                 },
               }) + "\n",
-            ),
+            );
+          },
         )
         .finally(() => {
           pending--;

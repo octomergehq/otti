@@ -1,4 +1,4 @@
-import { Database } from "bun:sqlite";
+import { Database, SQLiteError } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import {
   closeSync,
@@ -136,6 +136,29 @@ function privateDatabase(path: string): Database {
  * tables and `output_order` (`host-output-order-v1`) are additions an
  * earlier keeper never reads. */
 export const EXECUTOR_STORE_FORMAT = 1;
+/** How long a statement of the store waits for a lock another process holds
+ * on it, as the worker's other databases wait, instead of failing at once
+ * (`SQLITE_BUSY`). The keeper is the store's only writer, but a process that
+ * only reads it can lock it too: one that opened it with Bun and ends without
+ * closing it checkpoints the write-ahead log as it exits, under the write
+ * lock. That lasts as long as its disk syncs, and about 1.5 s on Windows,
+ * where SQLite repeats the write that a read-only handle refuses. Without the
+ * wait, one such read while a command printed ended that command
+ * (`output_persistence_failed`) and left the keeper refusing every start. */
+const STORE_BUSY_TIMEOUT_MS = 5_000;
+/** SQLite's primary result code for a lock another connection holds; its
+ * extended codes keep it in their low byte. */
+const SQLITE_BUSY = 5;
+/** Whether a statement failed because another process still held its lock on
+ * the store after `STORE_BUSY_TIMEOUT_MS`. */
+export const storeBusy = (error: unknown): boolean => error instanceof SQLiteError && (error.errno & 0xff) === SQLITE_BUSY;
+/** SQLite's reason for a failed statement of the store, such as
+ * `SQLITE_FULL: database or disk is full`; null for any other error. One
+ * line of at most 160 characters: with its code it fits the worker's report
+ * of a keeper that doesn't renew (`WorkerExecutionReport`), which takes 200
+ * and is ignored when it is longer. */
+export const storeFailure = (error: unknown): string | null =>
+  error instanceof SQLiteError ? `${error.code ?? "SQLITE_ERROR"}: ${error.message.replace(/\s+/g, " ")}`.slice(0, 160) : null;
 
 type Stream = "stdout" | "stderr";
 /** Where a stream's bytes are: the current file holds logical offsets from
@@ -196,7 +219,7 @@ export class ExecutorStore {
     }
     try {
       this.db = privateDatabase(join(root, "receipts.sqlite"));
-      this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;
+      this.db.exec(`PRAGMA busy_timeout=${STORE_BUSY_TIMEOUT_MS}; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;
         CREATE TABLE IF NOT EXISTS identity (id INTEGER PRIMARY KEY CHECK (id=1), installation TEXT NOT NULL, worker TEXT NOT NULL, version INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS authority (id INTEGER PRIMARY KEY CHECK (id=1), fence TEXT NOT NULL, valid_until INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, receipt TEXT NOT NULL);
