@@ -20,6 +20,13 @@ export async function versionRequested(argv: readonly string[]): Promise<boolean
  * first. */
 const LOCAL_COMMANDS = ["list", "status"];
 
+/** Drops output that nobody reads any more. A reader such as `grep -q` or
+ * `head` closes the pipe once it has what it wants, which says nothing about
+ * the command: without a listener Node would end it with a stack trace. */
+function dropUnreadOutput(): void {
+  for (const stream of [process.stdout, process.stderr]) stream.on("error", () => undefined);
+}
+
 /** Ends the process once it has written its output. Node keeps a process for
  * as long as a connection it opened takes, given up on or not: a server that
  * doesn't answer would hold a finished command for ten seconds, although
@@ -33,6 +40,7 @@ async function endProcess(exitCode: number): Promise<never> {
  * its help and its errors name the command. Ends the process with its exit
  * code. */
 export async function runMacosVm(command?: "otti-macos-vm", args: readonly string[] = process.argv.slice(2)): Promise<void> {
+  dropUnreadOutput();
   const names = command ? OTTI_COMMANDS : R5D_COMMANDS;
   let exitCode = 1;
   try {

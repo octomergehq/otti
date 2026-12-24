@@ -6,8 +6,9 @@ import type { ShutdownWords } from "./macos-words";
 
 /** What macOS shows, and where to click for it to go on. */
 export type ShutdownScreen =
-  /** The question whether to shut down now. */
-  | { kind: "confirm"; button: ScreenPoint }
+  /** The question whether to shut down now. Shut Down is its default button, which Return presses when recognition misses
+   * the label. */
+  | { kind: "confirm"; button: ScreenPoint | null }
   /** Terminal's question whether to end what runs in the worker's window. */
   | { kind: "worker-window"; button: ScreenPoint }
   /** An app didn't quit, so macOS stopped shutting down: its message, and the button to go on. */
@@ -118,17 +119,16 @@ export function readShutdownScreen(
     if (question) {
       const shutDown = buttonBelow(sorted, question, language.shutDown);
       // A text that quotes the question has no buttons under it.
-      if (shutDown && [language.cancel, language.restart, language.sleep].some((label) => label && buttonBelow(sorted, question, label))) {
-        return { kind: "confirm", button: center(shutDown) };
+      if ([language.cancel, language.restart, language.sleep].some((label) => label && buttonBelow(sorted, question, label))) {
+        return { kind: "confirm", button: shutDown ? center(shutDown) : null };
       }
     }
   }
   for (const language of words) {
     const question = sentenceLines(sorted, language.terminalQuestion);
     const terminate = question && buttonBelow(sorted, question, language.terminate);
-    if (question && terminate && buttonBelow(sorted, question, language.cancel) && isWorkerWindow(sorted, question[0]!)) {
-      return { kind: "worker-window", button: center(terminate) };
-    }
+    // Its Cancel isn't always read: recognition misses small labels now and then, the same ones at every try.
+    if (question && terminate && isWorkerWindow(sorted, question[0]!)) return { kind: "worker-window", button: center(terminate) };
   }
   for (const language of words) {
     for (const template of language.interrupted) {

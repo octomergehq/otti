@@ -190,7 +190,8 @@ class Stop {
       if (shown?.kind === "confirm" || shown?.kind === "worker-window" || shown?.kind === "power-menu") {
         this.progress = "began";
         this.message = "";
-        await screen.click(shown.button);
+        if (shown.button) await screen.click(shown.button);
+        else await screen.press("return");
       } else if (shown?.kind === "interrupted") {
         // macOS gave up on an app, now or at an earlier shutdown. Someone at the screen, or an agent, may still answer
         // the app: macOS then goes on by itself.
