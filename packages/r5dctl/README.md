@@ -1172,6 +1172,12 @@ otti transfer cancel <session-id> <operation-id>
   not the host's process table. `-p`, `-b` and `-s` filter it and `--worker` selects a worker; with a session,
   `--subagents` adds its subagents' processes at any depth. **`ps history`** lists recent runs (the 50 newest by
   default, `--limit` 1 to 200), and **`ps inspect`** shows a run's metadata and the ends of its stdout and stderr.
+- **A worker that isn't reporting** (it is disconnected, restarting or not responding) keeps its processes in these
+  lists as it last reported them. They may have ended since, so their status reads `stale (running 39s ago)`, and a note
+  under the list names the worker, why and when it last reported. `--json` prints the same array: those processes have
+  `stale: true`, `observedAt` says when their worker last reported and `status` what it reported. stderr then says that
+  the list is incomplete, and the command exits 1. `ps inspect` shows such a process the same way, without its output,
+  and exits 1.
 - **`ps stop`** sends `SIGTERM` to every process of a run (a terminal gets a hangup) and waits for it to exit; what still
   runs 10 seconds later is killed. When its worker can't confirm that the processes are gone, it says why and exits 1,
   and the run is listed as unresolved; stopping it again tries again. **`-s <session-id> ps stop --all`** does that for

@@ -1069,17 +1069,17 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
   {
     section: "processes",
     usage: "ps list [--worker <label>] [--subagents]",
-    description: "List active agent processes and open terminals on workers; global project, branch, and session filters apply. With a session, --subagents adds its subagents' processes at any depth.",
+    description: "List active agent processes and open terminals on workers; global project, branch, and session filters apply. With a session, --subagents adds its subagents' processes at any depth. While a worker isn't reporting, its processes are listed as stale, with how long ago it last reported; --json marks them with stale and observedAt, says on stderr that the list is incomplete and exits 1.",
   },
   {
     section: "processes",
     usage: "ps history [--worker <label>] [--limit <n>]",
-    description: "List recent process runs, defaulting to the 50 most recent; global filters apply.",
+    description: "List recent process runs, defaulting to the 50 most recent; global filters apply. A worker that isn't reporting is treated as in ps list.",
   },
   {
     section: "processes",
     usage: "ps inspect <run-id>",
-    description: "Inspect process metadata and bounded stdout/stderr tails.",
+    description: "Inspect process metadata and bounded stdout/stderr tails. While its worker can't be asked, a process is shown as that worker last reported it, without output, and the command exits 1.",
   },
   { section: "processes", usage: "ps stop <run-id>", description: "Gracefully stop an active process with SIGTERM, or a terminal with a hangup (SIGHUP). When its worker cannot confirm that it stopped, it says why and exits 1; the process is listed as unresolved, and stopping it again tries again." },
   {
@@ -6610,6 +6610,19 @@ export function formatProcessAge(startedAt: string, nowMs = Date.now()): string 
   return `${days}d ${hours}h`;
 }
 
+/** Whether a process is known only as its worker last reported it: it was live then, that worker isn't reporting now,
+ * and it may have ended since. How an ended run ended stays true, whatever its worker does. */
+function isStaleProcess(process: Pick<R5dctlProcessRun, "stale" | "status">): boolean {
+  return process.stale === true && (process.status === "starting" || process.status === "running" || process.status === "unresolved");
+}
+
+/** A process's status, never a past one as if it were current: `running`, or `stale (running 39s ago)` once its worker
+ * has stopped reporting, with what it last reported and how long ago. */
+function processStatusText(process: R5dctlProcessRun, nowMs: number): string {
+  if (!isStaleProcess(process)) return process.status;
+  return `stale (${process.status}${process.observedAt ? ` ${formatProcessAge(process.observedAt, nowMs)} ago` : ""})`;
+}
+
 export function renderProcessList(processes: R5dctlProcessRun[], nowMs = Date.now()): string {
   if (processes.length === 0) {
     return "No active processes.\n";
@@ -6618,7 +6631,7 @@ export function renderProcessList(processes: R5dctlProcessRun[], nowMs = Date.no
   const headers = ["RUN ID", "STATUS", "AGE", "WORKER", "TARGET", "SCOPE", "SESSION", "COMMAND"];
   const rows = processes.map((process) => [
     process.runId,
-    process.status,
+    processStatusText(process, nowMs),
     formatProcessAge(process.startedAt, nowMs),
     process.workerLabel,
     process.projectPath,
@@ -6678,14 +6691,32 @@ export function renderTransferList(transfers: R5dctlTransferProgress[]): string 
       t.bytesPerSecond === null ? "?" : `${Math.round(t.bytesPerSecond)} B/s`, t.etaSeconds === null ? "?" : `${Math.ceil(t.etaSeconds)}s`,
       t.sessionId ?? "?", `${t.source} → ${t.destination}`, t.filename].map(safe).join(" | ")).join("\n") + `\nCancel: ${cli()} transfer cancel <session-id> <operation-id>\n`;
 }
+const NOT_REPORTING_REASON: Record<R5dctlProcessInventory["unavailableWorkers"][number]["reason"], string> = {
+  disconnected: "disconnected",
+  inspection_pending: "connected again",
+  service_unavailable: "not responding",
+};
+
+/** What a list lacks while workers aren't reporting: which ones, why, when each last reported (an older server doesn't
+ * say), and what the list's stale rows are. */
+export function renderIncompleteInventory(inventory: Pick<R5dctlProcessInventory, "processes" | "unavailableWorkers">, nowMs = Date.now()): string {
+  const workers = inventory.unavailableWorkers.map((worker) => {
+    const report = worker.observedAt ? `, last report ${formatProcessAge(worker.observedAt, nowMs)} ago` : worker.observedAt === null ? ", no report yet" : "";
+    return `${worker.workerLabel ?? "default worker"} (${NOT_REPORTING_REASON[worker.reason] ?? worker.reason}${report})`;
+  });
+  const named = workers.length > 1 ? `${workers.slice(0, -1).join(", ")} and ${workers.at(-1)} aren't reporting their processes` : `${workers.join("")} isn't reporting its processes`;
+  return `This list is incomplete: ${named}.\n` +
+    (inventory.processes.some(isStaleProcess)
+      ? "Stale rows are as their worker last reported them. Those processes may have ended since, and can't be stopped until it reports again.\n"
+      : "Processes may still run there.\n");
+}
+
 export function renderProcessInventory(inventory: R5dctlProcessInventory, history = false, nowMs = Date.now()): string {
   const processRows = inventory.processes.length || inventory.complete
     ? (history ? renderProcessHistory(inventory.processes, nowMs) : renderProcessList(inventory.processes, nowMs))
     : `No ${history ? "process history" : "active processes"} reported by available workers.\n`;
   const rows = processRows + (inventory.transfers?.length ? `\n${renderTransferList(inventory.transfers)}` : "");
-  if (inventory.complete) return rows;
-  const unavailable = inventory.unavailableWorkers.map(worker => `${worker.workerLabel ?? "default worker"} (${worker.sessionIds.length} conversations)`).join(", ");
-  return `${rows}\nProcess status unavailable: ${unavailable}. These workers may still have active processes; reconnect them before inspecting or stopping their commands.\n`;
+  return inventory.complete ? rows : `${rows}\n${renderIncompleteInventory(inventory, nowMs)}`;
 }
 
 /** Streams go to stdout under `==> name <==` headers; the selection summary is returned separately for stderr. */
@@ -6713,10 +6744,13 @@ export function renderProcessLog(log: R5dctlProcessLog): { text: string; summary
   return { text: sections.join(""), summary: `${summary}\n` };
 }
 
-export function renderProcessInspection(process: R5dctlProcessInspection): string {
+/** `ps inspect`. While its worker can't be asked, a run is as that worker last reported it, without output. */
+export function renderProcessInspection(process: R5dctlProcessInspection, nowMs = Date.now()): string {
+  const stale = isStaleProcess(process);
   return [
     `Run: ${process.runId}`,
-    `Status: ${process.status}`,
+    `Status: ${processStatusText(process, nowMs)}`,
+    ...(stale ? [`Reported: ${process.observedAt ? utcTime(process.observedAt) : "(unknown)"}; ${process.workerLabel} isn't reporting now, so the process may have ended since`] : []),
     `Mode: ${process.mode}`,
     // The worker's platform when it reports one, as `account workers list` shows it.
     `Worker: ${process.workerLabel}${process.platform && process.arch ? ` (${process.platform}/${process.arch})` : ""}`,
@@ -6728,18 +6762,20 @@ export function renderProcessInspection(process: R5dctlProcessInspection): strin
     `PID: ${process.pid ?? "(unknown)"}`,
     `Started: ${process.startedAt}`,
     `Updated: ${process.updatedAt}`,
-    `Completed: ${process.completedAt ?? (["exited", "failed", "cancelled"].includes(process.status) ? "(not recorded yet)" : process.status === "unresolved" ? "(not confirmed)" : "(running)")}`,
+    `Completed: ${process.completedAt ?? (["exited", "failed", "cancelled"].includes(process.status) ? "(not recorded yet)" : process.status === "unresolved" ? "(not confirmed)" : stale ? "(unknown)" : "(running)")}`,
     `Exit code: ${process.exitCode ?? "(none)"}`,
     ...(process.signal ? [`Signal: ${process.signal}`] : []),
     `Error: ${process.error ?? "(none)"}`,
     `Log: ${process.logPath}`,
     "",
-    `stdout tail${process.stdoutTailTruncated ? " (truncated)" : ""}:`,
-    process.stdoutTail || "(empty)",
-    "",
-    `stderr tail${process.stderrTailTruncated ? " (truncated)" : ""}:`,
-    process.stderrTail || "(empty)",
-    "",
+    ...(process.outputError !== undefined ? [] : [
+      `stdout tail${process.stdoutTailTruncated ? " (truncated)" : ""}:`,
+      process.stdoutTail || "(empty)",
+      "",
+      `stderr tail${process.stderrTailTruncated ? " (truncated)" : ""}:`,
+      process.stderrTail || "(empty)",
+      "",
+    ]),
   ].join("\n");
 }
 
@@ -8928,22 +8964,28 @@ async function executeR5dctlCommand(client: R5dctlClient, json: boolean, args: s
     else throw unknownCommandError(args);
     return;
   }
-  if (first === "ps" && second === "list") {
-    const filters = parsePsListArgs(args.slice(2));
-    if (json) { const processes = await client.processes.list(filters); write(processes, renderProcessList(processes)); }
-    else { const inventory = await client.processes.inventory(filters); write(inventory, renderProcessInventory(inventory)); }
-    return;
-  }
-  if (first === "ps" && second === "history") {
-    const filters = parsePsHistoryArgs(args.slice(2));
-    if (json) { const processes = await client.processes.history(filters); write(processes, renderProcessHistory(processes)); }
-    else { const inventory = await client.processes.historyInventory(filters); write(inventory, renderProcessInventory(inventory, true)); }
+  if (first === "ps" && (second === "list" || second === "history")) {
+    const history = second === "history";
+    const inventory = history
+      ? await client.processes.historyInventory(parsePsHistoryArgs(args.slice(2)))
+      : await client.processes.inventory(parsePsListArgs(args.slice(2)));
+    // JSON is the processes alone, stale ones marked by their own fields. That a worker isn't reporting goes to stderr,
+    // and the exit status says the list is incomplete, for a script that takes it for all that runs.
+    write(inventory.processes, renderProcessInventory(inventory, history));
+    if (json && !inventory.complete) {
+      process.stderr.write(renderIncompleteInventory(inventory));
+      process.exitCode = 1;
+    }
     return;
   }
   if (first === "ps" && second === "inspect") {
     if (args.length > 3) throw new Error(`Unexpected ps inspect value: ${args[3]}`);
-    const process = await client.processes.inspect(requireValue(args[2], "Missing process run id"));
-    write(process, renderProcessInspection(process));
+    const run = await client.processes.inspect(requireValue(args[2], "Missing process run id"), { includeUnavailable: true });
+    write(run, renderProcessInspection(run));
+    if (run.outputError !== undefined) {
+      process.stderr.write(`Its output could not be read: ${run.outputError}\n`);
+      process.exitCode = 1;
+    }
     return;
   }
   if (first === "ps" && second === "stop") {

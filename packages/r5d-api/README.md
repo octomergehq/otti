@@ -205,8 +205,12 @@ the approved credential in the configuration file), `clientAuthStatus`, `clientL
   conversation in the account workspace).
 - `processes`: `list({ project?, branch?, session?, subagents?, worker? })`,
   `history({ project?, branch?, session?, worker?, limit? })`, `inventory(filters?)`, `historyInventory(filters?)`,
-  `inspect(runId)`, `log(runId, { tail?, grep? })`, `stop(runId)`, `release(runId)`, `stopSession(sessionId, { subagents? })`;
-  and `transfers.list(sessionId)`, `transfers.cancel(sessionId, operationId)`.
+  `inspect(runId, { includeUnavailable? })`, `log(runId, { tail?, grep? })`, `stop(runId)`, `release(runId)`,
+  `stopSession(sessionId, { subagents? })`; and `transfers.list(sessionId)`, `transfers.cancel(sessionId, operationId)`.
+  While a worker isn't reporting, `list` and `history` are refused (409), and `inventory` and `historyInventory` answer
+  with its processes as it last reported them (`stale: true`, at `observedAt`), `complete: false` and the worker in
+  `unavailableWorkers`. `inspect` with `includeUnavailable` does the same for one process: `outputError` says why its
+  output could not be read.
 - `claims`: `acquire({ topic, sessionId?, scope?, ttlSeconds?, note?, notify? })`,
   `renew({ topic, generation, sessionId?, scope?, ttlSeconds? })`, `release({ topic, generation, sessionId?, scope? })`,
   `list({ sessionId?, topic?, scope? })`; and `checkouts.path({ sessionId?, projectId, branchName })`.

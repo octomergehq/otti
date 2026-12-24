@@ -2430,7 +2430,10 @@ export type R5dctlWorkspaceOperationStartResponse = { operation: R5dctlWorkerOpe
 export type R5dctlWorkspaceOperationResponse = { operation: R5dctlWorkerOperation };
 
 export type R5dctlProcessRun = {
+  /** When its worker last reported it. */
   observedAt?: string | null;
+  /** Its worker isn't reporting now (disconnected, restarting, not responding): the run is as it was at `observedAt`,
+   * so one that ran then may have ended since. How an ended run ended stays true. */
   stale?: boolean;
   revision?: number;
   commandTruncated?: boolean;
@@ -2480,8 +2483,12 @@ export type R5dctlTransferProgress = {
 export type R5dctlProcessInventory = {
   transfers?: R5dctlTransferProgress[];
   processes: R5dctlProcessRun[];
+  /** False while a worker isn't reporting (`unavailableWorkers`): its processes are `stale`. */
   complete: boolean;
-  unavailableWorkers: Array<{ workerLabel: string | null; sessionIds: string[]; reason: "disconnected" | "inspection_pending" | "service_unavailable" }>;
+  /** The workers that aren't reporting their processes now: disconnected, connected again without a report since
+   * (`inspection_pending`), or connected but not heard from (`service_unavailable`). `observedAt`: when it last
+   * reported; null if it never did, absent from a server that predates it. */
+  unavailableWorkers: Array<{ workerLabel: string | null; sessionIds: string[]; reason: "disconnected" | "inspection_pending" | "service_unavailable"; observedAt?: string | null }>;
 };
 
 export type R5dctlProcessListInput = {
@@ -2510,6 +2517,9 @@ export type R5dctlProcessInspection = R5dctlProcessRun & {
   outputTailMaxBytes: number;
   stdoutTailTruncated: boolean;
   stderrTailTruncated: boolean;
+  /** Why its worker could not be asked about it (only with `includeUnavailable`): the run is as the worker last
+   * reported it, and the tails are empty. */
+  outputError?: string;
 };
 
 export type R5dctlProcessLogStream = {
@@ -3695,7 +3705,8 @@ export class R5dctlClient {
   };
 
   readonly processes = {
-    /** Explicit partial inventory. Missing workers never imply zero active effects. */
+    /** What runs, also while a worker isn't reporting: its processes are as it last reported them (`stale`), and
+     * `complete` is false. `list` refuses then. Missing workers never imply zero active effects. */
     inventory: (input: R5dctlProcessListInput = {}) =>
       this.request<R5dctlProcessInventory>({ method: "GET", path: "/api/otti/processes", query: { project: input.project, branch: input.branch, session: input.session, ...(input.subagents ? { subagents: "true" } : {}), worker: input.worker, includeUnavailable: "true" } }),
     historyInventory: (input: R5dctlProcessListInput = {}) =>
@@ -3727,10 +3738,13 @@ export class R5dctlClient {
         },
       }),
 
-    inspect: (runId: string) =>
+    /** A run's details and the ends of its output, from its worker: refused while that worker can't be asked. With
+     * `includeUnavailable` the run is then answered as its worker last reported it, without output (`outputError`). */
+    inspect: (runId: string, input: { includeUnavailable?: boolean } = {}) =>
       this.request<R5dctlProcessInspection>({
         method: "GET",
         path: `/api/otti/processes/${encodeURIComponent(runId)}`,
+        ...(input.includeUnavailable ? { query: { includeUnavailable: "true" } } : {}),
       }),
 
     log: (runId: string, input: R5dctlProcessLogInput = {}) =>
