@@ -4,7 +4,7 @@
 // version and calls these.
 import { initializeCliTelemetry, reportCliError, flushCliTelemetry } from "@ricsam/r5d-api/telemetry-node";
 import { FRONT_DOOR_PACKAGES, OTTI_COMMANDS, R5D_COMMANDS, withCommandNames } from "@ricsam/r5d-api/command-names";
-import { runCli } from "./cli";
+import { findCommandIndex, runCli } from "./cli";
 
 declare const __R5D_PACKAGE_VERSION__: string;
 
@@ -15,25 +15,40 @@ export async function versionRequested(argv: readonly string[]): Promise<boolean
   return argv[0] === "--version" || argv[0] === "-v" || argv[0] === "version";
 }
 
+/** The commands that never use the network: programs ask for them every few
+ * seconds, also offline. The others read the server's error-reporting settings
+ * first. */
+const LOCAL_COMMANDS = ["list", "status"];
+
+/** Ends the process once it has written its output. Node keeps a process for
+ * as long as a connection it opened takes, given up on or not: a server that
+ * doesn't answer would hold a finished command for ten seconds, although
+ * reading its settings is given up after 1.5. */
+async function endProcess(exitCode: number): Promise<never> {
+  await Promise.all([process.stdout, process.stderr].map((stream) => new Promise<void>((resolve) => stream.write("", () => resolve()))));
+  process.exit(exitCode);
+}
+
 /** Run the CLI as `command`, the front door that started it, or as itself:
- * its help and its errors name the command. Sets the process's exit code. */
+ * its help and its errors name the command. Ends the process with its exit
+ * code. */
 export async function runMacosVm(command?: "otti-macos-vm", args: readonly string[] = process.argv.slice(2)): Promise<void> {
   const names = command ? OTTI_COMMANDS : R5D_COMMANDS;
+  let exitCode = 1;
   try {
-    if (args.length && !args.includes("--help") && !args.includes("--version"))
+    if (args.length && !args.includes("--help") && !args.includes("--version") && !LOCAL_COMMANDS.includes(args[findCommandIndex(args)] ?? ""))
       await initializeCliTelemetry("r5d-macos-vm", typeof __R5D_PACKAGE_VERSION__ === "string" ? __R5D_PACKAGE_VERSION__ : "development");
-    const exitCode = await runCli(args, { names });
+    exitCode = await runCli(args, { names });
     if (exitCode) {
       reportCliError(new Error("native_command_failed"), "native_command_failed");
       await flushCliTelemetry();
     }
-    process.exitCode = exitCode;
   } catch (error) {
     reportCliError(error, "macos_vm_command_failed");
     await flushCliTelemetry();
     const message = withCommandNames(error instanceof Error ? error.message : String(error), names);
     // "Reinstall @ricsam/r5d-macos-vm" means the package its front door comes in.
     process.stderr.write(`${names.macosVm}: ${command ? message.replaceAll("@ricsam/r5d-macos-vm", FRONT_DOOR_PACKAGES[command]) : message}\n`);
-    process.exitCode = 1;
   }
+  await endProcess(exitCode);
 }

@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { withCommandNames, type CommandNames } from "@ricsam/r5d-api/command-names";
-import { controlSocketPath, requestRuntime, VmNotRunningError, type InputEvent, type RuntimeRequest, type RuntimeResponse, type ScreenRegion, type ScreenSize } from "./control";
+import { controlSocketPath, requestRuntime, TEXT_TIMEOUT_MS, VmNotRunningError, type InputEvent, type RuntimeRequest, type RuntimeResponse, type ScreenRegion, type ScreenSize } from "./control";
 import { KeyError, parseCombination, strokesFor } from "./keys";
 import { combinationEvents, pointer, timeoutFor, typingEvents, wait } from "./screen";
 
@@ -120,7 +120,7 @@ export function parseKvmArguments(args: readonly string[]): KvmRequest {
 }
 
 /** Sends `body` to the VM's runner as a `kvm` request. */
-async function kvmRequest(request: KvmRequest, names: CommandNames, body: RuntimeRequest["kvm"], timeoutMs = 10_000): Promise<RuntimeResponse> {
+async function kvmRequest(request: KvmRequest, names: CommandNames, body: RuntimeRequest["kvm"], timeoutMs = 30_000): Promise<RuntimeResponse> {
   const vm = request.name === DEFAULT_VM ? "" : ` ${request.name}`;
   let response: RuntimeResponse;
   try {
@@ -284,7 +284,7 @@ async function runAction(request: KvmRequest, names: CommandNames, stdout: Outpu
       });
       region = { x: from.x, y: from.y, width: size[0], height: size[1] };
     }
-    const response = await kvmRequest(request, names, { text: region }, 60_000);
+    const response = await kvmRequest(request, names, { text: region }, TEXT_TIMEOUT_MS);
     // Boxes in the coordinates the other actions take.
     const lines = (response.text ?? []).map((line) => ({
       text: line.text,

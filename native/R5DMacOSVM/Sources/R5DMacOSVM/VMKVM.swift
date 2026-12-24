@@ -5,7 +5,6 @@ import IOSurface
 import ObjectiveC
 import UniformTypeIdentifiers
 @preconcurrency import Virtualization
-import Vision
 
 /// A size in pixels.
 struct KVMSize: Codable, Sendable, Equatable {
@@ -53,6 +52,8 @@ struct KVMTextRequest: Codable, Sendable, Equatable {
     var y: Int?
     var width: Int?
     var height: Int?
+    /// The languages of the text, such as `sv-SE`: English by default; with an empty list Vision tells the language.
+    var languages: [String]?
 }
 
 /// A line of text the KVM read on the screen, and its box in the screen's pixels from the top left.
@@ -155,7 +156,7 @@ final class VMKVM {
     }
 
     /// A copy of the screen as it is now.
-    private func screenImage() throws -> CGImage {
+    private func screenPixels() throws -> ScreenPixels {
         let surface = try framebuffer()
         let format = IOSurfaceGetPixelFormat(surface)
         // 'BGRA': 8 bits per channel, blue first in memory.
@@ -179,22 +180,11 @@ final class VMKVM {
                 memcpy(target + row * bytesPerRow, source + row * sourceBytesPerRow, bytesPerRow)
             }
         }
-        guard let provider = CGDataProvider(data: pixels as CFData),
-              let image = CGImage(
-                width: width,
-                height: height,
-                bitsPerComponent: 8,
-                bitsPerPixel: 32,
-                bytesPerRow: bytesPerRow,
-                space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
-                provider: provider,
-                decode: nil,
-                shouldInterpolate: false,
-                intent: .defaultIntent
-              ) else {
-            throw VMError.runtime("Could not copy the VM's screen.")
-        }
+        return ScreenPixels(width: width, height: height, data: pixels)
+    }
+
+    private func screenImage() throws -> CGImage {
+        guard let image = try screenPixels().image() else { throw VMError.runtime("Could not copy the VM's screen.") }
         return image
     }
 
@@ -260,41 +250,23 @@ final class VMKVM {
     /// The most lines `readText` returns, which keeps an answer within the control socket's size.
     static let maximumTextLines = 300
 
-    /// The text on the screen, or in a part of it, read on this Mac with Vision's text recognition (in English),
-    /// line by line from the top.
-    func readText(_ request: KVMTextRequest) throws -> [KVMTextLine] {
-        let image = try screenImage()
-        let screen = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+    /// The text on the screen, or in a part of it, read on this Mac (TextReader), line by line from the top.
+    func readText(_ request: KVMTextRequest) async throws -> [KVMTextLine] {
+        let screen = try screenPixels()
         let region = CGRect(
             x: request.x ?? 0,
             y: request.y ?? 0,
-            width: request.width ?? image.width,
-            height: request.height ?? image.height
-        ).intersection(screen).integral
-        guard !region.isEmpty, let part = image.cropping(to: region) else {
+            width: request.width ?? screen.width,
+            height: request.height ?? screen.height
+        ).intersection(CGRect(x: 0, y: 0, width: screen.width, height: screen.height)).integral
+        guard !region.isEmpty else {
             throw VMError.usage("The text region is outside the VM's screen.")
         }
-        let recognition = VNRecognizeTextRequest()
-        recognition.recognitionLevel = .accurate
-        recognition.recognitionLanguages = ["en-US"]
-        recognition.usesLanguageCorrection = true
-        do {
-            try VNImageRequestHandler(cgImage: part, options: [:]).perform([recognition])
-        } catch {
-            throw VMError.runtime("Could not read the text on the VM's screen: \(error.localizedDescription)")
-        }
-        let lines = (recognition.results ?? []).compactMap { observation -> KVMTextLine? in
-            guard let candidate = observation.topCandidates(1).first, !candidate.string.isEmpty else { return nil }
-            // Vision's box is a fraction of the image, from its bottom left.
-            let box = observation.boundingBox
-            return KVMTextLine(
-                text: String(candidate.string.prefix(300)),
-                x: Int((region.minX + box.minX * region.width).rounded()),
-                y: Int((region.minY + (1 - box.maxY) * region.height).rounded()),
-                width: Int((box.width * region.width).rounded()),
-                height: Int((box.height * region.height).rounded()),
-                confidence: (Double(candidate.confidence) * 100).rounded() / 100
-            )
+        let lines = try await TextReader.read(screen.part(region), languages: request.languages).map { line in
+            var line = line
+            line.x += Int(region.minX)
+            line.y += Int(region.minY)
+            return line
         }
         return Array(lines.sorted { ($0.y, $0.x) < ($1.y, $1.x) }.prefix(Self.maximumTextLines))
     }

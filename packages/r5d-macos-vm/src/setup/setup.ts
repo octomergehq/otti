@@ -4,16 +4,18 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { generatePassword, readPassword, storePassword, type KeychainItem } from "./keychain";
 import { readLeaseAddress } from "./leases";
-import { eventMessage, runNative, startAttachedRunner, startDetachedRunner, type NativeEvent, type NativeRunner } from "./native";
+import { eventMessage, runNative, startAttachedRunner, type NativeEvent, type NativeRunner } from "./native";
 import { SetupReporter, type SetupStep } from "./events";
 import { answerFirstLoginAssistant } from "./assistant";
 import { panesFor, switchOnInPrivacySettings } from "./privacy";
 import { VmScreen } from "../kvm/screen";
+import { askWindow, isActive, readVmState, startWindow, withVmLimitHint } from "../window";
 import {
   prepareSshDirectory,
   publicKey,
   runGuestCommand,
   shellQuote,
+  sshKeyPath,
   waitForGuest,
   type GuestTarget,
 } from "./ssh";
@@ -25,6 +27,8 @@ const SETUP_FOLDER_NAME = "Octomerge Setup";
 const GUEST_SETUP_FOLDER = `/Volumes/My Shared Files/${SETUP_FOLDER_NAME}`;
 const DEFAULT_REGISTRY = "https://npm.octomerge.dev";
 const STATE_FILE = "setup.json";
+/** This Mac's key for the VM and the VM's host key, in the VM's folder. */
+const SSH_FOLDER_NAME = "ssh";
 
 export type SetupOptions = {
   name: string;
@@ -154,25 +158,19 @@ export async function runSetup(options: SetupOptions, runner: NativeRunner, outp
     }
 
     begin("start", "Starting the VM…");
-    status = await vmStatus(runner, options.name);
-    if (!status.running) {
-      const windowLog = path.join(bundle, "setup-window.log");
-      const logStart = fs.existsSync(windowLog) ? fs.statSync(windowLog).size : 0;
-      startDetachedRunner(runner, options.name, windowLog);
-      await waitFor(async () => (await vmStatus(runner, options.name)).running, 60_000, "The VM's window didn't start.").catch((error) => {
-        // The window's own error, when it wrote one.
-        const errors = fs.readFileSync(windowLog, "utf8").slice(logStart).split("\n").filter((line) => line.includes('"event":"error"'));
-        const reason = errors.length ? eventMessage(JSON.parse(errors[errors.length - 1]!) as NativeEvent) : null;
-        throw reason ? new SetupFailure(withVmLimitHint(reason)) : error;
-      });
+    const { started, state: windowState } = await startWindow(runner, options.name, (event) => warnings(report, event));
+    if (windowState === "waiting for unlock") {
+      report.step("start", "running", "Unlock this Mac: macOS can resume the VM from its saved state only while the Mac is unlocked…");
+      await waitFor(async () => (await askWindow(runner, options.name))?.state === "running", 3_600_000, "This Mac wasn't unlocked, so the VM didn't resume from its saved state.");
     }
     const mac = readManifest(bundle).macAddress;
     if (!mac) throw new SetupFailure("The VM has no fixed network address in its manifest; this runner is too old for setup.");
     const host = await waitFor(async () => readLeaseAddress(mac), 300_000, "The VM got no network address.");
     finish("start", `The VM runs at ${host}`);
 
-    const sshDirectory = path.join(bundle, "ssh");
+    const sshDirectory = path.join(bundle, SSH_FOLDER_NAME);
     const target: GuestTarget = { vmName: options.name, user: state.account, host, directory: sshDirectory, keychainItem };
+    const vmScreen = { name: options.name, ...(runner.stateRoot ? { stateRoot: runner.stateRoot } : {}) };
     await prepareSshDirectory(target);
 
     if (!done("system")) {
@@ -193,12 +191,16 @@ export async function runSetup(options: SetupOptions, runner: NativeRunner, outp
       await guest(report, target, "system", "key", `sudo -n /bin/zsh -c ${shellQuote(KEY_ONLY_SSH)}`, { timeoutMs: 60_000 });
       const passwordLogin = await runGuestCommand(target, "true", { authentication: "password", timeoutMs: 30_000 });
       if (passwordLogin.code === 0) throw new SetupFailure("The VM still accepts the password over SSH after setup turned that off.");
-      await settleDesktop(report, target, mac, "system", { name: options.name, ...(runner.stateRoot ? { stateRoot: runner.stateRoot } : {}) }, 60_000);
+      await settleDesktop(report, target, mac, "system", vmScreen);
       markDone("system");
       finish("system", "macOS is ready: sudo without a password, no sleep, Remote Login with this Mac's key only");
     } else {
       report.step("system", "skipped");
       await waitForGuest(target, "key", 600_000);
+      // A VM that an earlier version set up may open macOS's first-login assistant again, as one of the apps that were
+      // open when it shut down: not from now on, and the one that is open is answered.
+      await guest(report, target, "system", "key", OPEN_NOTHING_AGAIN, { timeoutMs: 60_000 });
+      await answerAssistant(report, target, "system", vmScreen, started ? 15_000 : 0);
     }
 
     const environment = state.environment;
@@ -219,10 +221,9 @@ export async function runSetup(options: SetupOptions, runner: NativeRunner, outp
       report.step("tools", "skipped");
     }
 
-    const vmScreen = { name: options.name, ...(runner.stateRoot ? { stateRoot: runner.stateRoot } : {}) };
     if (!done("permissions")) {
       begin("permissions", "Checking the privacy permissions of Terminal, where the worker runs…");
-      await settleDesktop(report, target, mac, "permissions", vmScreen, 5_000);
+      await settleDesktop(report, target, mac, "permissions", vmScreen);
       let missing = await missingPrivacyPermissions(report, target);
       if (missing.length) {
         // What setup wrote into the VM's disk didn't hold: switch them on in System Settings, as a person would.
@@ -270,7 +271,7 @@ export async function runSetup(options: SetupOptions, runner: NativeRunner, outp
 
     if (!done("worker")) {
       begin("worker", "Starting the worker…");
-      await settleDesktop(report, target, mac, "worker", vmScreen, 5_000);
+      await settleDesktop(report, target, mac, "worker", vmScreen);
       const baseUrlOption = environment ? ` --base-url ${shellQuote(environment.baseUrl)}` : "";
       await guest(
         report,
@@ -376,21 +377,9 @@ async function createVM(
   report.step("install", "done", "Installed macOS");
 }
 
-/** macOS runs two VMs at a time at most, and says only that a third "failed to start". */
-function withVmLimitHint(message: string): string {
-  return /failed to start/i.test(message)
-    ? `${message} macOS runs at most two VMs at a time (one waiting for this Mac's unlock counts): stop one, then run setup again.`
-    : message;
-}
-
 async function vmStatus(runner: NativeRunner, name: string): Promise<{ exists: boolean; running: boolean; path: string }> {
-  const result = await runNative(runner, ["status", "--name", name]);
-  if (result.code !== 0) {
-    if (result.error?.code === "vm_not_found") return { exists: false, running: false, path: "" };
-    throw new SetupFailure(eventMessage(result.error) ?? `Could not read the state of VM ${name}.`);
-  }
-  const state = String(result.result?.state ?? "");
-  return { exists: true, running: state === "running" || state === "busy", path: String(result.result?.path ?? "") };
+  const vm = await readVmState(runner, name);
+  return { exists: vm.exists, running: isActive(vm.state), path: vm.path };
 }
 
 async function forceStop(runner: NativeRunner, name: string): Promise<void> {
@@ -451,30 +440,51 @@ async function waitForSetupFolder(target: GuestTarget, authentication: "password
   }
 }
 
-/** Makes the VM's screen ready for the worker's window: the account logged in (ensureLoggedIn), and the first login's
- * assistant answered. macOS starts that assistant for a new account whatever its settings say, and quitting it logs
- * the account out, so the KVM answers it. */
+/** What a login opens in a VM that setup made: the worker's window and nothing else. macOS otherwise opens the apps
+ * again that were open when it began to shut down, among them its first-login assistant when that ran in the session,
+ * and Terminal its earlier windows. macOS doesn't start the assistant for an account with a ~/.skipbuddy, and one that
+ * ends unanswered asks for another try (MiniBuddyLaunch). The runner's `provision` writes the same into a new VM's disk
+ * (GuestProvisioner.openNothingAgain); this is for a VM that an earlier version made, and runs in its account's shell. */
+export const OPEN_NOTHING_AGAIN = [
+  "touch ~/.skipbuddy",
+  "defaults write com.apple.loginwindow MiniBuddyLaunch -bool false",
+  "defaults write com.apple.loginwindow TALLogoutSavesState -bool false",
+  "defaults write com.apple.loginwindow TALBlockSavingAndLaunch -bool true",
+  "defaults write com.apple.Terminal ApplePersistenceIgnoreState -bool true",
+].join("; ");
+
+/** Makes the VM's screen ready for the worker's window: the account logged in (ensureLoggedIn), and macOS's first-login
+ * assistant answered, should it run all the same. */
 async function settleDesktop(
   report: SetupReporter,
   target: GuestTarget,
   mac: string,
   step: SetupStep,
   vm: { name: string; stateRoot?: string },
-  /** How long the assistant may take to start after the login (it starts within a minute, if at all). */
-  waitForAssistantMs: number,
 ): Promise<void> {
   await ensureLoggedIn(report, target, mac, step);
-  const assistantRunning = async () =>
-    (await runGuestCommand(target, "pgrep -xq 'Setup Assistant'", { authentication: "key", timeoutMs: 30_000 })).code === 0;
-  const deadline = Date.now() + waitForAssistantMs;
-  let running = await assistantRunning();
-  while (!running && Date.now() < deadline) {
-    await sleep(5_000);
-    running = await assistantRunning();
-  }
-  if (!running) return;
-  report.step(step, "running", "Answering the first login's assistant with the VM's KVM…");
-  await answerFirstLoginAssistant(vm, assistantRunning, (answer) => report.output(step, `First login assistant: ${answer}`));
+  await answerAssistant(report, target, step, vm, 60_000);
+}
+
+/** Answers macOS's first-login assistant with the KVM when it runs: quitting it logs the account out. macOS starts it
+ * before the Dock, so none comes once the Dock runs, which it does within `waitMs`; but one that macOS opens again,
+ * as an app that was open at the last shutdown, comes a moment later. */
+async function answerAssistant(
+  report: SetupReporter,
+  target: GuestTarget,
+  step: SetupStep,
+  vm: { name: string; stateRoot?: string },
+  waitMs: number,
+): Promise<void> {
+  const runs = async (process: string) =>
+    (await runGuestCommand(target, `pgrep -xq ${shellQuote(process)}`, { authentication: "key", timeoutMs: 30_000 })).code === 0;
+  const assistantRuns = () => runs("Setup Assistant");
+  const deadline = Date.now() + waitMs;
+  while (!(await assistantRuns()) && !(await runs("Dock")) && Date.now() < deadline) await sleep(2_000);
+  if (waitMs) await sleep(3_000);
+  if (!(await assistantRuns())) return;
+  report.step(step, "running", "Answering macOS's first-login questions with the VM's KVM…");
+  await answerFirstLoginAssistant(vm, assistantRuns, (answer) => report.output(step, `First login assistant: ${answer}`));
 }
 
 /** Waits until the account is logged in at the VM's screen, where the worker's window opens: macOS logs it in
@@ -711,6 +721,23 @@ function saveState(bundle: string, state: SetupState): void {
   const temporary = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(temporary, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
   fs.renameSync(temporary, file);
+}
+
+/** How to reach the account of a VM that setup made with this Mac's key: null for a VM it didn't make or didn't get that
+ * far with, and for one without a network address. */
+export function guestTarget(bundle: string, vmName: string): GuestTarget | null {
+  const directory = path.join(bundle, SSH_FOLDER_NAME);
+  try {
+    const state = loadState(bundle);
+    const keychainItem = keychainItemOf(bundle, vmName);
+    const mac = readManifest(bundle).macAddress;
+    const host = mac ? readLeaseAddress(mac) : null;
+    if (!state || !keychainItem || !host || !fs.existsSync(sshKeyPath(directory))) return null;
+    return { vmName, user: state.account, host, directory, keychainItem };
+  } catch {
+    // Its files aren't ones this version of setup wrote.
+    return null;
+  }
 }
 
 /** The keychain item of a VM's account password, from its setup state; null for a VM setup didn't make. */

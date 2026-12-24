@@ -45,15 +45,17 @@ final class VMExclusiveLock: @unchecked Sendable {
 }
 
 enum LockProbe {
+    /// Whether no process holds the lock at `url`. It asks without taking the lock, even for a moment: a VM that starts
+    /// while something asks for its state gets its lock.
     static func isAvailable(url: URL) throws -> Bool {
         let descriptor = open(url.path, O_CREAT | O_RDWR | O_CLOEXEC, S_IRUSR | S_IWUSR)
         guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         defer { close(descriptor) }
-        if flock(descriptor, LOCK_EX | LOCK_NB) == 0 {
-            _ = flock(descriptor, LOCK_UN)
-            return true
-        }
-        if errno == EWOULDBLOCK { return false }
-        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        // The kernel keeps flock's locks (VMExclusiveLock) and fcntl's in one list, so this finds the former.
+        var lock = Darwin.flock()
+        lock.l_type = Int16(F_WRLCK)
+        lock.l_whence = Int16(SEEK_SET)
+        guard fcntl(descriptor, F_GETLK, &lock) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        return lock.l_type == Int16(F_UNLCK)
     }
 }

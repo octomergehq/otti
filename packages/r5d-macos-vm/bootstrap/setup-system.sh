@@ -35,7 +35,6 @@ install -m 0440 -o root -g wheel "$rule" /etc/sudoers.d/otti-agent
 # A dialog behind a sleeping display or a lock screen can't be answered.
 pmset -a sleep 0 displaysleep 0 disksleep 0 >/dev/null
 sudo -u "$account" defaults -currentHost write com.apple.screensaver idleTime -int 0
-sudo -u "$account" defaults -currentHost write com.apple.loginwindow MiniBuddyLaunch -bool false
 
 if [[ -n "$time_zone" ]]; then
   systemsetup -settimezone "$time_zone" >/dev/null 2>&1 || print -u2 "Could not set the time zone $time_zone."
@@ -44,6 +43,4 @@ fi
 # Tells the preboot volume (the login window before macOS starts, and Recovery) about the account.
 diskutil apfs updatePreboot / >/dev/null 2>&1 || print -u2 "Could not update the preboot volume."
 
-# The first login's assistant (MiniBuddy) may still run: quitting it would log the account out, so otti-macos-vm
-# setup restarts the VM instead, after which it doesn't start again.
 print "System ready for $account."

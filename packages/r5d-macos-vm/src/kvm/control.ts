@@ -24,12 +24,21 @@ export type InputEvent =
 /** A part of the screen, in its pixels from the top left. */
 export type ScreenRegion = { x?: number; y?: number; width?: number; height?: number };
 
+/** What text to read: `languages` are English by default, and with an empty list the runner tells the language. */
+export type TextRequest = ScreenRegion & { languages?: string[] };
+
+/** How long reading text may take: macOS compiles its text recognition's models the first time, which takes half a
+ * minute on a fast Mac. */
+export const TEXT_TIMEOUT_MS = 290_000;
+
 /** A line of text the runner read on the screen (with Vision, on the Mac), and its box in the screen's pixels. */
 export type TextLine = { text: string; x: number; y: number; width: number; height: number; confidence: number };
 
 export type RuntimeRequest = {
   command: string;
-  kvm?: { input?: InputEvent[]; screenshot?: { path: string; maxWidth?: number; maxHeight?: number }; text?: ScreenRegion };
+  kvm?: { input?: InputEvent[]; screenshot?: { path: string; maxWidth?: number; maxHeight?: number }; text?: TextRequest };
+  /** `stop` and `stop-notice`: how long the command that asked goes on shutting macOS down; 0 when it has given up. */
+  seconds?: number;
 };
 
 export type RuntimeResponse = {

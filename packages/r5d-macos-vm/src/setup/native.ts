@@ -1,4 +1,3 @@
-import fs from "node:fs";
 import { spawn } from "node:child_process";
 
 /** A JSON event of the native runner's `--json` output. */
@@ -13,11 +12,11 @@ export type NativeRunner = {
 
 export type NativeResult = { code: number; result: NativeEvent | null; error: NativeEvent | null };
 
-function nativeArguments(runner: NativeRunner, args: readonly string[]): string[] {
+export function nativeArguments(runner: NativeRunner, args: readonly string[]): string[] {
   return [...args, "--json", ...(runner.stateRoot ? ["--state-root", runner.stateRoot] : [])];
 }
 
-function parseEvent(line: string): NativeEvent | null {
+export function parseEvent(line: string): NativeEvent | null {
   if (!line.startsWith("{")) return null;
   try {
     const value = JSON.parse(line) as unknown;
@@ -70,24 +69,6 @@ export function runNative(
     });
     if (options.input !== undefined) child.stdin!.end(options.input);
   });
-}
-
-/** Starts the VM's window in a process of its own, which keeps running after setup ends, writing its events to
- * `logPath`. */
-export function startDetachedRunner(runner: NativeRunner, name: string, logPath: string): number {
-  const log = fs.openSync(logPath, "a", 0o600);
-  try {
-    const child = spawn(runner.executable, nativeArguments(runner, ["start", "--name", name]), {
-      env: runner.env,
-      detached: true,
-      stdio: ["ignore", log, log],
-    });
-    child.unref();
-    if (!child.pid) throw new Error("Could not start the VM's window.");
-    return child.pid;
-  } finally {
-    fs.closeSync(log);
-  }
 }
 
 /** Starts the VM's window for as long as setup needs it, passing its events to `onEvent`. */

@@ -45,10 +45,12 @@ struct GuestOSVersion: Equatable, Sendable {
 ///
 /// - the account, in the local directory (a PBKDF2-SHA512 password hash, as macOS stores it), in the admin group, with
 ///   a home folder made from macOS's user template;
-/// - Setup Assistant's completion markers and the settings that skip its screens, for the system and the account;
+/// - Setup Assistant's completion markers and the settings that skip its screens, for the system and the account, and what
+///   keeps it from starting again at the account's first login;
+/// - logins that open none of the apps and windows that were open before;
 /// - automatic login (loginwindow's settings and /etc/kcpassword);
 /// - Remote Login: launchd's switch for sshd;
-/// - no sleep, screen saver or automatic logout;
+/// - no sleep, screen saver or automatic logout, and updates that are downloaded but not installed by themselves;
 /// - the privacy permissions of Terminal, where the worker runs (GuestPrivacy).
 ///
 /// Files this Mac creates on the volume aren't owned by root or the account inside the VM: setup's first commands in
@@ -94,9 +96,10 @@ struct GuestProvisioner {
         try addToGroups(nodes: nodes, generatedUID: user.generatedUID)
         try makeHome()
         try skipSetupAssistant()
+        try openNothingAgain()
         try enableAutomaticLogin(uid: user.uid)
         try enableRemoteLogin()
-        try disableSleepAndLock()
+        try keepWorking()
         let privacy = try GuestPrivacy(
             database: path("Library/Application Support/com.apple.TCC/TCC.db"),
             client: GuestPrivacy.defaultClient
@@ -293,10 +296,23 @@ struct GuestProvisioner {
         try updatePlist(home.appendingPathComponent("Library/Preferences/com.apple.SetupAssistant.plist"), mode: 0o600) {
             $0.merge(settings) { _, new in new }
         }
-        // loginwindow starts the first login's assistant (MiniBuddy) for a new account unless the account's own
-        // loginwindow settings say it ran.
+        // At a new account's first login, and at its first login to a new macOS, macOS starts Setup Assistant again in
+        // the account's session, whatever the settings say, unless the home folder holds this file.
+        try writeData(Data(), to: home.appendingPathComponent(".skipbuddy"), mode: 0o644, onlyIfMissing: true)
+    }
+
+    // MARK: What a login opens
+
+    /// A login opens the worker's window and nothing else: not the apps that were open at the last shutdown, which
+    /// macOS otherwise notes when it begins to shut down, nor Terminal's earlier windows.
+    private func openNothingAgain() throws {
         try updatePlist(home.appendingPathComponent("Library/Preferences/com.apple.loginwindow.plist"), mode: 0o600) {
-            $0["MiniBuddyLaunch"] = false
+            // The choice "Reopen windows when logging in", and the list of apps itself.
+            $0["TALLogoutSavesState"] = false
+            $0["TALBlockSavingAndLaunch"] = true
+        }
+        try updatePlist(home.appendingPathComponent("Library/Preferences/com.apple.Terminal.plist"), mode: 0o600) {
+            $0["ApplePersistenceIgnoreState"] = true
         }
     }
 
@@ -338,9 +354,10 @@ struct GuestProvisioner {
         try writeData(Data(), to: folder.appendingPathComponent("disabled.migrated"), mode: 0o644, onlyIfMissing: true)
     }
 
-    // MARK: Sleep and lock
+    // MARK: Sleep, lock and updates
 
-    private func disableSleepAndLock() throws {
+    /// Nothing macOS does by itself gets in the way of agents: no sleep, screen lock, logout, update or question.
+    private func keepWorking() throws {
         try updatePlist(path("Library/Preferences/com.apple.PowerManagement.plist"), mode: 0o644) { settings in
             var ac = settings["AC Power"] as? [String: Any] ?? [:]
             ac["System Sleep Timer"] = 0
@@ -351,7 +368,12 @@ struct GuestProvisioner {
         try updatePlist(path("Library/Preferences/.GlobalPreferences.plist"), mode: 0o644) {
             $0["com.apple.autologout.AutoLogOutDelay"] = 0
         }
-        // Analytics: nothing shared with Apple or app developers, a choice the first login's assistant then doesn't ask.
+        // Updates are downloaded, but not installed by themselves: that would restart macOS under its agents.
+        try updatePlist(path("Library/Preferences/com.apple.SoftwareUpdate.plist"), mode: 0o644) {
+            $0["AutomaticDownload"] = true
+            $0["AutomaticallyInstallMacOSUpdates"] = false
+        }
+        // Analytics: nothing shared with Apple or app developers.
         try updatePlist(path("Library/Application Support/CrashReporter/DiagnosticMessagesHistory.plist"), mode: 0o644) { settings in
             settings["AutoSubmit"] = false
             settings["ThirdPartyDataSubmit"] = false

@@ -13,6 +13,7 @@ import { readHostInformation, validateHostInformation, type HostInformation } fr
 import { defaultCacheRoot, ensureNativeRuntime, pruneObsoleteNativeRuntimes, type RuntimeDependencies } from "./native-runtime";
 import { runKvm } from "./kvm/kvm";
 import { deletePassword, passwordItemOf, runPasswordCommand, runSetupCommand } from "./setup/command";
+import { runStartDetached, runStop } from "./vm-commands";
 import { R5D_COMMANDS, withCommandNames, type CommandNames } from "@ricsam/r5d-api/command-names";
 
 declare const __filename: string | undefined;
@@ -36,9 +37,13 @@ Commands:
                                   whose Setup Assistant you finish yourself
   list [--json]                   List locally managed VMs
   status [name] [--json]          Show VM state
-  start [name] [--json]           Start a VM in its window
-  run [name] [--json]             Alias for start
-  stop [name] [--force]           Stop a VM
+  start [name] [--detach]         Start a VM in its window, which runs as long as
+                                  the command does; with --detach it runs on by
+                                  itself, and the command ends once macOS runs
+  run [name] [--detach]           Alias for start
+  stop [name] [--timeout <seconds>] [--force]
+                                  Shut down macOS in a VM and wait for that (120
+                                  seconds by default); --force cuts its power
   delete <name> --yes [--purge]   Move a VM to Trash, or permanently purge it
   kvm <action> [...]              The screen, keyboard and pointer of a running
                                   VM: screenshot, click, move, drag, scroll,
@@ -86,7 +91,8 @@ export function validateVmName(name: string): void {
   }
 }
 
-function findCommandIndex(args: readonly string[]): number {
+/** Where the command is in `args`, after the options that may precede it; -1 for none. */
+export function findCommandIndex(args: readonly string[]): number {
   for (let index = 0; index < args.length; index += 1) {
     if (args[index] === "--json") continue;
     if (args[index] === "--state-root") {
@@ -378,6 +384,10 @@ export async function runCli(args: readonly string[], dependencies: CliDependenc
   if (requestedCommand === "setup" || requestedCommand === "password") {
     const context = { executable, env: nativeEnv, bootstrapDir, environment: request.environment, names, stdout };
     return requestedCommand === "setup" ? runSetupCommand(request.args, context) : runPasswordCommand(request.args, context);
+  }
+  if (requestedCommand === "stop") return runStop(request.args, { executable, env: nativeEnv, names, stdout });
+  if ((requestedCommand === "start" || requestedCommand === "run") && request.args.includes("--detach")) {
+    return runStartDetached(request.args, { executable, env: nativeEnv, names, stdout });
   }
   const nativeArgs = normalizeNativeArguments(request.args, bootstrapDir);
   const environmentBootstrap = request.environment ? useEnvironmentBootstrap(nativeArgs, request.environment, names.macosVm) : null;

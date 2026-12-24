@@ -3,7 +3,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { controlSocketPath, requestRuntime, type InputEvent, type RuntimeRequest, type RuntimeResponse, type TextLine } from "./control";
+import { controlSocketPath, requestRuntime, TEXT_TIMEOUT_MS, type InputEvent, type RuntimeRequest, type RuntimeResponse, type ScreenSize, type TextLine } from "./control";
 import { KEY_CODE, MODIFIER_CODES, parseCombination, strokesFor, type Combination } from "./keys";
 import { decodePng, type Pixels } from "./png";
 
@@ -61,7 +61,13 @@ export class VmScreen {
 
   /** The lines of text on the screen, read on this Mac. */
   async text(): Promise<TextLine[]> {
-    return (await this.request({ text: {} })).text ?? [];
+    return (await this.read()).lines;
+  }
+
+  /** The text on the screen, and the screen's size. An empty list of `languages` lets the runner tell the language. */
+  async read(languages?: string[]): Promise<{ lines: TextLine[]; size: ScreenSize }> {
+    const response = await this.request({ text: languages ? { languages } : {} }, TEXT_TIMEOUT_MS);
+    return { lines: response.text ?? [], size: response.screen ?? { width: 0, height: 0 } };
   }
 
   /** The screen's pixels, at its full size. */

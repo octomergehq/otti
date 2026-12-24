@@ -4,7 +4,11 @@ import Foundation
 @main
 enum R5DMacOSVMMain {
     static func main() {
+        // Writing to a pipe that nobody reads any more fails instead of ending the process: a VM's window goes on when
+        // the program that started it has gone.
+        signal(SIGPIPE, SIG_IGN)
         let arguments = Array(CommandLine.arguments.dropFirst())
+        if arguments == [TextReader.command] { exit(TextReader.main()) }
         let json = arguments.contains("--json")
 
         do {

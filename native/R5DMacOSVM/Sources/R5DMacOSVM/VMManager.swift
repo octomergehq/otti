@@ -126,27 +126,15 @@ final class VMManager {
         guard FileManager.default.fileExists(atPath: bundle.path) else {
             throw missing(name)
         }
-        let lockAvailable = try LockProbe.isAvailable(url: paths.lockFile(for: name))
-        if !lockAvailable {
-            do {
-                let response = try RuntimeControlClient.request(socketURL: paths.socketFile(for: name), command: "status")
-                guard response.ok else { throw VMError.runtime(response.message ?? "VM status failed.") }
-                reporter.result(vm: name, fields: [
-                    "state": response.state ?? "running",
-                    "pid": response.pid ?? 0,
-                    "path": bundle.path,
-                    // A runner from before the KVM doesn't say: it has none.
-                    "kvm": response.kvm ?? false,
-                ])
-                return
-            } catch {
-                reporter.result(vm: name, fields: ["state": "busy", "path": bundle.path])
-                return
-            }
+        let live = try VMLiveState.read(name: name, bundle: bundle, paths: paths, timeout: 6)
+        var fields: [String: Any] = ["state": live.state, "path": bundle.path]
+        if let pid = live.pid {
+            fields["pid"] = pid
+            fields["kvm"] = live.kvm
+        } else if live.state == "stopped" || live.state == "saved" {
+            fields["installState"] = try VMManifest.load(from: paths.manifest(forBundle: bundle)).installState.rawValue
         }
-        let manifest = try VMManifest.load(from: paths.manifest(forBundle: bundle))
-        let state = FileManager.default.fileExists(atPath: paths.savedState(forBundle: bundle).path) ? "saved" : "stopped"
-        reporter.result(vm: name, fields: ["state": state, "installState": manifest.installState.rawValue, "path": bundle.path])
+        reporter.result(vm: name, fields: fields)
     }
 
     func stop(name: String, force: Bool) throws {
@@ -267,19 +255,15 @@ final class VMManager {
         var entries: [[String: Any]] = []
         for url in urls where url.pathExtension == VMPaths.bundleExtension {
             guard let manifest = try? VMManifest.load(from: paths.manifest(forBundle: url)) else { continue }
-            let name = manifest.name
-            let running = !(try LockProbe.isAvailable(url: paths.lockFile(for: name)))
-            let state = running ? "running" : (FileManager.default.fileExists(atPath: paths.savedState(forBundle: url).path) ? "saved" : "stopped")
-            entries.append(["name": name, "workerLabel": manifest.workerLabel, "state": state, "path": url.path])
+            entries.append(try VMListing.entry(manifest: manifest, bundle: url, paths: paths))
         }
         // A VM that hasn't moved from the storage of earlier versions yet, which the move said why.
         for (name, earlier) in leftBehind {
-            entries.append([
-                "name": name,
-                "workerLabel": earlier.workerLabel ?? "-",
-                "state": "not moved",
-                "path": earlier.path.path,
-            ])
+            var entry: [String: Any] = ["name": name, "workerLabel": earlier.workerLabel ?? "-", "path": earlier.path.path, "state": "not moved"]
+            if let manifest = try? VMManifest.load(from: paths.manifest(forBundle: earlier.path)) {
+                entry.merge(VMListing.entry(manifest: manifest, bundle: earlier.path, state: "not moved", kvm: false)) { current, _ in current }
+            }
+            entries.append(entry)
         }
         entries.sort { ($0["name"] as? String ?? "") < ($1["name"] as? String ?? "") }
         reporter.result(fields: ["vms": entries])

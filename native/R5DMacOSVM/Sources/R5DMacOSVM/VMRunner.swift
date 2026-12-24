@@ -32,10 +32,16 @@ final class VMRunner: NSObject, NSApplicationDelegate, NSWindowDelegate, @precon
     private var waitingForUnlock = false
     /// Whether `stop` asked the window to quit while it waited for the unlock: it then quits and keeps the saved state.
     private var quitWhileWaiting = false
-    /// Puts the line above the display back 90 seconds after macOS in the VM was asked to shut down, if it hasn't.
+    /// Puts the line above the display back once macOS in the VM should have shut down, if it hasn't.
     private var shutDownWatch: Task<Void, Never>?
+    /// Whether a command shuts macOS in the VM down now and waits for that: the VM's state is `stopping` meanwhile.
+    private var commandShutsDown = false
     private var terminating = false
     private var terminationReplyPending = false
+    /// Whether the VM couldn't start or stopped with an error: the command then fails.
+    private var failed = false
+    /// Keeps macOS from napping the app, for as long as it runs.
+    private var staysAwake: NSObjectProtocol?
 
     init(name: String, paths: VMPaths, reporter: ProgressReporter) throws {
         self.name = name
@@ -92,6 +98,10 @@ final class VMRunner: NSObject, NSApplicationDelegate, NSWindowDelegate, @precon
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Commands and agents ask the window for the VM's state and its KVM at any time, mostly while other windows cover
+        // it or the Mac is locked. macOS would nap the app then: at its lowest priority, a busy Mac lets it wait for
+        // seconds before it answers. The Mac may still sleep.
+        staysAwake = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "Running a macOS VM")
         makeWindow()
         NSApplication.shared.activate(ignoringOtherApps: true)
         guard let window, let vmView,
@@ -150,6 +160,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, NSWindowDelegate, @precon
 
     func applicationWillTerminate(_ notification: Notification) {
         cleanup()
+        // AppKit ends the app with success, whatever happened.
+        if failed { exit(EXIT_FAILURE) }
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -171,6 +183,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, NSWindowDelegate, @precon
 
     func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
         reporter.emit("error", vm: name, phase: "runtime", message: "The VM stopped with an error: \(error.localizedDescription)")
+        failed = true
         terminating = true
         NSApplication.shared.terminate(nil)
     }
@@ -380,11 +393,11 @@ final class VMRunner: NSObject, NSApplicationDelegate, NSWindowDelegate, @precon
         }
     }
 
-    /// Asks macOS in the VM to shut down: in a session macOS asks to confirm it, and at its login window it ignores the
-    /// request. Until macOS has shut down, or for 90 seconds, the line above the display says so. Returns why the
-    /// request couldn't be made, nil when it was.
+    /// Presses the VM's power button: in a session macOS asks to confirm that it shuts down, and at its login window it
+    /// ignores the button. The command that asked may confirm it in the VM itself, for `seconds`; else a person does.
+    /// Returns why the button couldn't be pressed, nil when it was.
     @discardableResult
-    private func requestShutDown() -> String? {
+    private func requestShutDown(confirmedFor seconds: Int? = nil) -> String? {
         guard virtualMachine.canRequestStop else {
             let message = "macOS in the VM can't be asked to shut down right now."
             reporter.emit("error", vm: name, phase: "shutdown", message: message)
@@ -397,6 +410,10 @@ final class VMRunner: NSObject, NSApplicationDelegate, NSWindowDelegate, @precon
             reporter.emit("error", vm: name, phase: "shutdown", message: message)
             return message
         }
+        if let seconds {
+            noteShutDown(byCommandFor: seconds)
+            return nil
+        }
         reporter.emit(
             "state",
             vm: name,
@@ -405,19 +422,42 @@ final class VMRunner: NSObject, NSApplicationDelegate, NSWindowDelegate, @precon
             fields: ["state": "stopping"]
         )
         showBanner("Shutting down macOS in \(name): confirm it in the VM. At its login window, macOS ignores the request: shut it down there.")
-        shutDownWatch?.cancel()
-        shutDownWatch = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 90_000_000_000)
-            guard let self, !Task.isCancelled, self.virtualMachine.state == .running else { return }
-            self.showBanner(nil)
-            self.reporter.emit(
+        watchShutDown(for: 90) { runner in
+            runner.reporter.emit(
                 "warning",
-                vm: self.name,
+                vm: runner.name,
                 phase: "shutdown",
                 message: "macOS in the VM hasn't shut down 90 seconds after it was asked to: at its login window it ignores the request, and in a session someone may have cancelled it."
             )
         }
         return nil
+    }
+
+    /// A command shuts macOS in the VM down and waits for that for `seconds`: the VM's state and the line above the
+    /// display say so meanwhile. With 0 the command has given up.
+    private func noteShutDown(byCommandFor seconds: Int) {
+        if seconds > 0, !commandShutsDown {
+            reporter.emit("state", vm: name, phase: "shutdown", message: "Shutting down macOS in the VM…", fields: ["state": "stopping"])
+        }
+        commandShutsDown = seconds > 0
+        guard commandShutsDown else {
+            shutDownWatch?.cancel()
+            showBanner(nil)
+            return
+        }
+        showBanner("Shutting down macOS in \(name)…")
+        watchShutDown(for: seconds) { $0.commandShutsDown = false }
+    }
+
+    /// Puts the line above the display back after `seconds` when macOS in the VM still runs, and calls `overdue`.
+    private func watchShutDown(for seconds: Int, overdue: @escaping @MainActor (VMRunner) -> Void) {
+        shutDownWatch?.cancel()
+        shutDownWatch = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(seconds) * 1_000_000_000)
+            guard let self, !Task.isCancelled, self.virtualMachine.state == .running else { return }
+            self.showBanner(nil)
+            overdue(self)
+        }
     }
 
     /// Shows `message` in a sheet on the window, which the VM keeps running behind.
@@ -466,16 +506,19 @@ final class VMRunner: NSObject, NSApplicationDelegate, NSWindowDelegate, @precon
             case "status":
                 return RuntimeResponse(
                     ok: true,
-                    state: Self.stateName(self.virtualMachine.state),
+                    state: self.commandShutsDown && self.virtualMachine.state == .running ? "stopping" : Self.stateName(self.virtualMachine.state),
                     pid: getpid(),
                     kvm: self.kvm != nil
                 )
             case "kvm":
                 return await self.handleKVM(request.kvm)
             case "stop":
-                if let failure = self.requestShutDown() {
+                if let failure = self.requestShutDown(confirmedFor: request.seconds.map(Self.shutDownSeconds)) {
                     return RuntimeResponse(ok: false, state: Self.stateName(self.virtualMachine.state), message: failure)
                 }
+                return RuntimeResponse(ok: true, state: Self.stateName(self.virtualMachine.state), accepted: true)
+            case "stop-notice":
+                self.noteShutDown(byCommandFor: Self.shutDownSeconds(request.seconds ?? 0))
                 return RuntimeResponse(ok: true, state: Self.stateName(self.virtualMachine.state), accepted: true)
             case "force-stop":
                 guard self.virtualMachine.canStop else {
@@ -533,8 +576,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, NSWindowDelegate, @precon
         guard let kvm else {
             return RuntimeResponse(ok: false, state: state, message: "This VM has no KVM: this macOS doesn't let the app drive the VM's screen, keyboard and pointer.")
         }
-        // The runner's window is usually in the background, where App Nap would stretch the waits between input events
-        // many times over: a KVM request runs as latency-critical work.
+        // The waits between input events have to be exact: a KVM request runs as latency-critical work.
         let activity = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiated, .latencyCritical],
             reason: "Sending the KVM's input to the VM"
@@ -551,7 +593,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, NSWindowDelegate, @precon
                 response.image = written.image
             }
             if let text = request?.text {
-                response.text = try kvm.readText(text)
+                response.text = try await kvm.readText(text)
             }
             return response
         } catch {
@@ -568,9 +610,13 @@ final class VMRunner: NSObject, NSApplicationDelegate, NSWindowDelegate, @precon
 
     private func failAndTerminate(_ error: Error) {
         reporter.emit("error", vm: name, phase: "runtime", message: error.localizedDescription)
+        failed = true
         terminating = true
         NSApplication.shared.terminate(nil)
     }
+
+    /// How long a command may say that it shuts macOS down: an hour at most.
+    private static func shutDownSeconds(_ seconds: Int) -> Int { min(max(seconds, 0), 3_600) }
 
     static func stateName(_ state: VZVirtualMachine.State) -> String {
         switch state {

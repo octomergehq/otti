@@ -52,7 +52,19 @@ export function nativeExecutablePath(runtimeDir: string, manifest: NativeArtifac
   return path.join(runtimeDir, manifest.appName, "Contents", "MacOS", manifest.executableName);
 }
 
-export async function pruneObsoleteNativeRuntimes(currentExecutable: string, cacheRoot: string = defaultCacheRoot()): Promise<string[]> {
+/** The executables of this Mac's processes. */
+async function runningExecutables(runner: CommandRunner): Promise<string[]> {
+  const result = await requireSuccessfulCommand(runner, "/bin/ps", ["-axo", "comm="], "Listing the running processes");
+  return result.stdout.split("\n").map((line) => line.trim());
+}
+
+/** Removes the native runners of other versions, except one a VM's window still runs from: the app reads the text on the
+ * VM's screen with its own executable. Returns the versions removed. */
+export async function pruneObsoleteNativeRuntimes(
+  currentExecutable: string,
+  cacheRoot: string = defaultCacheRoot(),
+  runner: CommandRunner = runCommand,
+): Promise<string[]> {
   const runtimesRoot = path.resolve(cacheRoot, "runtimes");
   const currentRuntime = path.resolve(currentExecutable, "../../../../");
   if (path.dirname(currentRuntime) !== runtimesRoot) {
@@ -70,12 +82,14 @@ export async function pruneObsoleteNativeRuntimes(currentExecutable: string, cac
     throw error;
   }
 
+  const running = await runningExecutables(runner);
   const removed: string[] = [];
   const runtimeNamePattern = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
   for (const entry of entries) {
     if (!entry.isDirectory() || entry.isSymbolicLink() || !runtimeNamePattern.test(entry.name)) continue;
     const candidate = path.resolve(runtimesRoot, entry.name);
     if (candidate === currentRuntime || path.dirname(candidate) !== runtimesRoot) continue;
+    if (running.some((executable) => executable.startsWith(`${candidate}${path.sep}`))) continue;
     const quarantine = path.join(runtimesRoot, `.prune-${process.pid}-${crypto.randomUUID()}`);
     try {
       await fs.promises.rename(candidate, quarantine);

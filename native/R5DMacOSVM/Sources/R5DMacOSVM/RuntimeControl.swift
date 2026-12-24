@@ -19,6 +19,9 @@ struct RuntimeRequest: Codable, Sendable {
     var command: String
     /// What `kvm` does.
     var kvm: KVMRequest?
+    /// `stop` and `stop-notice`: how long the command that asked goes on shutting macOS in the VM down, itself
+    /// answering what macOS asks. `status` says `stopping` meanwhile, and the VM's window says so. 0 takes it back.
+    var seconds: Int?
 }
 
 private final class RuntimeResponseBox: @unchecked Sendable {
@@ -44,7 +47,10 @@ enum RuntimeSocketIO {
     /// The most a request may hold: a KVM request carries a list of input events.
     static let maximumRequestBytes = 1_048_576
 
-    static func configure(_ descriptor: Int32, blocking: Bool, receiveTimeoutSeconds: Int = 6) throws {
+    /// The other side sent nothing in time.
+    struct TimedOut: Error {}
+
+    static func configure(_ descriptor: Int32, blocking: Bool, receiveTimeout: TimeInterval = 6) throws {
         var enabled: Int32 = 1
         guard setsockopt(
             descriptor,
@@ -63,7 +69,8 @@ enum RuntimeSocketIO {
             }
         }
 
-        var timeout = timeval(tv_sec: receiveTimeoutSeconds, tv_usec: 0)
+        let microseconds = Int(receiveTimeout * 1_000_000)
+        var timeout = timeval(tv_sec: microseconds / 1_000_000, tv_usec: Int32(microseconds % 1_000_000))
         guard setsockopt(
             descriptor,
             SOL_SOCKET,
@@ -87,6 +94,7 @@ enum RuntimeSocketIO {
             }
             if count == 0 { return response }
             if errno == EINTR { continue }
+            if errno == EAGAIN || errno == EWOULDBLOCK { throw TimedOut() }
             throw posix("read runtime control message")
         }
         throw VMError.runtime("Runtime control message exceeded \(limit) bytes.")
@@ -250,15 +258,21 @@ final class RuntimeControlServer: @unchecked Sendable {
 }
 
 enum RuntimeControlClient {
+    /// The VM's window took the request but didn't answer in time.
+    struct NoAnswer: LocalizedError {
+        var errorDescription: String? { "The VM's window didn't answer in time." }
+    }
+
     static func request(
         socketURL: URL,
         command: String,
+        timeout: TimeInterval = 6,
         afterConnect: (() -> Void)? = nil
     ) throws -> RuntimeResponse {
         let descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
         guard descriptor >= 0 else { throw VMError.runtime("Could not create control client socket.") }
         defer { close(descriptor) }
-        try RuntimeSocketIO.configure(descriptor, blocking: true)
+        try RuntimeSocketIO.configure(descriptor, blocking: true, receiveTimeout: timeout)
         var address = sockaddr_un()
         address.sun_family = sa_family_t(AF_UNIX)
         let bytes = Array(socketURL.path.utf8CString)
@@ -281,7 +295,12 @@ enum RuntimeControlClient {
         let data = try JSONEncoder().encode(RuntimeRequest(command: command))
         try RuntimeSocketIO.writeMessage(data, to: descriptor)
         _ = shutdown(descriptor, SHUT_WR)
-        let response = try RuntimeSocketIO.readMessage(from: descriptor)
+        let response: Data
+        do {
+            response = try RuntimeSocketIO.readMessage(from: descriptor)
+        } catch is RuntimeSocketIO.TimedOut {
+            throw NoAnswer()
+        }
         guard !response.isEmpty else { throw VMError.runtime("VM runner returned an empty control response.") }
         return try JSONDecoder().decode(RuntimeResponse.self, from: response)
     }

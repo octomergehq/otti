@@ -171,13 +171,16 @@ enum GuestSetup {
     }
 }
 
-/// What the host CLI's `setup` wrote into the VM's bundle (setup.json): the account it created and the steps it has
-/// finished. The window's line reads it; the CLI owns the file.
+/// What the host CLI's `setup` wrote into the VM's bundle (setup.json): the account it created, the steps it has
+/// finished and the server the VM's worker serves. The window's line and `list` read it; the CLI owns the file.
 struct AutomatedSetup {
     static let fileName = "setup.json"
+    /// The server of a VM that setup wasn't given another one for.
+    static let defaultServer = "https://octomerge.dev"
 
     var account: String
     var finished: Bool
+    var server: String
 
     static func read(bundle: URL) -> AutomatedSetup? {
         guard let data = try? Data(contentsOf: bundle.appendingPathComponent(fileName)),
@@ -187,6 +190,11 @@ struct AutomatedSetup {
             return nil
         }
         let done = value["done"] as? [String] ?? []
-        return AutomatedSetup(account: account, finished: done.contains("worker"))
+        let environment = value["environment"] as? [String: Any]
+        return AutomatedSetup(
+            account: account,
+            finished: done.contains("worker"),
+            server: environment?["baseUrl"] as? String ?? defaultServer
+        )
     }
 }

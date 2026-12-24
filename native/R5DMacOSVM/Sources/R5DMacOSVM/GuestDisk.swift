@@ -42,7 +42,10 @@ final class GuestDisk {
             image.path,
         ])
         guard let wholeDisk = Self.wholeDisk(fromAttach: plist) else {
-            throw VMError.runtime("hdiutil attached \(image.path) but reported no disk for it.")
+            if let device = Self.devices(fromAttach: plist).first {
+                _ = try? ToolCommand.run("/usr/bin/hdiutil", ["detach", "-force", "/dev/\(device.name)"])
+            }
+            throw VMError.runtime("hdiutil attached \(image.path) but reported no partitioned disk for it.")
         }
         var temporaryRoot: URL?
         do {
@@ -91,13 +94,18 @@ final class GuestDisk {
         _ = rmdir(temporaryRoot.path)
     }
 
-    /// The whole disk `hdiutil attach -plist` created: the entry without a partition suffix.
+    /// The image's whole disk in what `hdiutil attach -plist` reports: the one with the partition map. hdiutil also
+    /// lists the whole disks macOS makes for the image's APFS containers, and lists them all in no particular order.
     static func wholeDisk(fromAttach plist: [String: Any]) -> String? {
-        guard let entities = plist["system-entities"] as? [[String: Any]] else { return nil }
-        let disks = entities.compactMap { $0["dev-entry"] as? String }
-            .map { $0.replacingOccurrences(of: "/dev/", with: "") }
-            .filter { $0.range(of: "^disk[0-9]+$", options: .regularExpression) != nil }
-        return disks.first
+        devices(fromAttach: plist).first { $0.content == "GUID_partition_scheme" }?.name
+    }
+
+    /// The devices `hdiutil attach -plist` reports, such as disk7, and what each holds.
+    private static func devices(fromAttach plist: [String: Any]) -> [(name: String, content: String?)] {
+        (plist["system-entities"] as? [[String: Any]] ?? []).compactMap { entity in
+            guard let device = entity["dev-entry"] as? String else { return nil }
+            return (device.replacingOccurrences(of: "/dev/", with: ""), entity["content-hint"] as? String)
+        }
     }
 
     /// The Data and System volumes of the macOS installation on `wholeDisk`, from `diskutil apfs list -plist`: the

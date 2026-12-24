@@ -40,8 +40,7 @@ final class ProgressReporter: @unchecked Sendable {
             if let message { value["message"] = message }
             fields.forEach { value[$0.key] = $0.value }
             if let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .withoutEscapingSlashes]) {
-                output.write(data)
-                output.write(Data([0x0A]))
+                write(data + Data([0x0A]))
             }
         } else if event == "progress", let message {
             writeProgress(vm: vm, phase: phase, fraction: fraction, message: message)
@@ -76,11 +75,10 @@ final class ProgressReporter: @unchecked Sendable {
                 "message": error.localizedDescription,
             ]
             if let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes]) {
-                FileHandle.standardError.write(data)
-                FileHandle.standardError.write(Data([0x0A]))
+                try? FileHandle.standardError.write(contentsOf: data + Data([0x0A]))
             }
         } else {
-            FileHandle.standardError.write(Data("\(HostCommand.name): \(error.localizedDescription)\n".utf8))
+            try? FileHandle.standardError.write(contentsOf: Data("\(HostCommand.name): \(error.localizedDescription)\n".utf8))
         }
     }
 
@@ -90,9 +88,10 @@ final class ProgressReporter: @unchecked Sendable {
                 write("No managed VMs found.\n")
                 return
             }
-            let columns = ["name", "state", "workerLabel", "path"]
-            let rows = [["NAME", "STATE", "WORKER", "PATH"]] + vms.map { vm in
-                columns.map { vm[$0].map { String(describing: $0) } ?? "-" }
+            let columns = ["NAME", "STATE", "MACOS", "CPUS", "MEMORY", "DISK", "WORKER", "PATH"]
+            let rows = [columns] + vms.map { vm in
+                [vm["name"], vm["state"], vm["macOS"], vm["cpuCount"], Self.memory(of: vm), Self.disk(of: vm), vm["workerLabel"], vm["path"]]
+                    .map { $0.map { String(describing: $0) } ?? "-" }
             }
             let widths = columns.indices.map { column in
                 rows.map { $0[column].count }.max() ?? 0
@@ -155,7 +154,29 @@ final class ProgressReporter: @unchecked Sendable {
         lastProgressStep = nil
     }
 
+    /// A VM's memory in the table, such as `8 GB`.
+    private static func memory(of vm: [String: Any]) -> String? {
+        (vm["memoryBytes"] as? UInt64).map { gigabytes(Double($0)) }
+    }
+
+    /// What a VM's folder takes of its disk's size in the table, such as `31.3 GB of 128 GB`.
+    private static func disk(of vm: [String: Any]) -> String? {
+        guard let used = vm["diskUsedBytes"] as? Int64, let size = vm["diskBytes"] as? UInt64 else { return nil }
+        return "\(gigabytes(Double(used))) of \(gigabytes(Double(size)))"
+    }
+
+    private static func gigabytes(_ bytes: Double) -> String {
+        let value = (bytes / 1_073_741_824 * 10).rounded() / 10
+        return value == value.rounded() ? "\(Int(value)) GB" : "\(value) GB"
+    }
+
     private func write(_ value: String) {
-        output.write(Data(value.utf8))
+        write(Data(value.utf8))
+    }
+
+    /// Writes to the command's output, which may have no reader any more: a VM's window outlives the program that
+    /// started it, and goes on without one.
+    private func write(_ data: Data) {
+        try? output.write(contentsOf: data)
     }
 }

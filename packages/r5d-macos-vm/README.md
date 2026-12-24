@@ -41,8 +41,9 @@ otti-macos-vm setup
 3. **Start macOS once**, so that it writes its first-boot state, and stop it once it has a network address.
 4. **Create the account.** With the VM stopped, the runner writes into the VM's disk an administrator account (`otti`, full name `Otti`; `--account` and `--full-name` choose others), plus:
    - automatic login;
-   - Setup Assistant marked done;
-   - no sleep or screen saver;
+   - Setup Assistant marked done, for the account's first login too, with no Apple Account and no FileVault (it would stop the automatic login), and analytics off;
+   - no sleep or screen saver, and macOS updates downloaded but not installed by themselves;
+   - logins that open the worker's window and none of the apps and windows that were open before;
    - Remote Login (SSH) switched on;
    - the privacy permissions of Terminal, where the worker runs: Full Disk Access, Accessibility, Screen & System Audio Recording, Input Monitoring, App Management and Developer Tools.
 
@@ -52,10 +53,9 @@ otti-macos-vm setup
    - gives the account `sudo` without a password;
    - sets this Mac's time zone;
    - installs this Mac's own SSH key for the VM (kept in the VM's folder);
-   - switches off password logins over SSH, so only this Mac's key gets in;
-   - answers the questions macOS asks at the account's first login, with the [KVM](#the-kvm-a-vms-screen-keyboard-and-pointer) and its text recognition: no Apple Account (sign in later in System Settings), no FileVault (it would stop the automatic login), and updates downloaded but not installed by themselves. Analytics are off.
+   - switches off password logins over SSH, so only this Mac's key gets in.
 
-   Remote Login stays on afterwards, reachable only from this Mac (the VM is on its own NAT network), so the VM can be updated and repaired without its screen.
+   Remote Login stays on afterwards, reachable only from this Mac (the VM is on its own NAT network), so the VM can be shut down, updated and repaired without its screen. Should macOS ask its first-login questions all the same, setup answers them with the [KVM](#the-kvm-a-vms-screen-keyboard-and-pointer) and its text recognition.
 7. **Install the tools** over SSH: Apple's Command Line Tools and Homebrew, then `gh`, Node.js, Bun and the CLIs (`otti`, `otti-worker`, `otti-browser`), from the server's registry.
 8. **Check the privacy permissions.** Setup opens `check-privacy.command` in Terminal in the VM, which reports what Terminal may do. If macOS didn't keep a permission that setup wrote into the disk, setup switches it on in System Settings → Privacy & Security with the [KVM](#the-kvm-a-vms-screen-keyboard-and-pointer), as a person would: it adds Terminal to the permission's list, answers the questions macOS asks, types the account's password, then quits Terminal and checks again. A permission still missing after that is a warning, so you can switch it on yourself.
 9. **Sign the worker in.** The VM's sign-in shows a code: approve it with Full access in a browser, as for `auth login`. Otti Desktop approves the sign-in of a VM it set up by itself.
@@ -142,8 +142,9 @@ otti-macos-vm password [name]                 Print the password setup gave the 
 otti-macos-vm create [name] [options]         Download macOS from Apple and create a VM
 otti-macos-vm list [--json]                   List the VMs on this Mac
 otti-macos-vm status [name] [--json]          Show a VM's state
-otti-macos-vm start [name] [--json]           Start a VM in its window (run is an alias)
-otti-macos-vm stop [name] [--force]           Ask the guest to shut down (--force stops the VM at once)
+otti-macos-vm start [name] [--detach]         Start a VM in its window (run is an alias)
+otti-macos-vm stop [name] [--timeout <seconds>] [--force]
+                                              Shut down macOS in a VM and wait for that
 otti-macos-vm delete <name> --yes [--purge]   Move a VM to Trash, or delete it permanently
 otti-macos-vm kvm <action> [...]              Use a running VM's screen, keyboard and pointer (below)
 otti-macos-vm cache prune                     Remove restore images and old native runners
@@ -166,9 +167,38 @@ VMs created by earlier versions keep their names: the default VM was `r5d-macos`
 - `--no-start`: don't start the VM after the installation.
 - `--base-url`, `--registry` and `--cli-version`: the server the VM's worker serves (above).
 
+### Starting and stopping a VM
+
+`start` opens the VM's window and runs as long as the window does. With `--detach` the window runs in a process of its own, which outlives the command and the program that started it: `start` then ends once macOS runs in the VM, or once the window waits for this Mac to be unlocked ([below](#closing-a-vms-window)), and prints the window's process ID. A VM that runs already is fine. What the window says goes to `window.log` in the VM's folder.
+
+A VM that can't start makes `start` fail with exit code 1, with macOS's reason: a third VM, for example, because macOS runs at most two at a time.
+
+`stop` shuts macOS in the VM down without anyone at its screen, and ends once it has:
+
+- **A VM that `setup` made** is shut down over SSH with this Mac's key. That ends every app in it at once, so what an app hasn't saved is lost, as with `shutdown` in a terminal.
+- **Any other VM**, and one that doesn't answer on SSH, is asked with its power button, as on a Mac. `stop` then answers what macOS asks on the VM's screen, in whatever language macOS is set to, with the [KVM](#the-kvm-a-vms-screen-keyboard-and-pointer): that it should shut down, and that Terminal may end the worker's own window. At the login window it chooses Shut Down from the power menu. It answers nothing else: an app that asks to save a document, or another Terminal window in which something runs, keeps macOS running until someone has answered it in the VM.
+
+When macOS hasn't shut down after 120 seconds (`--timeout` sets another limit), `stop` fails with exit code 1 and says why as far as macOS tells, and the VM runs on. `--force` cuts the VM's power instead: what isn't saved in it is lost.
+
+With `--json`, `stop` prints `state` events that say what it does, then the `result` with `"state":"stopped"` and, in `via`, how the VM was shut down: `ssh`, `screen` or `force`. `"accepted":false` means that the VM wasn't running. When time ran out, its `error` event has the `code` `stop_timed_out` and says in `reason` what kept macOS from shutting down, in macOS's words where it has any. While it works, `list` and `status` say `stopping`.
+
+### Listing VMs
+
+`list` shows each VM's state, macOS version, CPUs, memory, disk (what the VM's folder takes of the disk's size), worker label and folder. `list` and `status` work without a network connection.
+
+With `--json`, each entry of `vms` has:
+
+- `name`, `workerLabel` and `path`;
+- `state`: `running`, `starting`, `stopping`, `paused`, `waiting for unlock`, `saved` or `stopped`; `busy` while a command such as `create` or `delete` holds the VM; `not moved` for one that is still in an earlier version's storage;
+- `kvm`: whether the running VM's window has a KVM;
+- `macOS`: the version of the restore image the VM was installed from, `cpuCount`, `memoryBytes`, `diskBytes`, `diskUsedBytes` and `createdAt`;
+- `setup`: `null` for a VM that `setup` didn't make, else its `account`, whether setup has `finished` and the `server` its worker serves.
+
+### JSON output
+
 Every command takes `--json`, which prints newline-delimited progress, result and error events for automation. `--state-root <path>` (every command) and `--bootstrap-dir <path>` (`create`) are development and test overrides of the VM storage folder and the guest setup.
 
-Without `--json`, `list` prints a table of VM names, states, worker labels and bundle paths (or `No managed VMs found.`), `status` prints the VM's name, state, bundle path and available process or installation details, and other commands print labeled details. Progress updates one terminal line in place; when output goes to a file or a pipe, progress prints at most one line per five percent.
+Without `--json`, `list` prints a table (or `No managed VMs found.`), `status` prints the VM's name, state, bundle path and available process or installation details, and other commands print labeled details or say what they did. Progress updates one terminal line in place; when output goes to a file or a pipe, progress prints at most one line per five percent.
 
 ### The KVM: a VM's screen, keyboard and pointer
 
@@ -189,7 +219,7 @@ Actions:
 - `scroll <x> <y> up|down|left|right [<steps>]`: scrolls what is under the point, a line or so per step (default 5); `down` shows what is below. A guest with natural scrolling turned off may swap up and down.
 - `type <text>`, or `type --stdin` for text on standard input (for passwords and long text): types the text with the keys of a U.S. keyboard (letters, digits, punctuation, space, tab and newline), so the guest should use the U.S. or ABC layout.
 - `key <combination>...`: presses keys one combination at a time, such as `return`, `escape`, `tab`, `delete` (backwards), `forwarddelete`, `up`, `pageup`, `f5`, `cmd+space`, `cmd+shift+4`, `ctrl+c` or `option+e`. Modifiers are `cmd`, `option` (or `alt`), `control` (or `ctrl`) and `shift`.
-- `text [--region <x>,<y>,<width>,<height>]`: reads the text on the screen, or in a part of it, with on-device text recognition on the Mac (in English). It prints one line for each line of text, after its box (`x y width height`), from the top; with `--json`, `lines` holds each line's text, box and confidence (0 to 1). Click a line's middle to press a button by its label.
+- `text [--region <x>,<y>,<width>,<height>]`: reads the text on the screen, or in a part of it, with on-device text recognition on the Mac (in English). It prints one line for each line of text, after its box (`x y width height`), from the top; with `--json`, `lines` holds each line's text, box and confidence (0 to 1). Click a line's middle to press a button by its label. The first time on each macOS version, macOS prepares its text recognition for this Mac, which takes up to a minute or two; after that a read takes well under a second.
 
 Every action takes `--name <name>` (default `otti-macos`), `--json` and `--state-root`. Coordinates are the screen's pixels from the top left. `--max-width <pixels>` and `--max-height <pixels>` scale screenshots down to fit, and make the pointer actions read coordinates in that scaled space: give every command the same values. The screen's size follows the VM's window: resizing the window changes it.
 
@@ -208,7 +238,7 @@ Closing a VM's window, or quitting the app, pauses the VM and saves its state in
 - macOS can read a VM's saved state only while the Mac is unlocked. A VM started while the Mac is locked waits, says so in its window and in the output of `start`, and resumes once the Mac is unlocked. Meanwhile `status` shows it as `waiting for unlock`, `kvm` commands say that it waits, and closing its window or `otti-macos-vm stop` keeps the saved state.
 - A saved state that can't be restored, for example after macOS or the app was updated, is deleted, and macOS in the VM starts up again, as after a power cut. The window and the output of `start` say why.
 - When the state can't be saved, for example because the disk is full, the window says why and offers to shut down macOS in the VM instead, or to keep it running.
-- Shut Down, like `otti-macos-vm stop`, asks macOS in the VM to shut down: in a session macOS asks to confirm it, and at its login window it ignores the request, so shut it down there. Until it has shut down, or for 90 seconds, the line above the display says so.
+- Shut Down in that message asks macOS in the VM to shut down: in a session macOS asks to confirm it, and at its login window it ignores the request, so shut it down there. Until it has shut down, or for 90 seconds, the line above the display says so. [`otti-macos-vm stop`](#starting-and-stopping-a-vm) needs no one in the VM.
 
 Versions before 0.0.200 gave a VM a new network address at every start, so a state they saved never restored. A VM whose state such a version saved starts up again once, and resumes from then on. To avoid that, shut down macOS in the VM before you update.
 
@@ -234,7 +264,7 @@ A moved VM's setup folder becomes this version's, `Octomerge Setup`, with the VM
 
 ## Error reports
 
-A command other than `--help` and `--version` first reads the error-reporting settings that the server publishes (https://octomerge.dev, or `OTTI_BASE_URL`). When they turn reporting on, a failed command sends a sanitized error report, without personal data, to the error tracking they name. Reading them waits at most 1.5 seconds and never stops a command; a server that publishes none, or doesn't answer, leaves reporting off.
+A command other than `list`, `status`, `--help` and `--version` first reads the error-reporting settings that the server publishes (https://octomerge.dev, or `OTTI_BASE_URL`). When they turn reporting on, a failed command sends a sanitized error report, without personal data, to the error tracking they name. Reading them waits at most 1.5 seconds and never stops a command; a server that publishes none, or doesn't answer, leaves reporting off.
 
 ## Updating and removing
 
