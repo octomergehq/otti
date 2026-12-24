@@ -196,9 +196,14 @@ export class PersonalTcpManager {
       }
     }
     this.db = new Database(file);
+    // Waits up to 5 s for a lock another process holds for a moment (someone
+    // reading the store), as the worker's other databases do. The store is
+    // written in the sockets' and timers' callbacks too, where a write that
+    // failed at once with SQLITE_BUSY ended the worker process.
+    //
     // Bytes and receipts lived in this store until November 2026 (chunks,
     // writes, reads); a connection's bytes never outlive its process.
-    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+    this.db.exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
       CREATE TABLE IF NOT EXISTS streams(id TEXT PRIMARY KEY,session TEXT NOT NULL,port INTEGER NOT NULL,state TEXT NOT NULL,write_offset INTEGER NOT NULL DEFAULT 0,read_offset INTEGER NOT NULL DEFAULT 0,ack_offset INTEGER NOT NULL DEFAULT 0,eof INTEGER NOT NULL DEFAULT 0);
       DROP TABLE IF EXISTS chunks; DROP TABLE IF EXISTS writes; DROP TABLE IF EXISTS reads;
       CREATE TABLE IF NOT EXISTS admission_clock(id INTEGER PRIMARY KEY CHECK(id=1),floor INTEGER NOT NULL);
@@ -219,12 +224,15 @@ export class PersonalTcpManager {
     clearTimeout(this.expiryTimer);
     if (this.closing) return;
     const now = this.currentTime();
+    // Immediate: it takes the write lock before it reads, where SQLite waits
+    // for another process's lock. It never waits when a transaction that read
+    // first turns to writing.
     const expired = this.db.transaction(() => {
       const rows = this.db.query("SELECT id FROM streams WHERE state NOT IN ('open','connecting') AND retire_at<=?").all(now) as { id: string }[];
       if (rows.length) this.db.query("UPDATE admission_clock SET floor=MAX(floor,?) WHERE id=1").run(now);
       for (const { id } of rows) this.db.query("DELETE FROM streams WHERE id=?").run(id);
       return rows;
-    })();
+    }).immediate();
     for (const { id } of expired) {
       const connection = this.connections.get(id);
       if (connection) this.discard(connection);

@@ -1169,8 +1169,11 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     }
     ledger = new Database(ledgerFile);
+    // Waits up to 5 s for a lock another process holds for a moment (someone
+    // reading the ledger), as the worker's other databases do, rather than
+    // failing an action with SQLITE_BUSY.
     ledger.exec(
-      "PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;CREATE TABLE IF NOT EXISTS actions(id TEXT PRIMARY KEY,hash TEXT NOT NULL,state TEXT NOT NULL,result TEXT)",
+      "PRAGMA busy_timeout=5000;PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;CREATE TABLE IF NOT EXISTS actions(id TEXT PRIMARY KEY,hash TEXT NOT NULL,state TEXT NOT NULL,result TEXT)",
     );
     // A ledger that grew before it was last compacted, or before its rows were
     // deleted at all, shrinks before it serves an action.
