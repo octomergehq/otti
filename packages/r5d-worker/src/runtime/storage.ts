@@ -305,7 +305,8 @@ export class ExecutorStore {
     return row ? JSON.parse(row.receipt) : null;
   }
   /** Records a run's receipt and, with its final one, when the run ended
-   * (`endedAt`), where its keeper saw that. */
+   * (`endedAt`), where its keeper saw that. Without it the run ended when it
+   * was last known to run (`noteRunning`). */
   put(receipt: RunReceipt, endedAt?: string): void {
     const write=()=>this.db.query("INSERT INTO runs VALUES (?,?) ON CONFLICT(id) DO UPDATE SET receipt=excluded.receipt").run(receipt.operationId,JSON.stringify(receipt));
     if(receipt.state!=="completed" && receipt.state!=="cancelled") { write(); return; }
@@ -314,7 +315,7 @@ export class ExecutorStore {
     // the state and deletion commit together, including after a lost ACK.
     this.db.transaction(()=>{
       write();
-      if (endedAt) this.db.query("INSERT INTO run_ends VALUES (?,?) ON CONFLICT(run_id) DO UPDATE SET ended_at=excluded.ended_at").run(receipt.operationId,endedAt);
+      if (endedAt) this.recordEnd(receipt.operationId,endedAt);
       this.db.query("DELETE FROM actions WHERE run_id=?").run(receipt.operationId);
     }).immediate();
     // Not yet when it is part of a write that may still fail (`writeOutput`).
@@ -359,7 +360,10 @@ export class ExecutorStore {
   /** Deletes the record of a start that began nothing. */
   withdraw(id: string): void {
     this.forgetWritten(id);
-    this.db.query("DELETE FROM runs WHERE id=?").run(id);
+    this.db.transaction(() => {
+      this.db.query("DELETE FROM run_ends WHERE run_id=?").run(id);
+      this.db.query("DELETE FROM runs WHERE id=?").run(id);
+    }).immediate();
   }
   /** The host a run's processes started on: its epoch and the leader's start
    * (`processStartTicks`), recorded at spawn. */
@@ -371,8 +375,24 @@ export class ExecutorStore {
     const row = this.db.query("SELECT epoch,start_ticks FROM run_hosts WHERE run_id=?").get(id) as { epoch: string | null; start_ticks: number | null } | null;
     return row ? { epoch: row.epoch, startTicks: row.start_ticks } : null;
   }
-  /** When a settled run ended, as the keeper that saw it recorded it; null for
-   * one that an earlier release's keeper ended, or that none saw end. */
+  private recordEnd(id: string, at: string): void {
+    this.db.query("INSERT INTO run_ends VALUES (?,?) ON CONFLICT(run_id) DO UPDATE SET ended_at=excluded.ended_at").run(id, at);
+  }
+  /** Notes when each of these runs was last known to run, in the place of its
+   * end. So a run that goes down with its keeper or its machine has one: the
+   * next keeper settles it without saying when it ended (`put`). It never
+   * waits for the disk (`relaxed`), so a crash of the host may lose the notes
+   * of its last half minute, as long as the system keeps a write in memory. */
+  noteRunning(runs: ReadonlyArray<readonly [id: string, at: string]>): void {
+    this.relaxed(() =>
+      this.db.transaction(() => {
+        for (const [id, at] of runs) this.recordEnd(id, at);
+      }).immediate(),
+    );
+  }
+  /** When a settled run ended, as the keeper that saw it recorded it, or when
+   * it was last known to run if none did; null for one that an earlier
+   * release's keeper ran. */
   endedAt(id: string): string | null {
     return (this.db.query("SELECT ended_at FROM run_ends WHERE run_id=?").get(id) as { ended_at: string } | null)?.ended_at ?? null;
   }
@@ -394,10 +414,14 @@ export class ExecutorStore {
    * (`append`). `torn`: a write failed part way. A run's go with its final
    * receipt. */
   private readonly written = new Map<string, Rotation & { end: number; torn?: boolean }>();
-  /** Records a run that starts now (`put`). From here on its output is read
-   * without asking the database, which may fail while the run goes on. */
+  /** Records a run that starts now (`put`), and that it is known to run
+   * (`noteRunning`). From here on its output is read without asking the
+   * database, which may fail while the run goes on. */
   begin(receipt: RunReceipt): void {
-    this.put(receipt);
+    this.db.transaction(() => {
+      this.put(receipt);
+      this.recordEnd(receipt.operationId, new Date().toISOString());
+    }).immediate();
     for (const stream of STREAMS) this.written.set(`${stream}:${receipt.operationId}`, { prevBase: null, base: 0, end: 0 });
   }
   private rotation(id: string, stream: Stream): Rotation {

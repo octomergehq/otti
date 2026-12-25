@@ -6,7 +6,7 @@ import { windowsCloseHandle, windowsExitCode, windowsOpenProcess, type WindowsHa
 import { PtySession } from "./pty";
 import { shellSpawnArguments } from "./shell-command";
 import { jobHostArgument } from "./job-host";
-import { closeRunJob, createRunJob, JOB_HOST_ENTRYPOINT, reopenRunJob, runJobActive, terminateRunJob, type RunJob } from "./windows-jobs";
+import { closeRunJob, createRunJob, JOB_HOST_ENTRYPOINT, reopenRunJob, runJobActive, runJobProcesses, terminateRunJob, type RunJob } from "./windows-jobs";
 import {
   canonicalJson,
   negotiateProtocol,
@@ -33,6 +33,7 @@ import {
   EXECUTOR_CAPACITY_CAPABILITY,
   EXECUTOR_DISCARD_CAPABILITY,
   EXECUTOR_END_TIME_CAPABILITY,
+  EXECUTOR_LAST_KNOWN_END_CAPABILITY,
   EXECUTOR_LIFETIME_CAPABILITY,
   EXECUTOR_NUL_INPUT_CAPABILITY,
   EXECUTOR_OUTPUT_BATCHED_CAPABILITY,
@@ -167,6 +168,9 @@ const OUTPUT_RESUME_BYTES = 1024 * 1024;
 /** How often written output is made durable (`syncOutput`), off the keeper's
  * thread. */
 const OUTPUT_SYNC_MS = 2_000;
+/** How often the keeper notes that what it runs still runs (`noteRunning`):
+ * the end of a run that goes down with it is known to about this. */
+const RUNNING_NOTE_MS = 10_000;
 /** How often a store that failed is tried again (`recoverStore`). */
 const STORE_RETRY_MS = 1_000;
 /** How long a run's final receipt waits for its output to be durable. */
@@ -256,6 +260,8 @@ export class HostExecutor {
   private orphanPass?: Promise<void>;
   private readonly orphanChecks = new Map<string, Promise<void>>();
   private orphansCheckedAt = performance.now();
+  /** When the runs were last noted as running (monotonic). */
+  private runningNotedAt = performance.now();
   /** Runs whose output waits to be written, the next batch's timer and when
    * the last batch was written (monotonic). */
   private readonly outputQueue = new Set<ActiveRun>();
@@ -319,6 +325,7 @@ export class HostExecutor {
         EXECUTOR_DISCARD_CAPABILITY,
         EXECUTOR_STORE_RECOVERY_CAPABILITY,
         EXECUTOR_END_TIME_CAPABILITY,
+        EXECUTOR_LAST_KNOWN_END_CAPABILITY,
         ...(windows ? [EXECUTOR_WINDOWS_SHELLS_CAPABILITY] : []),
         ...(nativePty ? [EXECUTOR_PTY_CAPABILITY] : []),
       ],
@@ -340,6 +347,7 @@ export class HostExecutor {
       if (!this.orphanPass && now - this.orphansCheckedAt >= CLEANUP_RETRY_MS) void this.reconcileOrphans();
       this.hangUpUnattachedTerminals();
       if (this.storeFailure && now - this.storeFailure.triedAt >= STORE_RETRY_MS) this.recoverStore();
+      if (now - this.runningNotedAt >= RUNNING_NOTE_MS) this.noteRunning();
       // What discards deleted goes back to the file system, now and then.
       if (this.compactionDue && !this.storeFailure && now - this.compactedAt >= STORE_COMPACTION_INTERVAL_MS) this.compactStore();
       // A lapsed authority ends no run: the worker cannot reach its
@@ -369,6 +377,24 @@ export class HostExecutor {
     }
     this.storeFailure = { code, since: Date.now(), triedAt: performance.now() };
     this.hooks.log?.(`the store takes no writes (${code}): running commands go on and what they print waits in memory, but no new command starts until it works again`);
+  }
+  /**
+   * Notes that what this keeper runs still runs: a run that goes down with the
+   * keeper or the machine, so that nobody sees it end, ended then as far as
+   * anyone knows. One whose own process exited already, while what it left
+   * running is being stopped, ended when it did.
+   */
+  private noteRunning(): void {
+    this.runningNotedAt = performance.now();
+    if (!this.active.size || this.storeFailure) return;
+    const now = new Date().toISOString();
+    try {
+      this.store.noteRunning([...this.active.values()].map((run) => [run.receipt.operationId, run.endedAt ?? now] as const));
+    } catch {
+      // How well the end of such a run would be known is all that depends on
+      // it: the next note is as good, and a store that takes nothing is found
+      // out by what has to be saved.
+    }
   }
   /** Whether the store is written to now (`recovering`). */
   private get writing(): boolean {
@@ -532,46 +558,59 @@ export class HostExecutor {
    * ended; one whose session still has processes is stopped like any other,
    * since nothing else observes it. Either way it ends `cancelled`, with
    * reason `executor_restarted` (one whose admission was uncertain keeps that
-   * reason). A stop that fails leaves it unresolved, with the failure as its
-   * `cleanupError`, until the next attempt. */
+   * reason): now, if its own process still ran and was stopped here, else when
+   * it was last known to run (`noteRunning`). A stop that fails leaves it
+   * unresolved, with the failure as its `cleanupError`, until the next
+   * attempt. */
   private reconcileOrphan(operationId: string): Promise<void> {
     let check = this.orphanChecks.get(operationId);
     if (check) return check;
     check = (async () => {
       const receipt = this.store.get(operationId);
       if (!receipt || receipt.state !== "unknown" || this.active.has(operationId) || !this.orphanCheckable(receipt)) return;
+      // Its own process still ran when it was looked at.
+      let running = false;
+      const settle = () => {
+        const current = this.store.get(operationId);
+        if (current?.state !== "unknown") return;
+        current.state = "cancelled";
+        if (current.reason !== "admission_outcome_uncertain") current.reason = "executor_restarted";
+        current.stdinClosed = true;
+        this.store.put(current, running ? new Date().toISOString() : undefined);
+      };
+      const failed = (error: unknown) => {
+        // Read again: a release may have settled it meanwhile.
+        const current = this.store.get(operationId);
+        if (current?.state !== "unknown") return;
+        current.cleanupError = error instanceof Error ? error.message.slice(0, 500) : "Process cleanup failed";
+        current.cleanupFailures = (current.cleanupFailures ?? 0) + 1;
+        this.store.put(current);
+        if (running) this.store.noteRunning([[operationId, new Date().toISOString()]]);
+      };
       if (windows) {
         // A job outlives its keeper's handle while a process holds it (its
         // host holds a handle to it too): gone means the run ended.
         const job = reopenRunJob(this.config.installationId, operationId);
         if (job) {
           try {
-            if (runJobActive(job))
+            const processes = runJobProcesses(job);
+            running = processes.includes(receipt.pid!);
+            if (processes.length)
               await terminateRunJob(job, { hostPid: receipt.pid!, graceMs: PROCESS_STOP_GRACE_MS, forceKillWaitMs: 2000, exitedByItself: false });
           } catch (error) {
-            const current = this.store.get(operationId);
-            if (current?.state !== "unknown") return;
-            current.cleanupError = error instanceof Error ? error.message.slice(0, 500) : "Process cleanup failed";
-            current.cleanupFailures = (current.cleanupFailures ?? 0) + 1;
-            this.store.put(current);
-            return;
+            return failed(error);
           } finally {
             closeRunJob(job);
           }
         }
-        const current = this.store.get(operationId);
-        if (current?.state !== "unknown") return;
-        current.state = "cancelled";
-        if (current.reason !== "admission_outcome_uncertain") current.reason = "executor_restarted";
-        current.stdinClosed = true;
-        this.store.put(current);
-        return;
+        return settle();
       }
       const startTicks = this.store.host(operationId)!.startTicks!;
       const sid = receipt.pid!;
       const members = await listSessionMembers(sid);
       if (!members) return;
       const leader = members.find((member) => member.pid === sid);
+      running = leader?.startTicks === startTicks;
       if (members.length && !(leader && leader.startTicks !== startTicks)) {
         try {
           await terminateProcessSession(
@@ -579,21 +618,10 @@ export class HostExecutor {
             { signal: "SIGTERM", graceMs: PROCESS_STOP_GRACE_MS, forceKillWaitMs: 2000, leaderExited: () => !leader, leaderStartTicks: startTicks },
           );
         } catch (error) {
-          // Read again: a release may have settled it meanwhile.
-          const current = this.store.get(operationId);
-          if (current?.state !== "unknown") return;
-          current.cleanupError = error instanceof Error ? error.message.slice(0, 500) : "Process cleanup failed";
-          current.cleanupFailures = (current.cleanupFailures ?? 0) + 1;
-          this.store.put(current);
-          return;
+          return failed(error);
         }
       }
-      const current = this.store.get(operationId);
-      if (current?.state !== "unknown") return;
-      current.state = "cancelled";
-      if (current.reason !== "admission_outcome_uncertain") current.reason = "executor_restarted";
-      current.stdinClosed = true;
-      this.store.put(current);
+      settle();
     })()
       .catch(() => {})
       .finally(() => this.orphanChecks.delete(operationId));
@@ -1428,8 +1456,10 @@ export class HostExecutor {
     const released = live?.receipt ?? receipt;
     if (live) {
       // No further attempt or check settles it, and nothing more is read from
-      // it; what it delivered so far is kept (`saveEnd`).
+      // it; what it delivered so far is kept (`saveEnd`). One whose own process
+      // was not seen to exit was known to run until now.
       live.cleanupPending = false;
+      live.endedAt ??= new Date().toISOString();
       live.finishing ??= Promise.resolve();
       live.outputSealed = true;
       clearTimeout(live.timer);

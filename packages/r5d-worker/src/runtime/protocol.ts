@@ -74,6 +74,12 @@ export const EXECUTOR_STORE_RECOVERY_CAPABILITY = "host-store-recovery-v1";
  * there refuses to record the run. A keeper without this says no end, and the
  * worker then records when it learned of it. */
 export const EXECUTOR_END_TIME_CAPABILITY = "host-end-time-v1";
+/** When a run that no keeper saw end was last known to run: the keeper notes
+ * that as each starts and every 10 s while it runs, and answers it as the end
+ * (`endedAt`) of one that went down with its keeper or its machine. A keeper
+ * without this says no end then, and such a run ends when the worker learns
+ * of it, however long the machine was off. */
+export const EXECUTOR_LAST_KNOWN_END_CAPABILITY = "host-last-known-end-v1";
 /** A native Windows keeper that runs PowerShell 7, Windows PowerShell and cmd
  * commands by their own rules (`shell-command.ts`).
  * A keeper without it would start `pwsh.exe -c …` as an ordinary program,
@@ -493,10 +499,11 @@ export type ActionReceipt = {
 };
 /** When a settled run ended (`EXECUTOR_END_TIME_CAPABILITY`), beside the
  * receipt its keeper answers: when the command's own process exited, whatever
- * it left running then. Absent while the run is live or unresolved, from a
- * keeper without that capability, and for a run whose end no keeper saw: it
- * was released, or its keeper or its machine went down with it. A worker
- * answers its server with the end it recorded (`recordedEnd`). */
+ * it left running then. For one whose end no keeper saw, since its keeper or
+ * its machine went down with it, when it was last known to run
+ * (`EXECUTOR_LAST_KNOWN_END_CAPABILITY`). Absent while the run is live or
+ * unresolved, and from a keeper without those capabilities. A worker answers
+ * its server with the end it recorded (`recordedEnd`). */
 export type RunEnd = { endedAt?: string };
 /** What a keeper answers about a run: its receipt and, once it settled, its end. */
 export type RunAnswer = { receipt: RunReceipt } & RunEnd;
