@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import { z } from "zod";
 import type { ClientUpdatePolicy } from "./client-identity";
 import { CLIENT_UPDATE_CHILD_VARIABLE, clientCommandName, clientPackageRegistry, findExecutable, launchVariableValues, readLaunchVariable, searchPathOf } from "./client-launch";
-import { othersMayChange, privateAccessProblem, syncDirectory } from "./private-access";
+import { createPrivateJson, othersMayChange, privateAccessProblem, syncDirectory } from "./private-access";
 import { loadWindowsNative, windowsBootId, windowsNativeLoaded, windowsProcess, windowsProcessIds } from "./windows-native";
 
 export { clientPackageRegistry };
@@ -173,14 +173,20 @@ function optionalJson(filename: string): unknown {
 }
 function writeJson(filename: string, value: unknown) {
   const temporary = `${filename}.${randomUUID()}.next`;
-  const fd = fs.openSync(temporary, "wx", 0o600);
   try {
-    fs.writeFileSync(fd, JSON.stringify(value));
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
+    const fd = fs.openSync(temporary, "wx", 0o600);
+    try {
+      fs.writeFileSync(fd, JSON.stringify(value));
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(temporary, filename);
+  } catch (error) {
+    // Nothing is left behind on a full disk, start after start.
+    fs.rmSync(temporary, { force: true });
+    throw error;
   }
-  fs.renameSync(temporary, filename);
   syncDirectory(path.dirname(filename));
 }
 function verifyInstalled(directory: string, kind: UpdatingClient, release: ClientRelease) {
@@ -336,7 +342,9 @@ export class ClientUpdateStore {
     const previous = optionalJson(filename);
     this.enabled = enabled ?? (previous === undefined ? defaultEnabled : z.object({ enabled: z.boolean() }).strict().parse(previous).enabled);
     this.source = enabled !== undefined ? "explicit" : previous === undefined ? "default" : "saved";
-    if (enabled !== undefined) writeJson(filename, { enabled });
+    // A choice that is saved already is not written again: a start on a full
+    // disk would fail for it.
+    if (enabled !== undefined && (previous as { enabled?: unknown } | undefined)?.enabled !== enabled) writeJson(filename, { enabled });
   }
   releaseDirectory(release: ClientRelease) {
     return path.join(this.directory, releaseKey(release));
@@ -358,8 +366,9 @@ export class ClientUpdateStore {
   }
   selectBootstrap(version: string) {
     const file = path.join(this.directory, "bootstrap.json");
-    const previous = optionalJson(file);
-    if (previous !== undefined && z.object({ version: z.string() }).strict().parse(previous).version !== version) {
+    const previous = optionalJson(file), recorded = previous === undefined ? undefined : z.object({ version: z.string() }).strict().parse(previous).version;
+    if (recorded === version) return;
+    if (recorded !== undefined) {
       // An explicit package-manager upgrade chooses a new starting version: do
       // not hide that upgrade behind a pointer. The release it replaces is the
       // previous one now, which a prune keeps.
@@ -593,6 +602,9 @@ export async function installClientRelease(
     store.verify(release);
     return;
   }
+  const free = freeBytes(store.directory);
+  if (free !== null && free < UPDATE_ROOM_BYTES)
+    throw new Error(`the disk of ${store.directory} has ${Math.floor(free / 1024 ** 2)} MB free, and an update takes about ${UPDATE_ROOM_BYTES / 1024 ** 2} MB`);
   const temporary = fs.mkdtempSync(path.join(store.directory, ".install-"));
   fs.chmodSync(temporary, 0o700);
   // A prune leaves it alone while this install runs.
@@ -697,6 +709,21 @@ export async function installClientRelease(
     // Windows: another program may still hold one of its files for a moment.
     fs.rmSync(temporary, { recursive: true, force: true, ...(process.platform === "win32" ? { maxRetries: 5, retryDelay: 200 } : {}) });
     store.installing.delete(path.basename(temporary));
+  }
+}
+
+/** What an install takes while it runs: the packages and their dependencies
+ * (about 120 MB for a worker), npm's cache of them, and some room for whatever
+ * else writes there. With less it would fill the disk for a moment, every time
+ * it is tried, and fail. */
+const UPDATE_ROOM_BYTES = 200 * 1024 ** 2;
+/** The room left on the disk of `directory`; null when it can't be told. */
+function freeBytes(directory: string): number | null {
+  try {
+    const stat = fs.statfsSync(directory), free = Number(stat.bavail) * Number(stat.bsize);
+    return Number.isFinite(free) ? free : null;
+  } catch {
+    return null;
   }
 }
 
@@ -1365,9 +1392,16 @@ export async function runUpdatingClient(input: {
   }
   // The launcher lock names this launcher's process: its PID and, on
   // Linux, its start time, boot and PID namespace. A lock whose process no
-  // longer runs is replaced (lockProcessRunning).
+  // longer runs is replaced (lockProcessRunning), and so is one that names
+  // none: launchers before `createPrivateJson` left it empty on a full disk.
   const lock = path.join(store.directory, "launcher.json");
-  const owner = optionalJson(lock) as Partial<LockProcess> | null | undefined;
+  let owner: Partial<LockProcess> | null | undefined;
+  try {
+    owner = optionalJson(lock) as Partial<LockProcess> | null | undefined;
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    fs.unlinkSync(lock);
+  }
   if (owner !== undefined) {
     if (!owner || typeof owner !== "object" || !Number.isSafeInteger(owner.pid) || owner.pid! <= 0) throw new Error(`Invalid update launcher lock ${lock}`);
     if (lockProcessRunning(owner as LockProcess))
@@ -1375,9 +1409,7 @@ export async function runUpdatingClient(input: {
     fs.unlinkSync(lock);
   }
   const ours = currentLockProcess();
-  const fd = fs.openSync(lock, "wx", 0o600);
-  fs.writeFileSync(fd, JSON.stringify(ours));
-  fs.closeSync(fd);
+  createPrivateJson(lock, ours);
   let stopped = false;
   let child: ReturnType<typeof spawn> | undefined;
   const stop = (signal: NodeJS.Signals) => {

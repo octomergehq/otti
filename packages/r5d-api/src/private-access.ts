@@ -14,6 +14,7 @@
  */
 import fs from "node:fs";
 import os from "node:os";
+import path from "node:path";
 import { windowsFileAccess, windowsUserSid, type WindowsGrant } from "./windows-native";
 
 export type PrivateKind = "directory" | "file";
@@ -124,4 +125,22 @@ export function syncDirectory(directory: string): void {
   } finally {
     fs.closeSync(fd);
   }
+}
+
+/** Creates the private file `file` with `value`'s JSON, for a lock or an
+ * identity that must not be there yet (EEXIST when it is). One that a full
+ * disk does not take whole goes again: an empty one would stay in the way of
+ * every later start. `durable`: an fsync of the file and its directory. */
+export function createPrivateJson(file: string, value: unknown, options: { durable?: boolean } = {}): void {
+  const fd = fs.openSync(file, "wx", 0o600);
+  try {
+    fs.writeFileSync(fd, JSON.stringify(value));
+    if (options.durable) fs.fsyncSync(fd);
+  } catch (error) {
+    fs.closeSync(fd);
+    fs.rmSync(file, { force: true });
+    throw error;
+  }
+  fs.closeSync(fd);
+  if (options.durable) syncDirectory(path.dirname(file));
 }

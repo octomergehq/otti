@@ -1,7 +1,7 @@
 import net from "node:net";
 import path from "node:path";
 import { closeSync, constants, lstatSync, openSync } from "node:fs";
-import { Database } from "bun:sqlite";
+import { Database, SQLiteError } from "bun:sqlite";
 import { z } from "zod";
 import { RuntimeId } from "@ricsam/r5d-api/runtime-protocol";
 import {
@@ -12,6 +12,7 @@ import {
   FORWARD_READ_WINDOW_MAX_BYTES,
 } from "@ricsam/r5d-api/forward-stream-protocol";
 import { privateDirectory } from "../runtime/storage";
+import { unrecordedProblem, unrecordedRequestMessage } from "../runtime/store-problem";
 
 export const TCP_CONNECT_WINDOW_MS = 120_000;
 const MAX_RETAINED_STREAMS = 1024;
@@ -29,6 +30,8 @@ const IDLE_MS = 5 * 60 * 1000;
  * its retirement moves on at most this often. */
 const RETIRE_EXTENSION_INTERVAL_MS = 10_000;
 const CONNECT_TIMEOUT_MS = 10_000;
+/** How soon what the store did not take is written again. */
+const STORE_RETRY_MS = 5_000;
 const Cursor = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const Command = z.discriminatedUnion("method", [
   z
@@ -172,13 +175,16 @@ export class PersonalTcpManager {
   /** Downstream bytes all connections hold. */
   private buffered = 0;
   private expiryTimer?: ReturnType<typeof setTimeout>;
+  /** Changes of rows that the store did not take (its disk is full, say), in
+   * order: `change`. */
+  private readonly behind: Array<() => void> = [];
   private closing = false;
   /** No local socket is open. */
   get idle() {
     for (const connection of this.connections.values()) if (connection.socket) return false;
     return true;
   }
-  constructor(directory: string, private readonly authorizeConnect?: (sessionId: string, port: number) => Promise<void>, private readonly now: () => number = Date.now) {
+  constructor(private readonly directory: string, private readonly authorizeConnect?: (sessionId: string, port: number) => Promise<void>, private readonly now: () => number = Date.now) {
     privateDirectory(directory);
     const file = path.join(directory, "streams.sqlite");
     try {
@@ -220,28 +226,54 @@ export class PersonalTcpManager {
   private currentTime() {
     return Math.max(this.now(), (this.db.query("SELECT floor FROM admission_clock WHERE id=1").get() as { floor: number }).floor);
   }
+  /** Writes to the store in one transaction; false when the store does not
+   * take it. Immediate: it takes the write lock before it reads, where SQLite
+   * waits for another process's lock. It never waits when a transaction that
+   * read first turns to writing. */
+  private store(write: () => void): boolean {
+    try {
+      this.db.transaction(write).immediate();
+      return true;
+    } catch (error) {
+      if (!(error instanceof SQLiteError)) throw error;
+      return false;
+    }
+  }
+  /** Changes the row of a connection that opened, failed or closed. The
+   * sockets' and timers' callbacks do so, where a change the store does not
+   * take must not end the worker process: the connection goes on without it,
+   * and it is made again (`expire`). */
+  private change(write: () => void) {
+    this.behind.push(write);
+    if (!this.catchUp()) this.expireIn(STORE_RETRY_MS);
+  }
+  private catchUp(): boolean {
+    if (this.behind.length && !this.store(() => this.behind.forEach((write) => write()))) return false;
+    this.behind.length = 0;
+    return true;
+  }
+  private expireIn(ms: number) {
+    clearTimeout(this.expiryTimer);
+    this.expiryTimer = setTimeout(() => this.expire(), Math.max(1, ms));
+    this.expiryTimer.unref?.();
+  }
   private expire() {
     clearTimeout(this.expiryTimer);
     if (this.closing) return;
     const now = this.currentTime();
-    // Immediate: it takes the write lock before it reads, where SQLite waits
-    // for another process's lock. It never waits when a transaction that read
-    // first turns to writing.
-    const expired = this.db.transaction(() => {
-      const rows = this.db.query("SELECT id FROM streams WHERE state NOT IN ('open','connecting') AND retire_at<=?").all(now) as { id: string }[];
-      if (rows.length) this.db.query("UPDATE admission_clock SET floor=MAX(floor,?) WHERE id=1").run(now);
-      for (const { id } of rows) this.db.query("DELETE FROM streams WHERE id=?").run(id);
-      return rows;
-    }).immediate();
+    let expired: { id: string }[] = [];
+    const taken = this.catchUp() && this.store(() => {
+      expired = this.db.query("SELECT id FROM streams WHERE state NOT IN ('open','connecting') AND retire_at<=?").all(now) as { id: string }[];
+      if (expired.length) this.db.query("UPDATE admission_clock SET floor=MAX(floor,?) WHERE id=1").run(now);
+      for (const { id } of expired) this.db.query("DELETE FROM streams WHERE id=?").run(id);
+    });
+    if (!taken) return this.expireIn(STORE_RETRY_MS);
     for (const { id } of expired) {
       const connection = this.connections.get(id);
       if (connection) this.discard(connection);
     }
     const next = this.db.query("SELECT MIN(retire_at) AS deadline FROM streams WHERE state NOT IN ('open','connecting')").get() as { deadline: number | null };
-    if (next.deadline !== null) {
-      this.expiryTimer = setTimeout(() => this.expire(), Math.max(1, next.deadline - this.currentTime()));
-      this.expiryTimer.unref?.();
-    }
+    if (next.deadline !== null) this.expireIn(next.deadline - this.currentTime());
   }
   private row(sessionId: string, id: string) {
     const row = this.db.query("SELECT * FROM streams WHERE id=?").get(id) as Row | null;
@@ -315,9 +347,14 @@ export class PersonalTcpManager {
     if (createdAt + TCP_CONNECT_WINDOW_MS <= this.currentTime()) throw new PersonalTcpError("tcp_connect_expired");
     if (this.openSockets() >= MAX_OPEN_SOCKETS || (this.db.query("SELECT count(*) AS count FROM streams").get() as { count: number }).count >= MAX_RETAINED_STREAMS)
       throw new PersonalTcpError("tcp_stream_capacity");
-    this.db
-      .query("INSERT INTO streams(id,session,port,state,created_at,retire_at) VALUES(?,?,?,'connecting',?,?)")
-      .run(id, sessionId, port, createdAt, createdAt + TCP_CONNECT_WINDOW_MS);
+    try {
+      this.db
+        .query("INSERT INTO streams(id,session,port,state,created_at,retire_at) VALUES(?,?,?,'connecting',?,?)")
+        .run(id, sessionId, port, createdAt, createdAt + TCP_CONNECT_WINDOW_MS);
+    } catch (error) {
+      const problem = unrecordedProblem(error, this.directory);
+      throw problem ? new PersonalTcpError("tcp_connect_failed", unrecordedRequestMessage(problem)) : error;
+    }
     const socket = new net.Socket({ allowHalfOpen: true });
     const connection: Connection = {
       id, session: sessionId, port, createdAt, socket, connecting: null, open: false, downstream: new ByteQueue(), ended: false, failure: null,
@@ -362,12 +399,13 @@ export class PersonalTcpManager {
       connection.connecting = null;
       if (!connection.socket || connection.failure) throw new PersonalTcpError("tcp_connect_failed", connection.failure?.detail);
       connection.open = true;
-      this.db.query("UPDATE streams SET state='open' WHERE id=? AND state='connecting'").run(id);
+      this.change(() => this.db.query("UPDATE streams SET state='open' WHERE id=? AND state='connecting'").run(id));
       this.armIdle(connection);
       return { streamId: id, connected: true };
     } catch (error) {
       connection.connecting = null;
-      this.db.query("UPDATE streams SET state='unknown',retire_at=MAX(retire_at,?) WHERE id=?").run(this.currentTime() + TCP_CONNECT_WINDOW_MS, id);
+      const retireAt = this.currentTime() + TCP_CONNECT_WINDOW_MS;
+      this.change(() => this.db.query("UPDATE streams SET state='unknown',retire_at=MAX(retire_at,?) WHERE id=?").run(retireAt, id));
       this.discard(connection);
       this.expire();
       throw error;
@@ -376,7 +414,7 @@ export class PersonalTcpManager {
 
   private closeStream(sessionId: string, id: string) {
     this.row(sessionId, id);
-    this.db.query("UPDATE streams SET state='closed',eof=1 WHERE id=?").run(id);
+    this.change(() => this.db.query("UPDATE streams SET state='closed',eof=1 WHERE id=?").run(id));
     const connection = this.connections.get(id);
     if (connection) this.discard(connection);
     return { closed: true };
@@ -532,14 +570,16 @@ export class PersonalTcpManager {
     const now = this.now();
     if (now - connection.retireExtendedAt < RETIRE_EXTENSION_INTERVAL_MS) return;
     connection.retireExtendedAt = now;
-    this.db.query("UPDATE streams SET retire_at=MAX(retire_at,?) WHERE id=? AND state NOT IN ('open','connecting')").run(this.currentTime() + TCP_CONNECT_WINDOW_MS, connection.id);
+    const retireAt = this.currentTime() + TCP_CONNECT_WINDOW_MS;
+    this.change(() => this.db.query("UPDATE streams SET retire_at=MAX(retire_at,?) WHERE id=? AND state NOT IN ('open','connecting')").run(retireAt, connection.id));
     this.expire();
   }
   /** The local socket failed: the browser gets the bytes before the failure, then a reset. */
   private fail(connection: Connection, failure: Failure) {
     if (connection.failure || this.connections.get(connection.id) !== connection) return;
     connection.failure = { ...failure, afterEnd: connection.ended };
-    this.db.query("UPDATE streams SET state='unknown',retire_at=MAX(retire_at,?) WHERE id=? AND state<>'closed'").run(this.currentTime() + TCP_CONNECT_WINDOW_MS, connection.id);
+    const retireAt = this.currentTime() + TCP_CONNECT_WINDOW_MS;
+    this.change(() => this.db.query("UPDATE streams SET state='unknown',retire_at=MAX(retire_at,?) WHERE id=? AND state<>'closed'").run(retireAt, connection.id));
     connection.socket?.destroy();
     this.pump(connection);
   }
@@ -550,9 +590,12 @@ export class PersonalTcpManager {
     connection.idleTimer = null;
     // A peer may close immediately after its final output. Keep that output
     // for the browser to drain; an explicit close already discarded it.
-    this.db
-      .query("UPDATE streams SET retire_at=MAX(retire_at,CASE WHEN state='closed' THEN 0 ELSE ? END),state=CASE WHEN state='unknown' THEN state ELSE 'closed' END,eof=1 WHERE id=?")
-      .run(this.currentTime() + TCP_CONNECT_WINDOW_MS, connection.id);
+    const retireAt = this.currentTime() + TCP_CONNECT_WINDOW_MS;
+    this.change(() =>
+      this.db
+        .query("UPDATE streams SET retire_at=MAX(retire_at,CASE WHEN state='closed' THEN 0 ELSE ? END),state=CASE WHEN state='unknown' THEN state ELSE 'closed' END,eof=1 WHERE id=?")
+        .run(retireAt, connection.id),
+    );
     if (this.connections.get(connection.id) === connection) {
       // A socket that closed without ending its side cut its output short.
       if (!connection.ended && !connection.failure) connection.failure = { code: "tcp_stream_reset", detail: "The worker's connection closed before the local server ended it" };

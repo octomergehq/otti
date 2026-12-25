@@ -930,9 +930,17 @@ export function startCommandOutputUploader(options: {
     });
 
   async function tick() {
-    discover();
+    // A full disk takes no record of the runs that ended, but what is due is
+    // deleted all the same: that makes room.
+    let undiscovered: { error: unknown } | null = null;
+    try {
+      discover();
+    } catch (error) {
+      undiscovered = { error };
+    }
     if (closed || !announced) return;
     await deleteDue();
+    if (undiscovered) throw undiscovered.error;
     const until = Date.now() + UPLOAD_SLICE_MS;
     while (!closed && announced && Date.now() < until && Date.now() >= requestRetryAt) {
       if (Date.now() < paceAt) await pause(Math.min(paceAt - Date.now(), until - Date.now()));

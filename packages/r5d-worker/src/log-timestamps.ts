@@ -36,6 +36,9 @@ import fs from "node:fs";
  * console writes to the descriptors itself, so its methods are routed through
  * the streams); a crash report Bun prints itself is not. A keeper an earlier
  * release started keeps its unstamped lines until it is replaced.
+ *
+ * A log that is a file also ends none of these processes when its disk is full
+ * (`outliveFullDisk`).
  */
 export const LOG_TIMESTAMPS_VARIABLE = "OTTI_LOG_TIMESTAMPS";
 
@@ -128,6 +131,18 @@ function stampWrites(stream: NodeJS.WriteStream, now: () => Date) {
   stream.write = stamped as NodeJS.WriteStream["write"];
 }
 
+/** A line that a log file does not take (its disk is full, say) is lost, and
+ * the next ones are written once there is room. By default such a write ends
+ * the process: a worker's keeper would end with everything it runs. */
+function outliveFullDisk(stream: NodeJS.WriteStream, fd: number, probe: StreamProbe) {
+  try {
+    if (!probe.fstat(fd).isFile()) return;
+  } catch {
+    return;
+  }
+  stream.on("error", () => {});
+}
+
 /** The console methods that write: all of them but the profiler's. */
 const CONSOLE_METHODS = [
   "log",
@@ -173,8 +188,9 @@ export type LogTimestamps = {
 const INSTALLED = Symbol.for("r5d.logTimestamps");
 
 /** Starts each line this process writes to stdout and stderr with its time,
- * as OTTI_LOG_TIMESTAMPS and where each stream goes decide. Once per process: a
- * later call returns the first one's outcome. */
+ * as OTTI_LOG_TIMESTAMPS and where each stream goes decide, and lets no line a
+ * log file does not take end it. Once per process: a later call returns the
+ * first one's outcome. */
 export function stampLogLines(env: NodeJS.ProcessEnv = process.env, probe: StreamProbe = HOST, now: () => Date = () => new Date()): LogTimestamps {
   const holder = globalThis as unknown as Record<symbol, LogTimestamps | undefined>;
   const installed = holder[INSTALLED];
@@ -185,6 +201,8 @@ export function stampLogLines(env: NodeJS.ProcessEnv = process.env, probe: Strea
   const stamps = (fd: number) => setting === "on" || (setting === "auto" && timedLog(fd, env, probe) === null);
   const outcome: LogTimestamps = { setting, invalid: parsed === null ? (value ?? null) : null, stdout: stamps(1), stderr: stamps(2) };
   holder[INSTALLED] = outcome;
+  outliveFullDisk(process.stdout, 1, probe);
+  outliveFullDisk(process.stderr, 2, probe);
   if (outcome.stdout) stampWrites(process.stdout, now);
   if (outcome.stderr) stampWrites(process.stderr, now);
   if ((outcome.stdout || outcome.stderr) && process.versions.bun) routeConsole();

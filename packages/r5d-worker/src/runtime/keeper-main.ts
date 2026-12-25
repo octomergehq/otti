@@ -3,7 +3,7 @@ import { loadWindowsNative, windowsNativeProblem } from "@ricsam/r5d-api/windows
 import { stampLogLines } from "../log-timestamps";
 import { startHostExecutor } from "./daemon";
 import { ExecutorError, KEEPER_EXIT_STORE_BUSY, KeeperConfig, type KeeperFacts } from "./protocol";
-import { readPrivateJson, EXECUTOR_STORE_FORMAT } from "./storage";
+import { readPrivateJson, EXECUTOR_STORE_FORMAT, storeFailure } from "./storage";
 
 /** The personal keeper: a detached process that owns a worker's host executor
  * (its shells, PTYs, receipts and output) so that they outlive the worker
@@ -31,7 +31,7 @@ function log(line: string) {
     /* The worker whose stderr this was may be gone. */
   }
 }
-const failure = (error: unknown) => (error instanceof ExecutorError ? error.code : error instanceof Error ? error.name : "keeper_failed");
+const failure = (error: unknown) => (error instanceof ExecutorError ? error.code : storeFailure(error) ?? (error instanceof Error ? error.name : "keeper_failed"));
 const seconds = (ms: number) => `${Number((ms / 1000).toFixed(1))} s`;
 
 /** Runs the keeper until it is told to stop, is orphaned or is signalled.

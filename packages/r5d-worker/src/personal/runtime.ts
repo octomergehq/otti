@@ -14,7 +14,7 @@ import { resolveWorkerShell } from "./shell";
 import { ExecutorCredential, EXECUTOR_PTY_CAPABILITY, EXECUTOR_TERMINAL_CAPABILITY, isDefiniteStartRejection } from "../runtime/protocol";
 import { terminalsUnavailableReason } from "../runtime/pty-support";
 import { privateDirectory, readPrivateJson } from "../runtime/storage";
-import { commandLimitMessage, degradedKeeperMessage, keeperRefusalMessage, openPersonalExecutorHost, PersonalWorkerGrant, TERMINAL_LANE, terminalLimitMessage, terminalOpenPayload } from "./executor-host";
+import { commandLimitMessage, keeperRefusalMessage, openPersonalExecutorHost, PersonalWorkerGrant, TERMINAL_LANE, terminalLimitMessage, terminalOpenPayload } from "./executor-host";
 import { remoteProcessHolder } from "./remote";
 import { PersonalRunRequest } from "./run-protocol";
 import { WorkspaceAuthority, checkoutRelocation, slugRenameTransition, CHECKOUT_NOT_IN_SNAPSHOT_CODE, WORKSPACE_SYNC_STARTING_CODE, WORKSPACE_SYNC_UNAVAILABLE_CODE, workspaceSyncStarting, workspaceSyncUnavailable, workspaceSyncUnavailableReason, type WorkspaceSyncFailure } from "../runtime/workspace/authority";
@@ -31,8 +31,10 @@ import { CHECKOUT_KEPT_CODE, CHECKOUT_KEPT_DETAIL, SyncStoppedError, WorkspaceSy
 import { Inclusion, probeCaseInsensitive } from "../runtime/workspace/sync/scope";
 import { relayWorkspaceStore } from "../runtime/workspace/sync/store-client";
 import { workspacePathViolation } from "../runtime/workspace/sync/format";
+import { isDiskFailure, unrecordedProblem, unrecordedRequestMessage } from "../runtime/store-problem";
 import { WORKER_COMMAND, WORKER_LOG, workerNamed } from "../log-prefix";
 import type { WorkerRemovalProblem } from "@ricsam/r5d-api/worker-removal";
+import { WORKER_CANNOT_SAVE_CODE } from "@ricsam/r5d-api/worker-execution";
 import { installationDirectory } from "./state-paths";
 import { repairMovedState } from "./state-repair";
 import { RUN_RECORD_COMPACTION, type CommandOutputSource } from "./command-output";
@@ -193,6 +195,10 @@ export async function openPersonalWorkerRuntime(options: {
   await repairMovedState({ stateDirectory: root, installationId: grant.installationId, log });
   const host = await openPersonalExecutorHost({ root, grant, version: options.version, cliEntrypoint: options.cliEntrypoint });
   const keeper = host.keeper, renew = host.renew, installCredentials = host.installCredentials;
+  /** What a start that fails closes again, the last one opened first: left
+   * open, it would keep this process alive with the workspace locked, and the
+   * worker down. */
+  const opened: Array<() => Promise<unknown>> = [];
   try {
     const manifests = new Map<string, z.infer<typeof ApprovedWorkbench>>(), routes = new Map<string,string>(), publicationSessions = new Map<string,string>();
     /** When a request last brought each workbench row a remote URL. */
@@ -217,17 +223,26 @@ export async function openPersonalWorkerRuntime(options: {
     // One write at a time, each of the manifest as it is when the write runs,
     // so a slower earlier write never lands over a later one.
     let manifestWrite: Promise<void> = Promise.resolve();
+    /** The last write failed: the next approval makes it again. */
+    let manifestBehind = false;
     const persistManifest = () => {
       const write = async () => {
         const tmp = `${manifestFile}.${randomBytes(8).toString("hex")}.next`;
-        const handle = await fs.open(tmp, "wx", 0o600);
         try {
-          await handle.writeFile(canonicalJson([...manifests.values()]));
-          await handle.sync();
-        } finally {
-          await handle.close();
+          const handle = await fs.open(tmp, "wx", 0o600);
+          try {
+            await handle.writeFile(canonicalJson([...manifests.values()]));
+            await handle.sync();
+          } finally {
+            await handle.close();
+          }
+          await fs.rename(tmp, manifestFile);
+          manifestBehind = false;
+        } catch (error) {
+          manifestBehind = true;
+          await fs.rm(tmp, { force: true }).catch(() => undefined);
+          throw error;
         }
-        await fs.rename(tmp, manifestFile);
       };
       const next = manifestWrite.catch(() => undefined).then(write);
       manifestWrite = next;
@@ -326,6 +341,7 @@ export async function openPersonalWorkerRuntime(options: {
       workspaceSyncFailure: () => (activationFailure ? { code: activationFailure.code, ...(activationFailure.detail ? { detail: activationFailure.detail } : {}) } : null),
       log,
     });
+    opened.unshift(() => authority.release());
     // What the process whose lock this start archived left, as it recorded it:
     // its runs' receipts are read again from the keeper as they are needed.
     if (archivedLock) {
@@ -377,6 +393,7 @@ export async function openPersonalWorkerRuntime(options: {
         storage: async () => (await inventoryKnown()) === "supported" ? scopedClient({ scope: "history" }) : null,
         log,
       });
+      opened.unshift(gitChannel.close);
     } catch (error) {
       // Without the channel checkouts keep the bundle path.
       log(`git channel unavailable, project history uses bundles: ${error instanceof Error ? error.message : String(error)}`);
@@ -435,8 +452,14 @@ export async function openPersonalWorkerRuntime(options: {
         manifests.set(input.id, previous && !relocated ? { ...retained, sessionId: row.sessionId, ...(row.sharedSessionId ? { sharedSessionId: row.sharedSessionId } : {}), ...(row.baseCommitHash ? { baseCommitHash: row.baseCommitHash } : {}), ...(row.remoteUrl ? { remoteUrl: row.remoteUrl } : {}) } as z.infer<typeof ApprovedWorkbench> : row);
         // An inventory read begun before this keeps its hands off the URL (`followRemotes`).
         if (!previous || previous.remoteUrl !== row.remoteUrl) remoteSeenAt.set(input.id, performance.now());
-        await persistManifest();
+        manifestBehind = true;
       }
+      // A disk that takes nothing refuses no request for its row, which this
+      // process has: a poll or a stop of a run may be what follows.
+      if (manifestBehind)
+        await persistManifest().catch((error: unknown) => {
+          if (!isDiskFailure(error)) throw error;
+        });
       routes.set(input.sessionId,input.id);
       approvedAt.set(input.id, Date.now());
       if (row.rootProfile === "project") publicationSessions.set(row.id,input.sessionId);
@@ -1081,6 +1104,7 @@ export async function openPersonalWorkerRuntime(options: {
       }
     }
     const tcp = new PersonalTcpManager(path.join(root, "tcp"));
+    opened.unshift(() => tcp.close());
     const ownedArtifacts = new OwnedArtifactStore(workspaceRoot);
     async function workspaceStatus(identity: { userId: string; sessionId: string }) {
       const workspace = await authority.status(identity);
@@ -1094,7 +1118,7 @@ export async function openPersonalWorkerRuntime(options: {
           state: executor.degraded ? "reconciliation_required" : "ready",
           unknownRuns: executor.unknown,
           message: executor.degraded
-            ? degradedKeeperMessage(executor.hello.capabilities)
+            ? host.degradedMessage()
             : executor.unknown > 0
               ? `${executor.unknown === 1 ? "One process" : `${executor.unknown} processes`} on this worker could not be confirmed stopped; each keeps its slot until it is gone, and other commands still start.`
               : null,
@@ -1152,6 +1176,13 @@ export async function openPersonalWorkerRuntime(options: {
       if (count > 0) inUse.set(workbenchId, count);
       else inUse.delete(workbenchId);
     }
+    /** Prepares the request's checkout. A disk that takes nothing fails it with
+     * why, instead of the failure's bare code. */
+    const prepareCheckout = (identity: { userId: string; sessionId: string }) =>
+      authority.ensureHydrated(identity).catch((error: unknown) => {
+        const problem = unrecordedProblem(error, root);
+        throw problem ? new WorkspaceError(WORKER_CANNOT_SAVE_CODE, unrecordedRequestMessage(problem), true) : error;
+      });
     async function dispatchApproved(request: z.infer<typeof PersonalWorkspaceRequest>) {
       await installCredentials(request.credentials ?? []);
       const identity = { userId: grant.userId, sessionId: request.sessionId },
@@ -1177,7 +1208,7 @@ export async function openPersonalWorkerRuntime(options: {
         if (command.method === "status") return workspaceStatus(identity);
         // The publisher's own rules, run read-only for a remediation.
         if (command.method === "publicationCheck") return authority.publicationCheck(identity, PublicationCheckCommand.parse(command));
-        await authority.ensureHydrated(identity);
+        await prepareCheckout(identity);
         if (command.method === "artifactSource") {
           const metadata = await authority.metadata(identity);
           return ownedArtifacts.source(identity, command, { ...metadata, cwd: metadata.workbench.cwd });
@@ -1207,15 +1238,15 @@ export async function openPersonalWorkerRuntime(options: {
           // underneath (a storage 500 during a first-touch hydration would
           // leave the open "unknown" and the page polling a dead id).
           try {
-            await authority.ensureHydrated(identity);
+            await prepareCheckout(identity);
           } catch (error) {
             const code = error instanceof WorkspaceError ? error.code : "hydration_failed";
             // What keeps the checkout from being installed says why: a reset
             // that stopped half way (it finishes by itself), files that have
             // not arrived from the snapshot, an engine not open yet or one
             // that could not open, the server writing the account's checkouts,
-            // a read refused for a short failure inside the platform.
-            const explained = ["mirror_advanced", RESET_UNFINISHED_CODE, CHECKOUT_NOT_IN_SNAPSHOT_CODE, WORKSPACE_SYNC_STARTING_CODE, WORKSPACE_SYNC_UNAVAILABLE_CODE, "workspace_checkouts_pending"];
+            // a full disk, a read refused for a short failure inside the platform.
+            const explained = ["mirror_advanced", WORKER_CANNOT_SAVE_CODE, RESET_UNFINISHED_CODE, CHECKOUT_NOT_IN_SNAPSHOT_CODE, WORKSPACE_SYNC_STARTING_CODE, WORKSPACE_SYNC_UNAVAILABLE_CODE, "workspace_checkouts_pending"];
             const detail = error instanceof WorkspaceError && (explained.includes(code) || SHORT_PLATFORM_FAILURES.has(code)) ? `: ${error.message}` : "";
             throw new WorkspaceError(code, `Shell not opened: checkout hydration failed (${code})${detail}`, true);
           }
@@ -1306,7 +1337,7 @@ export async function openPersonalWorkerRuntime(options: {
         }
         if (command.method === "prepareBranch") return prepareBranch(identity, PrepareBranchCommand.parse(command));
         if (command.method === "releaseCarry") return { released: requireWorkspaceSync().releaseCarry(ReleaseCarryCommand.parse(command).sourceDirectory) };
-        if (command.method === "fileWrite") { await authority.ensureHydrated(identity); return authority.fileWrite(identity, command, request.remediation === true); }
+        if (command.method === "fileWrite") { await prepareCheckout(identity); return authority.fileWrite(identity, command, request.remediation === true); }
         if (command.method === "materializeArtifact") return authority.materializeArtifact(identity, command);
         if (command.method === "commit") return authority.commit(identity, command);
         if (command.method === "push") return authority.push(identity, command);
@@ -1326,7 +1357,7 @@ export async function openPersonalWorkerRuntime(options: {
       if (request.kind === "agent") {
         if (command.method === "status") return workspaceStatus(identity);
         if (command.method === "ensureHydrated") {
-          await authority.ensureHydrated(identity);
+          await prepareCheckout(identity);
           return { ready: true };
         }
         if (command.method === "publish") return authority.publish(identity);
@@ -1494,6 +1525,9 @@ export async function openPersonalWorkerRuntime(options: {
           } catch (error) {
             // A row dropped meanwhile is simply no longer reported.
             if (manifests.get(manifest.id) !== manifest) continue;
+            // Nor is one yet that the disk does not let register: it holds
+            // back no other's report, nor the processes'.
+            if (isDiskFailure(error)) continue;
             throw error;
           }
           if (manifests.get(manifest.id) !== manifest) continue;
@@ -1678,6 +1712,7 @@ export async function openPersonalWorkerRuntime(options: {
       },
     };
   } catch (error) {
+    for (const close of opened) await Promise.race([close().catch(() => undefined), new Promise((resolve) => setTimeout(resolve, 2_000))]);
     // A keeper this call started has no runs; an adopted one keeps its
     // predecessor's processes and is left running for the next attempt.
     await host.release();

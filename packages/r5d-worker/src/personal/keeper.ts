@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { KeeperIdentity } from "@ricsam/r5d-api/client-identity";
 import { HostExecutorClient } from "../runtime/client";
-import { EXECUTOR_CAPACITY_CAPABILITY, ExecutorError, KEEPER_EXIT_STORE_BUSY, KeeperConfig, type ExecutorConfig, type ExecutorStatus, type KeeperFacts } from "../runtime/protocol";
+import { EXECUTOR_CAPACITY_CAPABILITY, EXECUTOR_STORE_RECOVERY_CAPABILITY, ExecutorError, KEEPER_EXIT_STORE_BUSY, KeeperConfig, type ExecutorConfig, type ExecutorStatus, type KeeperFacts } from "../runtime/protocol";
 import { privateDirectory } from "../runtime/storage";
 import { WORKER_LOG } from "../log-prefix";
 
@@ -47,6 +47,9 @@ export function keeperAbsent(error: unknown): boolean {
 const describe = (error: unknown) =>
   error instanceof ExecutorError ? error.code : ((error as NodeJS.ErrnoException | null)?.code ?? (error instanceof Error ? error.message : String(error)));
 const liveRuns = (status: ExecutorStatus) => Object.values(status.active ?? {}).reduce((sum, count) => sum + count, 0);
+/** A keeper that ended while it started, for the reason its log gives: it
+ * could not open its store, for one. Nothing runs under it. */
+export class KeeperStartError extends Error {}
 const keeperLabel = (pid: number | null | undefined) => (pid ? `personal keeper ${pid}` : "personal keeper");
 /** A keeper's answer to `status`: its process facts and its executor hello. */
 type KeeperStatus = ExecutorStatus & { keeper: KeeperFacts };
@@ -76,7 +79,9 @@ export type PersonalKeeper = Awaited<ReturnType<typeof openPersonalKeeper>>;
  * A keeper that answers for the same installation and worker is adopted when
  * it runs this release, or when it still has live runs whatever its release:
  * its processes are never interrupted for an update. An idle keeper of another
- * release, or an idle degraded one, is asked to shut down and is replaced.
+ * release, or an idle degraded one that does not get over it by itself, is
+ * asked to shut down and is replaced; one that still has ended runs to save is
+ * not idle.
  * Nothing listening means a fresh keeper. A keeper that listens but does not
  * answer this worker is an error; its state is never deleted. */
 export async function openPersonalKeeper(options: PersonalKeeperOptions) {
@@ -249,7 +254,7 @@ export async function openPersonalKeeper(options: PersonalKeeperOptions) {
         await delay(250);
         continue;
       }
-      throw new Error(
+      throw new KeeperStartError(
         `The personal keeper exited during startup (${ended?.error ?? (ended?.signal ? `signal ${ended.signal}` : `code ${ended?.code}`)}); its reason is logged above`,
       );
     }
@@ -261,12 +266,17 @@ export async function openPersonalKeeper(options: PersonalKeeperOptions) {
     capabilities: readonly string[] = [],
     // Its lanes as its latest status reported them.
     lanes: KeeperLanes | null = null,
+    // Whether it refuses every start, and why its store fails (`status`).
+    degraded = false,
+    storeFailure: ExecutorStatus["storeFailure"],
     // When it last answered a status (this process's clock).
     answeredAt = Date.now(),
     adopted = false,
     detached = false;
   const observe = (status: ExecutorStatus) => {
     answeredAt = Date.now();
+    degraded = status.degraded;
+    storeFailure = status.storeFailure;
     lanes = {
       capacity: { ...status.capacity },
       active: { ...status.active },
@@ -297,8 +307,9 @@ export async function openPersonalKeeper(options: PersonalKeeperOptions) {
     const current = existing.keeper;
     if (!current)
       throw new Error(`The executor on ${socketPath} is not a personal keeper (another worker process may still run it); stop it before starting this worker`);
-    const live = liveRuns(existing);
-    if (live > 0 || (current.version === config.version && !existing.degraded)) {
+    const live = liveRuns(existing), unsaved = existing.storeFailure?.unsaved ?? 0;
+    const recovers = existing.hello.capabilities.includes(EXECUTOR_STORE_RECOVERY_CAPABILITY);
+    if (live > 0 || unsaved > 0 || (current.version === config.version && (!existing.degraded || recovers))) {
       facts = current;
       protocol = existing.hello.protocol;
       capabilities = [...existing.hello.capabilities];
@@ -307,7 +318,7 @@ export async function openPersonalKeeper(options: PersonalKeeperOptions) {
       if (current.version !== config.version)
         log(`adopted ${keeperLabel(current.pid)} of release ${current.version} with ${live} live run(s); a later start replaces it once idle`);
       else log(`adopted ${keeperLabel(current.pid)} with ${live} live run(s)`);
-      if (existing.degraded) log(`${keeperLabel(current.pid)} is degraded: it refuses new runs until it is replaced while idle`);
+      if (existing.degraded) log(`${keeperLabel(current.pid)} is degraded: its store failed${existing.storeFailure ? ` (${existing.storeFailure.code})` : ""}, and it refuses new runs until ${recovers ? "it works again" : "it is replaced while idle"}`);
       // A current keeper keeps working beside them: each holds its slot.
       else if (existing.unknown && existing.unresolved)
         log(`${keeperLabel(current.pid)} has ${existing.unknown} run(s) whose processes could not be confirmed stopped; each holds its slot until they are gone`);
@@ -420,6 +431,16 @@ export async function openPersonalKeeper(options: PersonalKeeperOptions) {
     get liveRuns(): number | null {
       return lanes ? Object.values(lanes.active ?? {}).reduce((sum, count) => sum + count, 0) : null;
     },
+    /** Whether it refuses every start, by its latest status: its store failed
+     * (an earlier release's also while a run is unresolved). */
+    get degraded(): boolean {
+      return degraded;
+    },
+    /** Why its store takes no writes and since when, where it says so
+     * (`host-store-recovery-v1`). */
+    get storeFailure(): ExecutorStatus["storeFailure"] {
+      return storeFailure;
+    },
     /** When the keeper last answered its heartbeat (`Date.now()` of this
      * process): a keeper that stops answering for minutes is stalled
      * (executor-host.ts, keeper generations). */
@@ -438,11 +459,17 @@ export async function openPersonalKeeper(options: PersonalKeeperOptions) {
       if (lanes) lanes = { ...lanes, capacity: { ...lanes.capacity, ...result.capacity } };
       return true;
     },
-    status: () => statusOf(),
-    /** No run is live in the keeper; false when that cannot be established. */
+    async status(): Promise<ExecutorStatus> {
+      const status = await statusOf();
+      observe(status);
+      return status;
+    },
+    /** No run is live in the keeper, and none that ended waits to be saved;
+     * false when that cannot be established. */
     async idle(): Promise<boolean> {
       try {
-        return liveRuns(await statusOf()) === 0;
+        const status = await statusOf();
+        return liveRuns(status) === 0 && !status.storeFailure?.unsaved;
       } catch {
         return false;
       }

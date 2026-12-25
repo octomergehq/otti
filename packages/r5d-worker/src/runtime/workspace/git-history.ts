@@ -301,13 +301,15 @@ async function keepHeldHistory(repo: string, before: ReadonlySet<string>) {
   const handle = await fs.open(lock, "wx", 0o600).catch(() => null);
   if (!handle) return;
   let unchanged = false;
+  // Git refuses every fetch that moves the list while its lock is there, so it
+  // goes whatever fails, such as its write on a full disk.
   try {
-    unchanged = (await shallowBoundary(repo)).join("\n") === after.join("\n");
-    if (unchanged) await handle.writeFile(kept.map((oid) => `${oid}\n`).join(""));
-  } finally {
-    await handle.close();
-  }
-  try {
+    try {
+      unchanged = (await shallowBoundary(repo)).join("\n") === after.join("\n");
+      if (unchanged) await handle.writeFile(kept.map((oid) => `${oid}\n`).join(""));
+    } finally {
+      await handle.close();
+    }
     if (!unchanged) return;
     if (kept.length) await fs.rename(lock, file);
     else await fs.rm(file, { force: true });

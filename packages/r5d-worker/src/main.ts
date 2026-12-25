@@ -8,6 +8,7 @@ import { parsePersonalWorkerOptions, personalWorkerStateDirectory, PersonalWorke
 import { WorkerSettingError } from "./personal/state-paths";
 import { MOVE_USAGE, runWorkerMove, workerStatePathsFloor } from "./personal/state-move";
 import { ClientAlreadyRunningError, installClientRelease, onStopSignals, runUpdatingClient, type ClientUpdater } from "@ricsam/r5d-api/client-update";
+import { isDiskFailure } from "./runtime/store-problem";
 import { gitStartupWarning } from "./runtime/workspace/git-version";
 import { terminalsUnavailableReason } from "./runtime/pty-support";
 import { BUN_TOO_OLD_EXIT_CODE, openLifeVestLink, START_DECLINED_EXIT_CODE, type LifeVestLink } from "./life-vest/link";
@@ -29,6 +30,8 @@ declare const __R5D_PACKAGE_VERSION__: string;
 const EXPLAINED_START_REFUSALS = new Set(["authority_busy", WORKSPACE_LOCK_UNVERIFIED_CODE, BUN_TOO_OLD_CODE]);
 /** This release's terminal helper, which an update compares the next release's terminals with. */
 const PTY_HOST = fileURLToPath(new URL("./runtime/pty-host.mjs", import.meta.url));
+/** How long a start that failed may take to end by itself. */
+const FAILED_START_EXIT_MS = 5_000;
 /** How often a worker that another process replaced says again why it serves nothing. */
 const SUPERSEDED_REMINDER_MS = 30 * 60_000;
 const USAGE =
@@ -320,6 +323,8 @@ void main().catch(async error => {
   // that runs with the same state; and a Bun too old to run the worker.
   if (error instanceof ClientConnectionError || error instanceof ClientAlreadyRunningError) console.error(`Worker startup failed: ${workerNamed(error.message)}`);
   else if (error instanceof WorkspaceError && EXPLAINED_START_REFUSALS.has(error.code)) console.error(`Worker startup failed (${error.code}): ${workerNamed(error.message)}`);
+  // One line a start on a full disk, which its life vest or service repeats.
+  else if (isDiskFailure(error)) console.error(`Worker startup failed: its disk takes no files (${(error as Error).message})`);
   else console.error("Worker startup failed", error);
   // A missing or refused credential has its own code, so a service that
   // restarts a failed worker leaves it stopped until someone signs in;
@@ -329,4 +334,7 @@ void main().catch(async error => {
     error instanceof ClientCredentialError || error instanceof WorkerSettingError ? CLIENT_CREDENTIAL_EXIT_CODE
     : error instanceof WorkspaceError && error.code === BUN_TOO_OLD_CODE ? BUN_TOO_OLD_EXIT_CODE
     : 1;
+  // Whatever a failed start left open, its process ends: its life vest starts
+  // the worker again only then.
+  setTimeout(() => process.exit(process.exitCode), FAILED_START_EXIT_MS).unref();
 });

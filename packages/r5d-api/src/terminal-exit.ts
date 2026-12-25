@@ -20,6 +20,7 @@ function terminalExitReason(reason: unknown): string | null {
     case "process_cleanup_uncertain": return "The worker could not confirm that all shell processes stopped.";
     case "admission_outcome_uncertain": return "The worker could not confirm whether the shell started.";
     case "executor_restarted_reconciliation_required": return "The shell executor restarted and could not confirm the shell's state.";
+    case "run_unreadable": return "The worker can't open the files that say how the shell ended.";
     case "executor_restarted": return "The shell executor restarted; the shell's processes had ended or were stopped.";
     case "host_restarted": return "The worker's machine restarted.";
     case "released": return "It was released after its stop could not be confirmed: its worker no longer tracks it, so it may still be running.";

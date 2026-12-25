@@ -89,9 +89,10 @@ export const KeeperIdentity = z.object({
   capabilities: z.array(z.string().max(100)).max(64).optional(),
   /** Keepers of earlier generations beside it, newest first: a worker that
    * adopted a keeper without what its release requires of one (such as
-   * `host-output-batched-v1`) while that keeper still ran processes started
-   * this one beside it for every new command, and keeps the earlier one for
-   * the processes it runs and then for their finished output. Each with its
+   * `host-output-batched-v1`) while that keeper still ran processes, or whose
+   * keeper could no longer save what it runs, started this one beside it for
+   * every new command, and keeps the earlier one for the processes it runs
+   * and then for their finished output. Each with its
    * release, its start, its live processes (null when unknown) and whether it
    * renews its authority. Absent while there is none, and from workers that
    * predate it. */

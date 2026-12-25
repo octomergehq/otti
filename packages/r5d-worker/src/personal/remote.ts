@@ -10,10 +10,11 @@ import { selectWorkerShell, shellCommandProblem, shellName, ShellName, WINDOWS_S
 import { currentLockProcess, lockProcessRunning, type LockProcess } from "@ricsam/r5d-api/client-update";
 import { WorkerStateSnapshot } from "@ricsam/r5d-api/worker-state";
 import type { WorkerRemovalProblem } from "@ricsam/r5d-api/worker-removal";
-import { ExecutorError, EXECUTOR_PTY_CAPABILITY, EXECUTOR_TERMINAL_CAPABILITY, EXECUTOR_WINDOWS_SHELLS_CAPABILITY, isDefiniteStartRejection, isStartDirectoryRefusal, ShellPayload, WINDOWS_SHELLS_UNSUPPORTED_MESSAGE, type PollResult, type ReleaseResult, type RunReceipt } from "../runtime/protocol";
+import { EXECUTOR_PTY_CAPABILITY, EXECUTOR_TERMINAL_CAPABILITY, EXECUTOR_WINDOWS_SHELLS_CAPABILITY, isDefiniteStartRejection, isStartDirectoryRefusal, ShellPayload, WINDOWS_SHELLS_UNSUPPORTED_MESSAGE, type PollResult, type ReleaseResult, type RunReceipt } from "../runtime/protocol";
 import { interactiveShellArgv } from "../runtime/shell-command";
 import { terminalsUnavailableReason } from "../runtime/pty-support";
 import { privateDirectory, renamePatiently } from "../runtime/storage";
+import { recorded, refuseUnrecordedStart } from "../runtime/store-problem";
 import { msysDrivePath } from "@ricsam/r5d-api/host-paths";
 import type { ExecutorStreamHandlers, ExecutorSubscription } from "../runtime/client";
 import { WorkspaceError } from "../runtime/workspace/contracts";
@@ -23,7 +24,7 @@ import { readAgentFile, listAgentDirectory, agentFileError } from "../runtime/wo
 import { walkDirectoryTree } from "../runtime/workspace/walk";
 import { searchDirectoryTree } from "../runtime/workspace/search";
 import { durableJson, readHostRegular, readRegular } from "../runtime/workspace/files";
-import { definiteControlRefusal, definiteReleaseRefusal, fileToolWriteRefusal } from "../runtime/workspace/authority";
+import { definiteControlRefusal, definiteReleaseRefusal, fileToolWriteRefusal, unansweredRun } from "../runtime/workspace/authority";
 import { RESERVED_ARTIFACT_ENV } from "../runtime/workspace/artifacts";
 import { isPortablePath, PORTABLE_ROOT, portablePath, refuseRetiredPortableRoot } from "../runtime/workspace/portable-paths";
 import { commandLimitMessage, keeperRefusalMessage, openPersonalExecutorHost, PersonalWorkerGrant, startDirectoryRefusalMessage, TERMINAL_LANE, terminalLimitMessage, terminalOpenPayload } from "./executor-host";
@@ -153,28 +154,38 @@ export async function openPersonalRemoteRuntime(options: {
   let ledger: Database;
   try {
     ledger = new Database(runsFile);
+    // Waits up to 5 s for a lock another connection holds for a moment (someone reading the records), as the
+    // command output ledger's connection does, rather than failing a write with SQLITE_BUSY.
+    ledger.exec(`PRAGMA busy_timeout = 5000;PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;
+    CREATE TABLE IF NOT EXISTS runs(seq INTEGER PRIMARY KEY AUTOINCREMENT, operation_id TEXT NOT NULL UNIQUE, session_id TEXT NOT NULL,
+      request_hash TEXT NOT NULL, argv TEXT NOT NULL, cwd TEXT NOT NULL, state TEXT NOT NULL, receipt TEXT,
+      started_at TEXT NOT NULL, updated_at TEXT NOT NULL, completed_at TEXT);
+    CREATE INDEX IF NOT EXISTS runs_ended ON runs(completed_at DESC, seq DESC) WHERE state IN ('completed','cancelled','unknown') AND receipt IS NOT NULL`);
   } catch (error) {
     await host.release();
     await releaseLock();
     throw error;
   }
   options.onStartupRenew?.(host.renew);
-  // Waits up to 5 s for a lock another connection holds for a moment (someone reading the records), as the
-  // command output ledger's connection does, rather than failing a write with SQLITE_BUSY.
-  ledger.exec(`PRAGMA busy_timeout = 5000;PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;
-    CREATE TABLE IF NOT EXISTS runs(seq INTEGER PRIMARY KEY AUTOINCREMENT, operation_id TEXT NOT NULL UNIQUE, session_id TEXT NOT NULL,
-      request_hash TEXT NOT NULL, argv TEXT NOT NULL, cwd TEXT NOT NULL, state TEXT NOT NULL, receipt TEXT,
-      started_at TEXT NOT NULL, updated_at TEXT NOT NULL, completed_at TEXT);
-    CREATE INDEX IF NOT EXISTS runs_ended ON runs(completed_at DESC, seq DESC) WHERE state IN ('completed','cancelled','unknown') AND receipt IS NOT NULL`);
   type RunRow = { operation_id: string; session_id: string; request_hash: string; argv: string; cwd: string; state: string; receipt: string | null; started_at: string; updated_at: string; completed_at: string | null };
   const runRow = (operationId: string) => ledger.query("SELECT * FROM runs WHERE operation_id=?").get(operationId) as RunRow | null;
-  /** A settled outcome is never replaced by a stale one. */
+  /** A settled outcome is never replaced by a stale one. A disk that takes
+   * nothing fails no read of a run: the next observation records it. */
   function recordReceipt(receipt: RunReceipt) {
     const previous = runRow(receipt.operationId);
     if (!previous || (TERMINAL_STATES.has(previous.state) && previous.receipt)) return;
     const now = new Date().toISOString(), terminal = TERMINAL_STATES.has(receipt.state);
-    ledger.query("UPDATE runs SET state=?,receipt=?,updated_at=?,completed_at=COALESCE(completed_at,?) WHERE operation_id=?")
-      .run(receipt.state, canonicalJson(receipt), now, terminal ? now : null, receipt.operationId);
+    recorded(() =>
+      ledger.query("UPDATE runs SET state=?,receipt=?,updated_at=?,completed_at=COALESCE(completed_at,?) WHERE operation_id=?")
+        .run(receipt.state, canonicalJson(receipt), now, terminal ? now : null, receipt.operationId));
+  }
+  /** Starts the keeper refused whose records are still here, since the disk
+   * did not take their deletion: they are no runs, and go with the next
+   * report. */
+  const refusedStarts = new Set<string>();
+  function forgetRefusedStarts() {
+    for (const operationId of refusedStarts)
+      if (recorded(() => ledger.query("DELETE FROM runs WHERE operation_id=?").run(operationId))) refusedStarts.delete(operationId);
   }
   const ownedArtifacts = new OwnedArtifactStore(remoteRoot);
   let closing = false, mutations = 0;
@@ -224,7 +235,8 @@ export async function openPersonalRemoteRuntime(options: {
   }
 
   async function startRun(sessionId: string, operation: z.infer<typeof OperationEnvelope>, requestHash: string, argv: string[]) {
-    const previous = runRow(operation.operationId);
+    forgetRefusedStarts();
+    const previous = refusedStarts.has(operation.operationId) ? null : runRow(operation.operationId);
     if (previous) {
       if (previous.session_id !== sessionId || previous.request_hash !== requestHash)
         throw new WorkspaceError("operation_payload_mismatch", "Run ID is already bound to another command", true);
@@ -232,8 +244,13 @@ export async function openPersonalRemoteRuntime(options: {
       return (await host.client.poll(runIdentity(sessionId, operation.operationId), 0, 0, 1)).receipt;
     }
     const now = new Date().toISOString();
-    ledger.query("INSERT INTO runs(operation_id,session_id,request_hash,argv,cwd,state,started_at,updated_at) VALUES(?,?,?,?,?,'unknown',?,?)")
-      .run(operation.operationId, sessionId, requestHash, JSON.stringify(argv.slice(0, 128).map(value => value.slice(0, 4096))), cwd, now, now);
+    try {
+      ledger.query("INSERT INTO runs(operation_id,session_id,request_hash,argv,cwd,state,started_at,updated_at) VALUES(?,?,?,?,?,'unknown',?,?)")
+        .run(operation.operationId, sessionId, requestHash, JSON.stringify(argv.slice(0, 128).map(value => value.slice(0, 4096))), cwd, now, now);
+    } catch (error) {
+      // Nothing of it was sent to the keeper.
+      throw refuseUnrecordedStart(error, root);
+    }
     for (let attempt = 0; ; attempt++) {
       try {
         const receipt = await host.client.start({ ...operation, fence: host.current.workerFence });
@@ -245,7 +262,8 @@ export async function openPersonalRemoteRuntime(options: {
         // start directory it refused admitted nothing either.
         if (!(isDefiniteStartRejection(error) || isStartDirectoryRefusal(error))) throw error;
         if (error.code !== "stale_fence" || attempt === 2) {
-          ledger.query("DELETE FROM runs WHERE operation_id=?").run(operation.operationId);
+          refusedStarts.add(operation.operationId);
+          forgetRefusedStarts();
           throw error;
         }
         await Bun.sleep(250);
@@ -534,22 +552,25 @@ export async function openPersonalRemoteRuntime(options: {
    * a long command a stop ended is among them however many shorter ones were
    * started after it. */
   async function currentState() {
+    forgetRefusedStarts();
     const rows = [
       ...(ledger.query("SELECT * FROM runs WHERE state NOT IN ('completed','cancelled','unknown') OR receipt IS NULL ORDER BY seq DESC LIMIT 1000").all() as RunRow[]),
       ...(ledger.query("SELECT * FROM runs WHERE state IN ('completed','cancelled','unknown') AND receipt IS NOT NULL ORDER BY completed_at DESC, seq DESC LIMIT 200").all() as RunRow[]),
     ];
     const processes = [];
     for (const row of rows) {
+      if (refusedStarts.has(row.operation_id)) continue;
       let receipt: RunReceipt | null = row.receipt ? JSON.parse(row.receipt) : null;
       if (!receipt || !TERMINAL_STATES.has(receipt.state)) {
         try {
           receipt = (await host.client.poll(runIdentity(row.session_id, row.operation_id), 0, 0, 1)).receipt;
           recordReceipt(receipt);
         } catch (error) {
-          if (!(error instanceof ExecutorError && error.code === "run_not_found")) throw error;
-          // Admission was never confirmed and the keeper has no such run.
-          receipt = { operationId: row.operation_id, userId: grant.userId, sessionId: row.session_id, payloadHash: row.request_hash, state: "unknown", pid: null, pty: false, lane: "general",
-            stdoutBytes: 0, stderrBytes: 0, stdinClosed: true, exitCode: null, signal: null, reason: "run_not_found" };
+          // Its admission was never confirmed and no keeper has it, or the
+          // keeper that may have it is not open: as it was last recorded then.
+          const missing = unansweredRun(error, { operationId: row.operation_id, userId: grant.userId, sessionId: row.session_id, payloadHash: row.request_hash, state: row.state });
+          if (!missing) throw error;
+          receipt = missing.reason === null && receipt ? receipt : missing;
         }
         // Deleted meanwhile (its output is with the server, command-output.ts):
         // it is no longer reported.

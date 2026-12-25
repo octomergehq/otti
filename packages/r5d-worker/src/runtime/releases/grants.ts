@@ -29,10 +29,17 @@ const grantIdentity = (grant: AdapterGrant) => ({
   role: grant.principal.role,
   tokenHash: grant.principal.tokenHash,
 });
-type Row = { id: string; grant_json: string; digest: string; state: "registered" | "retired" };
+type Row = { id: string; owner: string; release: string; grant_json: string; digest: string; state: "registered" | "retired" };
 
-/** Keeper-owned registry. Durable tombstones prevent token/owner/release rebinding after retirement. */
+/** Keeper-owned registry. Durable tombstones prevent token/owner/release rebinding after retirement.
+ * Its rows are kept in memory: every request asks it who its principal is, and the keeper is the only
+ * writer. A change counts at once and is saved when the store takes it (`save`). So a store that fails
+ * leaves what runs readable and stoppable, also for the adapter a server's new release or a worker's
+ * update brings meanwhile. */
 export class AdapterGrantRegistry {
+  private readonly rows = new Map<string, Row>();
+  /** The rows the store does not have as they are here. */
+  private readonly unsaved = new Set<string>();
   constructor(
     private readonly db: Database,
     private readonly config: ResolvedConfig,
@@ -40,7 +47,8 @@ export class AdapterGrantRegistry {
     db.exec(`CREATE TABLE IF NOT EXISTS adapter_grants (
       id TEXT PRIMARY KEY, owner TEXT NOT NULL UNIQUE, release TEXT NOT NULL UNIQUE,
       grant_json TEXT NOT NULL, digest TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('registered','retired')))`);
-    for (const row of this.rows()) {
+    for (const row of db.query("SELECT * FROM adapter_grants").all() as Row[]) {
+      this.rows.set(row.id, row);
       const written = JSON.parse(row.grant_json),
         grant = AdapterGrant.parse(written);
       // The digest covers the JSON as it was written, which for a grant an
@@ -54,20 +62,31 @@ export class AdapterGrantRegistry {
         throw new ExecutorError("grant_store_conflict");
     }
   }
-  private rows(): Row[] {
-    return this.db.query("SELECT * FROM adapter_grants").all() as Row[];
+  private change(row: Row): void {
+    this.rows.set(row.id, row);
+    this.unsaved.add(row.id);
+  }
+  /** Saves what changed; throws when the store does not take it, for the next call to save. */
+  save(): void {
+    for (const id of this.unsaved) {
+      const row = this.rows.get(id)!;
+      this.db
+        .query("INSERT INTO adapter_grants VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET grant_json=excluded.grant_json,digest=excluded.digest,state=excluded.state")
+        .run(row.id, row.owner, row.release, row.grant_json, row.digest, row.state);
+      this.unsaved.delete(id);
+    }
   }
   find(id: string): AdapterGrant | undefined {
-    const row = this.rows().find((row) => row.id === id && row.state === "registered");
-    return row ? AdapterGrant.parse(JSON.parse(row.grant_json)) : undefined;
+    const row = this.rows.get(id);
+    return row?.state === "registered" ? AdapterGrant.parse(JSON.parse(row.grant_json)) : undefined;
   }
   hasOwner(owner: string): boolean {
-    return this.rows().some(
+    return [...this.rows.values()].some(
       (row) => row.state === "registered" && AdapterGrant.parse(JSON.parse(row.grant_json)).principal.ownerId === owner,
     );
   }
   list(): AdapterRegistration[] {
-    return this.rows().map((row) => {
+    return [...this.rows.values()].map((row) => {
       const grant = AdapterGrant.parse(JSON.parse(row.grant_json));
       return {
         principalId: row.id,
@@ -106,8 +125,8 @@ export class AdapterGrantRegistry {
     )
       throw new ExecutorError("grant_scope_exceeded");
     const hash = digest(grant),
-      rows = this.rows(),
-      old = rows.find((row) => row.id === p.id);
+      rows = [...this.rows.values()],
+      old = this.rows.get(p.id);
     if (old) {
       // A tombstone is final whatever the grant now says.
       if (old.state === "retired") throw new ExecutorError("adapter_retired");
@@ -133,7 +152,7 @@ export class AdapterGrantRegistry {
         const prior = AdapterGrant.parse(JSON.parse(old.grant_json));
         if (p.ownerId !== authoritativeOwner || canonicalJson(grantIdentity(prior)) !== canonicalJson(grantIdentity(grant)))
           throw new ExecutorError("grant_identity_conflict");
-        this.db.query("UPDATE adapter_grants SET grant_json=?, digest=? WHERE id=?").run(canonicalJson(grant), hash, p.id);
+        this.change({ ...old, grant_json: canonicalJson(grant), digest: hash });
       }
       return this.list().find((r) => r.principalId === p.id)!;
     }
@@ -147,9 +166,7 @@ export class AdapterGrantRegistry {
       throw new ExecutorError("grant_identity_conflict");
     if (rows.filter((row) => row.state === "registered").length + this.config.principals.filter((p) => p.role === "adapter").length >= 2)
       throw new ExecutorError("adapter_retention_blocked");
-    this.db
-      .query("INSERT INTO adapter_grants VALUES (?,?,?,?,?,'registered')")
-      .run(p.id, p.ownerId, grant.hello.releaseId, canonicalJson(grant), hash);
+    this.change({ id: p.id, owner: p.ownerId, release: grant.hello.releaseId, grant_json: canonicalJson(grant), digest: hash, state: "registered" });
     return this.list().find((r) => r.principalId === p.id)!;
   }
   retire(controller: Principal, id: string, authoritativeOwner?: string): AdapterRegistration {
@@ -157,7 +174,7 @@ export class AdapterGrantRegistry {
     const row = this.list().find((row) => row.principalId === id);
     if (!row) throw new ExecutorError("adapter_not_found");
     if (row.ownerId === authoritativeOwner) throw new ExecutorError("adapter_is_authority");
-    this.db.query("UPDATE adapter_grants SET state='retired' WHERE id=?").run(id);
+    this.change({ ...this.rows.get(id)!, state: "retired" });
     return { ...row, state: "retired" };
   }
 }

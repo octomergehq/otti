@@ -58,6 +58,13 @@ export const DISCARD_UNSUPPORTED_MESSAGE =
   "This worker's keeper predates discarding a command's output, so nothing was deleted. It is replaced the next time the worker starts with no process running.";
 /** The most runs one `discard` names. */
 export const DISCARD_MAX_RUNS = 256;
+/** Getting over a store failure: what the keeper could not save of a run (its
+ * output, how it ended) waits in its memory, is answered from there and is
+ * saved once the store takes it, and the keeper then starts commands again
+ * by itself; `status.storeFailure` says why the store fails and since when. A
+ * keeper without this refuses every start once its store failed, until it is
+ * replaced. */
+export const EXECUTOR_STORE_RECOVERY_CAPABILITY = "host-store-recovery-v1";
 /** A native Windows keeper that runs PowerShell 7, Windows PowerShell and cmd
  * commands by their own rules (`shell-command.ts`).
  * A keeper without it would start `pwsh.exe -c …` as an ordinary program,
@@ -73,13 +80,12 @@ export const WINDOWS_SHELLS_UNSUPPORTED_MESSAGE =
  * an earlier release, which a start replaces once it is idle. */
 export const RELEASE_UNSUPPORTED_MESSAGE =
   "This worker's keeper predates releasing a run, so nothing was released. It is replaced the next time the worker starts with no process running; until then the run is released only when its processes end or a stop succeeds.";
-/** Why a keeper whose store failed refuses every start
- * (`reconciliation_required`): it could not record a run's output or final
- * receipt. A keeper with `EXECUTOR_RELEASE_CAPABILITY` refuses every start
- * for no other reason, and its reply over the socket carries only the code,
- * so the worker says this for it (`keeperRefusalMessage`). */
-export const KEEPER_STORE_FAILED_MESSAGE =
-  "This worker's keeper could not record a process's output or state (its disk may be full or failing), so it starts no new process. Processes already running are unaffected. Once none of them runs (otti ps list shows them, and otti ps stop stops one), restart the worker (a remote: stop it and start it again): it replaces the keeper as it starts.";
+/** Why a keeper whose store fails refuses every start
+ * (`reconciliation_required`): it could not record it. A keeper with
+ * `EXECUTOR_RELEASE_CAPABILITY` refuses every start for no other reason, and
+ * its reply over the socket carries only the code, so the worker says why
+ * (`storeProblemMessage`). */
+export const KEEPER_STORE_FAILED_MESSAGE = "The keeper can't save what commands print or how they end, so it starts no new command until it can.";
 /** Run lifetimes: a run lasts as long as its command. A command
  * has no runtime limit of its own (only an explicit `timeoutMs`); a lapsed
  * authority ends no run; runs end once no worker process has contacted the
@@ -392,9 +398,15 @@ export type ExecutorStatus = {
   /** Runs whose outcome is unknown (`unresolved`, all lanes). */
   unknown: number;
   /** The keeper refuses every new start (`reconciliation_required`): its
-   * store failed. An older keeper, one that reports no `unresolved`, also
-   * refuses, and reports this, while any run is unknown. */
+   * store failed, and it says so until its store works again or, without
+   * `host-store-recovery-v1`, until it is replaced. An older keeper, one that
+   * reports no `unresolved`, also refuses, and reports this, while any run is
+   * unknown. */
   degraded: boolean;
+  /** Why the store takes no writes (`storeFailureCode`), since when, and how
+   * many ended runs wait to be saved. Absent while it works, and from keepers
+   * without `host-store-recovery-v1`. */
+  storeFailure?: { code: string; since: string; unsaved: number };
   /** Per lane, the runs whose processes could not be confirmed stopped or
    * whose keeper restarted (state `unknown`), with or without a process
    * handle. Each holds its slot. Absent from older keepers. */
@@ -405,7 +417,8 @@ export type ExecutorStatus = {
   held?: Record<z.infer<typeof Lane>, number>;
   /** The receipts the store holds, settled or not: zero once every run it
    * had was forgotten (`discard` with `forget`). At most a minute old.
-   * Absent from keepers without `host-output-discard-v1`. */
+   * Absent while the store can't be read, and from keepers without
+   * `host-output-discard-v1`. */
   runs?: number;
   adapters?: AdapterRegistration[];
   keeper?: KeeperFacts;
@@ -454,6 +467,11 @@ export type RunReceipt = {
   /** The host could not list the run's session, so ending it stopped its
    * process group only. */
   cleanupScope?: "process_group";
+  /** The command waits, since then: its keeper's store takes no writes
+   * (`reason`: `ExecutorStatus.storeFailure`'s code), and the keeper holds as
+   * much of its output as it may. It goes on by itself once the store takes
+   * that. Only in answers, never recorded. */
+  outputWaiting?: { since: string; reason: string };
 };
 export type ActionReceipt = {
   actionId: string;

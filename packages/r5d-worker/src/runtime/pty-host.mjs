@@ -120,6 +120,27 @@ let terminalExited = false;
 let resizedAt = 0;
 let win32InputMode = false;
 let outputTail = "";
+/** The keeper asked for no more output for now (`PtySession.pause`). node-pty
+ * drops what is still unread 200 ms after the shell exited, so a shell that
+ * exits meanwhile ends the pause (`exitWatch`). */
+let paused = false;
+let exitWatch;
+function setPaused(value) {
+  paused = value;
+  clearInterval(exitWatch);
+  if (!paused) {
+    terminal.resume();
+    return;
+  }
+  terminal.pause();
+  exitWatch = setInterval(() => {
+    try {
+      process.kill(terminal.pid, 0);
+    } catch (error) {
+      if (error.code === "ESRCH") setPaused(false);
+    }
+  }, 50);
+}
 const send = (message) => process.stdout.write(JSON.stringify(message) + "\n");
 const input = readline.createInterface({ input: process.stdin });
 let serial = Promise.resolve();
@@ -164,7 +185,7 @@ input.on("line", (line) => {
           if (!send({ event: "data", data: data.toString("base64") })) terminal.pause();
         });
         process.stdout.on("drain", () => {
-          if (!terminalExited) terminal.resume();
+          if (!terminalExited && !paused) terminal.resume();
         });
         terminal.onExit(({ exitCode, signal }) => {
           terminalExited = true;
@@ -180,6 +201,10 @@ input.on("line", (line) => {
       if (terminalExited) return;
       if (message.method === "hangup") {
         hangUp();
+        return;
+      }
+      if (message.method === "pause" || message.method === "resume") {
+        setPaused(message.method === "pause");
         return;
       }
       try {

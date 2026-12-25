@@ -21,6 +21,9 @@ export { LIFE_VEST_VARIABLE };
 export const lifeVestDirectory = (stateDirectory: string) => path.join(stateDirectory, "life-vest");
 /** The worker's heartbeat: `WorkerHeartbeat`, rewritten every HEARTBEAT_INTERVAL_MS. */
 export const HEARTBEAT_FILE = "heartbeat.json";
+/** What the life vest writes, and replaces, beside a late heartbeat, to see
+ * whether one can be written there at all. */
+export const PROBE_FILE = "probe.json";
 /** The life vest's state: `LifeVestState`, rewritten after each revival. */
 export const STATE_FILE = "state.json";
 /** The life vest's process, as lock files name one (`LockProcess`). */
@@ -141,8 +144,8 @@ export type LifeVestLink = {
 
 /** Starts the heartbeat when this process is the worker a life vest runs (its
  * variable names an absolute directory); null for the life vest itself. A
- * heartbeat that cannot be written is skipped: the life vest then sees no
- * heartbeat, and only resumes and restarts the worker. */
+ * heartbeat that cannot be written is skipped: while none can be, the life
+ * vest only resumes the worker and starts it again after an exit. */
 export function openLifeVestLink(environment: Record<string, string | undefined> = process.env): LifeVestLink | null {
   const directory = readLaunchVariable(environment, LIFE_VEST_VARIABLE);
   if (!directory || !path.isAbsolute(directory)) return null;

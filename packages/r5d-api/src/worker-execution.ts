@@ -45,6 +45,17 @@ export const WorkerExecutionReport = z
   .strict();
 export type WorkerExecutionReport = z.infer<typeof WorkerExecutionReport>;
 
+/** The code of a request a worker refused before it did any of it, because it
+ * can't record it: its disk is full, say. The refusal's message says why. A
+ * start is refused `reconciliation_required` instead, as when the keeper can
+ * record none. */
+export const WORKER_CANNOT_SAVE_CODE = "worker_cannot_save";
+/** The code of a request about a command whose keeper can't open its files:
+ * its worker can neither read nor stop it, and doesn't know how it ended. The
+ * refusal's message says so. The process lists give it as such a command's
+ * `reason`, with the state `unknown`. */
+export const RUN_UNREADABLE_CODE = "run_unreadable";
+
 /** The report in a worker's metadata, read defensively: null when absent or malformed. */
 export function workerExecutionReport(metadata: Record<string, unknown> | null | undefined): WorkerExecutionReport | null {
   const parsed = WorkerExecutionReport.safeParse(metadata?.[WORKER_EXECUTION_METADATA_KEY]);

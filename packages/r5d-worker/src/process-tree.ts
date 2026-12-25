@@ -24,6 +24,8 @@ type TerminateProcessTreeOptions = {
   signal?: NodeJS.Signals;
   graceMs?: number;
   forceKillWaitMs?: number;
+  /** Called just before SIGKILL, on macOS and Linux. */
+  onForceKill?: () => void;
 };
 
 const processTerminations = new WeakMap<KillableSubprocess, Promise<void>>();
@@ -122,6 +124,7 @@ async function terminateProcessTreeOnce(subprocess: KillableSubprocess, options:
     return;
   }
 
+  options.onForceKill?.();
   signalPosixProcessGroup(subprocess.pid, "SIGKILL");
   if (!(await waitForPosixProcessGroupExit(subprocess.pid, forceKillWaitMs))) {
     throw new Error(`Process group ${subprocess.pid} remained active after SIGKILL`);

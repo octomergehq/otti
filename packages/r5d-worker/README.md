@@ -216,6 +216,8 @@ Workers update themselves by default. Authenticated polls check the server's exa
 verified packages into private version directories, from the npm registry the server names (npm.octomerge.dev for
 Octomerge; a server that names none leaves the worker on registry.npmjs.org, which gets no new releases).
 
+An update needs about 200 MB free on the worker's disk; with less, or while the disk is full, it waits.
+
 Once an update is ready the worker holds new shells, terminals and workspace operations back, finishes the workspace
 operations already running, and restarts into the update; a switch that cannot happen within 9 minutes is given up
 and tried again later. Running shells and terminals belong to the keeper process and move to the updated worker;

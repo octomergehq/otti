@@ -7,10 +7,12 @@ import { CLIENT_CREDENTIAL_EXIT_CODE } from "@ricsam/r5d-api/client-connection";
 import { LIFE_VEST_REVIVALS_KEPT, type LifeVestRevival } from "@ricsam/r5d-api/client-identity";
 import { launchVariableValues } from "@ricsam/r5d-api/client-launch";
 import { CLIENT_RESTART_EXIT_CODE, currentLockProcess, lockProcessRunning, onStopSignals, withoutInitialReset, type LockProcess } from "@ricsam/r5d-api/client-update";
+import { createPrivateJson } from "@ricsam/r5d-api/private-access";
 import { WORKER_MINIMUM_BUN_TEXT } from "@ricsam/r5d-api/worker-state";
 import { privateDirectory } from "../runtime/storage";
+import { isDiskFailure, lacksRoom, storeProblem, storeProblemReason } from "../runtime/store-problem";
 import { WORKER_COMMAND } from "../log-prefix";
-import { BUN_TOO_OLD_EXIT_CODE, LIFE_VEST_VARIABLE, LOCK_FILE, LifeVestState, START_DECLINED_EXIT_CODE, STATE_FILE, STOP_FILE, lifeVestDirectory, readHeartbeat, readPrivateFile, writePrivateFile, type LifeVestStop, type WorkerHeartbeat } from "./link";
+import { BUN_TOO_OLD_EXIT_CODE, HEARTBEAT_INTERVAL_MS, LIFE_VEST_VARIABLE, LOCK_FILE, LifeVestState, PROBE_FILE, START_DECLINED_EXIT_CODE, STATE_FILE, STOP_FILE, lifeVestDirectory, readHeartbeat, readPrivateFile, writePrivateFile, type LifeVestStop, type WorkerHeartbeat } from "./link";
 import { listUserProcesses, processCommandLine, type UserProcess } from "./processes";
 import type { SelfResume } from "./self-resume";
 import { stopSignalOrigin } from "./stop-origin";
@@ -35,7 +37,8 @@ import { isKeeperCommand } from "../personal/keeper-generations";
  * - **Exited.** A worker that exits by itself (a crash, a kill, a stop the
  *   life vest did not ask for, a failed start) is started again after
  *   RESTART_DELAY_MS, doubling for each quick failure up to
- *   RESTART_DELAY_MAX_MS. A worker that stopped for good (78: a refused
+ *   RESTART_DELAY_MAX_MS, or as soon as a disk that was full has room. A
+ *   worker that stopped for good (78: a refused
  *   sign-in, or its removal from the account) stops
  *   the life vest too, and so does a start its person declined (79),
  *   a start on a Bun older than the worker's minimum (80, which the life
@@ -53,7 +56,8 @@ import { isKeeperCommand } from "../personal/keeper-generations";
  *   turned for LOOP_STALL_MS while it runs, the life vest stops it (SIGTERM,
  *   then SIGKILL after HUNG_STOP_GRACE_MS; on Windows TerminateProcess, its
  *   only way to end another process, which leaves the runs with the keeper as
- *   a crash does) and starts it again. A worker with
+ *   a crash does) and starts it again. Not while the disk takes no heartbeat
+ *   (it is full, say): a late one says nothing then. A worker with
  *   a workspace that had to be killed leaves its workspace lock, which its
  *   next start archives, since the killed process provably no longer runs.
  *
@@ -65,6 +69,9 @@ import { isKeeperCommand } from "../personal/keeper-generations";
 export const LIFE_VEST_CHECK_MS = 2_000;
 /** A worker whose heartbeat timer has not run for this long hangs: its event loop is blocked. */
 const BEAT_STALL_MS = 2 * 60_000;
+/** A heartbeat later than this may not have been written: the life vest then
+ * tries to write one itself (`takesHeartbeat`). */
+const BEAT_LATE_MS = 3 * HEARTBEAT_INTERVAL_MS;
 /** A running worker whose poll loop has not turned for this long hangs. A
  * turn takes at most about half a minute (a 10 s poll, a 10 s keeper call). */
 const LOOP_STALL_MS = 10 * 60_000;
@@ -130,12 +137,7 @@ function takeLock(directory: string): () => void {
     fs.rmSync(file, { force: true });
   }
   const ours = currentLockProcess();
-  const fd = fs.openSync(file, "wx", 0o600);
-  try {
-    fs.writeFileSync(fd, JSON.stringify(ours));
-  } finally {
-    fs.closeSync(fd);
-  }
+  createPrivateJson(file, ours);
   return () => {
     try {
       const current = readPrivateFile(file) as Partial<LockProcess> | undefined;
@@ -144,6 +146,20 @@ function takeLock(directory: string): () => void {
       // Unreadable: the next start decides whether it is stale.
     }
   };
+}
+
+/** `takeLock`, once the disk takes it: a start on a full disk (an update's,
+ * which would end the worker for good here, or a service's) waits for room. */
+async function takeLockWithRoom(directory: string, role: string, log: (line: string) => void): Promise<() => void> {
+  for (let waiting = false; ; waiting = true) {
+    try {
+      return takeLock(directory);
+    } catch (error) {
+      if (!isDiskFailure(error)) throw error;
+      if (!waiting) log(`the ${role} starts once it can: ${storeProblemReason(storeProblem(directory))}`);
+      await new Promise((resolve) => setTimeout(resolve, LIFE_VEST_CHECK_MS));
+    }
+  }
 }
 
 /** Whether `entry` was running at the previous check: it was not listed then
@@ -158,7 +174,7 @@ export async function runLifeVest(options: LifeVestOptions): Promise<"restart" |
   const role = options.role;
   const directory = lifeVestDirectory(options.stateDirectory);
   privateDirectory(directory);
-  const releaseLock = takeLock(directory);
+  const releaseLock = await takeLockWithRoom(directory, role, log);
   const stateFile = path.join(directory, STATE_FILE);
 
   // What the worker reports (LifeVestIdentity): revivals outlive the restarts
@@ -269,9 +285,31 @@ export async function runLifeVest(options: LifeVestOptions): Promise<"restart" |
   const rebase = (now: number) => {
     if (watch) watch.beatAt = watch.loopAt = now;
   };
+  // Whether the disk takes a heartbeat now. While it does not (it is full,
+  // say), the last one stays, as when the worker's event loop is blocked: the
+  // worker may run all the same, and stopping it would end what it runs.
+  let untaken = false;
+  const takesHeartbeat = (heartbeat: WorkerHeartbeat) => {
+    const probe = path.join(directory, PROBE_FILE);
+    try {
+      // Twice, since a heartbeat replaces the last one: a full APFS volume
+      // still takes a small new file, and refuses to replace one.
+      for (let write = 0; write < 2; write++) writePrivateFile(probe, JSON.stringify(heartbeat));
+      fs.rmSync(probe, { force: true });
+      return true;
+    } catch (error) {
+      if (!untaken) log(`the ${role}'s heartbeat can't be written (${message(error)}): a hang of the ${role} goes unnoticed until it can`);
+      untaken = true;
+      return false;
+    }
+  };
   const watchHeartbeat = (now: number, current: Run, heartbeat: WorkerHeartbeat, entry: UserProcess | undefined) => {
     if (!watch || watch.pid !== heartbeat.pid) watch = { pid: heartbeat.pid, beat: heartbeat.beat, loop: heartbeat.loop, beatAt: now, loopAt: now };
-    if (heartbeat.beat !== watch.beat) Object.assign(watch, { beat: heartbeat.beat, beatAt: now });
+    if (heartbeat.beat !== watch.beat) {
+      Object.assign(watch, { beat: heartbeat.beat, beatAt: now });
+      if (untaken) log(`the ${role}'s heartbeat is written again`);
+      untaken = false;
+    }
     if (heartbeat.loop !== watch.loop) Object.assign(watch, { loop: heartbeat.loop, loopAt: now });
     // Stopped (resumed above) or exiting: its heartbeat says nothing.
     if (entry?.state !== "running") {
@@ -290,6 +328,7 @@ export async function runLifeVest(options: LifeVestOptions): Promise<"restart" |
       }
       return;
     }
+    if (now - watch.beatAt >= BEAT_LATE_MS && !takesHeartbeat(heartbeat)) return rebase(now);
     const beatStalled = now - watch.beatAt >= BEAT_STALL_MS;
     const loopStalled = heartbeat.phase === "running" && heartbeat.loop !== null && now - watch.loopAt >= LOOP_STALL_MS;
     if (!beatStalled && !loopStalled) return;
@@ -361,15 +400,18 @@ export async function runLifeVest(options: LifeVestOptions): Promise<"restart" |
   };
   const timer = setInterval(() => void check(), LIFE_VEST_CHECK_MS);
 
-  const pause = (ms: number) =>
+  /** Waits `ms`, or until a stop, or until `over` is true (asked at every check). */
+  const pause = (ms: number, over?: () => boolean) =>
     new Promise<void>((resolve) => {
       if (stopping) return resolve();
       const done = () => {
         clearTimeout(timeout);
+        clearInterval(asking);
         wake = null;
         resolve();
       };
       const timeout = setTimeout(done, ms);
+      const asking = over && setInterval(() => over() && done(), LIFE_VEST_CHECK_MS);
       wake = done;
     });
   const start = (first: boolean): Run => {
@@ -457,8 +499,10 @@ export async function runLifeVest(options: LifeVestOptions): Promise<"restart" |
       const delay = Math.min(RESTART_DELAY_MAX_MS, RESTART_DELAY_MS * 2 ** failures);
       failures += 1;
       record(current.hung ? { reason: "hung", processes: null, exitCode: ended.code, signal: ended.signal, killed: current.killed } : { reason: "exited", processes: null, exitCode: ended.code, signal: ended.signal, killed: null });
-      log(`the ${role} (PID ${current.pid}) ${current.hung ? `${describeExit(ended)} after it hung` : describeExit(ended)}; starting it again in ${seconds(delay)}`);
-      await pause(delay);
+      // On a full disk it can't start: it does as soon as there is room.
+      const problem = storeProblem(directory), full = lacksRoom(problem);
+      log(`the ${role} (PID ${current.pid}) ${current.hung ? `${describeExit(ended)} after it hung` : describeExit(ended)}; starting it again in ${seconds(delay)}${full ? `, or once there is room: ${storeProblemReason(problem)}` : ""}`);
+      await pause(delay, full ? () => !lacksRoom(storeProblem(directory)) : undefined);
     }
   } finally {
     clearInterval(timer);

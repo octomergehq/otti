@@ -4,7 +4,7 @@ import { reportCliError, createWorkerTelemetryQueue, personalActionTelemetry } f
 import path from "node:path";
 import { RESET_UNFINISHED_CODE, WORKER_BOOT_REPLACED_CODE, WORKER_CHECKOUT_INVENTORY_CAPABILITY, WORKER_RESTORE_LABEL_CAPABILITY, WORKER_HISTORY_PUBLICATION_CAPABILITY, WORKER_PUBLICATION_CAPABILITY, WORKER_PUBLICATION_METADATA_KEY, WORKER_REMEDIATION_EVIDENCE_CAPABILITY, WORKER_REPLACES_BOOT_METADATA_KEY, WORKER_STATE_INTERVAL_MS, WORKER_WORKSPACE_SNAPSHOTS_CAPABILITY, WORKER_WORKSPACE_SNAPSHOTS_ONLY_CAPABILITY, WorkerWorkspaceAnnouncement, type WorkerPublicationState, type WorkerStateReport } from "@ricsam/r5d-api/worker-state";
 import { WORKER_COMMAND_SLOTS_CAPABILITY, WORKER_LOAD_METADATA_KEY, type WorkerLoadReport } from "@ricsam/r5d-api/worker-capacity";
-import { WORKER_EXECUTION_METADATA_KEY, WORKER_EXECUTION_REPORT_CAPABILITY, WORKER_NOT_TAKING_WORK_AFTER_MS, type WorkerExecutionReport } from "@ricsam/r5d-api/worker-execution";
+import { WORKER_CANNOT_SAVE_CODE, WORKER_EXECUTION_METADATA_KEY, WORKER_EXECUTION_REPORT_CAPABILITY, WORKER_NOT_TAKING_WORK_AFTER_MS, type WorkerExecutionReport } from "@ricsam/r5d-api/worker-execution";
 import { WORKER_DATA_DIRECTORY_METADATA_KEY, WORKER_REMOVAL_CAPABILITY, WORKER_REMOVAL_PROBLEMS_SHOWN, WORKER_SHUTDOWN_CAPABILITY, WorkerRemovalRequest, WorkerRemovalResult, type WorkerRemovalReport } from "@ricsam/r5d-api/worker-removal";
 import { REMOTE_ACCESS, type RemoteAccess } from "@ricsam/r5d-api/credential-scopes";
 import os from "node:os";
@@ -26,6 +26,7 @@ import { personalExecutorSocketPath } from "./executor-host";
 import { inWindowsKeeperFolder, prepareWindowsKeeperFolder } from "./keeper-socket";
 import { deleteWorkerData, interruptedRemoval, REMOVAL_MARKER, writeRemovalMarker, type DataDeletion, type RemovalMarker } from "./removal";
 import { FRONT_DOOR_UPDATE_COMMANDS, installCliUpdate, R5D_UPDATE_COMMANDS } from "../cli-update";
+import { lacksRoom, recorded, storeProblem, storeProblemMessage, storeProblemReason, unrecordedProblem, unrecordedRequestMessage } from "../runtime/store-problem";
 import { WorkspaceError } from "../runtime/workspace/contracts";
 import { ARCHIVE_WORKSPACE_LOCK_OPTION } from "../runtime/workspace/lock";
 import { WORKER_FILE_RANGES_CAPABILITY } from "../runtime/workspace/file-range";
@@ -33,7 +34,7 @@ import { askAboutWorkspaceLocks, canAskInTerminal } from "./lock-question";
 import { formatBytes, formatCount, isStorageCapacityCode, STORAGE_REFUSAL_CODES, StorageRefusalDetail, StorageRefusalError, storageRefusal } from "../runtime/workspace/storage-refusals";
 import { ARTIFACT_ZSTD_SUPPORTED } from "../runtime/workspace/artifacts";
 import { PersonalActionScheduler, type PersonalQueuedAction } from "./action-scheduler";
-import { personalActionClass, isTransientPersonalAction } from "./action-class";
+import { isPersonalStart, personalActionClass, isTransientPersonalAction } from "./action-class";
 import { resolvePersonalCliEntrypoint } from "./cli-entrypoint";
 import { startTerminalStream } from "./terminal-stream";
 import { TERMINAL_STREAM_CAPABILITY } from "./terminal-stream-protocol";
@@ -46,6 +47,7 @@ import { startWorkerToolsCheck } from "./tools";
 import { bunStartupRefusal, runningBun } from "./bun-version";
 import { prepareHostLoad, sampleHostLoad } from "./host-load";
 import { CLIENT_CUTOVER_CAPABILITY, CLIENT_REGISTRY_CAPABILITY, clientPackageRegistry, GIT_BRANCH_NAMES_CAPABILITY, GIT_REMOTES_CAPABILITY, HTTPS_REMOTES_CAPABILITY, PROJECT_RENAMES_CAPABILITY, PROJECT_SLUGS_CAPABILITY, SSH_HOST_ALIASES_CAPABILITY, type ClientUpdater } from "@ricsam/r5d-api/client-update";
+import { createPrivateJson } from "@ricsam/r5d-api/private-access";
 import { credentialSwapNotice, swapEarlierFormatCredential } from "@ricsam/r5d-api/client-login";
 import { ClientConnectionError, ClientCredentialError, PERSONAL_LABEL_HELD, PERSONAL_RESOURCE_ALREADY_LIVE, clientConfigUsesNewName, clientConfigValues, defaultClientConfigPath, missingClientCredentialMessage, refusedClientCredentialMessage, resolveClientConnection, type ClientCredential } from "@ricsam/r5d-api/client-connection";
 import { clientCommandName, currentClientLaunch, reportedClientLaunch } from "@ricsam/r5d-api/client-launch";
@@ -552,6 +554,11 @@ const preparationRequest = (request: unknown) => {
   const value = request as { kind?: unknown; command?: { method?: unknown } } | null;
   return value?.kind === "agent" && value.command?.method === "ensureHydrated";
 };
+/** A durable action that begun twice does nothing more than once: a read, a
+ * run's control (the keeper knows it by its ID), a checkout's preparation, and
+ * this worker's removal, which is answered again until the server has it. */
+const repeatableRequest = (request: unknown) =>
+  personalActionClass(request) !== "mutation" || preparationRequest(request) || (request as { kind?: unknown } | null)?.kind === "remove";
 /** What a read or a run control gets from the keeper when the executor's
  * authority rotated while it ran: a release handoff no longer waits for them.
  * The keeper checks the fence and the principal before any effect, so
@@ -765,13 +772,7 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     identity = { resourceId: `worker-${randomUUID()}`, instanceId: `host-${randomUUID()}` };
-    const handle = await fs.open(identityFile, "wx", 0o600);
-    try {
-      await handle.writeFile(canonicalJson(identity));
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
+    createPrivateJson(identityFile, identity, { durable: true });
   }
   const endpoint = `/api/personal/resources/worker/${encodeURIComponent(identity.resourceId)}`;
   /** `signal` (the stop) may cancel the request: it then throws
@@ -1272,6 +1273,18 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
   const adoptsKeeper = () => !!updates && (options.targetAdoptsKeeper ?? stagedReleaseAdoptsKeeper)(updates);
   // After a drain that could not switch in time, the next one waits.
   let drainRetryAt = 0;
+  /** Whether a staged update may be applied now. It restarts this worker,
+   * whose next start has to write (its locks, its records) and might fail on a
+   * disk without room: the update waits then, which the log says once, and this
+   * process goes on serving what runs. */
+  let heldUpdate: string | undefined;
+  const updateFits = (): boolean => {
+    if (!updates?.ready) return false;
+    const problem = storeProblem(root), held = lacksRoom(problem) ? updates.stagedVersion : undefined;
+    if (held && held !== heldUpdate) log(`update ${held} waits for room: ${storeProblemReason(problem)}, and the worker might not start again on it`);
+    heldUpdate = held;
+    return !held;
+  };
   let stateDirty = true, stateStartedAt = 0, stateSequence = 0, stateSent = 0;
   let stateReport: ReturnType<typeof WorkerStateReport.parse> | undefined, stateCollection: Promise<void> | undefined;
   function collectState() {
@@ -1306,7 +1319,8 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
       return ids;
     },
     retired: async ids => (await request<{ retiredIds: string[] }>(`${endpoint}/retire`, { instanceId: identity.instanceId, ids }, undefined, halt.signal)).retiredIds,
-    remove: id => { activeLedger.query("DELETE FROM actions WHERE id=?").run(id); },
+    // What the disk does not take now is retired again later.
+    remove: id => { recorded(() => activeLedger.query("DELETE FROM actions WHERE id=?").run(id)); },
   });
   let lastReceiptReconciliation = 0, lastLedgerCompaction = Date.now();
   async function action(input: { id: string; requestHash: string; transient?: boolean; request: unknown }) {
@@ -1338,6 +1352,23 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
       throw error;
     }
   }
+  /** Records an action before it begins, so that it is not begun again as if
+   * for the first time. When the disk takes no record, one that may be repeated
+   * goes on without (`repeatableRequest`), and any other is refused with why:
+   * nothing of it began, and it does not wait at the server for room. */
+  function recordAction(input: { id: string; requestHash: string; request: unknown }): WorkspaceError | null {
+    try {
+      activeLedger.query("INSERT INTO actions VALUES(?,?,'pending',NULL)").run(input.id, input.requestHash);
+      return null;
+    } catch (error) {
+      const problem = unrecordedProblem(error, root);
+      if (!problem) throw error;
+      if (repeatableRequest(input.request)) return null;
+      return isPersonalStart(input.request)
+        ? new WorkspaceError("reconciliation_required", storeProblemMessage(problem, true), true)
+        : new WorkspaceError(WORKER_CANNOT_SAVE_CODE, unrecordedRequestMessage(problem), true);
+    }
+  }
   async function durableAction(input: { id: string; requestHash: string; request: unknown }): Promise<boolean> {
     const previous = activeLedger.query("SELECT * FROM actions WHERE id=?").get(input.id) as {
       hash: string;
@@ -1352,8 +1383,9 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     let state = previous?.state,
       result = previous?.result ? JSON.parse(previous.result) : undefined;
     if (!previous || state === "pending") {
-      if (!previous) activeLedger.query("INSERT INTO actions VALUES(?,?,'pending',NULL)").run(input.id, input.requestHash);
+      const refusal = previous ? null : recordAction(input);
       try {
+        if (refusal) throw refusal;
         if (kind === "update-clis") {
           const update = CliUpdateRequest.safeParse(input.request);
           if (!update.success || update.data.userId !== grant.userId || !/^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/.test(update.data.command.version))
@@ -1401,7 +1433,9 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
       // deduplicates controls by action id), whereas a failure caused by this
       // process closing underneath them would be reported as their outcome.
       if (switching && personalActionClass(input.request) !== "mutation") return false;
-      activeLedger.query("UPDATE actions SET state=?,result=? WHERE id=?").run(state, canonicalJson(result), input.id);
+      // The server gets the result all the same when the disk does not take it:
+      // offered again, the action would be done a second time.
+      recorded(() => activeLedger.query("UPDATE actions SET state=?,result=? WHERE id=?").run(state!, canonicalJson(result), input.id));
     }
     if (switching && personalActionClass(input.request) !== "mutation") return false;
     const acknowledge = () => request<{ retired?: boolean }>(`${endpoint}/ack`, { instanceId: identity.instanceId, id: input.id, requestHash: input.requestHash, state, result });
@@ -1755,13 +1789,14 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
       // wait for the successor, everything else is still answered here. An
       // activation that the operator approved to end this worker's shells
       // (a cutover that replaces the keeper) does not hand them over.
-      if (!drain && updates?.ready && Date.now() >= drainRetryAt && adoptsKeeper() && !updates.activationTerminatesShells) {
+      const fits = updateFits();
+      if (!drain && fits && updates && Date.now() >= drainRetryAt && adoptsKeeper() && !updates.activationTerminatesShells) {
         drain = { id: randomUUID(), kind: "update", targetVersion: updates.stagedVersion!, startedAt: Date.now(), phase: "draining" };
         telemetry.emit("personal_worker_update", { targetVersion: drain.targetVersion, drainPhase: "draining" });
         log(`update ${drain.targetVersion} ready; draining: new shells and workspace operations wait for the updated worker, running processes move to it`);
-      } else if (drain && !updates?.ready) {
+      } else if (drain && !fits) {
         telemetry.emit("personal_worker_drain", { drainPhase: "cancelled", targetVersion: drain.targetVersion, durationMs: Date.now() - drain.startedAt });
-        log("staged update withdrawn or stale; drain cancelled");
+        log(updates?.ready ? "drain cancelled" : "staged update withdrawn or stale; drain cancelled");
         drain = null;
       } else if (drain && Date.now() - drain.startedAt >= DRAIN_MAX_MS) {
         telemetry.emit("personal_worker_drain", { drainPhase: "expired", targetVersion: drain.targetVersion, durationMs: Date.now() - drain.startedAt });
@@ -1899,7 +1934,7 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
           await switchOver();
           break;
         }
-      } else if (!stopped && updates?.ready && (updates.activationTerminatesShells || !adoptsKeeper())) {
+      } else if (!stopped && updates && updateFits() && (updates.activationTerminatesShells || !adoptsKeeper())) {
         // A target that cannot adopt the keeper (a rollback to a release
         // without one) is applied the old way, once no process runs. Reads
         // still never hold it. An operator-approved cutover activation that

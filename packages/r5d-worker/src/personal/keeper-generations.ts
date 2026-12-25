@@ -3,10 +3,12 @@ import { randomBytes } from "node:crypto";
 import { closeSync, fsyncSync, openSync, rmSync, writeFileSync } from "node:fs";
 import { z } from "zod";
 import { syncDirectory } from "@ricsam/r5d-api/private-access";
+import { RUN_UNREADABLE_CODE } from "@ricsam/r5d-api/worker-execution";
 import type { OperationEnvelope } from "@ricsam/r5d-api/runtime-protocol";
 import type { ExecutorStreamHandlers, HostExecutorClient } from "../runtime/client";
-import { EXECUTOR_DISCARD_CAPABILITY, EXECUTOR_OUTPUT_BATCHED_CAPABILITY, ExecutorError, type DiscardResult, type RunIdentity, type StopReason } from "../runtime/protocol";
+import { EXECUTOR_DISCARD_CAPABILITY, EXECUTOR_OUTPUT_BATCHED_CAPABILITY, EXECUTOR_STORE_RECOVERY_CAPABILITY, ExecutorError, isDefiniteStartRejection, type DiscardResult, type RunIdentity, type RunReceipt, type StopReason } from "../runtime/protocol";
 import { readPrivateJson, renamePatiently } from "../runtime/storage";
+import { WorkspaceError } from "../runtime/workspace/contracts";
 
 /**
  * Keeper generations (runtime/README.md, "Keeper generations").
@@ -23,6 +25,11 @@ import { readPrivateJson, renamePatiently } from "../runtime/storage";
  * release in that same directory, which answers for its finished runs (their
  * receipts and output) for as long as the worker runs.
  *
+ * A keeper that can't record what it runs, since its store fails and stays
+ * so, starts nothing new. It gets a successor the same way, at a start of the
+ * worker or while it runs, and keeps the processes it has (executor-host.ts,
+ * `replaceFailingKeeper`).
+ *
  * `<root>/executor` is the first generation and a successor is
  * `<root>/executor-<n>`. `<root>/executor-generations.json` names the current
  * one and the earlier ones the worker still keeps, newest first; without it,
@@ -35,11 +42,12 @@ import { readPrivateJson, renamePatiently } from "../runtime/storage";
 
 /** What this release requires of the keeper it gives new runs: an adopted
  * keeper without one of these, which still has live runs, gets a successor.
- * Output that never holds up the keeper (`host-output-batched-v1`), and
- * output the worker can delete once its server keeps it
- * (`host-output-discard-v1`): a keeper without it would keep every new run's
- * output for as long as it is never idle. */
-export const REQUIRED_KEEPER_CAPABILITIES: readonly string[] = [EXECUTOR_OUTPUT_BATCHED_CAPABILITY, EXECUTOR_DISCARD_CAPABILITY];
+ * Output that never holds up the keeper (`host-output-batched-v1`); output
+ * the worker can delete once its server keeps it (`host-output-discard-v1`): a
+ * keeper without it would keep every new run's output for as long as it is
+ * never idle; and a store that may fail (`host-store-recovery-v1`): on a full
+ * disk, a keeper without it ends what prints and starts nothing again. */
+export const REQUIRED_KEEPER_CAPABILITIES: readonly string[] = [EXECUTOR_OUTPUT_BATCHED_CAPABILITY, EXECUTOR_DISCARD_CAPABILITY, EXECUTOR_STORE_RECOVERY_CAPABILITY];
 /** The capabilities a keeper lacks of those, by its executor hello. */
 export const missingKeeperCapabilities = (capabilities: readonly string[]) =>
   REQUIRED_KEEPER_CAPABILITIES.filter((capability) => !capabilities.includes(capability));
@@ -120,6 +128,19 @@ const runNotFound = (error: unknown) => error instanceof ExecutorError && error.
  * its keeper took this process's authority, and a wait for that (null when
  * it does not come in time). */
 export type EarlierKeeperRoute = { client(): HostExecutorClient | null; ready(): Promise<HostExecutorClient | null> };
+/** The earlier generations that are not open: `none`; ones that may answer
+ * soon (`unanswered`: a keeper that listens and does not answer, or one that
+ * is being replaced); or only ones whose keeper ended as it started, since it
+ * can't open its store (`unreadable`). */
+export type UnopenedGenerations = "none" | "unanswered" | "unreadable";
+/** What a request about a run is refused with when its keeper can't open its
+ * store: nothing of the request was done. */
+const unreadableRun = () =>
+  new WorkspaceError(
+    RUN_UNREADABLE_CODE,
+    "This worker can't read or stop this command now: the keeper that ran it can't open its files, which may be damaged. So it isn't known how the command ended. The worker tries to open them again by itself, at least every 30 minutes.",
+    true,
+  );
 
 /**
  * The executor client of a worker with more than one keeper generation, for
@@ -134,17 +155,26 @@ export type EarlierKeeperRoute = { client(): HostExecutorClient | null; ready():
  * as unknown), so it is given only when every generation said so. While an
  * earlier generation cannot be asked (its keeper has not taken this
  * process's authority yet, as just after a start, or it is not open), the
- * answer is `executor_unavailable` instead: nothing was sent, try again.
+ * answer is `executor_unavailable` instead: nothing was sent, try again. When
+ * only generations whose keeper ends as it starts could not be asked, it is
+ * `run_unreadable`, definitely: asking again soon changes nothing.
  */
 export class RoutedExecutorClient {
-  constructor(private readonly routes: () => { current: HostExecutorClient; previous: readonly EarlierKeeperRoute[]; complete: boolean }) {}
+  constructor(
+    private readonly routes: () => { current: HostExecutorClient; previous: readonly EarlierKeeperRoute[]; unopened: UnopenedGenerations },
+    /** The current keeper refused a start because its store fails, before it
+     * admitted anything. Returns once a keeper takes new runs again (the same
+     * one, or a successor), and throws the refusal to answer while none does,
+     * or when the keeper that did (`refusals` before) refused it too. */
+    private readonly recover: (refusal: ExecutorError, refusals: number) => Promise<void>,
+  ) {}
   private async route<T>(call: (client: HostExecutorClient) => Promise<T>): Promise<T> {
-    const { current, previous, complete } = this.routes();
+    const { current, previous, unopened } = this.routes();
     try {
       return await call(current);
     } catch (error) {
-      if (!runNotFound(error) || (!previous.length && complete)) throw error;
-      let unsure = !complete;
+      if (!runNotFound(error) || (!previous.length && unopened === "none")) throw error;
+      let unsure = unopened === "unanswered";
       for (const route of previous) {
         const client = route.client() ?? (await route.ready());
         if (!client) {
@@ -158,11 +188,19 @@ export class RoutedExecutorClient {
         }
       }
       if (unsure) throw new ExecutorError("executor_unavailable", "An earlier keeper of this worker, which may hold this run, does not answer yet; nothing was sent to it");
-      throw error;
+      throw unopened === "unreadable" ? unreadableRun() : error;
     }
   }
-  start(operation: OperationEnvelope) {
-    return this.routes().current.start(operation);
+  async start(operation: OperationEnvelope): Promise<RunReceipt> {
+    for (let refusals = 0; ; refusals++) {
+      try {
+        return await this.routes().current.start(operation);
+      } catch (error) {
+        // Nothing was admitted: the same start may go to another keeper.
+        if (!isDefiniteStartRejection(error) || error.code !== "reconciliation_required") throw error;
+        await this.recover(error, refusals);
+      }
+    }
   }
   poll(run: RunIdentity, stdoutOffset = 0, stderrOffset = 0, maxBytes = 32768, options: { attach?: boolean; ordered?: boolean; tail?: boolean } = {}) {
     return this.route((client) => client.poll(run, stdoutOffset, stderrOffset, maxBytes, options));
@@ -198,11 +236,11 @@ export class RoutedExecutorClient {
    * failure fails the call.
    */
   async discard(runs: RunIdentity[], forget: boolean): Promise<DiscardResult> {
-    const { current, previous, complete } = this.routes();
+    const { current, previous, unopened } = this.routes();
     const result: Required<DiscardResult> = { discarded: [], missing: [], refused: [], unanswered: [] };
     let left = runs;
     // Why a generation was not asked, when one was not.
-    const skipped: { reason: "unavailable" | "unsupported" | null } = { reason: complete ? null : "unavailable" };
+    const skipped: { reason: "unavailable" | "unsupported" | null } = { reason: unopened === "none" ? null : "unavailable" };
     const ask = async (client: HostExecutorClient, own: boolean) => {
       let answer: DiscardResult;
       try {

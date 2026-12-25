@@ -7,12 +7,15 @@ import { AGENT_COMMAND_DIRECTORIES, type KeeperIdentity } from "@ricsam/r5d-api/
 import { CommandSlots, DEFAULT_COMMAND_SLOTS } from "@ricsam/r5d-api/worker-capacity";
 import { HostExecutorClient } from "../runtime/client";
 import { tokenHash } from "../runtime/executor";
-import { EXECUTOR_CAPABILITY, EXECUTOR_CAPACITY_CAPABILITY, EXECUTOR_PIPE_TERMINAL_CAPABILITY, EXECUTOR_RELEASE_CAPABILITY, ExecutorCredential, ExecutorError, KEEPER_STORE_FAILED_MESSAGE, type AdapterGrant, type ExecutorStatus } from "../runtime/protocol";
+import { EXECUTOR_CAPABILITY, EXECUTOR_CAPACITY_CAPABILITY, EXECUTOR_PIPE_TERMINAL_CAPABILITY, EXECUTOR_RELEASE_CAPABILITY, EXECUTOR_STORE_RECOVERY_CAPABILITY, ExecutorCredential, ExecutorError, type AdapterGrant, type ExecutorStatus } from "../runtime/protocol";
 import { privateDirectory, readPrivateJson, removePatiently, renamePatiently } from "../runtime/storage";
+import { lacksRoom, storeProblem, storeProblemMessage, storeProblemReason, unrecordedProblem, type StoreProblem } from "../runtime/store-problem";
+import { WorkspaceError } from "../runtime/workspace/contracts";
+import { durableJson } from "../runtime/workspace/files";
 import { environmentName } from "../runtime/host-environment";
-import { othersMayChange } from "@ricsam/r5d-api/private-access";
+import { createPrivateJson, othersMayChange } from "@ricsam/r5d-api/private-access";
 import { GitIdentity, ProjectGitAttribution } from "../runtime/workspace/git-identity";
-import { openPersonalKeeper, type PersonalKeeper } from "./keeper";
+import { KeeperStartError, openPersonalKeeper, type PersonalKeeper } from "./keeper";
 import {
   missingKeeperCapabilities,
   nextKeeperGeneration,
@@ -29,6 +32,22 @@ import { WORKER_LOG } from "../log-prefix";
  * processes ended is replaced by a keeper of this release, one that is not
  * open is opened again, and one that holds no run any more is retired. */
 const KEEPER_MAINTENANCE_MS = 30_000;
+/** The longest between two starts of an earlier generation's keeper that ends
+ * as it starts: it can't open its store. */
+const KEEPER_REOPEN_MAX_MS = 30 * 60_000;
+/** How long after a successor that could not start the next one is tried, and
+ * after one that did: a cause that every store has (a quota, a program that
+ * holds the files) must not start one keeper after another. */
+const SUCCESSOR_RETRY_MS = 30_000;
+const SUCCESSOR_INTERVAL_MS = 10 * 60_000;
+/** How long a keeper that gets over a failure of its store by itself
+ * (`host-store-recovery-v1`, which tries every second) is given before a
+ * successor starts: most failures that are not a full disk pass at once. */
+const KEEPER_RECOVERY_WAIT_MS = 2_500;
+/** A current keeper that refuses its renewals because its store fails gets a
+ * successor after this long: a shorter failure (another program reading its
+ * database) passes. */
+const STORE_REFUSAL_MS = 10_000;
 /** A retired generation's directory is renamed to this prefix before it is
  * deleted, so that a deletion that does not finish (a stop, a program that
  * holds a file on Windows) is finished by a later pass. */
@@ -40,6 +59,11 @@ const KEEPER_EPOCH_RETRY_MS = 5 * 60_000;
  * take this process's authority (just after a start). */
 const EARLIER_KEEPER_READY_WAIT_MS = 10_000;
 const isStaleFence = (error: unknown) => (error as { code?: unknown } | null)?.code === "stale_fence";
+/** A renewal the keeper refused because its store took no write: it answers
+ * `store_failed`, or `invalid_request` from an earlier release, which gives
+ * that for every failure of its own. */
+const isStoreRefusal = (error: unknown) => error instanceof ExecutorError && ["store_failed", "invalid_request"].includes(error.code);
+const reasonOf = (error: unknown) => (error instanceof ExecutorError && error.message === error.code ? error.code : error instanceof Error ? error.message : String(error));
 /** One keeper generation this worker process holds open
  * (keeper-generations.ts): its keeper, its controller, the adapter client of
  * the authority it renewed last and that authority's hello, and the renewal
@@ -89,16 +113,7 @@ async function personalExecutorToken(root: string, grant: PersonalWorkerGrant): 
   const identity = { installationId: grant.installationId, userId: grant.userId, resourceId: grant.resourceId, instanceId: grant.instanceId, workerId: grant.workerFence.resourceId };
   const file = path.join(root, "executor-identity.json");
   try {
-    const handle = await fs.open(file, "wx", 0o600);
-    try {
-      await handle.writeFile(canonicalJson({ version: 1, ...identity, token: randomBytes(32).toString("hex") }));
-      await handle.sync();
-    } finally { await handle.close(); }
-    // Windows opens no directory for an fsync, and NTFS journals its directories.
-    if (process.platform !== "win32") {
-      const directory = await fs.open(root, "r");
-      try { await directory.sync(); } finally { await directory.close(); }
-    }
+    createPrivateJson(file, { version: 1, ...identity, token: randomBytes(32).toString("hex") }, { durable: true });
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
   }
@@ -141,17 +156,19 @@ function unresolvedSlotsNotice(unresolved: number, kind: "command" | "terminal")
     : ` ${unresolved} of them are ${kind}s whose processes could not be confirmed stopped: each keeps its slot until they are gone. otti ps list shows them as unresolved; otti ps stop tries to stop one again, and otti ps release --confirm releases one.`;
 }
 /** Why a keeper refuses every start (`status.degraded`). A keeper with
- * `EXECUTOR_RELEASE_CAPABILITY` refuses only when its store failed. An older
- * one, which the worker keeps while its processes run, also refuses while one
- * of its processes could not be confirmed stopped. */
-export function degradedKeeperMessage(keeperCapabilities: readonly string[]) {
-  if (keeperCapabilities.includes(EXECUTOR_RELEASE_CAPABILITY)) return KEEPER_STORE_FAILED_MESSAGE;
+ * `EXECUTOR_RELEASE_CAPABILITY` refuses only while its store fails, for which
+ * `store` says why. An older one, which the worker keeps while its processes
+ * run, also refuses while one of its processes could not be confirmed
+ * stopped. */
+export function degradedKeeperMessage(keeperCapabilities: readonly string[], store: StoreProblem = {}) {
+  if (keeperCapabilities.includes(EXECUTOR_RELEASE_CAPABILITY)) return storeProblemMessage(store, keeperCapabilities.includes(EXECUTOR_STORE_RECOVERY_CAPABILITY));
   return "This worker's keeper, of an earlier release that the worker keeps while its processes run, starts no new process while one of its processes could not be confirmed stopped: otti ps list shows that process as unresolved. It starts processes again once that process has ended, and the worker replaces the keeper the next time it starts with no process running.";
 }
-/** What a refused start says (`reconciliation_required`): why its keeper
- * refuses every start (`degradedKeeperMessage`), since the keeper's reply over
- * the socket carries only the code, unless a current keeper's refusal carries
- * a reason of its own (a repeated start's). */
+/** What a refused start says (`reconciliation_required`): the refusal's own
+ * reason where it carries one (`RoutedExecutorClient.start` gives it one, a
+ * repeated start has its own), else why its keeper refuses every start
+ * (`degradedKeeperMessage`): the keeper's reply over the socket carries only
+ * the code. */
 export function keeperRefusalMessage(error: ExecutorError, keeperCapabilities: readonly string[]) {
   if (keeperCapabilities.includes(EXECUTOR_RELEASE_CAPABILITY) && error.message && error.message !== error.code) return error.message;
   return degradedKeeperMessage(keeperCapabilities);
@@ -388,15 +405,100 @@ export async function openPersonalExecutorHost(options: {
   }
 
   let generations = readKeeperGenerations(root);
+  /** Retired generations' sockets (Windows, where they are outside the
+   * generations' directories: keeper-socket.ts) whose deletion failed,
+   * tried again every pass. */
+  const retiredSockets = new Set<string>();
+  /** Deletes a generation's directory, one that is retired or never had a run:
+   * renamed aside first (`RETIRED_GENERATION_PREFIX`), so that a deletion that
+   * does not finish is finished by a later pass, whichever process makes it.
+   * On Windows its socket goes too. */
+  function removeGenerationFiles(name: string) {
+    const aside = path.join(root, `${RETIRED_GENERATION_PREFIX}${name}-${randomBytes(4).toString("hex")}`);
+    try {
+      renamePatiently(path.join(root, name), aside);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    if (process.platform === "win32") retiredSockets.add(keeperSocketPath(root, name));
+    removeRetiredLeftovers(true);
+  }
+  /** What retirements left behind: directories renamed aside and Windows
+   * sockets whose deletion did not finish. `strict` throws the first
+   * failure, for the retirement that is under way; a later pass only tries
+   * again. */
+  function removeRetiredLeftovers(strict = false) {
+    let failure: unknown;
+    const attempt = (remove: () => void) => {
+      try {
+        remove();
+        return true;
+      } catch (error) {
+        failure ??= error;
+        return false;
+      }
+    };
+    let entries: string[] = [];
+    attempt(() => {
+      entries = readdirSync(root).filter((entry) => entry.startsWith(RETIRED_GENERATION_PREFIX));
+    });
+    for (const entry of entries) attempt(() => removePatiently(path.join(root, entry), { recursive: true }));
+    for (const socket of [...retiredSockets]) if (attempt(() => removePatiently(socket))) retiredSockets.delete(socket);
+    if (strict && failure) throw failure;
+  }
+  /** Starts the keeper of a new generation, in a state directory of its own,
+   * and records it as the current one, durably, before the worker relies on
+   * it; `ready` readies it first, for a worker that serves already. One that
+   * fails leaves nothing behind: nothing ever ran there. */
+  async function startGeneration(ready?: (generation: Generation) => Promise<void>): Promise<Generation> {
+    const name = nextKeeperGeneration(generations);
+    let started: Generation | undefined;
+    try {
+      // The name may be one that failed to start before.
+      if (process.platform === "win32") retiredSockets.delete(keeperSocketPath(root, name));
+      started = await openGeneration(name);
+      await ready?.(started);
+      const next: KeeperGenerations = { version: 1, current: name, previous: [generations.current, ...generations.previous] };
+      writeKeeperGenerations(root, next);
+      generations = next;
+      return started;
+    } catch (error) {
+      await started?.keeper.shutdown().catch(() => undefined);
+      try {
+        removeGenerationFiles(name);
+      } catch {
+        // A later pass finishes it.
+      }
+      throw error;
+    }
+  }
+  const previous: Generation[] = [];
+  /** Earlier generations whose keeper is not open in this process: it could
+   * not be opened at this start (it listens but does not answer, or its store
+   * can't be opened), or it is replaced by a keeper of this release. The
+   * maintenance pass opens them, one whose keeper ended as it started (`ended`)
+   * less and less often (`delay`). */
+  const unopened = new Map<string, { ended: boolean; delay: number; retryAt: number }>();
+  function leaveUnopened(name: string, error?: unknown) {
+    const ended = error instanceof KeeperStartError, last = unopened.get(name);
+    const delay = ended ? Math.min(KEEPER_REOPEN_MAX_MS, Math.max(KEEPER_MAINTENANCE_MS, (last?.delay ?? 0) * 2)) : 0;
+    unopened.set(name, { ended, delay, retryAt: performance.now() + delay });
+  }
   // The generation new runs start in, and the earlier ones the worker keeps
   // (newest first): their keepers run the processes they had, and then
   // answer for their finished runs.
-  let current = await openGeneration(generations.current);
-  const previous: Generation[] = [];
-  /** Earlier generations whose keeper is not open in this process: it could
-   * not be opened at this start (it listens but does not answer), or it is
-   * replaced by a keeper of this release. The maintenance pass opens them. */
-  const unopened = new Set<string>();
+  let current = await openGeneration(generations.current).catch(async (error: unknown) => {
+    // A keeper that ends as it starts can't open its store, or no keeper can
+    // start here: one with a store of its own tells which.
+    if (!(error instanceof KeeperStartError)) throw error;
+    const failed = generations.current;
+    const started = await startGeneration().catch(() => {
+      throw error;
+    });
+    leaveUnopened(failed, error);
+    log(`the keeper of ${failed} could not start (${reasonOf(error)}): started keeper ${started.keeper.pid} (release ${version}) in ${generations.current} for every new command; the finished commands of ${failed} can be read once its keeper starts, which is tried again`);
+    return started;
+  });
   /** The maintenance pass's timer, set once the host is open, and whether
    * the host stopped (detached, shut down or released). */
   let maintenance: ReturnType<typeof setInterval> | undefined, stopped = false;
@@ -423,29 +525,18 @@ export async function openPersonalExecutorHost(options: {
    * Starts a successor generation: a new keeper in a state directory of its
    * own, which every new run starts with from now on, while the keeper of
    * `current` keeps its processes (keeper-generations.ts). Recorded before the
-   * worker relies on it. Answers whether it started one: a socket path that
-   * Windows cannot take is the only reason it does not.
+   * worker relies on it (`startGeneration`). Answers whether it started one: a
+   * socket path that Windows cannot take is the only reason it does not.
    */
-  async function succeed(reason: string): Promise<boolean> {
-    const name = nextKeeperGeneration(generations);
+  async function succeed(reason: string, ready?: (successor: Generation) => Promise<void>): Promise<boolean> {
     try {
-      keeperSocketPath(root, name);
+      keeperSocketPath(root, nextKeeperGeneration(generations));
     } catch (error) {
       log(`${reason}, but no successor can start beside it: ${error instanceof Error ? error.message : String(error)}`);
       return false;
     }
-    const successor = await openGeneration(name);
-    const next: KeeperGenerations = { version: 1, current: name, previous: [current.name, ...generations.previous] };
-    try {
-      writeKeeperGenerations(root, next);
-    } catch (error) {
-      // Not recorded: the successor has no runs yet, and this worker goes on
-      // with the keeper it had.
-      await successor.keeper.shutdown().catch(() => undefined);
-      throw error;
-    }
-    generations = next;
-    log(`${reason}: started keeper ${successor.keeper.pid} (release ${version}) in ${name} for every new command; keeper ${current.keeper.pid ?? "(not answering)"} keeps the ${current.keeper.liveRuns ?? "unknown number of"} process(es) it runs, which are not interrupted, and then answers for its finished commands`);
+    const successor = await startGeneration(ready);
+    log(`${reason}: started keeper ${successor.keeper.pid} (release ${version}) in ${successor.name} for every new command; keeper ${current.keeper.pid ?? "(not answering)"} keeps the ${current.keeper.liveRuns ?? "unknown number of"} process(es) it runs, which are not interrupted, and then answers for its finished commands`);
     previous.unshift(current);
     current = successor;
     return true;
@@ -453,17 +544,23 @@ export async function openPersonalExecutorHost(options: {
   try {
     // An adopted keeper that lacks what this release requires of a keeper
     // still runs processes (an idle one was replaced): it gets a successor.
+    // Where none can start (a disk without room, say) it goes on alone.
     const missing = missingKeeperCapabilities(current.keeper.capabilities);
-    if (current.keeper.adopted && missing.length)
-      await succeed(`keeper ${current.keeper.pid} of release ${current.keeper.version} lacks ${missing.join(", ")}`);
+    if (current.keeper.adopted && missing.length) {
+      const why = `keeper ${current.keeper.pid} of release ${current.keeper.version} lacks ${missing.join(", ")}`;
+      await succeed(why).catch((error: unknown) => {
+        const problem = storeProblem(root);
+        log(`${why}, but no keeper could start beside it (${lacksRoom(problem) ? storeProblemReason(problem) : reasonOf(error)}): new commands go on starting with it until the worker starts again`);
+      });
+    }
     for (const name of generations.previous) {
-      if (previous.some((generation) => generation.name === name)) continue;
+      if (unopened.has(name) || previous.some((generation) => generation.name === name)) continue;
       try {
         previous.push(await openGeneration(name));
       } catch (error) {
         // Its processes keep running; they are reached again once it answers.
-        unopened.add(name);
-        log(`the keeper of ${name} (an earlier generation) could not be opened (${error instanceof Error ? error.message : String(error)}); new commands are unaffected, and it is tried again every ${KEEPER_MAINTENANCE_MS / 1000} s`);
+        leaveUnopened(name, error);
+        log(`the keeper of ${name} (an earlier generation) could not be opened (${error instanceof Error ? error.message : String(error)}); new commands are unaffected, and it is tried again`);
       }
     }
     let cliDirectory: string | undefined;
@@ -648,11 +745,83 @@ export async function openPersonalExecutorHost(options: {
       )
         throw new Error("Personal worker resource identity changed; inspect retained keeper before rebinding");
       // Only the current generation's renewal decides whether this worker
-      // takes work: the keeper new commands start with.
-      await renewGeneration(current, next);
+      // takes work: the keeper new commands start with. One whose store takes
+      // no renewal for a while starts nothing either: a successor may.
+      try {
+        await renewGeneration(current, next);
+        storeRefusedAt = null;
+      } catch (error) {
+        if (!isStoreRefusal(error)) throw error;
+        storeRefusedAt ??= performance.now();
+        if (performance.now() - storeRefusedAt < STORE_REFUSAL_MS) throw error;
+        current_grant = next;
+        if (!(await replaceFailingKeeper())) throw error;
+        await renewGeneration(current, next);
+      }
       current_grant = next;
       for (const generation of previous) renewPrevious(generation, next);
       await applyCommandSlots(value);
+    }
+    /** Since when the current keeper's store takes no renewal (monotonic). */
+    let storeRefusedAt: number | null = null;
+    /** The attempt to start a successor beside a keeper whose store fails, in
+     * flight, when the next one may be made (monotonic), and what the log last
+     * said of it. */
+    let replacement: Promise<boolean> | null = null, nextReplacementAt = 0, replacementNote = "";
+    /** Why the current keeper can record nothing. */
+    const currentProblem = () => storeProblem(root, current.keeper.storeFailure?.code);
+    /**
+     * New commands start again when the store of the current keeper fails
+     * (`degraded`, or it takes no renewal), with nothing that runs touched.
+     * With the same keeper, once it says that its store works again
+     * (`host-store-recovery-v1`: it tries before it refuses a start). Else
+     * with a successor beside it: what fails may be its own files alone, or it
+     * is an earlier release's, which stays as it is. On a full disk a
+     * successor could save nothing either, so it waits until there is room.
+     * Answers whether new commands start. A start that was refused asks for
+     * it, as does every maintenance pass; one attempt at a time.
+     */
+    function replaceFailingKeeper(): Promise<boolean> {
+      return (replacement ??= (async () => {
+        const failing = current.keeper, giveUpAt = performance.now() + KEEPER_RECOVERY_WAIT_MS;
+        for (;;) {
+          const status = await failing.status().catch(() => null);
+          if (status && !status.degraded && storeRefusedAt === null) return true;
+          const waits = failing.capabilities.includes(EXECUTOR_STORE_RECOVERY_CAPABILITY) && !lacksRoom(currentProblem());
+          if (!waits || performance.now() >= giveUpAt) break;
+          await new Promise((resolve) => setTimeout(resolve, 250));
+        }
+        if (stopped) return false;
+        const problem = currentProblem(), why = `keeper ${failing.pid} of release ${failing.version} can't save what commands print or how they end (${storeProblemReason(problem)})`;
+        const note = (line: string) => {
+          if (line !== replacementNote) log(line);
+          replacementNote = line;
+        };
+        if (lacksRoom(problem)) {
+          note(`${why}: no new command starts until there is room`);
+          return false;
+        }
+        if (performance.now() < nextReplacementAt) return false;
+        nextReplacementAt = performance.now() + SUCCESSOR_RETRY_MS;
+        try {
+          const ready = async (successor: Generation) => {
+            await renewGeneration(successor, current_grant);
+            if (stopped) throw new Error("the worker stops");
+          };
+          if (!(await succeed(why, ready))) return false;
+        } catch (error) {
+          if (stopped) return false;
+          note(`${why}, and no other keeper could start beside it (${reasonOf(error)}): no new command starts; it is tried again every ${SUCCESSOR_RETRY_MS / 1000} s`);
+          return false;
+        }
+        nextReplacementAt = performance.now() + SUCCESSOR_INTERVAL_MS;
+        replacementNote = "";
+        storeRefusedAt = null;
+        await applyCommandSlots(current_grant);
+        return true;
+      })().finally(() => {
+        replacement = null;
+      }));
     }
     let slotsNote = "";
     /** The slots the current keeper admits commands against: the owner's
@@ -702,8 +871,14 @@ export async function openPersonalExecutorHost(options: {
      * host's own Path, which differs when the remote starts from another
      * console (PowerShell 7 puts its own directory first) or after an install
      * changed it. Any other difference is refused. Every generation's keeper
-     * reads the same directory. */
-    async function installCredentials(values: z.infer<typeof ExecutorCredential>[]) {
+     * reads the same directory. What needs them has not begun: when the disk
+     * takes none, it is refused with that reason. */
+    const installCredentials = (values: z.infer<typeof ExecutorCredential>[]) =>
+      stageCredentials(values).catch((error: unknown) => {
+        const problem = unrecordedProblem(error, root);
+        throw problem ? new WorkspaceError("reconciliation_required", storeProblemMessage(problem, true), true) : error;
+      });
+    async function stageCredentials(values: z.infer<typeof ExecutorCredential>[]) {
       const searchNames = cliDirectory ? Object.keys(agentSearchPath(cliDirectory)).map((name) => name.toLowerCase()) : [];
       const withoutSearchPath = (value: unknown) => {
         const record = value && typeof value === "object" ? (value as Record<string, unknown>) : {};
@@ -720,30 +895,27 @@ export async function openPersonalExecutorHost(options: {
           !/^product-[a-f0-9]{40}$/.test(credential.id)
         )
           throw new Error("Invalid personal credential scope");
-        const destination = path.join(credentialsRoot, `${credential.id}-${credential.generation}.json`),
-          data = canonicalJson(credential);
-        try {
-          const handle = await fs.open(destination, "wx", 0o600);
-          try {
-            await handle.writeFile(data);
-            await handle.sync();
-          } finally {
-            await handle.close();
-          }
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-          const staged = readPrivateJson(destination);
-          if (canonicalJson(staged) === data) continue;
-          if (!cliDirectory || canonicalJson(withoutSearchPath(staged)) !== canonicalJson(withoutSearchPath(credential))) throw error;
-          const temporary = `${destination}.${randomBytes(8).toString("hex")}.next`;
-          await fs.writeFile(temporary, data, { mode: 0o600, flag: "wx" });
-          try {
-            renamePatiently(temporary, destination);
-          } catch (rename) {
-            await fs.rm(temporary, { force: true });
-            throw rename;
-          }
+        const destination = path.join(credentialsRoot, `${credential.id}-${credential.generation}.json`);
+        const staged = stagedCredential(destination);
+        if (staged !== undefined) {
+          if (canonicalJson(staged) === canonicalJson(credential)) continue;
+          if (!cliDirectory || canonicalJson(withoutSearchPath(staged)) !== canonicalJson(withoutSearchPath(credential)))
+            throw Object.assign(new Error("Personal credential snapshot differs from the one staged under its generation"), { code: "EEXIST" });
         }
+        // Written beside it and renamed: a disk that fills meanwhile leaves no
+        // part of one behind.
+        await durableJson(destination, credential);
+      }
+    }
+    /** The credential snapshot staged in a file; undefined where there is none.
+     * One that a full disk cut short, written in place by an earlier release,
+     * counts as none: it would fail every start that needs it. */
+    function stagedCredential(file: string): unknown {
+      try {
+        return readPrivateJson(file);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT" || error instanceof SyntaxError) return undefined;
+        throw error;
       }
     }
     /**
@@ -757,47 +929,6 @@ export async function openPersonalExecutorHost(options: {
      */
     let maintaining = false;
     const order = (name: string) => generations.previous.indexOf(name);
-    /** Retired generations' sockets (Windows, where they are outside the
-     * generations' directories: keeper-socket.ts) whose deletion failed,
-     * tried again every pass. */
-    const retiredSockets = new Set<string>();
-    /** Deletes a retired generation's directory: renamed aside first
-     * (`RETIRED_GENERATION_PREFIX`), so that a deletion that does not finish
-     * is finished by a later pass, whichever process makes it. On Windows
-     * its socket goes too. */
-    function removeGenerationFiles(name: string) {
-      const aside = path.join(root, `${RETIRED_GENERATION_PREFIX}${name}-${randomBytes(4).toString("hex")}`);
-      try {
-        renamePatiently(path.join(root, name), aside);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      }
-      if (process.platform === "win32") retiredSockets.add(keeperSocketPath(root, name));
-      removeRetiredLeftovers(true);
-    }
-    /** What retirements left behind: directories renamed aside and Windows
-     * sockets whose deletion did not finish. `strict` throws the first
-     * failure, for the retirement that is under way; a later pass only tries
-     * again. */
-    function removeRetiredLeftovers(strict = false) {
-      let failure: unknown;
-      const attempt = (remove: () => void) => {
-        try {
-          remove();
-          return true;
-        } catch (error) {
-          failure ??= error;
-          return false;
-        }
-      };
-      let entries: string[] = [];
-      attempt(() => {
-        entries = readdirSync(root).filter((entry) => entry.startsWith(RETIRED_GENERATION_PREFIX));
-      });
-      for (const entry of entries) attempt(() => removePatiently(path.join(root, entry), { recursive: true }));
-      for (const socket of [...retiredSockets]) if (attempt(() => removePatiently(socket))) retiredSockets.delete(socket);
-      if (strict && failure) throw failure;
-    }
     /**
      * Retires an earlier generation whose keeper, of this release, runs no
      * process and holds no run any more (`status.runs` 0): every run it had
@@ -828,7 +959,7 @@ export async function openPersonalExecutorHost(options: {
         // It may still run: the next pass adopts it again (or starts a
         // keeper there), and tries its retirement again.
         drop();
-        unopened.add(generation.name);
+        leaveUnopened(generation.name);
         throw error;
       }
       drop();
@@ -837,7 +968,7 @@ export async function openPersonalExecutorHost(options: {
         writeKeeperGenerations(root, next);
       } catch (error) {
         // Still named: the next pass starts a keeper there, and retires it again.
-        unopened.add(generation.name);
+        leaveUnopened(generation.name);
         throw error;
       }
       generations = next;
@@ -854,6 +985,7 @@ export async function openPersonalExecutorHost(options: {
       if (maintaining || stopped) return;
       maintaining = true;
       void (async () => {
+        if (current.keeper.degraded) await replaceFailingKeeper();
         for (const generation of [...previous]) {
           if (stopped) return;
           if (generation.keeper.version === version || generation.keeper.liveRuns !== 0 || !(await generation.keeper.idle())) continue;
@@ -863,7 +995,7 @@ export async function openPersonalExecutorHost(options: {
           log(`keeper ${generation.keeper.pid} of release ${generation.keeper.version} (${generation.name}) has no process left; replacing it with a keeper of this release, which answers for its finished commands`);
           generation.keeper.detach();
           previous.splice(previous.indexOf(generation), 1);
-          unopened.add(generation.name);
+          leaveUnopened(generation.name);
         }
         for (const generation of [...previous]) {
           if (stopped) return;
@@ -874,8 +1006,9 @@ export async function openPersonalExecutorHost(options: {
         }
         if (stopped) return;
         removeRetiredLeftovers();
-        for (const name of [...unopened]) {
+        for (const [name, { retryAt }] of [...unopened]) {
           if (stopped) return;
+          if (performance.now() < retryAt) continue;
           try {
             const opened = await openGeneration(name);
             if (stopped) {
@@ -887,8 +1020,9 @@ export async function openPersonalExecutorHost(options: {
             previous.sort((left, right) => order(left.name) - order(right.name));
             renewPrevious(opened, current_grant);
             log(`keeper ${opened.keeper.pid} (release ${opened.keeper.version}) answers for ${name}, an earlier generation`);
-          } catch {
+          } catch (error) {
             // Logged when it was found; tried again next time.
+            leaveUnopened(name, error);
           }
         }
       })().finally(() => {
@@ -896,6 +1030,9 @@ export async function openPersonalExecutorHost(options: {
       });
     }, KEEPER_MAINTENANCE_MS);
     maintenance.unref?.();
+    // An adopted keeper whose store fails keeps what it runs; new commands
+    // start with a successor, where one can.
+    if (current.keeper.degraded) await replaceFailingKeeper();
     await renew(grant);
     // An adopted keeper that an earlier start left running for another working
     // directory starts no command in this one: a successor does, and it keeps
@@ -923,8 +1060,10 @@ export async function openPersonalExecutorHost(options: {
     const routed = new RoutedExecutorClient(() => ({
       current: current.client!,
       previous: previous.map((generation) => ({ client: () => generation.client, ready: () => readyClient(generation) })),
-      complete: unopened.size === 0,
-    }));
+      unopened: !unopened.size ? "none" : [...unopened.values()].every(({ ended }) => ended) ? "unreadable" : "unanswered",
+    }), async (refusal, refusals) => {
+      if (refusals > 1 || !(await replaceFailingKeeper())) throw new ExecutorError(refusal.code, degradedKeeperMessage(current.keeper.capabilities, currentProblem()), true);
+    });
     /** What the runtime and a remote treat as the keeper: the current
      * generation's, while detaching, stopping and the idle gate cover every
      * generation's. */
@@ -964,6 +1103,12 @@ export async function openPersonalExecutorHost(options: {
       get liveRuns() {
         return current.keeper.liveRuns;
       },
+      get degraded() {
+        return current.keeper.degraded;
+      },
+      get storeFailure() {
+        return current.keeper.storeFailure;
+      },
       get answeredAt() {
         return current.keeper.answeredAt;
       },
@@ -980,6 +1125,8 @@ export async function openPersonalExecutorHost(options: {
       /** Stops every generation's keeper, the earlier ones first. */
       async shutdown(timeoutMs?: number) {
         stopMaintenance();
+        // A successor that is starting is stopped with the others.
+        await replacement?.catch(() => undefined);
         const failures: unknown[] = [];
         for (const generation of [...previous, current]) await generation.keeper.shutdown(timeoutMs).catch((error: unknown) => failures.push(error));
         if (failures.length) throw failures[0];
@@ -999,6 +1146,9 @@ export async function openPersonalExecutorHost(options: {
       get client() {
         return routed;
       },
+      /** Why new commands are refused while no keeper of this worker can
+       * record them (`status.degraded`). */
+      degradedMessage: () => degradedKeeperMessage(current.keeper.capabilities, currentProblem()),
       /** The current lease's grant, renewed by every answered poll. */
       get current() {
         return current_grant;

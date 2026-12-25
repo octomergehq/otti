@@ -40,6 +40,7 @@ import {
 } from "./credential-scopes";
 import { clientCommand, currentClientLaunch } from "./client-launch";
 import { FRONT_DOOR_OF, installedCommandNames, withCommandNames } from "./command-names";
+import { createPrivateJson } from "./private-access";
 
 /** The one sign-in of every r5d client. `r5dctl auth login`,
  * `r5d-worker auth login` and `r5d-browser auth login` run `loginClient`: the
@@ -1718,9 +1719,7 @@ async function takeSwapLock(file: string): Promise<(() => void) | null> {
   const deadline = Date.now() + SWAP_LOCK_WAIT_MS;
   for (;;) {
     try {
-      const descriptor = fs.openSync(lock, "wx", 0o600);
-      fs.writeFileSync(descriptor, JSON.stringify({ pid: process.pid, at: Date.now() }));
-      fs.closeSync(descriptor);
+      createPrivateJson(lock, { pid: process.pid, at: Date.now() });
       return () => {
         try {
           const held = JSON.parse(fs.readFileSync(lock, "utf8")) as { pid?: unknown };

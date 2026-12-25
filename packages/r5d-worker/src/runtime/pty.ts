@@ -174,17 +174,29 @@ export class PtySession {
   resize(cols: number, rows: number) {
     return this.request({ method: "resize", cols, rows });
   }
-  /** Hangs the terminal up, as closing its window does: on Windows the helper
-   * closes the pseudo console, whose programs get CTRL_CLOSE_EVENT, as a
-   * POSIX terminal's get SIGHUP. False when the helper is gone. */
-  hangup(): boolean {
+  /** Stops reading what the terminal prints, so that its programs wait, and
+   * reads it again. Input reaches it meanwhile. */
+  pause(): void {
+    this.tell({ method: "pause" });
+  }
+  resume(): void {
+    this.tell({ method: "resume" });
+  }
+  /** A message the helper answers nothing to. False when it is gone. */
+  private tell(message: object): boolean {
     if (this.exit || this.child.exitCode !== null || this.child.stdin.destroyed) return false;
     try {
-      this.child.stdin.write(JSON.stringify({ method: "hangup" }) + "\n");
+      this.child.stdin.write(JSON.stringify(message) + "\n");
       return true;
     } catch {
       return false;
     }
+  }
+  /** Hangs the terminal up, as closing its window does: on Windows the helper
+   * closes the pseudo console, whose programs get CTRL_CLOSE_EVENT, as a
+   * POSIX terminal's get SIGHUP. False when the helper is gone. */
+  hangup(): boolean {
+    return this.tell({ method: "hangup" });
   }
   kill(signal = "SIGTERM") {
     // Windows has no signals: its terminals are hung up through the helper.

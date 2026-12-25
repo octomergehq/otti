@@ -3,7 +3,6 @@ import { createHash } from "node:crypto";
 import {
   closeSync,
   constants,
-  existsSync,
   fstatSync,
   lstatSync,
   mkdirSync,
@@ -14,6 +13,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  truncateSync,
   writeSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -152,6 +152,12 @@ const SQLITE_BUSY = 5;
 /** Whether a statement failed because another process still held its lock on
  * the store after `STORE_BUSY_TIMEOUT_MS`. */
 export const storeBusy = (error: unknown): boolean => error instanceof SQLiteError && (error.errno & 0xff) === SQLITE_BUSY;
+/** What a write the store did not take failed with: the file system's code
+ * (`ENOSPC`, `EACCES`) or SQLite's (`SQLITE_FULL`), or the store's own. */
+export function storeFailureCode(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(code) ? code : "unknown";
+}
 /** SQLite's reason for a failed statement of the store, such as
  * `SQLITE_FULL: database or disk is full`; null for any other error. One
  * line of at most 160 characters: with its code it fits the worker's report
@@ -170,6 +176,10 @@ export type OutputChunk = { stream: Stream; data: Buffer };
  * (`syncOutputFiles`): the files it wrote or renamed, and whether the output
  * directory's entries changed (a file created or rotated). */
 export type OutputWrite = { files: string[]; directory: boolean };
+/** What `writeOutput` changes of a receipt, to set it back when what it wrote
+ * was not recorded. */
+export type OutputCounts = Pick<RunReceipt, "stdoutBytes" | "stderrBytes" | "stdoutDroppedBytes" | "stderrDroppedBytes">;
+export const outputCounts = ({ stdoutBytes, stderrBytes, stdoutDroppedBytes, stderrDroppedBytes }: RunReceipt): OutputCounts => ({ stdoutBytes, stderrBytes, stdoutDroppedBytes, stderrDroppedBytes });
 /** The most bytes `writeOutput` writes to a file at once: consecutive chunks
  * of one stream are joined up to it. */
 const OUTPUT_WRITE_MAX_BYTES = 1024 * 1024;
@@ -187,6 +197,10 @@ type OrderRow = { seq: number; stream: StreamCode; start: number; length: number
 export const OUTPUT_ORDER_MAX_ROWS = 200_000;
 /** Rows an ordered read takes from the store at a time. */
 const ORDER_PAGE = 1024;
+/** What `ExecutorStore.probe` writes: a disk that takes less than this is full. */
+const PROBE_BYTES = 64 * 1024;
+/** How long it waits for a lock another process holds on the store. */
+const PROBE_BUSY_TIMEOUT_MS = 100;
 /** An ordered read (`orderedRead`): each stream's bytes, as `read` answers
  * them, and the order they were written in. */
 export type OrderedRead = { stdout: StreamRead; stderr: StreamRead; order: OutputOrder };
@@ -296,6 +310,49 @@ export class ExecutorStore {
     // makes cancellation a no-op. It owns retirement of its control ledger;
     // the state and deletion commit together, including after a lost ACK.
     this.db.transaction(()=>{write();this.db.query("DELETE FROM actions WHERE run_id=?").run(receipt.operationId);}).immediate();
+    // Not yet when it is part of a write that may still fail (`writeOutput`).
+    if (!this.db.inTransaction) this.forgetWritten(receipt.operationId);
+  }
+  /** A run that settled, or whose output is deleted, is written no more. */
+  private forgetWritten(id: string): void {
+    for (const stream of STREAMS) this.written.delete(`${stream}:${id}`);
+  }
+  /**
+   * Throws unless the store takes writes now: a file in the output directory
+   * (PROBE_BYTES, which a full disk has no room for), a directory where a run's
+   * private files go, and a commit that reaches the disk; and unless what a
+   * start asks of it first can be read. It leaves nothing behind. For a store
+   * that failed (`HostExecutor.recoverStore`), never for one that works. A lock
+   * another process still holds on it fails the probe soon: the keeper's thread
+   * does not wait for it again and again.
+   */
+  probe(): void {
+    const file = join(this.root, "output", ".probe"), directory = join(this.root, "secrets", ".probe");
+    this.db.exec(`PRAGMA busy_timeout=${PROBE_BUSY_TIMEOUT_MS}`);
+    try {
+      const fd = openSync(file, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (windows ? 0 : constants.O_NOFOLLOW), 0o600);
+      try {
+        const bytes = Buffer.alloc(PROBE_BYTES);
+        for (let offset = 0; offset < bytes.length; ) offset += writeSync(fd, bytes, offset);
+      } finally {
+        closeSync(fd);
+      }
+      privateDirectory(directory);
+      this.db.transaction(() => {
+        this.db.query("INSERT INTO run_hosts VALUES ('.probe',NULL,NULL) ON CONFLICT(run_id) DO NOTHING").run();
+        this.db.query("DELETE FROM run_hosts WHERE run_id='.probe'").run();
+      }).immediate();
+      this.unresolved();
+    } finally {
+      this.db.exec(`PRAGMA busy_timeout=${STORE_BUSY_TIMEOUT_MS}`);
+      rmSync(file, { force: true });
+      rmSync(directory, { force: true, recursive: true });
+    }
+  }
+  /** Deletes the record of a start that began nothing. */
+  withdraw(id: string): void {
+    this.forgetWritten(id);
+    this.db.query("DELETE FROM runs WHERE id=?").run(id);
   }
   /** The host a run's processes started on: its epoch and the leader's start
    * (`processStartTicks`), recorded at spawn. */
@@ -317,7 +374,24 @@ export class ExecutorStore {
   private previousPath(id: string, stream: Stream): string {
     return `${this.outputPath(id, stream)}.prev`;
   }
+  /** Where the bytes of the streams of each run that started since this store
+   * opened are (`begin`): its files as they are, and the byte after the last
+   * one written (`end`). They are ahead of the rows after a write whose
+   * transaction did not commit (the disk was full, say): reads go by the
+   * files, and the next write of the stream finds there what the last one left
+   * (`append`). `torn`: a write failed part way. A run's go with its final
+   * receipt. */
+  private readonly written = new Map<string, Rotation & { end: number; torn?: boolean }>();
+  /** Records a run that starts now (`put`). From here on its output is read
+   * without asking the database, which may fail while the run goes on. */
+  begin(receipt: RunReceipt): void {
+    this.put(receipt);
+    for (const stream of STREAMS) this.written.set(`${stream}:${receipt.operationId}`, { prevBase: null, base: 0, end: 0 });
+  }
   private rotation(id: string, stream: Stream): Rotation {
+    return this.written.get(`${stream}:${id}`) ?? this.recordedRotation(id, stream);
+  }
+  private recordedRotation(id: string, stream: Stream): Rotation {
     const row = this.db.query("SELECT prev_base,base FROM output_rotation WHERE run_id=? AND stream=?").get(id, stream) as { prev_base: number | null; base: number } | null;
     return row ? { prevBase: row.prev_base, base: row.base } : { prevBase: null, base: 0 };
   }
@@ -362,40 +436,75 @@ export class ExecutorStore {
    * need. The keeper makes them durable in the background
    * (`syncOutputFiles`): an fsync for every write held a keeper on the
    * file system's journal, behind every other writer of the disk.
+   *
+   * A write that failed, or whose transaction did not commit, is made again
+   * with the same bytes at the same offsets: what of them reached the files
+   * then is not written twice, and a rotation is not made twice, only
+   * recorded.
+   *
+   * When someone deleted or emptied the stream's file meanwhile (to free its
+   * disk, say), what it kept is dropped, and the stream goes on in a new one.
    */
   private append(id: string, stream: Stream, data: Buffer, total: number, segmentBytes: number): { kept: number; files: string[]; directory: boolean } {
-    let rotation = this.rotation(id, stream);
-    const current = total - rotation.base;
+    const key = `${stream}:${id}`, recorded = this.recordedRotation(id, stream);
+    const at = this.written.get(key) ?? { ...recorded, end: total };
+    this.written.set(key, at);
+    const rest = data.subarray(Math.min(data.length, Math.max(0, at.end - total)));
     const files = [this.outputPath(id, stream)];
     // A file's first bytes create it.
-    let directory = current === 0;
-    if (current > 0 && current + data.length > segmentBytes) {
+    let directory = at.end === at.base;
+    if (rest.length && at.end > at.base && this.fileSize(files[0]!) < at.end - at.base) {
+      removePatiently(files[0]!);
+      at.prevBase = null;
+      at.base = at.end;
+      directory = true;
+    } else if (rest.length && at.end > at.base && at.end - at.base + rest.length > segmentBytes) {
       // The rename replaces the oldest segment atomically; the row follows.
       renamePatiently(this.outputPath(id, stream), this.previousPath(id, stream));
+      at.prevBase = at.base;
+      at.base = at.end;
       files.push(this.previousPath(id, stream));
       directory = true;
-      const kept = rotation.base;
-      rotation = { prevBase: kept, base: total };
+    }
+    const { prevBase, base } = at, kept = prevBase ?? base;
+    if (prevBase !== recorded.prevBase || base !== recorded.base)
       this.db.transaction(() => {
         this.db.query("INSERT INTO output_rotation VALUES (?,?,?,?) ON CONFLICT(run_id,stream) DO UPDATE SET prev_base=excluded.prev_base,base=excluded.base")
-          .run(id, stream, kept, total);
+          .run(id, stream, prevBase, base);
         // The order of the bytes dropped goes with them: the stream's rows
         // that end at or before the oldest byte kept.
         this.db.query("DELETE FROM output_order WHERE run_id=? AND stream=? AND start<? AND start+length<=?").run(id, streamCode(stream), kept, kept);
       })();
+    if (rest.length) {
+      // A write that failed part way may have left more than it said.
+      if (at.torn) this.cutFile(files[0]!, at.end - at.base);
+      at.torn = true;
+      const fd = openSync(files[0]!, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | (windows ? 0 : constants.O_NOFOLLOW), 0o600);
+      try {
+        for (let offset = 0; offset < rest.length; ) {
+          const count = writeSync(fd, rest, offset);
+          offset += count;
+          at.end += count;
+        }
+      } finally {
+        closeSync(fd);
+      }
+      at.torn = false;
     }
-    const fd = openSync(
-      this.outputPath(id, stream),
-      constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | (windows ? 0 : constants.O_NOFOLLOW),
-      0o600,
-    );
+    return { kept, files, directory };
+  }
+  /** A file's size; 0 for one that is missing. */
+  private fileSize(path: string): number {
     try {
-      let offset = 0;
-      while (offset < data.length) offset += writeSync(fd, data, offset);
-    } finally {
-      closeSync(fd);
+      return lstatSync(path).size;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      return 0;
     }
-    return { kept: rotation.prevBase ?? rotation.base, files, directory };
+  }
+  /** Cuts a file that is longer than `size` to it. */
+  private cutFile(path: string, size: number): void {
+    if (this.fileSize(path) > size) truncateSync(path, size);
   }
   /**
    * Writes the output a run delivered since its last write, `chunks` in the
@@ -407,7 +516,8 @@ export class ExecutorStore {
    * tail. Consecutive chunks of one stream are written together. Commits
    * without waiting for the disk (`relaxed`), inside the caller's transaction
    * when there is one, as a savepoint: a failure rolls back this run's rows
-   * alone.
+   * alone. It leaves the receipt's counts to the caller (`outputCounts`), who
+   * may write the same chunks again (`append`).
    */
   writeOutput(receipt: RunReceipt, chunks: readonly OutputChunk[], segmentBytes: number): OutputWrite {
     const id = receipt.operationId, files = new Set<string>();
@@ -483,7 +593,9 @@ export class ExecutorStore {
   /** Bytes of a stream from `offset` up to `end` (at most `max`). A read
    * from before the oldest byte still kept starts at that byte and says so
    * (`offset`); one that starts in the previous file goes on in the current
-   * one, so a read comes up short only at `end`. */
+   * one, so a read comes up short only at `end`. Bytes a file lacks, since
+   * someone deleted or emptied it, are dropped ones too: a read ends before
+   * them, and one from there on starts after them. */
   read(id: string, stream: Stream, offset: number, end: number, max: number): StreamRead {
     const { bytes, start } = this.readBytes(id, stream, offset, end, max);
     return { base64: bytes.toString("base64"), nextOffset: start + bytes.length, ...(start === offset ? {} : { offset: start }) };
@@ -491,26 +603,36 @@ export class ExecutorStore {
   /** `read`'s bytes, and the byte of the stream they start at. */
   private readBytes(id: string, stream: Stream, offset: number, end: number, max: number): { bytes: Buffer; start: number } {
     if (offset > end) throw new ExecutorError("invalid_offset");
-    const rotation = this.rotation(id, stream);
-    const start = Math.max(offset, rotation.prevBase ?? rotation.base);
+    const { prevBase, base } = this.rotation(id, stream);
+    let start = Math.max(offset, prevBase ?? base), n = 0;
     const buffer = Buffer.alloc(Math.max(0, Math.min(end - start, max)));
     // The previous file holds [prevBase, base), the current one from base.
-    let n = 0;
-    if (start < rotation.base) n = this.readFile(this.previousPath(id, stream), start - rotation.prevBase!, buffer, 0, Math.min(buffer.length, rotation.base - start));
-    this.readFile(this.outputPath(id, stream), start + n - rotation.base, buffer, n, buffer.length - n);
-    return { bytes: buffer, start };
+    for (const file of [{ path: this.previousPath(id, stream), from: prevBase ?? base, to: Math.min(base, end) }, { path: this.outputPath(id, stream), from: base, to: end }]) {
+      const at = start + n, wanted = Math.min(buffer.length - n, file.to - at);
+      if (wanted <= 0) continue;
+      const read = this.readFile(file.path, at - file.from, buffer, n, wanted);
+      n += read;
+      if (read === wanted) continue;
+      if (n) break;
+      start = file.to;
+    }
+    return { bytes: buffer.subarray(0, n), start };
   }
   /** Fills `length` bytes of `buffer` from `at` with the file's bytes from
-   * `position`; `output_truncated` when it does not hold them. */
+   * `position`; answers how many it holds (none when it is missing). */
   private readFile(path: string, position: number, buffer: Buffer, at: number, length: number): number {
-    if (length <= 0) return 0;
-    if (!existsSync(path)) throw new ExecutorError("output_truncated");
-    const fd = openSync(path, constants.O_RDONLY | (windows ? 0 : constants.O_NOFOLLOW));
+    let fd: number;
+    try {
+      fd = openSync(path, constants.O_RDONLY | (windows ? 0 : constants.O_NOFOLLOW));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      return 0;
+    }
     try {
       let n = 0;
       while (n < length) {
         const read = readSync(fd, buffer, at + n, length - n, position + n);
-        if (!read) throw new ExecutorError("output_truncated");
+        if (!read) break;
         n += read;
       }
       return n;
@@ -566,7 +688,8 @@ export class ExecutorStore {
    * Reads a run's output from `offsets` (stdout's, stderr's) in the order it
    * was written, up to `max` bytes of both streams together
    * (`host-output-order-v1`); `ends` are the receipt's byte counts. Null for a
-   * run whose order was not recorded (`hasOrder`): read it with `read`.
+   * run whose order was not recorded (`hasOrder`), or whose files lack some of
+   * it: read it with `read`.
    *
    * The order is the run's rows by `seq`, each stream read on from where it
    * stands, so a stream's bytes before its first row (their rows went past
@@ -583,11 +706,13 @@ export class ExecutorStore {
     if (!this.hasOrder(id)) return null;
     const from: [number, number] = [Math.max(offsets[0], this.droppedBytes(id, "stdout")), Math.max(offsets[1], this.droppedBytes(id, "stderr"))];
     const { order, to } = this.walkOrder(id, from, ends, max);
-    const read = (s: StreamCode): StreamRead => {
+    const read = (s: StreamCode): StreamRead | null => {
       const { bytes } = this.readBytes(id, STREAMS[s], from[s], to[s], to[s] - from[s]);
-      return { base64: bytes.toString("base64"), nextOffset: from[s] + bytes.length, ...(from[s] === offsets[s] ? {} : { offset: from[s] }) };
+      if (bytes.length < to[s] - from[s]) return null;
+      return { base64: bytes.toString("base64"), nextOffset: to[s], ...(from[s] === offsets[s] ? {} : { offset: from[s] }) };
     };
-    return { stdout: read(0), stderr: read(1), order };
+    const stdout = read(0), stderr = read(1);
+    return stdout && stderr ? { stdout, stderr, order } : null;
   }
   /** The order of a read from `from` within `max` bytes, as `orderedRead`
    * describes it, and where each stream's bytes in it end. */
@@ -671,24 +796,29 @@ export class ExecutorStore {
     this.db.close();
     this.lock.close();
   }
-  /**
-   * Deletes settled runs' output (`HostExecutor.discard`): each run's files
-   * first, the current and the previous one of each stream (one that is gone
-   * needs nothing), then, in one transaction for them all, its order,
-   * rotation, host and action rows and, with `forget`, its receipt. Without
-   * `forget` the receipt stays, with every byte dropped (`stdoutDroppedBytes`
-   * at its count) and a rotation row that says so: a later read answers no
-   * output, at the end. A discard interrupted between the files and the rows
-   * leaves reads of those runs failing (`output_truncated`) until it is asked
-   * again, which finishes it. The caller checks that the runs are settled;
-   * `receipts` are updated in place.
-   */
-  discardOutput(receipts: readonly RunReceipt[], forget: boolean): void {
-    for (const receipt of receipts)
+  /** Deletes settled runs' output files, the current and the previous one of
+   * each stream (one that is gone needs nothing): the first half of a discard
+   * (`HostExecutor.discard`). From then on their reads answer no output, at
+   * the end, whether or not `discardOutput` follows. */
+  deleteOutputFiles(receipts: readonly RunReceipt[]): void {
+    for (const receipt of receipts) {
+      this.forgetWritten(receipt.operationId);
       for (const stream of STREAMS) {
         removePatiently(this.outputPath(receipt.operationId, stream));
         removePatiently(this.previousPath(receipt.operationId, stream));
       }
+    }
+  }
+  /**
+   * The second half, in one transaction for the runs whose files
+   * `deleteOutputFiles` deleted: their order, rotation, host and action rows
+   * and, with `forget`, their receipts. Without `forget` a receipt stays, with
+   * every byte dropped (`stdoutDroppedBytes` at its count) and a rotation row
+   * that says so. A discard interrupted between the halves is finished by
+   * asking again. The caller checks that the runs are settled; `receipts` are
+   * updated in place.
+   */
+  discardOutput(receipts: readonly RunReceipt[], forget: boolean): void {
     this.db.transaction(() => {
       for (const receipt of receipts) {
         const id = receipt.operationId;

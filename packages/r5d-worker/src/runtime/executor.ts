@@ -39,6 +39,7 @@ import {
   EXECUTOR_PIPE_TERMINAL_CAPABILITY,
   EXECUTOR_PTY_CAPABILITY,
   EXECUTOR_RELEASE_CAPABILITY,
+  EXECUTOR_STORE_RECOVERY_CAPABILITY,
   EXECUTOR_STREAM_CAPABILITY,
   EXECUTOR_TERMINAL_CAPABILITY,
   EXECUTOR_WINDOWS_SHELLS_CAPABILITY,
@@ -60,7 +61,8 @@ import {
   type StreamSink,
   type SubscribeResult,
 } from "./protocol";
-import { ExecutorStore, openPrivateFile, privateDirectory, storeBusy, type OutputChunk, type OutputWrite } from "./storage";
+import { ExecutorStore, openPrivateFile, outputCounts, privateDirectory, storeFailureCode, type OutputChunk, type OutputCounts, type OutputWrite } from "./storage";
+import { continueHeld, heldBytes, heldEnds, heldTail, type HeldOutput } from "./held-output";
 import { compactSqliteStore, describeSqliteCompaction, type SqliteCompactionLimits } from "./sqlite-compaction";
 import { AdapterGrantRegistry, digest } from "./releases/grants";
 import { underCwdRoot } from "./cwd-roots";
@@ -111,9 +113,20 @@ type ActiveRun = {
    * (`flushOutput`), in the order it arrived, and its size. */
   pending: OutputChunk[];
   pendingBytes: number;
-  /** Its pipes are not read until its pending output is written: a command
-   * that prints faster than the keeper writes waits for it. */
+  /** Its output is not read until what waits is written: a command that
+   * prints faster than the keeper writes waits for it, as does one that prints
+   * while the store takes nothing. `pausedAt`: since when. */
   paused?: boolean;
+  pausedAt?: number;
+  /** How much of it may wait before that: OUTPUT_PAUSE_BYTES, and more once it
+   * ends (`readOn`). */
+  outputLimit: number;
+  /** The start of its process (`processStartTicks`), until it is recorded
+   * with its host (`record`). */
+  startTicks?: number;
+  unrecordedHost?: boolean;
+  /** The store did not take its receipt as it is now (`record`). */
+  unrecorded?: boolean;
 };
 type Lane = RunReceipt["lane"];
 /** How long a cancellation's reply waits for its run to settle, outside the
@@ -149,6 +162,8 @@ const OUTPUT_RESUME_BYTES = 1024 * 1024;
 /** How often written output is made durable (`syncOutput`), off the keeper's
  * thread. */
 const OUTPUT_SYNC_MS = 2_000;
+/** How often a store that failed is tried again (`recoverStore`). */
+const STORE_RETRY_MS = 1_000;
 /** How long a run's final receipt waits for its output to be durable. */
 const OUTPUT_FINAL_SYNC_WAIT_MS = 5_000;
 /** How long `status.runs`, a count of every receipt, may be: the worker asks
@@ -197,11 +212,30 @@ export class HostExecutor {
   private readonly adapters: AdapterGrantRegistry;
   readonly hello: RuntimeHello;
   private readonly active = new Map<string, ActiveRun>();
-  get idle() { return this.active.size === 0; }
+  /** Runs that ended while the store failed: what they printed last, or how
+   * they ended, waits to be saved (`recoverStore`). They hold no slot, and are
+   * read from here meanwhile. */
+  private readonly unsaved = new Map<string, ActiveRun>();
+  /** Nothing runs, and nothing that ran waits to be saved. */
+  get idle() { return this.active.size === 0 && this.unsaved.size === 0; }
   private readonly subscribers = new Map<StreamSink, Subscriber>();
   private readonly leaseTimer: ReturnType<typeof setInterval>;
   private closing = false;
-  private poisoned = false;
+  /** Why the store takes no writes, since when, and when it was last tried
+   * (monotonic); null while it works. Meanwhile nothing starts, what runs goes
+   * on, and what the store did not take waits in memory: `storeFailed`,
+   * `recoverStore`. */
+  private storeFailure: { code: string; since: number; triedAt: number } | null = null;
+  /** `recoverStore` tries the store: until it does, nothing is written while
+   * the store fails, since each write may keep the keeper's thread waiting (a
+   * lock another process holds, a disk that hangs). */
+  private recovering = false;
+  /** Rows of starts that began nothing, which the store did not delete yet. */
+  private readonly withdrawn = new Set<string>();
+  /** The executor authority. Read once from the store, which expires what it
+   * recorded whenever it opens; a renewal counts from here, so that a store
+   * that takes no writes ends no lease. */
+  private lease: { fence: OwnershipFence; validUntil: number } | null;
   private serial: Promise<unknown> = Promise.resolve();
   /** What this host's processes share until it restarts (`hostProcessEpoch`). */
   private readonly epoch: string | null;
@@ -229,6 +263,8 @@ export class HostExecutor {
   /** The pass that makes them durable, in flight, and its timer. */
   private syncing?: Promise<void>;
   private readonly syncTimer: ReturnType<typeof setInterval>;
+  /** The last pass failed, which the log said once. */
+  private syncFailing = false;
   /** The store is closed: nothing is written any more. */
   private storeClosed = false;
   /** How many receipts the store holds, and when it was counted
@@ -252,6 +288,8 @@ export class HostExecutor {
     this.store = new ExecutorStore(this.config.stateDir, this.config.installationId, this.config.workerId, this.epoch);
     try {
       this.adapters = new AdapterGrantRegistry(this.store.db, this.config);
+      const row = this.store.db.query("SELECT fence, valid_until FROM authority WHERE id=1").get() as { fence: string; valid_until: number } | null;
+      this.lease = row ? { fence: OwnershipFence.parse(JSON.parse(row.fence)), validUntil: row.valid_until } : null;
     } catch (error) {
       this.store.close();
       throw error;
@@ -274,6 +312,7 @@ export class HostExecutor {
         EXECUTOR_OUTPUT_ORDER_CAPABILITY,
         EXECUTOR_OUTPUT_BATCHED_CAPABILITY,
         EXECUTOR_DISCARD_CAPABILITY,
+        EXECUTOR_STORE_RECOVERY_CAPABILITY,
         ...(windows ? [EXECUTOR_WINDOWS_SHELLS_CAPABILITY] : []),
         ...(nativePty ? [EXECUTOR_PTY_CAPABILITY] : []),
       ],
@@ -294,8 +333,9 @@ export class HostExecutor {
       // So are the unresolved runs it holds no handle for, as often.
       if (!this.orphanPass && now - this.orphansCheckedAt >= CLEANUP_RETRY_MS) void this.reconcileOrphans();
       this.hangUpUnattachedTerminals();
+      if (this.storeFailure && now - this.storeFailure.triedAt >= STORE_RETRY_MS) this.recoverStore();
       // What discards deleted goes back to the file system, now and then.
-      if (this.compactionDue && now - this.compactedAt >= STORE_COMPACTION_INTERVAL_MS) this.compactStore();
+      if (this.compactionDue && !this.storeFailure && now - this.compactedAt >= STORE_COMPACTION_INTERVAL_MS) this.compactStore();
       // A lapsed authority ends no run: the worker cannot reach its
       // server, and polls and stops are admitted again once it renews. A run
       // ends when the worker process itself is gone: it stopped contacting
@@ -307,6 +347,78 @@ export class HostExecutor {
     this.syncTimer = setInterval(() => void this.syncOutput(), OUTPUT_SYNC_MS);
     this.syncTimer.unref();
     this.reconciled = this.reconcileOrphans();
+  }
+  /**
+   * The store did not take a write: its disk is full, say, or its files can't
+   * be written. Nothing new starts until it works again (`degraded`), since a
+   * start is recorded first. What runs goes on: its output waits in memory and
+   * is read from there (`heldOutput`), its receipt counts as it is here, and
+   * both are saved once the store takes them (`recoverStore`).
+   */
+  private storeFailed(error: unknown): void {
+    const code = storeFailureCode(error);
+    if (this.storeFailure) {
+      this.storeFailure.code = code;
+      return;
+    }
+    this.storeFailure = { code, since: Date.now(), triedAt: performance.now() };
+    this.hooks.log?.(`the store takes no writes (${code}): running commands go on and what they print waits in memory, but no new command starts until it works again`);
+  }
+  /** Whether the store is written to now (`recovering`). */
+  private get writing(): boolean {
+    return !this.storeFailure || this.recovering;
+  }
+  /**
+   * Tries a store that failed again, every STORE_RETRY_MS and before a start
+   * is refused for it: whether it takes writes at all (`ExecutorStore.probe`),
+   * then what waits to be saved, a run's output before its receipt. Answers
+   * whether the store works.
+   */
+  private recoverStore(): boolean {
+    const failure = this.storeFailure;
+    if (!failure || this.storeClosed) return !failure;
+    const waiting = this.outputQueue.size, ended = this.unsaved.size;
+    this.recovering = true;
+    try {
+      this.store.probe();
+      this.adapters.save();
+      for (const operationId of this.withdrawn) {
+        this.store.withdraw(operationId);
+        this.withdrawn.delete(operationId);
+      }
+      for (const run of this.active.values()) if (!this.flushOutput(run) || (run.unrecorded && !this.record(run))) return false;
+      for (const run of this.unsaved.values()) {
+        if (!this.saveEnd(run)) return false;
+        this.unsaved.delete(run.receipt.operationId);
+      }
+    } catch (error) {
+      this.storeFailed(error);
+      return false;
+    } finally {
+      this.recovering = false;
+      failure.triedAt = performance.now();
+    }
+    this.storeFailure = null;
+    this.hooks.log?.(`the store works again after ${Math.max(1, Math.round((Date.now() - failure.since) / 1000))} s: new commands start again${waiting ? `; the output of ${waiting} command(s) that waited is saved` : ""}${ended ? `; so is how ${ended} of them ended` : ""}`);
+    return true;
+  }
+  /** Records a run's receipt as it is and, the first time, the host its
+   * processes started on (before the running receipt: a keeper that restarts
+   * later knows it with the leader's start). What the store does not take
+   * waits for it. Answers whether it took it. */
+  private record(run: ActiveRun): boolean {
+    run.unrecorded = true;
+    if (!this.writing) return false;
+    try {
+      if (run.unrecordedHost) this.store.recordHost(run.receipt.operationId, this.epoch, run.startTicks);
+      run.unrecordedHost = false;
+      this.store.put(run.receipt);
+      run.unrecorded = false;
+      return true;
+    } catch (error) {
+      this.storeFailed(error);
+      return false;
+    }
   }
   /** A run whose process cleanup was uncertain settles once its processes
    * are gone after all: its session (a terminal: its process group). Only
@@ -335,7 +447,7 @@ export class HostExecutor {
     if (!run.cleanupPending) return;
     run.cleanupPending = false;
     run.receipt.reason = run.cleanupReason ?? null;
-    run.finishing = this.settleFinishedRun(run).catch(() => { this.poisoned = true; });
+    run.finishing = this.settleFinishedRun(run).catch((error) => this.storeFailed(error));
   }
   /** Records that a run's processes could not be confirmed stopped: its
    * receipt becomes `unknown` (`process_cleanup_uncertain`, the failure in
@@ -351,7 +463,7 @@ export class HostExecutor {
     run.receipt.reason = "process_cleanup_uncertain";
     run.receipt.cleanupError = error instanceof Error ? error.message.slice(0, 500) : "Process cleanup failed";
     run.receipt.cleanupFailures = (run.receipt.cleanupFailures ?? 0) + 1;
-    this.store.put(run.receipt);
+    this.record(run);
     this.notify(run.receipt.operationId);
   }
   /** Tries again to stop a run whose processes could not be confirmed
@@ -368,7 +480,7 @@ export class HostExecutor {
       }
       this.settleCleanup(run);
     })()
-      .catch(() => { this.poisoned = true; })
+      .catch((error) => this.storeFailed(error))
       .finally(() => {
         run.cleanupTriedAt = performance.now();
         run.cleanupRetry = undefined;
@@ -560,17 +672,21 @@ export class HostExecutor {
           // The receipt's byte count only advances once the bytes are in the
           // file (`flushOutput`), so reading the store up to it never
           // observes a torn tail.
-          const receipt = this.active.get(subscriber.operationId)?.receipt ?? this.store.get(subscriber.operationId);
+          const run = this.tracked(subscriber.operationId);
+          const receipt = run?.receipt ?? this.store.get(subscriber.operationId);
           if (!receipt) throw new ExecutorError("run_not_found");
-          if (subscriber.offset < receipt.stdoutBytes) {
-            const chunk = this.store.read(subscriber.operationId, "stdout", subscriber.offset, receipt.stdoutBytes, STREAM_CHUNK_BYTES);
+          // While the store fails, what it did not take is read from memory.
+          const held = this.heldOutput(run), ahead = held && subscriber.offset >= receipt.stdoutBytes ? heldBytes(held, 0, subscriber.offset, STREAM_CHUNK_BYTES) : null;
+          if (subscriber.offset < receipt.stdoutBytes || ahead?.length) {
+            const chunk = ahead ? { nextOffset: subscriber.offset + ahead.length, base64: ahead.toString("base64") }
+              : this.store.read(subscriber.operationId, "stdout", subscriber.offset, receipt.stdoutBytes, STREAM_CHUNK_BYTES);
             subscriber.offset = chunk.nextOffset;
             await subscriber.sink.send({ event: "output", offset: subscriber.offset, base64: chunk.base64 });
             if (subscriber.closed) return;
             continue;
           }
           if (!this.active.has(subscriber.operationId) || ["completed", "cancelled", "unknown"].includes(receipt.state)) {
-            await subscriber.sink.send({ event: "exit", receipt: { ...receipt } });
+            await subscriber.sink.send({ event: "exit", receipt: this.counted(receipt, held) });
             this.unsubscribe(subscriber.sink);
             subscriber.sink.end();
           }
@@ -599,6 +715,29 @@ export class HostExecutor {
       throw new ExecutorError("wrong_principal");
     return principal;
   }
+  /** The unresolved runs for the keeper's status: as last read while the store
+   * can't be read, so that a keeper whose store fails can still say so. */
+  private unresolvedRuns(): RunReceipt[] {
+    this.unresolvedRead = this.readStore(() => this.store.unresolved()) ?? this.unresolvedRead;
+    return this.unresolvedRead;
+  }
+  private unresolvedRead: RunReceipt[] = [];
+  /** A read of the store that has a stand-in: null when it can't be read. */
+  private readStore<T>(read: () => T): T | null {
+    try {
+      return read();
+    } catch (error) {
+      if (error instanceof ExecutorError) throw error;
+      this.storeFailed(error);
+      return null;
+    }
+  }
+  /** The refusal of a start whose record the store does not take, or that it
+   * can't be asked about: nothing was recorded, so nothing starts. */
+  private storeRefusal(error?: unknown): ExecutorError {
+    if (error) this.storeFailed(error);
+    return new ExecutorError("reconciliation_required", KEEPER_STORE_FAILED_MESSAGE, true);
+  }
   /** Slots of a lane in use: its live runs, and its unresolved runs this
    * keeper holds no process handle for. */
   private heldSlots(lane: Lane, unresolved: RunReceipt[] = this.store.unresolved()): number {
@@ -608,11 +747,7 @@ export class HostExecutor {
     return held;
   }
   private authority(): { fence: OwnershipFence; validUntil: number } | null {
-    const row = this.store.db.query("SELECT fence, valid_until FROM authority WHERE id=1").get() as {
-      fence: string;
-      valid_until: number;
-    } | null;
-    return row ? { fence: OwnershipFence.parse(JSON.parse(row.fence)), validUntil: row.valid_until } : null;
+    return this.lease;
   }
   private workerFence(fence: OwnershipFence): void {
     if (fence.installationId !== this.config.installationId || fence.resourceType !== "worker" || fence.resourceId !== this.config.workerId)
@@ -636,9 +771,36 @@ export class HostExecutor {
   }
   private receipt(principal: Principal, identity: RunIdentity): RunReceipt {
     this.authorize(principal, identity);
-    const run = this.store.get(identity.operationId);
+    const run = this.stored(identity.operationId);
     if (!run || run.userId !== identity.userId || run.sessionId !== (identity.sessionId ?? null)) throw new ExecutorError("run_not_found");
     return run;
+  }
+  /** A run this keeper has in memory: it runs, or it ended and waits to be
+   * saved. */
+  private tracked(operationId: string): ActiveRun | undefined {
+    return this.active.get(operationId) ?? this.unsaved.get(operationId);
+  }
+  /** A run's receipt as the store has it, or as it is here where the store
+   * did not take that or can't be read; null for a start that was taken back. */
+  private stored(operationId: string): RunReceipt | null {
+    const run = this.tracked(operationId);
+    if (this.withdrawn.has(operationId)) return null;
+    if (!run) return this.store.get(operationId);
+    // How a process exited counts once the run settled, as in the store.
+    const { receipt } = run, here = receipt.state === "running" ? { ...receipt, exitCode: null, signal: null } : receipt;
+    return run.unrecorded ? here : (this.readStore(() => this.store.get(operationId)) ?? here);
+  }
+  /** The output of a run that the store did not take, while it fails. */
+  private heldOutput(run: ActiveRun | undefined): HeldOutput | null {
+    return this.storeFailure && run?.pending.length ? { chunks: run.pending, saved: [run.receipt.stdoutBytes, run.receipt.stderrBytes] } : null;
+  }
+  /** A receipt as it is answered: its counts with what is held, and that the
+   * command waits once as much is held as may be. */
+  private counted(receipt: RunReceipt, held: HeldOutput | null): RunReceipt {
+    if (!held) return { ...receipt };
+    const [stdoutBytes, stderrBytes] = heldEnds(held), run = this.active.get(receipt.operationId);
+    const waiting = run?.paused && this.storeFailure ? { outputWaiting: { since: new Date(run.pausedAt!).toISOString(), reason: this.storeFailure.code } } : {};
+    return { ...receipt, stdoutBytes, stderrBytes, ...waiting };
   }
   private async dispatch(input: unknown, sink?: StreamSink): Promise<unknown> {
     if (this.closing) throw new ExecutorError("executor_unavailable");
@@ -647,8 +809,17 @@ export class HostExecutor {
     this.hooks.contact?.(principal);
     this.lastContact = performance.now();
     const command = request.command;
-    if (command.method === "adapter.register") return this.adapters.register(principal, command.grant, this.hello, this.authority()?.fence.ownerId);
-    if (command.method === "adapter.retire") return this.adapters.retire(principal, command.principalId, this.authority()?.fence.ownerId);
+    if (command.method === "adapter.register" || command.method === "adapter.retire") {
+      const owner = this.authority()?.fence.ownerId;
+      const result = command.method === "adapter.register" ? this.adapters.register(principal, command.grant, this.hello, owner) : this.adapters.retire(principal, command.principalId, owner);
+      if (this.writing)
+        try {
+          this.adapters.save();
+        } catch (error) {
+          this.storeFailed(error);
+        }
+      return result;
+    }
     if (command.method === "shutdown") {
       if (principal.role !== "controller") throw new ExecutorError("forbidden");
       const shutdown = this.hooks.shutdown;
@@ -665,7 +836,7 @@ export class HostExecutor {
       return { capacity: { ...this.config.capacity } };
     }
     if (command.method === "status") {
-      const unresolved = this.store.unresolved();
+      const unresolved = this.unresolvedRuns();
       const perLane = (count: (lane: Lane) => number) =>
         Object.fromEntries((Object.keys(this.config.capacity) as Lane[]).map((lane) => [lane, count(lane)])) as ExecutorStatus["active"];
       return {
@@ -675,9 +846,10 @@ export class HostExecutor {
         capacity: this.config.capacity,
         active: perLane((lane) => [...this.active.values()].filter((r) => r.receipt.lane === lane).length),
         unknown: unresolved.length,
-        // Only a keeper whose store failed refuses every start; an unresolved
+        // Only a keeper whose store fails refuses every start; an unresolved
         // run holds its own slot instead.
-        degraded: this.poisoned,
+        degraded: this.storeFailure !== null,
+        ...(this.storeFailure ? { storeFailure: { code: this.storeFailure.code, since: new Date(this.storeFailure.since).toISOString(), unsaved: this.unsaved.size } } : {}),
         unresolved: perLane((lane) => unresolved.filter((receipt) => receipt.lane === lane).length),
         held: perLane((lane) => this.heldSlots(lane, unresolved)),
         runs: this.storedRuns(),
@@ -705,13 +877,20 @@ export class HostExecutor {
         throw new ExecutorError("stale_fence");
       if (command.validUntil <= Date.now() || command.validUntil > Date.now() + this.config.maxLeaseMs)
         throw new ExecutorError("invalid_lease");
-      // A renewal never waits for the disk: every start of the store expires
-      // the lease anyway (`relaxed`).
-      this.store.relaxed(() =>
-        this.store.db
-          .query("INSERT INTO authority VALUES (1,?,?) ON CONFLICT(id) DO UPDATE SET fence=excluded.fence,valid_until=excluded.valid_until")
-          .run(canonicalJson(command.fence), command.validUntil),
-      );
+      this.lease = { fence: command.fence, validUntil: command.validUntil };
+      // A renewal never waits for the disk, and counts without it too: every
+      // start of the store expires the lease anyway (`relaxed`). So a store
+      // that takes no writes leaves what runs readable and stoppable.
+      if (this.writing)
+        try {
+          this.store.relaxed(() =>
+            this.store.db
+              .query("INSERT INTO authority VALUES (1,?,?) ON CONFLICT(id) DO UPDATE SET fence=excluded.fence,valid_until=excluded.valid_until")
+              .run(canonicalJson(command.fence), command.validUntil),
+          );
+        } catch (error) {
+          this.storeFailed(error);
+        }
       return this.authority();
     }
     if (command.method === "start") {
@@ -722,19 +901,26 @@ export class HostExecutor {
       const payload = ShellPayload.parse(operation.payload);
       const hash = await operationPayloadHash(operation);
       this.authorizeAdmission(principal, operation); // Hashing yielded; recheck lease at admission.
-      const previous = this.store.get(operation.operationId);
+      const readable = <T>(read: () => T): T => {
+        try {
+          return read();
+        } catch (error) {
+          throw error instanceof ExecutorError ? error : this.storeRefusal(error);
+        }
+      };
+      const previous = readable(() => this.stored(operation.operationId));
       if (previous) {
         if (previous.payloadHash !== hash) throw new ExecutorError("operation_payload_mismatch");
         return previous;
       }
-      // A keeper whose store failed (it could not record a run's output or
-      // final state) starts nothing until it is replaced.
-      if (this.poisoned) throw new ExecutorError("reconciliation_required", KEEPER_STORE_FAILED_MESSAGE, true);
+      // A store that failed is tried again first. While it takes no writes, no
+      // start can be recorded, so nothing starts.
+      if (!this.recoverStore()) throw this.storeRefusal();
       if (!principal.lanes.includes(payload.lane)) throw new ExecutorError("forbidden_lane");
       // A run whose processes could not be confirmed stopped holds its slot
       // until they are gone or it is released: the keeper never runs
       // more than its slots, and every other command still starts.
-      if (this.heldSlots(payload.lane) >= this.config.capacity[payload.lane])
+      if (readable(() => this.heldSlots(payload.lane)) >= this.config.capacity[payload.lane])
         // Authenticated, hash/dedupe checked, and no keeper receipt admitted yet.
         // Report definitive rejection; callers retain the negative receipt and
         // never auto-retry busy under the same operation ID.
@@ -779,7 +965,11 @@ export class HostExecutor {
         signal: null,
         reason: null,
       };
-      this.store.put(receipt); // Intent is durable before credential staging or spawn.
+      try {
+        this.store.begin(receipt); // Intent is durable before credential staging or spawn.
+      } catch (error) {
+        throw this.storeRefusal(error);
+      }
       if (this.runCount) this.runCount.value++;
       const secrets = join(this.config.stateDir, "secrets", tokenHash(operation.operationId));
       // Whether a process may exist: set just before the spawn.
@@ -835,9 +1025,6 @@ export class HostExecutor {
         }
         receipt.pid = pty?.runPid ?? child?.pid ?? null;
         receipt.state = "running";
-        // Before the running receipt: a keeper that restarts later knows which
-        // host the processes started on and the leader's start.
-        if (receipt.pid) this.store.recordHost(receipt.operationId, this.epoch, processStartTicks(receipt.pid));
         const terminal = !!payload.pty || payload.terminal === true;
         const run: ActiveRun = {
           receipt,
@@ -854,6 +1041,8 @@ export class HostExecutor {
           outputClosed,
           pending: [],
           pendingBytes: 0,
+          outputLimit: OUTPUT_PAUSE_BYTES,
+          ...(receipt.pid ? { startTicks: processStartTicks(receipt.pid), unrecordedHost: true } : {}),
           process: {
             pid: receipt.pid ?? 0,
             exited,
@@ -877,8 +1066,9 @@ export class HostExecutor {
             Math.min(payload.timeoutMs, this.config.maxRunMs),
           );
         }
+        // From here on the run is this keeper's, whatever the store takes.
         this.active.set(receipt.operationId, run);
-        this.store.put(receipt);
+        this.record(run);
         const onExit = (code: number | null, signal: string | null) => {
           run.exited = true;
           // The job host's exit code is the command's, all 32 bits of it.
@@ -929,15 +1119,16 @@ export class HostExecutor {
         }
         return { ...receipt };
       } catch {
-        // A failure before the spawn (staging its credentials, say on a full
-        // disk, or making its job) started nothing: the run ended without
-        // running, and holds no slot. From the spawn on, a process may
-        // exist; a job a previous keeper's successor can find by its name.
-        // A run that became active keeps its handles: its exit settles it.
+        // A failure before the spawn (staging its credentials, or making its
+        // job) started nothing: the run ended without running, and holds no
+        // slot. From the spawn on, a process may exist; a job a previous
+        // keeper's successor can find by its name. A run that became active
+        // keeps its handles: its exit settles it.
         if (!this.active.has(operation.operationId)) {
           if (exitHandle) windowsCloseHandle(exitHandle);
           if (job) closeRunJob(job);
         }
+        if (!spawning) this.refuseUnstarted(receipt, secrets);
         if (spawning) {
           receipt.state = "unknown";
           receipt.reason = "admission_outcome_uncertain";
@@ -946,7 +1137,9 @@ export class HostExecutor {
           receipt.reason = "spawn_failed";
           receipt.stdinClosed = true;
         }
-        this.store.put(receipt);
+        const live = this.active.get(operation.operationId);
+        if (live) this.record(live);
+        else this.store.put(receipt);
         rmSync(secrets, { force: true, recursive: true });
         return receipt;
       }
@@ -956,21 +1149,30 @@ export class HostExecutor {
     if (command.method === "release") return this.release(receipt);
     if (command.method === "poll") {
       if (command.attach) this.attached(receipt.operationId);
-      const id = receipt.operationId, ends = [receipt.stdoutBytes, receipt.stderrBytes] as const;
+      const id = receipt.operationId, held = this.heldOutput(this.tracked(id));
+      const saved = [receipt.stdoutBytes, receipt.stderrBytes] as const, ends = held ? heldEnds(held) : saved;
       const asked = [command.stdoutOffset, command.stderrOffset] as const;
+      if (!command.tail && (asked[0] > ends[0] || asked[1] > ends[1])) throw new ExecutorError("invalid_offset");
       // `ordered` (`host-output-order-v1`): both streams in the order they
       // were written, within one budget; with `tail`, the last of it, from
-      // where the order cuts it. A run whose order was not recorded reads as
-      // without `ordered`, a tail from the last `maxBytes` of each stream.
+      // where the order cuts it. A run whose order was not recorded, or can't
+      // be read, reads as without `ordered`, a tail from the last `maxBytes`
+      // of each stream.
+      // While the store fails, what it did not take follows what it has.
+      const max = command.maxBytes, rest = Math.max(0, max - (held ? ends[0] - saved[0] + ends[1] - saved[1] : 0));
       const offsets = command.tail
-        ? (this.store.tailCut(id, ends, command.maxBytes) ?? ([Math.max(0, ends[0] - command.maxBytes), Math.max(0, ends[1] - command.maxBytes)] as const))
+        ? ((held && heldTail(held, max)) ?? this.readStore(() => this.store.tailCut(id, saved, rest)) ?? ([Math.max(0, saved[0] - rest), Math.max(0, saved[1] - rest)] as const))
         : asked;
-      const output = (command.ordered ? this.store.orderedRead(id, offsets, ends, command.maxBytes) : null) ?? {
-        stdout: this.store.read(id, "stdout", offsets[0], ends[0], command.maxBytes),
-        stderr: this.store.read(id, "stderr", offsets[1], ends[1], command.maxBytes),
+      const from = [Math.min(offsets[0], saved[0]), Math.min(offsets[1], saved[1])] as const;
+      const read = (command.ordered ? this.readStore(() => this.store.orderedRead(id, from, saved, max)) : null) ?? {
+        stdout: this.store.read(id, "stdout", from[0], saved[0], max),
+        stderr: this.store.read(id, "stderr", from[1], saved[1], max),
       };
+      // Nothing saved yet: what is held is all there is, in its order.
+      const order = "order" in read ? read.order : command.ordered && !receipt.pty && saved[0] + saved[1] === 0 ? [] : null;
+      const output = held ? continueHeld(held, read, offsets, max, order) : read;
       return {
-        receipt,
+        receipt: this.counted(receipt, held),
         ...output,
         stdout: readFromAsked(output.stdout, offsets[0], asked[0]),
         stderr: readFromAsked(output.stderr, offsets[1], asked[1]),
@@ -979,7 +1181,8 @@ export class HostExecutor {
     if (command.method === "subscribe") {
       if (!sink) throw new ExecutorError("invalid_request");
       if (!receipt.pty) throw new ExecutorError("not_a_pty");
-      if (command.offset > receipt.stdoutBytes) throw new ExecutorError("invalid_offset");
+      const held = this.heldOutput(this.tracked(receipt.operationId));
+      if (command.offset > (held ? heldEnds(held)[0] : receipt.stdoutBytes)) throw new ExecutorError("invalid_offset");
       const subscriber: Subscriber = { operationId: receipt.operationId, offset: command.offset, sink, pumping: false, dirty: false, closed: false };
       this.subscribers.set(sink, subscriber);
       this.attached(receipt.operationId);
@@ -987,7 +1190,7 @@ export class HostExecutor {
       // between the reply and the first pump can be missed, since the pump
       // reads the store from the subscriber's own offset.
       void this.pump(subscriber);
-      return { receipt: { ...receipt }, offset: command.offset } satisfies SubscribeResult;
+      return { receipt: this.counted(receipt, held), offset: command.offset } satisfies SubscribeResult;
     }
     if (command.method === "input") {
       const live = this.active.get(receipt.operationId);
@@ -1011,33 +1214,51 @@ export class HostExecutor {
             : {}),
       }),
     );
-    const prior = this.store.db
-      .query("SELECT hash,state FROM actions WHERE run_id=? AND id=?")
-      .get(receipt.operationId, command.actionId) as { hash: string; state: string } | null;
+    const stop = command.method === "cancel";
+    let prior: { hash: string; state: string } | null;
+    try {
+      prior = this.store.db.query("SELECT hash,state FROM actions WHERE run_id=? AND id=?").get(receipt.operationId, command.actionId) as { hash: string; state: string } | null;
+    } catch (error) {
+      this.storeFailed(error);
+      // A repeated stop does nothing more, so one need not know of the last.
+      if (!stop) throw error;
+      prior = null;
+    }
     if (prior && prior.hash !== actionHash) throw new ExecutorError("action_payload_mismatch");
     // A stop of a run whose processes could not be confirmed stopped tries
     // again at once, whatever stop came before it, its own included:
     // what becomes of the run is its receipt, not a control record. A run
     // this keeper can neither signal nor check stays as it is.
-    if (command.method === "cancel" && receipt.state === "unknown") {
+    if (stop && receipt.state === "unknown") {
       const live = this.active.get(receipt.operationId);
       if (live?.cleanupPending) void this.retryCleanup(live);
       else if (!live && this.orphanCheckable(receipt)) void this.reconcileOrphan(receipt.operationId);
       else throw new ExecutorError("outcome_unknown");
       return { actionId: command.actionId, state: "completed", cleanupRetry: { failures: receipt.cleanupFailures ?? 0 } } satisfies ActionReceipt;
     }
-    if (prior) return { actionId: command.actionId, state: prior.state };
+    // A stop whose completion the store did not take was sent all the same.
+    if (prior) return { actionId: command.actionId, state: stop && prior.state === "accepted" ? "completed" : prior.state };
     const run = this.active.get(receipt.operationId);
     // A run that is already ending (it exited, reached a limit or was cancelled
     // before) needs nothing more: its own receipt reports how it ends, without
     // changing a natural exit into a cancellation. Repeated cancellation cannot
     // act again and does not need another persistent control record.
-    if (command.method === "cancel" && (receipt.state === "completed" || receipt.state === "cancelled" || (run?.finishing && receipt.state !== "unknown")))
+    if (stop && (receipt.state === "completed" || receipt.state === "cancelled" || (run?.finishing && receipt.state !== "unknown")))
       return { actionId: command.actionId, state: "completed" };
     if (!run || run.finishing) throw new ExecutorError(receipt.state === "unknown" ? "outcome_unknown" : "run_not_running");
     if (command.method === "write" && receipt.stdinClosed) throw new ExecutorError("stdin_closed");
     if (command.method === "resize" && !run.pty) throw new ExecutorError("not_a_pty");
-    this.store.db.query("INSERT INTO actions VALUES (?,?,?,'accepted')").run(receipt.operationId, command.actionId, actionHash);
+    // Input that can't be recorded is not sent: a repeat could not tell that it
+    // was. A stop needs no record, since a repeated one does nothing more, and
+    // must reach a command that fills the disk.
+    const recorded = stop ? this.writing : this.recoverStore();
+    if (!recorded && !stop) throw new ExecutorError("invalid_request", KEEPER_STORE_FAILED_MESSAGE);
+    try {
+      if (recorded) this.store.db.query("INSERT INTO actions VALUES (?,?,?,'accepted')").run(receipt.operationId, command.actionId, actionHash);
+    } catch (error) {
+      this.storeFailed(error);
+      if (!stop) throw error;
+    }
     try {
       // The stop signal is sent before `finish` returns. The processes then
       // have PROCESS_STOP_GRACE_MS to shut down before SIGKILL, and the run's
@@ -1063,12 +1284,14 @@ export class HostExecutor {
         if (command.eof) {
           receipt.stdinClosed = true;
           run.receipt.stdinClosed = true;
-          this.store.put(run.receipt);
+          this.record(run);
         }
       }
-      this.store.db.query("UPDATE actions SET state='completed' WHERE run_id=? AND id=?").run(receipt.operationId, command.actionId);
+      if (!stop || this.writing) this.store.db.query("UPDATE actions SET state='completed' WHERE run_id=? AND id=?").run(receipt.operationId, command.actionId);
       return { actionId: command.actionId, state: "completed" };
     } catch {
+      // The stop signal was sent, whatever the store took.
+      if (stop) return { actionId: command.actionId, state: "completed" };
       // From here on the control may have had its effect, so it answers
       // `unknown` whatever else fails: a failure that escaped would reach the
       // caller as `invalid_request`, which says nothing was done.
@@ -1090,7 +1313,9 @@ export class HostExecutor {
    * (`ExecutorStore.discardOutput`), once the worker's server keeps it
    * (`host-output-discard-v1`). Every run is authorized first, as a poll is
    * (the controller: a run of one of its users on this worker), so a request
-   * refused for one deletes nothing. A run the store does not have under that
+   * refused for one deletes nothing. The files go before the rows, also while
+   * the store takes none: on a full disk, old output that goes makes room
+   * again. A run the store does not have under that
    * identity is `missing`; a live or unresolved one is refused
    * (`run_not_settled`): its output may still grow, and it needs a stop or a
    * release first.
@@ -1115,7 +1340,18 @@ export class HostExecutor {
       else settled.push(receipt);
     }
     if (!settled.length) return result;
-    this.store.discardOutput(settled, forget);
+    try {
+      this.store.deleteOutputFiles(settled);
+    } catch (error) {
+      throw new ExecutorError("store_failed", storeFailureCode(error));
+    }
+    if (!this.recoverStore()) throw new ExecutorError("store_failed", this.storeFailure!.code);
+    try {
+      this.store.discardOutput(settled, forget);
+    } catch (error) {
+      this.storeFailed(error);
+      throw error;
+    }
     for (const receipt of settled) result.discarded.push(receipt.operationId);
     if (forget && this.runCount) this.runCount.value = Math.max(0, this.runCount.value - settled.length);
     this.compactionDue = true;
@@ -1123,10 +1359,15 @@ export class HostExecutor {
   }
   /** `status.runs`: the receipts the store holds, counted at most every
    * RUN_COUNT_MAX_AGE_MS and kept current by admissions and forgetting
-   * discards in between. */
-  private storedRuns(): number {
+   * discards in between. Undefined while they can't be counted: a worker
+   * deletes an earlier keeper's store that says it holds none. */
+  private storedRuns(): number | undefined {
     const now = performance.now();
-    if (!this.runCount || now - this.runCount.at >= RUN_COUNT_MAX_AGE_MS) this.runCount = { value: this.store.count(), at: now };
+    if (!this.runCount || now - this.runCount.at >= RUN_COUNT_MAX_AGE_MS) {
+      const value = this.readStore(() => this.store.count());
+      if (value === null) return undefined;
+      this.runCount = { value, at: now };
+    }
     return this.runCount.value;
   }
   /**
@@ -1170,24 +1411,25 @@ export class HostExecutor {
     const live = this.active.get(receipt.operationId);
     const released = live?.receipt ?? receipt;
     if (live) {
-      // What it delivered so far is kept; nothing more is read from it.
-      this.flushOutput(live);
-      // No further attempt or check settles it, and nothing more is read from it.
+      // No further attempt or check settles it, and nothing more is read from
+      // it; what it delivered so far is kept (`saveEnd`).
       live.cleanupPending = false;
       live.finishing ??= Promise.resolve();
       live.outputSealed = true;
-      this.dropPendingOutput(live);
       clearTimeout(live.timer);
       live.child?.stdout.destroy();
       live.child?.stderr.destroy();
-      rmSync(live.secrets, { recursive: true, force: true });
       this.closeWindowsHandles(live);
       this.active.delete(receipt.operationId);
     }
     released.state = "cancelled";
     released.reason = "released";
     released.stdinClosed = true;
-    this.store.put(released);
+    if (live) {
+      live.unrecorded = true;
+      if (!this.saveEnd(live)) this.unsaved.set(released.operationId, live);
+    } else if (this.recoverStore()) this.store.put(released);
+    else throw new ExecutorError("store_failed", this.storeFailure!.code);
     this.notify(released.operationId);
     return { receipt: { ...released }, released: true };
   }
@@ -1203,10 +1445,12 @@ export class HostExecutor {
     run.pending.push({ stream, data });
     run.pendingBytes += data.length;
     this.outputQueue.add(run);
-    if (!run.paused && run.child && run.pendingBytes >= OUTPUT_PAUSE_BYTES) {
+    if (!run.paused && run.pendingBytes >= run.outputLimit) {
       run.paused = true;
-      run.child.stdout.pause();
-      run.child.stderr.pause();
+      run.pausedAt = Date.now();
+      run.pty?.pause();
+      run.child?.stdout.pause();
+      run.child?.stderr.pause();
     }
     this.scheduleOutputFlush();
   }
@@ -1227,89 +1471,100 @@ export class HostExecutor {
    * prints without pause costs a few writes a second instead of an fsync per
    * chunk, which held the keeper on the file system's journal so that it
    * answered nothing else. The files are made durable in the background
-   * (`syncOutput`). A run whose output cannot be recorded ends
-   * (`output_persistence_failed`) and the keeper refuses new starts
-   * (`degraded`), as before.
+   * (`syncOutput`). Answers whether the store took all of it.
+   *
+   * What it did not take goes back to its run's queue as it was, its receipt's
+   * counts too: it is read from there (`heldOutput`) and written again once
+   * the store works (`recoverStore`). Until then the next batches wait, and
+   * only tell the readers of what arrived.
    *
    * The transaction takes the store's write lock before it reads anything
    * (`immediate`), and waits there while another process holds it
    * (`STORE_BUSY_TIMEOUT_MS`): SQLite never waits when a transaction that read
    * first, as each run's write does, turns to writing. One that still finds
-   * the store locked took nothing from the queue, so the output waits for the
-   * next batch, except a settling run's (`only`), which gets no other.
+   * the store locked took nothing from the queue.
    */
-  private flushOutput(only?: ActiveRun): void {
-    if (this.storeClosed) return;
+  private flushOutput(only?: ActiveRun): boolean {
+    if (this.storeClosed) return false;
     if (!only) this.lastFlushAt = performance.now();
     const runs = only ? (this.outputQueue.has(only) ? [only] : []) : [...this.outputQueue];
-    if (!runs.length) return;
+    if (!runs.length) return true;
+    if (!this.writing) {
+      for (const run of runs) this.notify(run.receipt.operationId);
+      return false;
+    }
     const segmentBytes = Math.floor(this.config.maxLogBytes / 4);
-    const written: Array<{ run: ActiveRun; write: OutputWrite }> = [];
-    const failed: ActiveRun[] = [];
-    let budget = only ? Number.POSITIVE_INFINITY : OUTPUT_FLUSH_MAX_BYTES;
-    let begun = false;
+    const batches: Array<{ run: ActiveRun; chunks: OutputChunk[]; bytes: number; counts: OutputCounts; write?: OutputWrite }> = [];
+    let budget = only ? Number.POSITIVE_INFINITY : OUTPUT_FLUSH_MAX_BYTES, failure: { error: unknown } | undefined;
     try {
       this.store.relaxed(() =>
         this.store.db.transaction(() => {
-          begun = true;
           for (const run of runs) {
             if (budget <= 0) break;
             let count = 0, bytes = 0;
             while (count < run.pending.length && (count === 0 || bytes + run.pending[count]!.data.length <= budget)) bytes += run.pending[count++]!.data.length;
-            const chunks = run.pending.splice(0, count);
+            const batch: (typeof batches)[number] = { run, chunks: run.pending.splice(0, count), bytes, counts: outputCounts(run.receipt) };
+            batches.push(batch);
             run.pendingBytes -= bytes;
             budget -= bytes;
             if (!run.pending.length) this.outputQueue.delete(run);
             // Each run's rows are a savepoint of their own: one that fails
             // takes no other run's output with it.
             try {
-              written.push({ run, write: this.store.writeOutput(run.receipt, chunks, segmentBytes) });
-            } catch {
-              failed.push(run);
+              batch.write = this.store.writeOutput(run.receipt, batch.chunks, segmentBytes);
+            } catch (error) {
+              failure ??= { error };
             }
           }
         }).immediate(),
       );
     } catch (error) {
       // The batch did not commit: none of its output is recorded.
-      if (begun) failed.push(...written.splice(0).map((item) => item.run));
-      else if (only || !storeBusy(error)) failed.push(...runs);
+      failure = { error };
+      for (const batch of batches) batch.write = undefined;
     }
-    for (const { run, write } of written) {
-      for (const file of write.files) this.unsynced.set(file, run.receipt.operationId);
-      if (write.directory) this.directoryUnsynced = true;
-      this.resumeOutput(run);
-      this.notify(run.receipt.operationId);
+    for (const { run, chunks, bytes, counts, write } of batches) {
+      if (write) {
+        for (const file of write.files) this.unsynced.set(file, run.receipt.operationId);
+        if (write.directory) this.directoryUnsynced = true;
+        this.resumeOutput(run);
+      } else {
+        Object.assign(run.receipt, counts);
+        run.pending = chunks.concat(run.pending);
+        run.pendingBytes += bytes;
+        this.outputQueue.add(run);
+      }
     }
-    for (const run of failed) this.outputFailed(run);
-    if (this.outputQueue.size && !only) this.scheduleOutputFlush();
+    if (failure) this.storeFailed(failure.error);
+    // Once it is known whether the store fails: readers read what it did not
+    // take from memory then.
+    for (const { run } of batches) this.notify(run.receipt.operationId);
+    if (this.outputQueue.size && !only && !failure) this.scheduleOutputFlush();
+    return !failure;
   }
-  /** Reads a paused run's pipes again once little of its output waits. */
-  private resumeOutput(run: ActiveRun, force = false): void {
-    if (!run.paused || (!force && run.pendingBytes >= OUTPUT_RESUME_BYTES)) return;
+  /** Reads a paused run's output again once little of it waits. */
+  private resumeOutput(run: ActiveRun): void {
+    if (run.pendingBytes < OUTPUT_RESUME_BYTES) this.readOn(run);
+  }
+  /**
+   * Reads a run's output, although it was paused, until `limit` bytes of it
+   * wait to be written. A run that ends gets more room than others: what it
+   * printed last is still in its pipes or its terminal, and on macOS a
+   * terminal's program can't exit before that is read, not even after SIGKILL.
+   */
+  private readOn(run: ActiveRun, limit = run.outputLimit): void {
+    run.outputLimit = limit;
+    if (!run.paused) return;
     run.paused = false;
+    run.pty?.resume();
     run.child?.stdout.resume();
     run.child?.stderr.resume();
-  }
-  /** Forgets the output a run delivered that is not written: it ended or
-   * was released, or its output cannot be recorded. */
-  private dropPendingOutput(run: ActiveRun): void {
-    run.pending = [];
-    run.pendingBytes = 0;
-    this.outputQueue.delete(run);
-    this.resumeOutput(run, true);
-  }
-  /** A run whose output could not be written, or made durable: it ends, and
-   * the keeper starts nothing new until it is replaced (`degraded`). */
-  private outputFailed(run: ActiveRun): void {
-    this.poisoned = true;
-    this.dropPendingOutput(run);
-    void this.finish(run, true, "output_persistence_failed").catch(() => {});
   }
   /**
    * Makes the output written since the last pass durable, off the keeper's
    * thread (`ExecutorStore.syncOutputFiles`): every `OUTPUT_SYNC_MS`, one pass
-   * at a time. A file whose sync fails ends its run as a failed write does.
+   * at a time. A file whose sync fails is written all the same, and read, so
+   * its run goes on: the next pass tries it again.
    */
   private syncOutput(): Promise<void> {
     if (this.syncing) return this.syncing;
@@ -1319,23 +1574,30 @@ export class HostExecutor {
     const directory = this.directoryUnsynced;
     this.directoryUnsynced = false;
     this.syncing = (async () => {
+      let failed = false;
       for (const [file, operationId] of files) {
-        try {
-          await this.store.syncOutputFiles([file], false);
-        } catch {
-          const run = this.active.get(operationId);
-          if (run) this.outputFailed(run);
-          else this.poisoned = true;
-        }
+        await this.store.syncOutputFiles([file], false).catch((error: unknown) => {
+          failed = true;
+          this.syncFailed(error);
+          if (this.active.has(operationId)) this.unsynced.set(file, operationId);
+        });
       }
       if (directory)
-        await this.store.syncOutputFiles([], true).catch(() => {
-          this.poisoned = true;
+        await this.store.syncOutputFiles([], true).catch((error: unknown) => {
+          failed = true;
+          this.syncFailed(error);
         });
+      this.syncFailing = failed;
     })().finally(() => {
       this.syncing = undefined;
     });
     return this.syncing;
+  }
+  /** Output could not be made durable: a crash of the host may lose what the
+   * page cache holds of it. The log says so once, until a pass succeeds. */
+  private syncFailed(error: unknown): void {
+    if (!this.syncFailing) this.hooks.log?.(`output is written but not durable yet (${storeFailureCode(error)}); trying again every ${OUTPUT_SYNC_MS / 1000} s`);
+    this.syncFailing = true;
   }
   /** Makes a settling run's output durable before its final receipt: its
    * files, the directory when its entries changed, after a pass already in
@@ -1357,9 +1619,7 @@ export class HostExecutor {
       (async () => {
         await inFlight?.catch(() => {});
         await this.store.syncOutputFiles(files, directory);
-      })().catch(() => {
-        this.poisoned = true;
-      }),
+      })().catch((error: unknown) => this.syncFailed(error)),
       new Promise<void>((resolve) => {
         timer = setTimeout(resolve, OUTPUT_FINAL_SYNC_WAIT_MS);
       }),
@@ -1371,12 +1631,12 @@ export class HostExecutor {
     if (cancelled) run.cancelled = true;
     if (reason) {
       run.receipt.reason = reason;
-      // Polls during the grace period see why the run is ending. Best effort:
-      // the final receipt below is written either way.
-      try { this.store.put(run.receipt); } catch { /* settled below */ }
+      // Polls during the grace period see why the run is ending.
+      this.record(run);
     }
     run.finishing = (async () => {
       clearTimeout(run.timer);
+      this.readOn(run, run.pendingBytes + OUTPUT_PAUSE_BYTES);
       try {
         await this.terminate(run);
       } catch (error) {
@@ -1385,7 +1645,7 @@ export class HostExecutor {
       }
       await this.settleFinishedRun(run);
     })().catch(error => {
-      if (!run.cleanupPending) this.poisoned = true;
+      if (!run.cleanupPending) this.storeFailed(error);
       throw error;
     });
     return run.finishing;
@@ -1419,7 +1679,7 @@ export class HostExecutor {
         // exited and its group is gone, the group's number may be anyone's
         // by now: nothing is signalled.
         if (!run.exited || isPosixProcessGroupRunning(pid))
-          await terminateProcessTree(run.process, { signal: "SIGHUP", graceMs: PROCESS_STOP_GRACE_MS, forceKillWaitMs: 2000 });
+          await terminateProcessTree(run.process, { signal: "SIGHUP", graceMs: PROCESS_STOP_GRACE_MS, forceKillWaitMs: 2000, onForceKill: () => this.readOn(run, Number.POSITIVE_INFINITY) });
       } else {
         // Everything a command started ends with it: its whole
         // session, whichever process groups its descendants made.
@@ -1443,8 +1703,8 @@ export class HostExecutor {
     ]);
   }
   private async settleFinishedRun(run: ActiveRun): Promise<void> {
-    // A paused command's pipes are read again: whatever it printed drains.
-    this.resumeOutput(run, true);
+    // Whatever it printed drains, however much of it waits.
+    this.readOn(run, Number.POSITIVE_INFINITY);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const drained = await Promise.race([
       run.outputClosed.then(() => true),
@@ -1463,15 +1723,52 @@ export class HostExecutor {
     // Everything it delivered is written, and durable, before the final
     // receipt counts it.
     this.flushOutput(run);
-    this.dropPendingOutput(run);
     await this.syncRunOutput(run);
-    rmSync(run.secrets, { recursive: true, force: true });
     this.closeWindowsHandles(run);
     run.receipt.state = run.cancelled ? "cancelled" : "completed";
     run.receipt.stdinClosed = true;
-    this.store.put(run.receipt);
+    // It ended whether or not the store takes that now: it frees its slot, and
+    // its end and output are answered from memory until they are saved.
+    run.unrecorded = true;
+    if (!this.saveEnd(run)) this.unsaved.set(run.receipt.operationId, run);
     this.active.delete(run.receipt.operationId);
     this.notify(run.receipt.operationId);
+  }
+  /** Saves a run that ended: what it still has to write, its private files
+   * gone, then its final receipt. Answers whether all of it is. */
+  private saveEnd(run: ActiveRun): boolean {
+    let cleared = true;
+    try {
+      rmSync(run.secrets, { recursive: true, force: true });
+    } catch (error) {
+      cleared = false;
+      this.storeFailed(error);
+    }
+    return this.flushOutput(run) && cleared && this.record(run);
+  }
+  /**
+   * Refuses a start that failed before anything was spawned, when that is
+   * because the store takes no writes (its private files could not be made):
+   * nothing was started, so its record goes too, now or once the store
+   * works. Returns when the store works: the start failed for another reason.
+   */
+  private refuseUnstarted(receipt: RunReceipt, secrets: string): void {
+    try {
+      this.store.probe();
+      return;
+    } catch (error) {
+      this.storeFailed(error);
+    }
+    this.withdrawn.add(receipt.operationId);
+    try {
+      this.store.withdraw(receipt.operationId);
+      this.withdrawn.delete(receipt.operationId);
+      rmSync(secrets, { force: true, recursive: true });
+    } catch {
+      // `recoverStore` deletes the record, and the store's next start its files.
+    }
+    if (this.runCount) this.runCount.value--;
+    throw this.storeRefusal();
   }
   /** A settled or released run's job and host handles (Windows). An empty
    * job goes with its last handle. */
@@ -1496,9 +1793,11 @@ export class HostExecutor {
     await this.serial;
     await Promise.allSettled([...this.active.values()].map((run) => this.finish(run, true, "executor_shutdown")));
     // What a run without a final receipt (an unresolved one) delivered is
-    // written, and the last written output made durable.
+    // written, and the last written output made durable. A store that failed
+    // is tried once more: what it does not take now is lost.
     clearTimeout(this.flushTimer);
     this.flushTimer = undefined;
+    if (!this.recoverStore()) this.hooks.log?.(`stopping while the store takes no writes (${this.storeFailure?.code}): the output of ${this.outputQueue.size} command(s) and the end of ${this.unsaved.size} are not saved`);
     this.flushOutput();
     // A pass in flight, then whatever it did not cover.
     await this.syncOutput().catch(() => {});

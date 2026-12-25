@@ -72,6 +72,12 @@ export function personalActionClass(request: unknown): PersonalActionClass {
   return "mutation";
 }
 
+/** A request that starts a command or opens a terminal. */
+export function isPersonalStart(request: unknown): boolean {
+  const value = request as { kind?: unknown; command?: { method?: unknown } } | null, method = value?.command?.method;
+  return value?.kind === "agent" ? method === "start" : (value?.kind === "terminal" || value?.kind === "remote") && (method === "open" || method === "start");
+}
+
 /** Whether a switch must wait for this action and hold back new ones like it. */
 export const isPersonalMutation = (request: unknown) => personalActionClass(request) === "mutation";
 

@@ -10,11 +10,13 @@ import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { canonicalJson, OperationEnvelope, operationPayloadHash, RuntimeId } from "@ricsam/r5d-api/runtime-protocol";
 import { HISTORY_DIVERGED_AFTER_RESTORE_CODE, HISTORY_RESTORE_UNKNOWN_CODE, RESET_UNFINISHED_CODE } from "@ricsam/r5d-api/worker-state";
+import { RUN_UNREADABLE_CODE } from "@ricsam/r5d-api/worker-execution";
 import { foldedPathRelation } from "@ricsam/r5d-api/branch-names";
 import { STORAGE_LIMITS, GitOid, BranchName, safeTreePath, StorageId } from "./storage-wire";
 import { DISCARD_UNSUPPORTED_MESSAGE, ExecutorError, isDefiniteStartRejection, NUL_INPUT_UNSUPPORTED_MESSAGE, PROCESS_STOP_GRACE_MS, RELEASE_UNSUPPORTED_MESSAGE, ShellPayload, type DiscardResult, type PollResult, type ReleaseResult, type RunIdentity, type RunReceipt, type StopReason, type StreamFrame } from "../protocol";
 import type { ExecutorSubscription } from "../client";
 import type { SqliteCompaction, SqliteCompactionLimits } from "../sqlite-compaction";
+import { recorded, refuseUnrecordedStart } from "../store-problem";
 import {
   ApprovedWorkbench,
   WorkspaceConfig,
@@ -212,14 +214,16 @@ const DEFINITE_CONTROL_REFUSALS: Record<string, string> = {
   grant_hello_mismatch: "The executor refused the worker's registration before accepting the control; nothing was sent to the process.",
   wrong_resource: "The control named another worker's executor; nothing was sent to the process.",
   forbidden: "The executor refused this run's owner before accepting the control; nothing was sent to the process.",
-  invalid_request: "The executor refused the request as invalid before accepting it; nothing was sent to the process.",
+  invalid_request: "The executor refused the request before accepting it: it was invalid, or the worker can't save anything now (its disk may be full). Nothing was sent to the process.",
   nul_input_unsupported: NUL_INPUT_UNSUPPORTED_MESSAGE,
   request_too_large: "The input is too large for one request to the executor; nothing was sent to the process. Send it in smaller parts.",
 };
-/** A run control's definite refusal (`DEFINITE_CONTROL_REFUSALS`) as its
- * caller's error, with the reason it can act on; null for any other failure,
- * whose outcome is unknown. A remote's controls answer the same way. */
+/** A run control's definite refusal (`DEFINITE_CONTROL_REFUSALS`, or one the
+ * worker made itself before it sent anything) as its caller's error, with the
+ * reason it can act on; null for any other failure, whose outcome is unknown.
+ * A remote's controls answer the same way. */
 export function definiteControlRefusal(error: unknown): WorkspaceError | null {
+  if (error instanceof WorkspaceError && error.rejectedBeforeAdmission) return error;
   return error instanceof ExecutorError && Object.hasOwn(DEFINITE_CONTROL_REFUSALS, error.code)
     ? new WorkspaceError(error.code, DEFINITE_CONTROL_REFUSALS[error.code]!, true)
     : null;
@@ -239,6 +243,24 @@ export function definiteReleaseRefusal(error: unknown): WorkspaceError | null {
   return error instanceof ExecutorError && error.code !== "transport_outcome_unknown"
     ? new WorkspaceError(error.code, RELEASE_REFUSALS[error.code] ?? `The worker's keeper refused the release (${error.code}); nothing was released.`, true)
     : null;
+}
+/** What a process list says of a run whose keeper gave no receipt, so that it
+ * holds back no other run's report: `unknown` when no keeper has it
+ * (`run_not_found`), and when the one that ran it can't open its store
+ * (`RUN_UNREADABLE_CODE`), unless its end was recorded; as it was last
+ * recorded while that keeper only does not answer yet
+ * (`executor_unavailable`). Null for any other failure. A remote's list says
+ * the same. */
+export function unansweredRun(error: unknown, run: Pick<RunReceipt, "operationId" | "userId" | "sessionId" | "payloadHash"> & { state: string }): RunReceipt | null {
+  const unreadable = error instanceof WorkspaceError && error.code === RUN_UNREADABLE_CODE;
+  const gone = error instanceof ExecutorError && error.code === "run_not_found";
+  if (!unreadable && !gone && !(error instanceof ExecutorError && error.code === "executor_unavailable")) return null;
+  const state = gone || (unreadable && !["completed", "cancelled"].includes(run.state)) ? "unknown" : (run.state as RunReceipt["state"]);
+  return {
+    ...run, state, pid: null, pty: !gone && run.operationId.startsWith("terminal:"), lane: "general",
+    stdoutBytes: 0, stderrBytes: 0, stdinClosed: true, exitCode: null, signal: null,
+    reason: gone ? "run_not_found" : unreadable && state === "unknown" ? RUN_UNREADABLE_CODE : null,
+  };
 }
 /** `reconcileAction`'s request: the blocked control and, for a write, a
  * receipt of its run recorded before the write was issued. The run itself is
@@ -674,7 +696,14 @@ export class WorkspaceAuthority {
       if (error.code !== "EEXIST") throw error;
       throw new WorkspaceError("authority_busy", await lockBusyMessage(config.root));
     });
-    await durableJson(path.join(lock, "owner.json"), workspaceLockOwner(authority.lockId));
+    try {
+      await durableJson(path.join(lock, "owner.json"), workspaceLockOwner(authority.lockId));
+    } catch (error) {
+      // A full disk, say: a lock that names no process would keep every later
+      // start waiting for a person to say that none holds it.
+      await fs.rm(lock, { recursive: true, force: true });
+      throw error;
+    }
     try {
       await authority.initialize(contents.length === 0, binding);
     } catch (error) {
@@ -1026,8 +1055,9 @@ export class WorkspaceAuthority {
         const poll = await this.poll(identity, { userId: identity.userId, sessionId: identity.sessionId, operationId, fence: route.workerFence }, 0, 0, 1);
         result.push({ ...metadata, ...poll.receipt, workerLabel: route.workerFence.resourceId });
       } catch (error) {
-        if (!(error instanceof ExecutorError && error.code === "run_not_found")) throw error;
-        result.push({ ...metadata, operationId, userId: identity.userId, sessionId: identity.sessionId, state: "unknown", pid: null, pty: false, lane: "general", stdoutBytes: 0, stderrBytes: 0, stdinClosed: true, exitCode: null, signal: null, reason: "run_not_found", workerLabel: route.workerFence.resourceId });
+        const receipt = unansweredRun(error, { operationId, userId: identity.userId, sessionId: identity.sessionId, payloadHash: metadata.payloadHash, state: metadata.state });
+        if (!receipt) throw error;
+        result.push({ ...metadata, ...receipt, workerLabel: route.workerFence.resourceId });
       }
     }
     return result;
@@ -1039,6 +1069,7 @@ export class WorkspaceAuthority {
    * longer keeps a manifest row for (its branch was deleted): its own
    * registration names it. */
   async currentProcesses() {
+    this.settleRefusedStarts();
     const boundedText = (value: string | null, max: number) => (typeof value === "string" ? value.slice(0, max) : null);
     const result = [];
     for (const entry of this.store.currentProcessRuns()) {
@@ -1057,8 +1088,8 @@ export class WorkspaceAuthority {
           receipt = polled.receipt;
           await this.recordRunState(b,entry.operationId,receipt);
         } catch (error) {
-          if (!(error instanceof ExecutorError && error.code === "run_not_found")) throw error;
-          receipt = {operationId:entry.operationId,userId:manifest.userId,sessionId,payloadHash:entry.run.payloadHash,state:"unknown",pid:null,pty:false,lane:"general",stdoutBytes:0,stderrBytes:0,stdinClosed:true,exitCode:null,signal:null,reason:"run_not_found"};
+          receipt = unansweredRun(error, { operationId: entry.operationId, userId: manifest.userId, sessionId, payloadHash: entry.run.payloadHash, state: entry.run.state });
+          if (!receipt) throw error;
         }
       }
       const metadata = this.store.run(entry.workbenchId,entry.operationId);
@@ -1472,6 +1503,7 @@ export class WorkspaceAuthority {
    * one transaction. Returns the receipts the executor gave. */
   private async refresh(b: Bench): Promise<Map<string, RunReceipt>> {
     const receipts = new Map<string, RunReceipt>();
+    this.settleRefusedStarts();
     const unsettled = this.store.unsettledRuns(b.config.id);
     if (!unsettled.length) return receipts;
     const observed: Array<[string, string, RunReceipt | undefined]> = [];
@@ -1494,14 +1526,17 @@ export class WorkspaceAuthority {
       }
       if (state !== run.state) observed.push([operationId, state, receipt]);
     }
+    // What the disk does not take now is observed again next time.
     if (observed.length)
-      this.store.transaction((tx) => {
-        const now = new Date().toISOString();
-        for (const [operationId, state, receipt] of observed) {
-          tx.setRunState(b.config.id, operationId, state, { updatedAt: now, ...(["completed", "cancelled"].includes(state) ? { completedAt: now } : {}) });
-          if (receipt) tx.retainReceipt(b.config.id, receipt);
-        }
-      });
+      recorded(() =>
+        this.store.transaction((tx) => {
+          const now = new Date().toISOString();
+          for (const [operationId, state, receipt] of observed) {
+            tx.setRunState(b.config.id, operationId, state, { updatedAt: now, ...(["completed", "cancelled"].includes(state) ? { completedAt: now } : {}) });
+            if (receipt) tx.retainReceipt(b.config.id, receipt);
+          }
+        }),
+      );
     return receipts;
   }
   /** A checkout's live runs after a refresh: its terminals (a running PTY,
@@ -3914,11 +3949,24 @@ export class WorkspaceAuthority {
     await this.bench(identity);
     return this.artifactStore().materialize(identity, input);
   }
-  /** Shell admission is independent of workspace synchronization. */
+  /** Shell admission is independent of workspace synchronization. A start that
+   * the disk fails before anything of it reached the keeper is refused
+   * definitely, with why (a full disk records none). */
   async start(identity: WorkspaceIdentity, input: OperationEnvelope, allowBlockedConflict = false) {
+    const delivery = { begun: false };
+    try {
+      return await this.admit(identity, input, allowBlockedConflict, delivery);
+    } catch (error) {
+      throw delivery.begun ? error : refuseUnrecordedStart(error, this.config.root);
+    }
+  }
+  /** `delivery.begun`: from here on this start, or an earlier delivery of it,
+   * may have reached the keeper. */
+  private async admit(identity: WorkspaceIdentity, input: OperationEnvelope, allowBlockedConflict: boolean, delivery: { begun: boolean }) {
     const b = await this.bench(identity);
     const operation = OperationEnvelope.parse(JSON.parse(canonicalJson(input)));
     return this.serial(b, async () => {
+      delivery.begun = !!this.store.run(b.config.id, operation.operationId);
       const conflictBlocked = !!b.state.blocked && WORKBENCH_CONFLICT_CODES.has(b.state.blocked.code);
       if (!b.state.initialized || (b.state.blocked && !(allowBlockedConflict && conflictBlocked)))
         // A fresh command has not reached the executor. An existing command's
@@ -3947,20 +3995,22 @@ export class WorkspaceAuthority {
       // Resolve execution ownership here, not in a replaceable gateway's stale route snapshot.
       operation.fence = route.workerFence;
       const hash = await operationPayloadHash(operation);
+      this.settleRefusedStarts();
       const previous = this.store.run(b.config.id, operation.operationId);
       if (previous) {
         if (previous.payloadHash !== hash)
           throw new WorkspaceError("operation_payload_mismatch", "Run ID is already bound to another command");
-        if (previous.state === "rejected_capacity" || previous.state === "rejected_reconciliation")
+        const refused = this.refusedStarts.get(operation.operationId), state = refused ? refused.state ?? "rejected_reconciliation" : previous.state;
+        if (state === "rejected_capacity" || state === "rejected_reconciliation")
           throw new ExecutorError(
-            previous.state === "rejected_capacity" ? "capacity_busy" : "reconciliation_required",
+            state === "rejected_capacity" ? "capacity_busy" : "reconciliation_required",
             "Original attempt definitively rejected before admission; choose a new operation ID",
             true,
           );
         // Receipt query only, no duplicate start even after unknown delivery.
         const receipt = (await route.client.poll({ operationId: operation.operationId, userId: identity.userId, sessionId: identity.sessionId, fence: route.workerFence }, 0, 0, 1))
           .receipt;
-        this.store.transaction((tx) => tx.setRunState(b.config.id, operation.operationId, receipt.state));
+        recorded(() => this.store.transaction((tx) => tx.setRunState(b.config.id, operation.operationId, receipt.state)));
         return receipt;
       }
       await this.configureGitIdentity(b);
@@ -3970,22 +4020,24 @@ export class WorkspaceAuthority {
       this.store.transaction((tx) =>
         tx.insertRun(b.config.id, operation.operationId, { artifactEnvironment: true, sessionId: identity.sessionId, payloadHash: hash, mutating: true, state: "unknown", argv: payload.argv, cwd: payload.cwd, startedAt: admittedAt, updatedAt: admittedAt }),
       );
+      delivery.begun = true;
       for (let attempt = 0; ; attempt++) {
         try {
           const receipt = await route.client.start(operation);
-          this.store.transaction((tx) => tx.setRunState(b.config.id, operation.operationId, receipt.state));
+          // Its record says `unknown` where the disk does not take this:
+          // `refresh` reads the keeper's receipt.
+          recorded(() => this.store.transaction((tx) => tx.setRunState(b.config.id, operation.operationId, receipt.state)));
           return receipt;
         } catch (error) {
           if (!isDefiniteStartRejection(error)) throw error;
           if (error.code !== "stale_fence") {
             // Durable negative receipt, not an absent receipt inferred from polling.
             // Preserve ID/hash so redelivery cannot silently admit after capacity frees.
-            this.store.transaction((tx) => tx.setRunState(b.config.id, operation.operationId,
-              error.code === "capacity_busy" ? "rejected_capacity" : "rejected_reconciliation"));
+            this.refusedStart(b, operation.operationId, error.code === "capacity_busy" ? "rejected_capacity" : "rejected_reconciliation");
             throw error; // no retry: later work must be explicitly chosen by the caller
           }
           if (attempt === 2) {
-            this.store.transaction((tx) => tx.deleteRun(b.config.id, operation.operationId));
+            this.refusedStart(b, operation.operationId, null);
             throw error;
           }
           route = await this.route(b,identity);
@@ -3993,6 +4045,26 @@ export class WorkspaceAuthority {
         }
       }
     });
+  }
+  /** Starts the keeper refused whose records do not say so yet, since the
+   * disk did not take it: what each becomes, or null for one that is deleted
+   * (it may be sent again). Until then the record says `unknown`. */
+  private readonly refusedStarts = new Map<string, { workbenchId: string; state: "rejected_capacity" | "rejected_reconciliation" | null }>();
+  private refusedStart(b: Bench, operationId: string, state: "rejected_capacity" | "rejected_reconciliation" | null) {
+    this.refusedStarts.set(operationId, { workbenchId: b.config.id, state });
+    this.settleRefusedStarts();
+  }
+  private settleRefusedStarts() {
+    const refused = [...this.refusedStarts];
+    if (!refused.length) return;
+    const settled = recorded(() =>
+      this.store.transaction((tx) => {
+        for (const [operationId, { workbenchId, state }] of refused)
+          if (state) tx.setRunState(workbenchId, operationId, state);
+          else tx.deleteRun(workbenchId, operationId);
+      }),
+    );
+    if (settled) this.refusedStarts.clear();
   }
   /** The registered checkout whose record names a run, whichever
    * conversation approved it last: a conversation that moved to another
@@ -4071,10 +4143,13 @@ export class WorkspaceAuthority {
         const retain = terminal && (!unchanged || previous?.state === state) && !this.store.retainedReceipt(b.config.id, operationId);
         if (unchanged && !retain) return;
         const now = new Date().toISOString();
-        this.store.transaction(tx => {
+        // A disk that takes nothing fails no read of a run: the next
+        // observation records it.
+        const kept = recorded(() => this.store.transaction(tx => {
           if (!unchanged) tx.setRunState(b.config.id, operationId, state, { updatedAt: now, ...(terminal ? { completedAt: now } : {}) });
           if (retain) tx.retainReceipt(b.config.id, receipt);
-        });
+        }));
+        if (!kept) return;
         // A shell or terminal run that ended: what it wrote in its checkout
         // (or the workspace root) settled.
         if (terminal && !unchanged) this.sync()?.runEnded(b.config.cwd);
@@ -4368,8 +4443,14 @@ export class WorkspaceAuthority {
     // The grace period, SIGKILL and the final receipt, with room to spare.
     const deadline = Date.now() + PROCESS_STOP_GRACE_MS + 10_000;
     for (;;) {
-      for (const b of this.benches.values()) await this.refresh(b);
-      if (![...this.benches.values()].some((b) => live(b).length) || Date.now() >= deadline) return;
+      let running = false;
+      for (const b of this.benches.values()) {
+        // A run its keeper says ended is waited for no longer, whether or not
+        // the disk took the record of it.
+        const receipts = await this.refresh(b);
+        running ||= live(b).some(([operationId]) => !["completed", "cancelled"].includes(receipts.get(operationId)?.state ?? ""));
+      }
+      if (!running || Date.now() >= deadline) return;
       await new Promise((resolve) => setTimeout(resolve, 200));
     }
   }
