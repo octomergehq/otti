@@ -120,6 +120,9 @@ const RESTART = 75;
 /** The exit code with which a client the updating launcher started asks it
  * for a restart into the release it selected. */
 export const CLIENT_RESTART_EXIT_CODE = RESTART;
+/** How a process that a console's Ctrl+C or closing ended by itself exits on
+ * Windows (STATUS_CONTROL_C_EXIT, 0xC000013A), in the low 8 bits Bun reports. */
+const CONSOLE_STOP_CODE = 0x3a;
 /** The update store the launcher's child runs from (`runUpdatingClient`), by
  * both of its names (client-launch.ts): a launcher may start a release from
  * before Octomerge's names, and one installed before sets only the earlier. */
@@ -1356,6 +1359,10 @@ export async function runUpdatingClient(input: {
    * an exit, which the browser client uses to tell an update's restart from
    * the user's start (`startedByUpdateRestart`, by the launcher's age). */
   start(updates: ClientUpdater, context: { launched: boolean }): Promise<"restart" | void>;
+  /** Ends, in the launcher, what a client's stop ends, for a stop that no
+   * client heard: the one it had started was leaving for an update, or still
+   * loading. Answers whether all of it ended. */
+  endMissedStop?(): Promise<boolean>;
 }) {
   // On Windows the private checks and the locks below ask Windows itself (windows-native.ts).
   await loadWindowsNative();
@@ -1435,13 +1442,18 @@ export async function runUpdatingClient(input: {
         stdio: "inherit",
         env: { ...process.env, ...launchVariableValues(CHILD, store.directory) },
       });
-      const code = await new Promise<number>((resolve, reject) => {
+      const { code, signal } = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
         child!.once("error", reject);
-        child!.once("exit", (code, signal) => resolve(code ?? (signal === "SIGINT" ? 130 : 143)));
+        child!.once("exit", (code, signal) => resolve({ code, signal }));
       });
       child = undefined;
-      if (stopped || code !== RESTART) {
-        process.exitCode = stopped && code === RESTART ? 0 : code;
+      const leaving = code === RESTART;
+      if (stopped || !leaving) {
+        // No client heard a stop that came as one left for an update, or
+        // before the next one had loaded: the signal itself ended that one.
+        const missed = stopped && (leaving || signal !== null || (process.platform === "win32" && code === CONSOLE_STOP_CODE));
+        const ended = !missed || (await input.endMissedStop?.()) !== false;
+        process.exitCode = stopped && leaving ? (ended ? 0 : 1) : (code ?? (signal === "SIGINT" ? 130 : 143));
         break;
       }
       restarted = true;

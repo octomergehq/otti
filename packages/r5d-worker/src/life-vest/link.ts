@@ -42,6 +42,11 @@ export const START_DECLINED_EXIT_CODE = 79;
  * (`RestartPreventExitStatus=78`): only the person running it can upgrade
  * that Bun. No process but the life vest sees this code. */
 export const BUN_TOO_OLD_EXIT_CODE = 80;
+/** A worker that another process had replaced, once it is stopped: its keeper
+ * keeps what it ran for the next worker started here, so its life vest, which
+ * otherwise ends what a stopped worker left (`endLeftRuns`), leaves that
+ * alone and exits with 0. No process but the life vest sees this code. */
+export const RUNS_KEPT_EXIT_CODE = 81;
 
 /** `beat` counts the heartbeat's own timer, so it stops when the worker's
  * event loop does; `loop` counts the poll loop's turns (null before the loop

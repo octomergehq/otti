@@ -15,7 +15,7 @@ import { durableJson } from "../runtime/workspace/files";
 import { environmentName } from "../runtime/host-environment";
 import { createPrivateJson, othersMayChange } from "@ricsam/r5d-api/private-access";
 import { GitIdentity, ProjectGitAttribution } from "../runtime/workspace/git-identity";
-import { KeeperStartError, openPersonalKeeper, type PersonalKeeper } from "./keeper";
+import { allStopped, KeeperStartError, openPersonalKeeper, type PersonalKeeper } from "./keeper";
 import {
   missingKeeperCapabilities,
   nextKeeperGeneration,
@@ -109,9 +109,14 @@ export const PersonalWorkerGrant = z
   .passthrough();
 export type PersonalWorkerGrant = z.infer<typeof PersonalWorkerGrant>;
 
+/** What a worker's keepers know it by, and the token its controller and its
+ * adapters show them: kept from the worker's first start on. */
+const ExecutorIdentity = z.object({ version: z.literal(1), installationId: RuntimeId, userId: RuntimeId, resourceId: RuntimeId, instanceId: RuntimeId, workerId: RuntimeId, token: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
+const executorIdentityFile = (root: string) => path.join(root, "executor-identity.json");
+export const readExecutorIdentity = (root: string) => ExecutorIdentity.parse(readPrivateJson(executorIdentityFile(root)));
 async function personalExecutorToken(root: string, grant: PersonalWorkerGrant): Promise<string> {
   const identity = { installationId: grant.installationId, userId: grant.userId, resourceId: grant.resourceId, instanceId: grant.instanceId, workerId: grant.workerFence.resourceId };
-  const file = path.join(root, "executor-identity.json");
+  const file = executorIdentityFile(root);
   try {
     createPrivateJson(file, { version: 1, ...identity, token: randomBytes(32).toString("hex") }, { durable: true });
   } catch (error) {
@@ -119,10 +124,17 @@ async function personalExecutorToken(root: string, grant: PersonalWorkerGrant): 
   }
   const stat = await fs.lstat(file);
   if (stat.nlink !== 1) throw new Error("Personal executor identity must be a private single-link file");
-  const stored = z.object({ version: z.literal(1), installationId: RuntimeId, userId: RuntimeId, resourceId: RuntimeId, instanceId: RuntimeId, workerId: RuntimeId, token: z.string().regex(/^[a-f0-9]{64}$/) }).strict().parse(readPrivateJson(file));
-  const { token, version: _, ...bound } = stored;
+  const { token, version: _, ...bound } = readExecutorIdentity(root);
   if (canonicalJson(bound) !== canonicalJson(identity)) throw new Error("Personal executor identity changed; retain the original keeper");
   return token;
+}
+const keeperControllerId = (instanceId: string) => `controller-${createHash("sha256").update(instanceId).digest("hex").slice(0, 24)}`;
+/** The client of a keeper's controller, the principal that registers its
+ * adapters, renews its authority and stops it. `hello`: what the worker says
+ * of itself, of which the keeper checks the installation and the protocol. */
+export function keeperController(socketPath: string, identity: { instanceId: string; token: string }, hello: Pick<RuntimeHello, "installationId" | "releaseId" | "protocol">): HostExecutorClient {
+  const id = keeperControllerId(identity.instanceId), { installationId, releaseId, protocol } = hello;
+  return new HostExecutorClient({ socketPath, principalId: id, token: identity.token, hello: { installationId, instanceId: id, releaseId, role: "scheduler", protocol, capabilities: [EXECUTOR_CAPABILITY] }, timeoutMs: 10000 });
 }
 
 export type PersonalExecutorHost = Awaited<ReturnType<typeof openPersonalExecutorHost>>;
@@ -352,7 +364,7 @@ export async function openPersonalExecutorHost(options: {
   const cwdRoots = keeperStartDirectories(root, options.cwd);
   privateDirectory(credentialsRoot);
   const token = await personalExecutorToken(root, grant),
-    controllerId = `controller-${createHash("sha256").update(grant.instanceId).digest("hex").slice(0, 24)}`,
+    controllerId = keeperControllerId(grant.instanceId),
     version = options.version ?? "development";
   const log = (line: string) => process.stderr.write(`${WORKER_LOG} ${line}\n`);
   // Fields an older adopted keeper would refuse are sent only once its
@@ -368,13 +380,7 @@ export async function openPersonalExecutorHost(options: {
     // On Windows the socket is beside the state directory, in the root's own private directory, or in this
     // account's folder in %ProgramData% when that path would be too long (keeper-socket.ts).
     prepareKeeperSocketDirectory(socketPath);
-    const controller = new HostExecutorClient({
-      socketPath,
-      principalId: controllerId,
-      token,
-      hello: { ...grant.workerHello, instanceId: controllerId, role: "scheduler", capabilities: [EXECUTOR_CAPABILITY] },
-      timeoutMs: 10000,
-    });
+    const controller = keeperController(socketPath, { instanceId: grant.instanceId, token }, grant.workerHello);
     const keeper: PersonalKeeper = await openPersonalKeeper({
       version,
       controller,
@@ -1122,14 +1128,12 @@ export async function openPersonalExecutorHost(options: {
         stopMaintenance();
         for (const generation of [current, ...previous]) generation.keeper.detach();
       },
-      /** Stops every generation's keeper, the earlier ones first. */
+      /** Stops every generation's keeper. */
       async shutdown(timeoutMs?: number) {
         stopMaintenance();
         // A successor that is starting is stopped with the others.
         await replacement?.catch(() => undefined);
-        const failures: unknown[] = [];
-        for (const generation of [...previous, current]) await generation.keeper.shutdown(timeoutMs).catch((error: unknown) => failures.push(error));
-        if (failures.length) throw failures[0];
+        await allStopped([...previous, current].map((generation) => generation.keeper.shutdown(timeoutMs)));
       },
     } satisfies PersonalKeeper;
     return {

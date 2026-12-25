@@ -4,7 +4,6 @@ import net from "node:net";
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { accessSync, closeSync, constants, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync, type Stats } from "node:fs";
-import { Database } from "bun:sqlite";
 import { selectedClientRelease, type StatePathsFloor } from "@ricsam/r5d-api/client-update";
 import { newClientConfigPath } from "@ricsam/r5d-api/client-connection";
 import { installationDirectoryName } from "../runtime/workspace/files";
@@ -12,6 +11,7 @@ import { describeLockHolder, inspectWorkspaceLock } from "../runtime/workspace/l
 import { workerNamed } from "../log-prefix";
 import { canonicalPath, DEFAULT_WORKER_ROOT, EARLIER_DEFAULT_WORKER_ROOT, INSTALLATION_PARENTS, installationDirectory, isRealDirectory, isWorkerRoot, MOVE_JOURNAL, moveEntryBeside, occupied, realPathOrNull, within } from "./state-paths";
 import { describeRecords, describeStateRepair, inspectMovedState, repairMovedState, type LeftRecord, type StateRecordKind, type StateRepair } from "./state-repair";
+import { keeperHoldsStore } from "./keeper";
 import { isKeeperCommand } from "./keeper-generations";
 import { followableMergeRoot, MERGE_LINK_MARKER } from "./merge-links";
 import {
@@ -302,26 +302,6 @@ function socketAnswers(socket: string): Promise<"yes" | "no" | "unknown"> {
     connection.once("error", (error: NodeJS.ErrnoException) => done(error.code === "ECONNREFUSED" || error.code === "ENOENT" ? "no" : "unknown"));
   });
 }
-/** Whether a keeper holds its store's exclusive lock (`authority.lock.sqlite`,
- * which keeps a second keeper out): a reader is refused as busy meanwhile. */
-function storeLocked(file: string): boolean | null {
-  if (!occupied(file)) return false;
-  let db: Database;
-  try {
-    db = new Database(file, { readonly: true });
-  } catch {
-    return null;
-  }
-  try {
-    db.exec("PRAGMA busy_timeout = 0;");
-    db.query("SELECT count(*) FROM sqlite_master").get();
-    return false;
-  } catch (error) {
-    return /locked|busy/i.test(String(error)) ? true : null;
-  } finally {
-    db.close();
-  }
-}
 
 /** What of the worker of state directory `state` still runs, as its own
  * exclusivity checks find it: its launcher, life vest, workspace and remote
@@ -350,7 +330,7 @@ async function running(state: string, processes: MachineProcess[]): Promise<stri
   for (const entry of processes) if (isKeeperCommand(entry.command, state)) found.push(`its keeper runs (PID ${entry.pid})`);
   for (const generation of directories(state).filter((name) => /^executor(?:-[1-9][0-9]{0,5})?$/.test(name)).sort()) {
     const answers = await socketAnswers(path.join(state, generation, "executor.sock"));
-    const locked = storeLocked(path.join(state, generation, "authority.lock.sqlite"));
+    const locked = keeperHoldsStore(path.join(state, generation));
     if (answers === "yes") found.push(`its keeper answers on ${generation}/executor.sock`);
     else if (locked) found.push(`its keeper holds ${generation}/authority.lock.sqlite`);
     else if (answers === "unknown" && locked === null) found.push(`nothing tells whether its keeper runs (${generation}/executor.sock and ${generation}/authority.lock.sqlite cannot be checked)`);

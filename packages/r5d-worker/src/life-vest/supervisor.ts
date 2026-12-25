@@ -12,11 +12,12 @@ import { WORKER_MINIMUM_BUN_TEXT } from "@ricsam/r5d-api/worker-state";
 import { privateDirectory } from "../runtime/storage";
 import { isDiskFailure, lacksRoom, storeProblem, storeProblemReason } from "../runtime/store-problem";
 import { WORKER_COMMAND } from "../log-prefix";
-import { BUN_TOO_OLD_EXIT_CODE, HEARTBEAT_INTERVAL_MS, LIFE_VEST_VARIABLE, LOCK_FILE, LifeVestState, PROBE_FILE, START_DECLINED_EXIT_CODE, STATE_FILE, STOP_FILE, lifeVestDirectory, readHeartbeat, readPrivateFile, writePrivateFile, type LifeVestStop, type WorkerHeartbeat } from "./link";
+import { BUN_TOO_OLD_EXIT_CODE, HEARTBEAT_INTERVAL_MS, LIFE_VEST_VARIABLE, LOCK_FILE, LifeVestState, PROBE_FILE, RUNS_KEPT_EXIT_CODE, START_DECLINED_EXIT_CODE, STATE_FILE, STOP_FILE, lifeVestDirectory, readHeartbeat, readPrivateFile, writePrivateFile, type LifeVestStop, type WorkerHeartbeat } from "./link";
 import { listUserProcesses, processCommandLine, type UserProcess } from "./processes";
 import type { SelfResume } from "./self-resume";
 import { stopSignalOrigin } from "./stop-origin";
 import { isKeeperCommand } from "../personal/keeper-generations";
+import { endLeftRuns } from "../personal/left-keepers";
 
 /**
  * The life vest: every `r5d-worker start` is one. It runs `start` again
@@ -62,7 +63,11 @@ import { isKeeperCommand } from "../personal/keeper-generations";
  *   next start archives, since the killed process provably no longer runs.
  *
  * It stops, and stops the worker, on SIGINT, SIGTERM or SIGHUP, as `start`
- * always did. It never signals a process outside its user, nor resumes one
+ * always did. The worker ends the commands and terminals it runs then. What
+ * is left of them once its process ended, or when none ran (it waits to be
+ * started again), the life vest ends the same way (`endLeftRuns`): a stop
+ * leaves nothing running, whatever the worker was doing. It never signals a
+ * process outside its user, nor resumes one
  * stopped by a debugger. The life vest itself is resumed by its kernel timer
  * (`self-resume.ts`, Linux), and the processes of its group by it.
  */
@@ -83,6 +88,11 @@ const RESTART_DELAY_MAX_MS = 5 * 60_000;
 const STABLE_RUN_MS = 2 * 60_000;
 /** How long a life vest that fails waits for its worker to stop. */
 const FAILURE_STOP_WAIT_MS = 150_000;
+/** On Windows a console that closes ends each process attached to it about 5 s
+ * after telling it. The life vest leaves once the keepers know of the stop,
+ * which have no console and go on alone, and after this long where one gives no
+ * answer. */
+const CONSOLE_CLOSE_WAIT_MS = 4_000;
 
 export class LifeVestBusy extends Error {}
 
@@ -149,15 +159,16 @@ function takeLock(directory: string): () => void {
 }
 
 /** `takeLock`, once the disk takes it: a start on a full disk (an update's,
- * which would end the worker for good here, or a service's) waits for room. */
-async function takeLockWithRoom(directory: string, role: string, log: (line: string) => void): Promise<() => void> {
+ * which would end the worker for good here, or a service's) waits for room,
+ * or until it is stopped (`pause` answers whether it was): then it has none. */
+async function takeLockWithRoom(directory: string, role: string, log: (line: string) => void, pause: (ms: number) => Promise<boolean>): Promise<() => void> {
   for (let waiting = false; ; waiting = true) {
     try {
       return takeLock(directory);
     } catch (error) {
       if (!isDiskFailure(error)) throw error;
       if (!waiting) log(`the ${role} starts once it can: ${storeProblemReason(storeProblem(directory))}`);
-      await new Promise((resolve) => setTimeout(resolve, LIFE_VEST_CHECK_MS));
+      if (await pause(LIFE_VEST_CHECK_MS)) return () => {};
     }
   }
 }
@@ -174,7 +185,77 @@ export async function runLifeVest(options: LifeVestOptions): Promise<"restart" |
   const role = options.role;
   const directory = lifeVestDirectory(options.stateDirectory);
   privateDirectory(directory);
-  const releaseLock = await takeLockWithRoom(directory, role, log);
+
+  let stopping = false;
+  let run: Run | null = null;
+  let wake: (() => void) | null = null;
+  // On Windows a hangup is the console closing, which ends this process soon.
+  let consoleClosedAt: number | null = null, consoleCloses!: () => void;
+  const consoleClosed = new Promise<void>((resolve) => {
+    consoleCloses = resolve;
+  });
+  // A stop the life vest sends the worker is written down first: the
+  // worker then logs that its life vest sent it, and the life vest says why.
+  // One left by an earlier life vest names another PID; it is removed anyway.
+  const stopFile = path.join(directory, STOP_FILE);
+  const clearStop = () => {
+    try {
+      fs.rmSync(stopFile, { force: true });
+    } catch {
+      // Left in place: it names this life vest's PID only for 30 s.
+    }
+  };
+  const markStop = (signal: NodeJS.Signals, reason: LifeVestStop["reason"]) => {
+    try {
+      writePrivateFile(stopFile, JSON.stringify({ pid: process.pid, signal, at: Date.now(), reason } satisfies LifeVestStop));
+    } catch {
+      // The worker then logs the signal without naming its sender.
+    }
+  };
+  let stopLogged = false;
+  const stopSignals = onStopSignals((signal) => {
+    stopping = true;
+    if (process.platform === "win32" && signal === "SIGHUP") {
+      consoleClosedAt ??= Date.now();
+      consoleCloses();
+    }
+    const current = run && !run.exited ? run : null;
+    // On Windows the console gives Ctrl+C and its window's closing to the
+    // worker as well, and a signal sent to it would end it at once
+    // (TerminateProcess), before it stopped cleanly: the life vest only waits.
+    if (current && process.platform !== "win32") {
+      markStop(signal, "stop");
+      current.child.kill(signal);
+    }
+    wake?.();
+    // Who asked, once: a signal names no sender, so the line says
+    // what systemd, the terminal or the environment tell. The stop does not
+    // wait for it.
+    if (stopLogged) return;
+    stopLogged = true;
+    void stopSignalOrigin(signal).then((origin) =>
+      log(`${signal} received: ${origin}; ${current ? `stopping the ${role} (PID ${current.pid})` : `stopping, with the ${role} not running`}`),
+    );
+  });
+  /** Waits `ms`, or until a stop, or until `over` is true (asked at every
+   * check). Answers whether it is stopping. */
+  const pause = (ms: number, over?: () => boolean) =>
+    new Promise<boolean>((resolve) => {
+      if (stopping) return resolve(true);
+      const done = () => {
+        clearTimeout(timeout);
+        clearInterval(asking);
+        wake = null;
+        resolve(stopping);
+      };
+      const timeout = setTimeout(done, ms);
+      const asking = over && setInterval(() => over() && done(), LIFE_VEST_CHECK_MS);
+      wake = done;
+    });
+  const releaseLock = await takeLockWithRoom(directory, role, log, pause).catch((error: unknown) => {
+    stopSignals();
+    throw error;
+  });
   const stateFile = path.join(directory, STATE_FILE);
 
   // What the worker reports (LifeVestIdentity): revivals outlive the restarts
@@ -201,51 +282,8 @@ export async function runLifeVest(options: LifeVestOptions): Promise<"restart" |
     } else state.revivals = [...state.revivals, { ...revival, at, count: 1 }].slice(-LIFE_VEST_REVIVALS_KEPT);
     save();
   };
-  save();
+  if (!stopping) save();
 
-  let stopping = false;
-  let run: Run | null = null;
-  let wake: (() => void) | null = null;
-  // A stop the life vest sends the worker is written down first: the
-  // worker then logs that its life vest sent it, and the life vest says why.
-  // One left by an earlier life vest names another PID; it is removed anyway.
-  const stopFile = path.join(directory, STOP_FILE);
-  const clearStop = () => {
-    try {
-      fs.rmSync(stopFile, { force: true });
-    } catch {
-      // Left in place: it names this life vest's PID only for 30 s.
-    }
-  };
-  clearStop();
-  const markStop = (signal: NodeJS.Signals, reason: LifeVestStop["reason"]) => {
-    try {
-      writePrivateFile(stopFile, JSON.stringify({ pid: process.pid, signal, at: Date.now(), reason } satisfies LifeVestStop));
-    } catch {
-      // The worker then logs the signal without naming its sender.
-    }
-  };
-  let stopLogged = false;
-  const stopSignals = onStopSignals((signal) => {
-    stopping = true;
-    const current = run && !run.exited ? run : null;
-    // On Windows the console gives Ctrl+C and its window's closing to the
-    // worker as well, and a signal sent to it would end it at once
-    // (TerminateProcess), before it stopped cleanly: the life vest only waits.
-    if (current && process.platform !== "win32") {
-      markStop(signal, "stop");
-      current.child.kill(signal);
-    }
-    wake?.();
-    // Who asked, once: a signal names no sender, so the line says
-    // what systemd, the terminal or the environment tell. The stop does not
-    // wait for it.
-    if (stopLogged) return;
-    stopLogged = true;
-    void stopSignalOrigin(signal).then((origin) =>
-      log(`${signal} received: ${origin}; ${current ? `stopping the ${role} (PID ${current.pid})` : `stopping, with the ${role} not running`}`),
-    );
-  });
   const reported = new Set<string>();
   const once = (key: string, line: string) => {
     if (reported.has(key)) return;
@@ -400,20 +438,22 @@ export async function runLifeVest(options: LifeVestOptions): Promise<"restart" |
   };
   const timer = setInterval(() => void check(), LIFE_VEST_CHECK_MS);
 
-  /** Waits `ms`, or until a stop, or until `over` is true (asked at every check). */
-  const pause = (ms: number, over?: () => boolean) =>
-    new Promise<void>((resolve) => {
-      if (stopping) return resolve();
-      const done = () => {
-        clearTimeout(timeout);
-        clearInterval(asking);
-        wake = null;
-        resolve();
-      };
-      const timeout = setTimeout(done, ms);
-      const asking = over && setInterval(() => over() && done(), LIFE_VEST_CHECK_MS);
-      wake = done;
+  /** The exit code of a life vest whose console closed as it stopped. */
+  let leaving: number | null = null;
+  /** The end of a stop, once no process of the worker runs, and its exit code:
+   * `code`, or a failure's when something the worker ran could not be ended.
+   * A worker that stopped in order left nothing running (`endLeftRuns`). */
+  const stopped = async (code: number): Promise<number> => {
+    const ended = endLeftRuns(options.stateDirectory, role, log, consoleClosed).then((all) => (all ? code : code || 1));
+    // A keeper gives no answer, and Windows would end this process first.
+    const late = consoleClosed.then(async () => {
+      await new Promise((resolve) => setTimeout(resolve, Math.max(500, consoleClosedAt! + CONSOLE_CLOSE_WAIT_MS - Date.now())).unref?.());
+      return code;
     });
+    const result = await Promise.race([ended, late]);
+    if (consoleClosedAt !== null) leaving = result;
+    return result;
+  };
   const start = (first: boolean): Run => {
     // A user's --initial-sync reset applies to the first start only.
     const args = ["start", ...(first ? options.args : withoutInitialReset(options.args))];
@@ -436,7 +476,7 @@ export async function runLifeVest(options: LifeVestOptions): Promise<"restart" |
   try {
     let failures = 0;
     for (let first = true; ; first = false) {
-      if (stopping) return 0;
+      if (stopping) return await stopped(0);
       // A stop written for the worker before (a hung one's) is not this one's.
       clearStop();
       const current = (run = start(first));
@@ -451,10 +491,14 @@ export async function runLifeVest(options: LifeVestOptions): Promise<"restart" |
                   : `it can't resume itself here (${options.selfResume.reason}), so a stop of every process of this user at once keeps it stopped too`)),
         );
       else log(`started the ${role} again (PID ${current.pid})`);
-      const ended = await current.exit;
+      const exit = await current.exit;
       run = null;
       watch = null;
-      if (stopping) return exitStatus(ended);
+      // A worker that another process had replaced stopped in order too, and
+      // left what it ran to its keeper on purpose.
+      const keepsRuns = exit.code === RUNS_KEPT_EXIT_CODE, ended = keepsRuns ? { ...exit, code: 0 } : exit;
+      // An update that it was leaving for is the next start's.
+      if (stopping) return keepsRuns ? 0 : await stopped(ended.code === CLIENT_RESTART_EXIT_CODE ? 0 : exitStatus(ended));
       if (ended.code === CLIENT_RESTART_EXIT_CODE) {
         // The worker selected an update: the launcher starts that release's life vest.
         if (options.launched) return "restart";
@@ -484,7 +528,7 @@ export async function runLifeVest(options: LifeVestOptions): Promise<"restart" |
         const last = readHeartbeat(directory);
         if (last?.pid === current.pid && last.phase === "stopping") {
           log(`the ${role} (PID ${current.pid}) stopped in order (its console closed, or Ctrl+C); the life vest stops too`);
-          return 0;
+          return keepsRuns ? 0 : await stopped(0);
         }
       }
       // Its release is gone: deleted with its data directory by a removal
@@ -514,5 +558,8 @@ export async function runLifeVest(options: LifeVestOptions): Promise<"restart" |
       await Promise.race([left.exit, new Promise((resolve) => setTimeout(resolve, FAILURE_STOP_WAIT_MS))]);
     }
     releaseLock();
+    // What still waits for the keepers would hold this process until Windows
+    // ends it, and its launcher with it.
+    if (leaving !== null) process.exit(leaving);
   }
 }

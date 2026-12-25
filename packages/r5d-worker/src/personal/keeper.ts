@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, promises as fs } from "node:fs";
@@ -8,6 +9,7 @@ import { HostExecutorClient } from "../runtime/client";
 import { EXECUTOR_CAPACITY_CAPABILITY, EXECUTOR_STORE_RECOVERY_CAPABILITY, ExecutorError, KEEPER_EXIT_STORE_BUSY, KeeperConfig, type ExecutorConfig, type ExecutorStatus, type KeeperFacts } from "../runtime/protocol";
 import { privateDirectory } from "../runtime/storage";
 import { WORKER_LOG } from "../log-prefix";
+import { occupied } from "./state-paths";
 
 /** The keeper entry ships in the same form as this module: `.ts` from source,
  * `.mjs` in the package, which transpiles every module one to one. */
@@ -17,7 +19,7 @@ export const PERSONAL_KEEPER_ENTRYPOINT = fileURLToPath(
 /** Half the keeper's stop-signal contact window, so an attached worker always counts as recent. */
 export const KEEPER_HEARTBEAT_MS = 5_000;
 const READY_TIMEOUT_MS = 20_000;
-const STOP_TIMEOUT_MS = 30_000;
+export const KEEPER_STOP_TIMEOUT_MS = 30_000;
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /** Exit of every keeper this process started, by pid. The child's exit event
@@ -46,11 +48,106 @@ export function keeperAbsent(error: unknown): boolean {
 }
 const describe = (error: unknown) =>
   error instanceof ExecutorError ? error.code : ((error as NodeJS.ErrnoException | null)?.code ?? (error instanceof Error ? error.message : String(error)));
-const liveRuns = (status: ExecutorStatus) => Object.values(status.active ?? {}).reduce((sum, count) => sum + count, 0);
+export const keeperStatus = async (client: HostExecutorClient) => (await client.status()) as ExecutorStatus;
+/** Probes use a short timeout: a keeper that is stopping or wedged must not stall them. */
+export const keeperProbe = (controller: HostExecutorClient) => new HostExecutorClient({ ...controller.config, timeoutMs: Math.min(controller.config.timeoutMs, 2000) });
+export const liveRuns = (status: ExecutorStatus) => Object.values(status.active ?? {}).reduce((sum, count) => sum + count, 0);
 /** A keeper that ended while it started, for the reason its log gives: it
  * could not open its store, for one. Nothing runs under it. */
 export class KeeperStartError extends Error {}
 const keeperLabel = (pid: number | null | undefined) => (pid ? `personal keeper ${pid}` : "personal keeper");
+/** Whether the pid ended before the deadline. */
+async function exited(pid: number, deadline: number): Promise<boolean> {
+  const own = children.get(pid);
+  if (own) {
+    // Clear the bound once the keeper exits: a pending timer would keep this
+    // process alive until the deadline, so a stopping worker would linger
+    // for the whole bound after its keeper is gone.
+    let bound: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        own.then(() => true),
+        new Promise<boolean>((resolve) => {
+          bound = setTimeout(() => resolve(false), Math.max(0, deadline - Date.now()));
+        }),
+      ]);
+    } finally {
+      clearTimeout(bound);
+    }
+  }
+  for (;;) {
+    try {
+      process.kill(pid, 0);
+      if (await zombie(pid)) return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
+    }
+    if (Date.now() >= deadline) return false;
+    await delay(50);
+  }
+}
+/** Whether a keeper holds the store in `stateDir`, by the exclusive lock that
+ * keeps a second keeper out (`authority.lock.sqlite`): a reader is refused as
+ * busy meanwhile. A keeper takes it before it listens, and while it stops it
+ * holds it until everything it ran has ended, although it no longer listens.
+ * Null when nothing can tell. */
+export function keeperHoldsStore(stateDir: string): boolean | null {
+  const file = path.join(stateDir, "authority.lock.sqlite");
+  if (!occupied(file)) return false;
+  let db: Database;
+  try {
+    db = new Database(file, { readonly: true });
+  } catch {
+    return null;
+  }
+  try {
+    db.exec("PRAGMA busy_timeout = 0;");
+    db.query("SELECT count(*) FROM sqlite_master").get();
+    return false;
+  } catch (error) {
+    return /locked|busy/i.test(String(error)) ? true : null;
+  } finally {
+    db.close();
+  }
+}
+/** Asks the keeper on the controller's socket to stop, which ends what it
+ * runs. One that is gone, or stopping already, is asked in vain. */
+export async function askKeeperToStop(controller: HostExecutorClient, pid: number | null): Promise<void> {
+  try {
+    await controller.shutdown();
+  } catch (error) {
+    // Absent: already gone. Unavailable or unknown delivery: it may be
+    // stopping, which only a wait can tell. Anything else is a refusal.
+    if (!keeperAbsent(error) && !(error instanceof ExecutorError && ["executor_unavailable", "transport_outcome_unknown"].includes(error.code)))
+      throw new Error(`The ${keeperLabel(pid)} refused to stop (${describe(error)})`);
+  }
+}
+/** Stops the keeper on the controller's socket: asks it to, then waits until
+ * the socket no longer answers and the process exited: a successor cannot open
+ * the executor store before the store's exclusive lock is released. Every
+ * keeper is stopped this way, by the worker and by its life vest once no
+ * worker process is left to do it (left-keepers.ts). */
+export async function stopKeeper(controller: HostExecutorClient, pid: number | null, timeoutMs = KEEPER_STOP_TIMEOUT_MS): Promise<void> {
+  const deadline = Date.now() + timeoutMs, probe = keeperProbe(controller);
+  await askKeeperToStop(controller, pid);
+  for (;;) {
+    try {
+      await keeperStatus(probe);
+    } catch (error) {
+      if (keeperAbsent(error)) break;
+    }
+    if (Date.now() >= deadline) throw new Error(`The ${keeperLabel(pid)} still answers ${Math.round(timeoutMs / 1000)} s after its shutdown`);
+    await delay(50);
+  }
+  if (pid && !(await exited(pid, deadline))) throw new Error(`The ${keeperLabel(pid)} did not exit within ${Math.round(timeoutMs / 1000)} s of its shutdown`);
+}
+/** Waits for the stops of a worker's keepers, one of each generation, made at
+ * once: none waits for another's command that takes its time to end. The first
+ * failure is thrown once all of them ended. */
+export async function allStopped(stops: Array<Promise<void>>): Promise<void> {
+  const failure = (await Promise.allSettled(stops)).find((stop) => stop.status === "rejected");
+  if (failure) throw failure.reason;
+}
 /** A keeper's answer to `status`: its process facts and its executor hello. */
 type KeeperStatus = ExecutorStatus & { keeper: KeeperFacts };
 /** The keeper's lanes as its last status reported them: slots and live runs
@@ -99,9 +196,8 @@ export async function openPersonalKeeper(options: PersonalKeeperOptions) {
     controller = options.controller,
     readyTimeoutMs = options.readyTimeoutMs ?? READY_TIMEOUT_MS;
   if (controller.config.socketPath !== socketPath) throw new Error("The personal keeper controller must use the keeper's executor socket");
-  // Probes use a short timeout: a keeper that is stopping or wedged must not stall them.
-  const probe = new HostExecutorClient({ ...controller.config, timeoutMs: Math.min(controller.config.timeoutMs, 2000) });
-  const statusOf = async (client: HostExecutorClient = controller) => (await client.status()) as ExecutorStatus;
+  const probe = keeperProbe(controller);
+  const statusOf = (client: HostExecutorClient = controller) => keeperStatus(client);
   privateDirectory(stateDir);
 
   async function writeConfig() {
@@ -133,60 +229,6 @@ export async function openPersonalKeeper(options: PersonalKeeperOptions) {
       status.workerId !== config.executor.workerId
     )
       throw new Error(`The executor on ${socketPath} belongs to another worker identity; stop it before starting this worker`);
-  }
-  /** Whether the pid ended before the deadline. */
-  async function exited(pid: number, deadline: number): Promise<boolean> {
-    const own = children.get(pid);
-    if (own) {
-      // Clear the bound once the keeper exits: a pending timer would keep this
-      // process alive until the deadline, so a stopping worker would linger
-      // for the whole bound after its keeper is gone.
-      let bound: ReturnType<typeof setTimeout> | undefined;
-      try {
-        return await Promise.race([
-          own.then(() => true),
-          new Promise<boolean>((resolve) => {
-            bound = setTimeout(() => resolve(false), Math.max(0, deadline - Date.now()));
-          }),
-        ]);
-      } finally {
-        clearTimeout(bound);
-      }
-    }
-    for (;;) {
-      try {
-        process.kill(pid, 0);
-        if (await zombie(pid)) return true;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
-      }
-      if (Date.now() >= deadline) return false;
-      await delay(50);
-    }
-  }
-  /** Asks the keeper on the socket to stop, then waits until the socket no
-   * longer answers and the process exited: a successor cannot open the
-   * executor store before the store's exclusive lock is released. */
-  async function stopKeeper(pid: number | null, timeoutMs: number) {
-    const deadline = Date.now() + timeoutMs;
-    try {
-      await controller.shutdown();
-    } catch (error) {
-      // Absent: already gone. Unavailable or unknown delivery: it may be
-      // stopping, which the wait below decides. Anything else is a refusal.
-      if (!keeperAbsent(error) && !(error instanceof ExecutorError && ["executor_unavailable", "transport_outcome_unknown"].includes(error.code)))
-        throw new Error(`The ${keeperLabel(pid)} refused to stop (${describe(error)})`);
-    }
-    for (;;) {
-      try {
-        await statusOf(probe);
-      } catch (error) {
-        if (keeperAbsent(error)) break;
-      }
-      if (Date.now() >= deadline) throw new Error(`The ${keeperLabel(pid)} still answers ${Math.round(timeoutMs / 1000)} s after its shutdown`);
-      await delay(50);
-    }
-    if (pid && !(await exited(pid, deadline))) throw new Error(`The ${keeperLabel(pid)} did not exit within ${Math.round(timeoutMs / 1000)} s of its shutdown`);
   }
   /** Starts a keeper and waits until it answers the controller. */
   async function spawnKeeper(): Promise<KeeperStatus> {
@@ -324,7 +366,7 @@ export async function openPersonalKeeper(options: PersonalKeeperOptions) {
         log(`${keeperLabel(current.pid)} has ${existing.unknown} run(s) whose processes could not be confirmed stopped; each holds its slot until they are gone`);
     } else {
       log(`replacing idle ${keeperLabel(current.pid)} of release ${current.version}${existing.degraded ? " (degraded)" : ""}`);
-      await stopKeeper(current.pid, STOP_TIMEOUT_MS);
+      await stopKeeper(controller, current.pid);
     }
   }
   if (!facts) {
@@ -369,7 +411,7 @@ export async function openPersonalKeeper(options: PersonalKeeperOptions) {
           const started = await spawnKeeper();
           if (detached) {
             // Stopped while restarting: leave nothing behind.
-            await stopKeeper(started.keeper.pid, STOP_TIMEOUT_MS).catch(() => {});
+            await stopKeeper(controller, started.keeper.pid).catch(() => {});
             return;
           }
           facts = started.keeper;
@@ -482,11 +524,11 @@ export async function openPersonalKeeper(options: PersonalKeeperOptions) {
     /** Stops the keeper: whatever still runs finishes as `executor_shutdown`
      * and the process exits. Resolves once its socket stopped answering and
      * it exited; rejects when it refuses or outlives the bound. */
-    async shutdown(timeoutMs = STOP_TIMEOUT_MS) {
+    async shutdown(timeoutMs?: number) {
       detached = true;
       clearInterval(heartbeat);
       await beat;
-      await stopKeeper(facts?.pid ?? null, timeoutMs);
+      await stopKeeper(controller, facts?.pid ?? null, timeoutMs);
     },
   };
 }

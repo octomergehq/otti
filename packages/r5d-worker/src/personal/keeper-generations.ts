@@ -1,6 +1,6 @@
 import path from "node:path";
 import { randomBytes } from "node:crypto";
-import { closeSync, fsyncSync, openSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, fsyncSync, openSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { z } from "zod";
 import { syncDirectory } from "@ricsam/r5d-api/private-access";
 import { RUN_UNREADABLE_CODE } from "@ricsam/r5d-api/worker-execution";
@@ -100,6 +100,17 @@ export function writeKeeperGenerations(root: string, generations: KeeperGenerati
     throw error;
   }
   syncDirectory(root);
+}
+
+/** Every generation with a directory under `root`, the ones recorded above and
+ * one whose start did not finish; none where nothing was started yet. */
+export function keeperGenerationsIn(root: string): string[] {
+  try {
+    return readdirSync(root).filter((name) => GenerationName.safeParse(name).success);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
 }
 
 /** The next generation's name: one past the highest in use. */

@@ -198,7 +198,8 @@ worker, and revives it where nobody watches it.
 - It starts the worker again when it exits or hangs (its heartbeat stops; a hung worker is stopped, and killed after
   2 minutes).
 - It updates with the worker.
-- Ctrl+C, SIGTERM or a hangup stop both, and a sign-in the server refuses ends both with exit code 78.
+- Ctrl+C, SIGTERM or a hangup stop both and end the commands and terminals the worker runs, also when the worker is
+  down just then and waits to be started again. A sign-in the server refuses ends both with exit code 78.
 
 Its code is in [`src/life-vest/`](src/life-vest/).
 
