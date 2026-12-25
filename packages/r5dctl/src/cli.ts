@@ -561,7 +561,7 @@ const SESSION_RUN_HELP_TEXT = [
   "so it is accepted at most once. A call whose outcome may be uncertain prints the ID it used; a definite refusal prints only its reason.",
   "A response whose status could not be read still reports its accepted receipt and says the status is unavailable: the input was",
   "delivered, so do not send it again.",
-  "process-log prints a shell run's stored stdout/stderr from the server: the whole log, its last n lines,",
+  "process-log prints a shell run's stored stdout/stderr from the server: the last 32 KiB of each, of these the last n lines,",
   "or the lines matching a JavaScript regular expression. The log is not a file on the worker.",
   "set-worker rebinds a stopped session to another connected worker, in the request: it publishes the current worker's",
   "workspace, synchronizes the target, switches, and the session resumes there. While the session runs or the target worker",
@@ -992,7 +992,7 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
     section: "sessions",
     usage: "session process-log <run-id> [--tail <n>] [--grep <pattern>]",
     description:
-      "Print a shell run's stored stdout/stderr from the server: the whole log, its last lines, or lines matching a regular expression.",
+      "Print a shell run's stored stdout/stderr from the server: the last 32 KiB of each, of these the last lines, or the lines matching a regular expression.",
   },
   {
     section: "sessions",
@@ -6763,7 +6763,7 @@ export function renderProcessLog(log: R5dctlProcessLog): { text: string; summary
     `Run ${log.runId} (${log.status}${log.exitCode !== undefined ? `, exit ${log.exitCode}` : ""}): `,
     `stdout ${log.stdout.totalBytes} bytes, stderr ${log.stderr.totalBytes} bytes`,
     selection.length > 0 ? `; showing ${selection.join(", ")}` : "",
-    cut.length > 0 ? `; ${cut.join(" and ")} cut to ${log.maxBytesPerStream} bytes, narrow with --tail or --grep` : "",
+    cut.length > 0 ? `; of ${cut.join(" and ")}, only the last ${log.maxBytesPerStream} bytes were read` : "",
     sections.length === 0 ? "; no output to show" : "",
   ].join("");
   return { text: sections.join(""), summary: `${summary}\n` };

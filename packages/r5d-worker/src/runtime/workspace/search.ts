@@ -75,29 +75,16 @@ export function decodeSearchText(bytes: Buffer): string | null {
   try { return new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { return null; }
 }
 
-/** Runs the regular expression in a disposable thread so a hostile pattern
- * cannot stall the process's event loop; the thread is terminated at the
- * budget. `maximum` bounds reported matches. */
-export function matchTextFiles(
-  files: Array<{ path: string; text: string }>,
-  pattern: string,
-  caseSensitive: boolean,
-  maximum: number,
-  timeoutMs: number = WORKSPACE_SEARCH_LIMITS.matchTimeoutMs,
-): Promise<{ matches: WorkspaceSearchMatch[]; truncated: boolean }> {
+/** Runs `code` in a disposable thread, so that a hostile pattern cannot stall
+ * the process's event loop; the thread is terminated at the budget. `code`
+ * has the pattern as `r`, the data as `workerData`, and posts its result. */
+function matchInThread<T>(code: string, pattern: string, caseSensitive: boolean, data: Record<string, unknown>, timeoutMs: number): Promise<T> {
   const compiled = compileSearchPattern(pattern, caseSensitive);
-  const limits = { maximum: Math.max(1, Math.min(maximum, WORKSPACE_SEARCH_LIMITS.matches)), outputBytes: WORKSPACE_SEARCH_LIMITS.outputBytes, lineChars: WORKSPACE_SEARCH_LIMITS.lineChars };
   return new Promise((resolve, reject) => {
     const worker = new Worker(
       "const {parentPort,workerData}=require('node:worker_threads');" +
-      "const r=new RegExp(workerData.source,workerData.caseSensitive?'':'i');" +
-      "const matches=[];let truncated=false,bytes=0;" +
-      "outer:for(const file of workerData.files){let n=0;for(const line of file.text.split('\\n')){n++;if(!r.test(line))continue;" +
-      "const text=line.slice(0,workerData.lineChars),size=file.path.length+text.length+8;" +
-      "if(matches.length>=workerData.maximum||bytes+size>workerData.outputBytes){truncated=true;break outer}" +
-      "matches.push({path:file.path,line:n,text});bytes+=size}}" +
-      "parentPort.postMessage({matches,truncated})",
-      { eval: true, workerData: { files, source: compiled.source, caseSensitive: compiled.caseSensitive, ...limits } },
+      "const r=new RegExp(workerData.source,workerData.caseSensitive?'':'i');" + code,
+      { eval: true, workerData: { ...data, source: compiled.source, caseSensitive: compiled.caseSensitive } },
     );
     const timer = setTimeout(() => {
       void worker.terminate();
@@ -106,6 +93,33 @@ export function matchTextFiles(
     worker.once("message", (value) => { clearTimeout(timer); void worker.terminate(); resolve(value); });
     worker.once("error", (error) => { clearTimeout(timer); void worker.terminate(); reject(error); });
   });
+}
+
+/** The lines of the files that match the pattern (`matchInThread`). `maximum`
+ * bounds reported matches. */
+export async function matchTextFiles(
+  files: Array<{ path: string; text: string }>,
+  pattern: string,
+  caseSensitive: boolean,
+  maximum: number,
+  timeoutMs: number = WORKSPACE_SEARCH_LIMITS.matchTimeoutMs,
+): Promise<{ matches: WorkspaceSearchMatch[]; truncated: boolean }> {
+  const limits = { maximum: Math.max(1, Math.min(maximum, WORKSPACE_SEARCH_LIMITS.matches)), outputBytes: WORKSPACE_SEARCH_LIMITS.outputBytes, lineChars: WORKSPACE_SEARCH_LIMITS.lineChars };
+  return matchInThread(
+    "const matches=[];let truncated=false,bytes=0;" +
+    "outer:for(const file of workerData.files){let n=0;for(const line of file.text.split('\\n')){n++;if(!r.test(line))continue;" +
+    "const text=line.slice(0,workerData.lineChars),size=file.path.length+text.length+8;" +
+    "if(matches.length>=workerData.maximum||bytes+size>workerData.outputBytes){truncated=true;break outer}" +
+    "matches.push({path:file.path,line:n,text});bytes+=size}}" +
+    "parentPort.postMessage({matches,truncated})",
+    pattern, caseSensitive, { files, ...limits }, timeoutMs,
+  );
+}
+
+/** Which of each text's lines match the pattern (`matchInThread`), one answer
+ * per line: every one, for a caller that has the lines and bounds them. */
+export async function matchLines(texts: string[][], pattern: string, timeoutMs: number = WORKSPACE_SEARCH_LIMITS.matchTimeoutMs): Promise<boolean[][]> {
+  return matchInThread("parentPort.postMessage(workerData.texts.map(lines=>lines.map(line=>r.test(line))))", pattern, true, { texts }, timeoutMs);
 }
 
 /** Searches the tree under `root` (or `root` itself when it is a file) in

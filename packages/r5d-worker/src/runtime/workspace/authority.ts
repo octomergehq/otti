@@ -78,6 +78,7 @@ import {
   selectedTree,
   sha256,
   snapshotTree,
+  withGitScratch,
   WORKBENCH_CONFLICT_CODES,
   WORKBENCH_OPERATION_MARKERS,
   type SnapshotOptions,
@@ -1020,6 +1021,14 @@ export class WorkspaceAuthority {
     // The account workspace is the engine's copy.
     return metadata.workbench.rootProfile === "account" ? { ...metadata, ...this.accountState() } : metadata;
   }
+  /** What a call needs to know of its checkout before it starts a command
+   * there: where it is, and what blocks it. Answered as it is now, never
+   * behind the Git work its project's queue runs for other checkouts: the
+   * start itself waits its turn there, and is refused then if it has to be. */
+  async commandCheckout(identity: WorkspaceIdentity) {
+    const b = await this.bench(identity), workbench = await this.currentWorkbench(identity);
+    return { ...workbench, ...(b.config.rootProfile === "account" && b.state.blocked ? { workbenchBlocked: structuredClone(b.state.blocked) } : {}) };
+  }
   diagnostics() {
     return {
       state: this.store.diagnostics(), inspections: { ...this.inspectionCounts }, artifacts: sessionArtifactMetrics(),
@@ -1298,9 +1307,14 @@ export class WorkspaceAuthority {
     };
   }
 
+  /** What a checkout's Git says: its files against its HEAD or `base`, or its
+   * last commits. A read of its own: it waits only for another one of the same
+   * checkout, never for the Git work its project's queue runs for others, and
+   * holds none of it up. It sees the checkout as it is, as Git in a shell
+   * there would. */
   async inspectGit(identity: WorkspaceIdentity, command: { method: "status" | "diff" | "history" | "fileDiff"; path?: string; base?: string }) {
     const b = await this.bench(identity);
-    return this.serial(b, async () => {
+    return this.serialKey(`inspect:${b.config.id}`, async () => {
       if (!b.state.initialized) throw new WorkspaceError("not_initialized", "Initialize workspace first");
       // A project checkout is inspected against its own HEAD; a checkout with
       // no commit yet is inspected against the empty tree.
@@ -1309,44 +1323,48 @@ export class WorkspaceAuthority {
         ? b.state.head
         : innerHead ?? (await git(b.repo, ["hash-object", "-t", "tree", "--stdin"], "")).toString().trim();
       if (!head) throw new WorkspaceError("not_initialized", "Initialize workspace first");
-      const base = command.base ? GitOid.parse(command.base) : head;
-      const treeHash = await snapshotTree(b.repo, b.config.cwd, innerHead === undefined ? head : innerHead, undefined, { accepted: await this.acceptedPaths(b) });
       if (command.method === "history") {
+        if (innerHead === null) return { head, commits: [] };
         const history = (await git(b.repo, ["log", "-100", "--format=%H%x00%P%x00%s%x00%an%x00%ae%x00%aI%x00%cI", head])).toString();
-        return { head, treeHash, commits: history.trimEnd().split("\n").filter(Boolean).map(line => {
+        return { head, commits: history.trimEnd().split("\n").filter(Boolean).map(line => {
           const [hash, parents, subject, authorName, authorEmail, authoredAt, committedAt] = line.split("\0");
           return { hash, parents: parents?.split(" ").filter(Boolean) ?? [], subject, authorName, authorEmail, authoredAt, committedAt };
         }) };
       }
-      if (command.method === "fileDiff") {
-        safeTreePath(command.path!);
-        const side = async (tree: string) => {
-          const listing = (await git(b.repo, ["ls-tree", "-z", tree, "--", command.path!])).toString().replace(/\0$/, "");
-          if (!listing) return { kind: "missing", objectType: null, mode: null, byteSize: null, content: null };
-          const [mode, objectType, oid] = listing.split(/[\s\t]/);
-          if (objectType !== "blob") return { kind: "unsupported", objectType, mode, byteSize: null, content: null };
-          const size = Number((await git(b.repo, ["cat-file", "-s", oid!])).toString());
-          if (size > 1024 * 1024) return { kind: "oversized", objectType, mode, byteSize: size, content: null };
-          const bytes = await git(b.repo, ["cat-file", "blob", oid!]);
-          const binary = bytes.includes(0);
-          return { kind: binary ? "binary" : "text", objectType, mode, byteSize: size, content: binary ? null : bytes.toString("utf8") };
-        };
-        return { head, treeHash, original: await side(base), modified: await side(treeHash) };
-      }
-      const statuses = (await git(b.repo, ["diff", "--no-renames", "--name-status", "-z", base, treeHash])).toString().split("\0");
-      const changes: Array<{path:string;status:string;additions:number|null;deletions:number|null;binary:boolean}> = [];
-      for (let index=0; index+1<statuses.length; index+=2) {
-        const status = ({ A:"added", M:"modified", D:"deleted", T:"type_changed", U:"unmerged" } as Record<string,string>)[statuses[index]!] ?? "unknown";
-        changes.push({ path:statuses[index+1]!, status, additions:null, deletions:null, binary:false });
-      }
-      const nums = (await git(b.repo, ["diff", "--no-renames", "--numstat", "-z", base, treeHash])).toString().split("\0");
-      for (const line of nums.filter(Boolean)) {
-        const [added, removed, ...name] = line.split("\t");
-        const file = changes.find(item => item.path === name.join("\t"));
-        if (file) Object.assign(file, { additions:added === "-" ? null : Number(added), deletions:removed === "-" ? null : Number(removed), binary:added === "-" });
-      }
-      const patch = command.method === "diff" ? (await git(b.repo, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", base, treeHash])).toString() : undefined;
-      return { head, treeHash, files:changes, ...(patch === undefined ? {} : {patch}) };
+      const base = command.base ? GitOid.parse(command.base) : head;
+      return withGitScratch(b.repo, async (scratch) => {
+        const run = (args: string[]) => git(b.repo, args, undefined, undefined, undefined, { env: scratch.env });
+        const treeHash = await snapshotTree(b.repo, b.config.cwd, innerHead === undefined ? head : innerHead, undefined, { accepted: () => this.acceptedPaths(b), engine: await this.snapshotEngine(b), scratch });
+        if (command.method === "fileDiff") {
+          safeTreePath(command.path!);
+          const side = async (tree: string) => {
+            const listing = (await run(["ls-tree", "-z", tree, "--", command.path!])).toString().replace(/\0$/, "");
+            if (!listing) return { kind: "missing", objectType: null, mode: null, byteSize: null, content: null };
+            const [mode, objectType, oid] = listing.split(/[\s\t]/);
+            if (objectType !== "blob") return { kind: "unsupported", objectType, mode, byteSize: null, content: null };
+            const size = Number((await run(["cat-file", "-s", oid!])).toString());
+            if (size > 1024 * 1024) return { kind: "oversized", objectType, mode, byteSize: size, content: null };
+            const bytes = await run(["cat-file", "blob", oid!]);
+            const binary = bytes.includes(0);
+            return { kind: binary ? "binary" : "text", objectType, mode, byteSize: size, content: binary ? null : bytes.toString("utf8") };
+          };
+          return { head, treeHash, original: await side(base), modified: await side(treeHash) };
+        }
+        const statuses = (await run(["diff", "--no-renames", "--name-status", "-z", base, treeHash])).toString().split("\0");
+        const changes: Array<{path:string;status:string;additions:number|null;deletions:number|null;binary:boolean}> = [];
+        for (let index=0; index+1<statuses.length; index+=2) {
+          const status = ({ A:"added", M:"modified", D:"deleted", T:"type_changed", U:"unmerged" } as Record<string,string>)[statuses[index]!] ?? "unknown";
+          changes.push({ path:statuses[index+1]!, status, additions:null, deletions:null, binary:false });
+        }
+        const nums = (await run(["diff", "--no-renames", "--numstat", "-z", base, treeHash])).toString().split("\0");
+        for (const line of nums.filter(Boolean)) {
+          const [added, removed, ...name] = line.split("\t");
+          const file = changes.find(item => item.path === name.join("\t"));
+          if (file) Object.assign(file, { additions:added === "-" ? null : Number(added), deletions:removed === "-" ? null : Number(removed), binary:added === "-" });
+        }
+        const patch = command.method === "diff" ? (await run(["diff", "--no-ext-diff", "--no-textconv", "--no-renames", base, treeHash])).toString() : undefined;
+        return { head, treeHash, files:changes, ...(patch === undefined ? {} : {patch}) };
+      });
     }, false, false);
   }
 
@@ -2284,7 +2302,7 @@ export class WorkspaceAuthority {
       // fingerprint and result even if the account preference has since changed.
       message = appendGitCoAuthor(input.message, await this.options.resolveGitCoAuthor?.(b.config.userId, b.config.repositoryId) ?? null);
       if(input.expectedHead!==undefined && (input.expectedTreeHash ? (await this.innerHead(b)) !== input.expectedHead : !(await this.headMatches(b,input.expectedHead)))) throw new WorkspaceError("conflict","Workbench head changed",true);
-      if(input.expectedTreeHash && (await snapshotTree(b.repo,b.config.cwd,await this.innerHead(b),undefined,{ accepted: await this.acceptedPaths(b), engine: await this.snapshotEngine(b) })) !== input.expectedTreeHash)
+      if(input.expectedTreeHash && (await snapshotTree(b.repo,b.config.cwd,await this.innerHead(b),undefined,{ accepted: () => this.acceptedPaths(b), engine: await this.snapshotEngine(b) })) !== input.expectedTreeHash)
         throw new WorkspaceError("conflict","Worker files differ from the reviewed server snapshot; synchronize and refresh before committing",true);
     }));
   }

@@ -6,6 +6,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { safeTreePath, STORAGE_LIMITS } from "./storage-wire";
 import { WorkspaceError } from "./contracts";
 import { sameFile } from "@ricsam/r5d-api/private-access";
+import { objectHasher } from "./workspace-objects";
 
 export const sha256 = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
 /** A Git command is mid-flight. Owned by whoever is running it, and gone as soon
@@ -269,6 +270,8 @@ export async function gitTransportResult(
   const result = await runGit(cwd, args, input, undefined, transport ?? undefined, options, stderr);
   return { ...result, stderr: Buffer.concat(stderr) };
 }
+/** The directories `withGitScratch` makes in a repository's. */
+const SCRATCH_PREFIX = "tree-check-";
 function runGit(
   cwd: string,
   args: string[],
@@ -278,7 +281,10 @@ function runGit(
   options: GitOptions = {},
   errors?: Buffer[],
 ): Promise<{ code: number; stdout: Buffer }> {
-  if (indexFile && path.dirname(indexFile) !== cwd) throw new WorkspaceError("unsafe_path", "Index override must be authority-owned");
+  // The authority's own index files: beside the repository's index, or in a work space made there (`withGitScratch`).
+  const place = indexFile && path.dirname(indexFile);
+  if (place && place !== cwd && !(path.dirname(place) === cwd && path.basename(place).startsWith(SCRATCH_PREFIX)))
+    throw new WorkspaceError("unsafe_path", "Index override must be authority-owned");
   return new Promise((resolve, reject) => {
     const child = spawnGit(cwd, args, indexFile, transport, options);
     let bytes = 0,
@@ -650,8 +656,9 @@ export type SnapshotOptions = {
    * holds (the sync engine's base). Published content is not measured again:
    * the snapshot refuses what the workspace's synchronization would refuse in
    * this checkout, not what it already took (a remediation's confirmation
-   * included). */
-  accepted?: ReadonlySet<string>;
+   * included). Asked only when the checkout holds files it neither tracks nor
+   * ignores. */
+  accepted?: () => Promise<ReadonlySet<string> | undefined>;
   /** The unexplained-content limit; a confirmed large publication lifts it. */
   unexplainedLimitBytes?: number;
   /** A linked checkout's view from the sync engine, in place of
@@ -663,7 +670,80 @@ export type SnapshotOptions = {
    * is hashed as a stream, each at most `fileBytes`, `totalBytes` in all. The
    * tree is only compared then (`write-tree --missing-ok`). */
   engine?: { blob: (file: string, st: BigIntStats) => string | null; fileBytes: number; totalBytes: number };
+  /** Where the snapshot does its Git work, for a caller that goes on to diff
+   * the tree (`withGitScratch`): the tree is written there, with every file
+   * version that neither the checkout's HEAD nor its index has. Without it, a
+   * snapshot uses the repository's own index, so its caller holds the
+   * repository's queue. */
+  scratch?: GitScratch;
 };
+/** Git work space beside a repository: a directory for index files, and the
+ * environment in which Git reads the repository's objects and writes new ones
+ * to an object directory of the work space. */
+export type GitScratch = { directory: string; env: { GIT_OBJECT_DIRECTORY: string; GIT_ALTERNATE_OBJECT_DIRECTORIES: string } };
+/** Runs `work` with a work space of its own, removed after it: nothing a look
+ * at a checkout writes stays in the repository, and no other Git work there
+ * meets it, so it needs no queue. */
+export async function withGitScratch<T>(repo: string, work: (scratch: GitScratch) => Promise<T>): Promise<T> {
+  const objects = path.resolve(repo, (await git(repo, ["rev-parse", "--git-path", "objects"])).toString().trim());
+  const directory = await fs.mkdtemp(path.join(repo, SCRATCH_PREFIX));
+  try {
+    const own = path.join(directory, "objects");
+    await fs.mkdir(own, { mode: 0o700 });
+    return await work({ directory, env: { GIT_OBJECT_DIRECTORY: own, GIT_ALTERNATE_OBJECT_DIRECTORIES: objects } });
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+}
+/** `work` for every item, `size` at a time. Each turn waits for the file
+ * system's threads, which the sync engine keeps busy while it writes a
+ * checkout: thousands of turns, one after the other, would add up. */
+async function inBatches<T, R>(items: readonly T[], work: (item: T) => R | Promise<R>, size = 256): Promise<R[]> {
+  const results: R[] = [];
+  for (let index = 0; index < items.length; index += size) results.push(...(await Promise.all(items.slice(index, index + size).map((item) => work(item)))));
+  return results;
+}
+/** What `files` hold now, as index entries, for a snapshot with the sync
+ * engine's view of the checkout (`SnapshotOptions.engine`). `held`: whether
+ * the repository has this version of a file, as its HEAD's or its index's. */
+async function engineEntries(
+  repo: string,
+  cwd: string,
+  files: string[],
+  engine: NonNullable<SnapshotOptions["engine"]>,
+  scratch: GitScratch | undefined,
+  held: (file: string, oid: string) => boolean,
+) {
+  const entries: Array<{ file: string; value: string }> = [];
+  let hashed = 0;
+  await inBatches([...new Set(files.map((file) => path.dirname(path.join(cwd, file))))], noSymlinkAncestors);
+  // A part at a time: other work of the process runs in between.
+  for (let from = 0; from < files.length; from += 256) {
+    const part = await inBatches(files.slice(from, from + 256), async (file) => {
+      const absolute = path.join(cwd, file), st = await fs.lstat(absolute, { bigint: true });
+      return { file, absolute, st, known: st.isFile() ? engine.blob(file, st) : null };
+    });
+    for (const { file, st, known } of part) {
+      if (known || st.isSymbolicLink()) continue;
+      if (st.isFile() && Number(st.size) > engine.fileBytes)
+        throw new WorkspaceError("too_large", `${JSON.stringify(file)} is ${formatBytes(Number(st.size))}, over the ${formatBytes(engine.fileBytes)} file limit, and not as this worker's Git last wrote it: the Git page commits a file over the limit only as the head holds it (commit it with Git in a terminal)`);
+      if ((hashed += Number(st.size)) > engine.totalBytes)
+        throw new WorkspaceError("too_large", `The checkout's files this worker hashes again total more than ${formatBytes(engine.totalBytes)}, the workspace's limit`);
+    }
+    // The engine may know none of them, such as after a checkout was restored:
+    // a Git process for each would take minutes on a busy machine.
+    const oids = await inBatches(part, ({ absolute, st, known }) => known ?? (st.isFile() ? regularBlobId(absolute, engine.fileBytes) : null), 32);
+    for (const [index, { file, absolute, st }] of part.entries()) {
+      let oid = oids[index];
+      if (st.isSymbolicLink())
+        oid = (await git(repo, ["hash-object", ...(scratch ? ["-w"] : []), "--stdin", "--no-filters"], await readSourceEntry(absolute), undefined, undefined, scratch ? { env: scratch.env } : {})).toString().trim();
+      // To be diffed, a version has to be in an object directory.
+      else if (!oid || (scratch && !held(file, oid))) oid = await hashRegularStream(repo, absolute, engine.fileBytes, scratch);
+      entries.push({ file, value: `${st.isSymbolicLink() ? "120000" : Number(st.mode) & 0o111 ? "100755" : "100644"} ${oid}\t${file}\0` });
+    }
+  }
+  return entries;
+}
 export async function snapshotTree(
   repo: string,
   cwd: string,
@@ -671,6 +751,8 @@ export async function snapshotTree(
   maxBytes = 128 * 1024 * 1024,
   options: SnapshotOptions = {},
 ) {
+  const scratch = options.scratch, written = scratch ? { env: scratch.env } : {};
+  const treeIndex = scratch ? path.join(scratch.directory, "index") : undefined;
   // Never run Git against workbench config. Inspect state markers and a bounded index copy
   // using our own repository instead; preserve staged entries and unresolved conflicts.
   const metadata = path.join(cwd, ".git");
@@ -727,7 +809,7 @@ export async function snapshotTree(
         },
       )
     ) {
-      const copy = path.join(repo, "inspection-index");
+      const copy = path.join(scratch?.directory ?? repo, "inspection-index");
       await fs.writeFile(copy, await readRegular(index, 8 * 1024 * 1024), { mode: 0o600 });
       if ((await git(repo, ["ls-files", "--unmerged", "-z"], undefined, copy)).length)
         throw new WorkspaceError("workbench_conflict", "Unmerged index entries retained; resolve explicitly before publication");
@@ -736,7 +818,7 @@ export async function snapshotTree(
   }
   const canonical = canonicalHead ? await selectedTree(repo, canonicalHead) : [];
   const indexedGitlinks = new Map<string, string>();
-  const indexedFiles = new Set<string>();
+  const indexedFiles = new Map<string, string>();
   if (workbenchIndex) {
     const indexed = await git(repo, ["ls-files", "--stage", "-z"], undefined, workbenchIndex);
     if (!Buffer.from(indexed.toString()).equals(indexed)) throw new WorkspaceError("unsafe_path", "Non-UTF8 index names unsupported");
@@ -745,7 +827,7 @@ export async function snapshotTree(
       if (!match) throw new WorkspaceError("unsafe_tree", "Malformed workbench index entry");
       safeTreePath(match[3]!);
       if (match[1] === "160000") indexedGitlinks.set(match[3]!, match[2]!);
-      else indexedFiles.add(match[3]!);
+      else indexedFiles.set(match[3]!, match[2]!);
     }
   }
   const canonicalGitlinks = new Map(canonical.filter(entry => entry.mode === "160000").map(entry => [entry.file, entry.oid]));
@@ -772,7 +854,7 @@ export async function snapshotTree(
     if (nested) gitlinks.delete(file);
     else gitlinkRoots.push(file);
   }
-  await git(repo, ["read-tree", "--empty"]);
+  await git(repo, ["read-tree", "--empty"], undefined, treeIndex);
   const listing = await git(repo, [
     `--work-tree=${cwd}`,
     "ls-files",
@@ -782,7 +864,7 @@ export async function snapshotTree(
     "--",
     ".",
     ...gitlinkRoots.map(file => `:(exclude,literal)${file}`),
-  ]);
+  ], undefined, treeIndex);
   if (!Buffer.from(listing.toString()).equals(listing)) throw new WorkspaceError("unsafe_path", "Non-UTF8 names unsupported");
   const beneathGitlink = (file: string) => {
     let current = file;
@@ -793,28 +875,26 @@ export async function snapshotTree(
       current = parent;
     }
   };
-  const tracked = [...new Set([...canonical.filter(entry => entry.mode !== "160000").map(entry => entry.file), ...indexedFiles])];
+  const headFiles = new Map(canonical.filter(entry => entry.mode !== "160000").map(entry => [entry.file, entry.oid]));
+  const tracked = [...new Set([...headFiles.keys(), ...indexedFiles.keys()])];
   // Git ignore rules govern newly discovered files, never delete accepted tracked source.
-  const existingTracked: string[] = [];
-  for (const file of tracked) {
-    const exists = await fs.lstat(path.join(cwd, file)).then(() => true, error => {
-      if (error.code === "ENOENT" || error.code === "ENOTDIR") return false;
-      throw error;
-    });
-    if (exists) existingTracked.push(file);
-  }
-  const files = [...new Set([...listing.toString().split("\0").filter(Boolean), ...existingTracked])]
+  // A directory in a tracked file's place is not that file: Git lists what it holds.
+  const exists = await inBatches(tracked, (file) => fs.lstat(path.join(cwd, file)).then((st) => !st.isDirectory(), error => {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return false;
+    throw error;
+  }));
+  const files = [...new Set([...listing.toString().split("\0").filter(Boolean), ...tracked.filter((_, index) => exists[index])])]
     .filter(file => !beneathGitlink(file))
     .sort();
   // What nobody tracks, ignores or already published is measured before
   // anything is read or hashed, whatever it is called. Until then a
   // `node_modules` segment was refused by name, whatever its size, and a
   // dependency tree under any other name went through unnoticed.
-  const trackedFiles = new Set(tracked);
-  const accepted = options.accepted ?? new Set<string>();
+  const trackedFiles = new Set(tracked), untracked = files.filter((file) => !trackedFiles.has(file));
+  const accepted = (untracked.length ? await options.accepted?.() : undefined) ?? new Set<string>();
   await refuseUnexplainedContent(
     cwd,
-    files.filter((file) => !trackedFiles.has(file) && !accepted.has(file)),
+    untracked.filter((file) => !accepted.has(file)),
     [...trackedFiles, ...accepted],
     options.unexplainedLimitBytes ?? UNEXPLAINED_CONTENT_LIMIT_BYTES,
   );
@@ -826,58 +906,55 @@ export async function snapshotTree(
     value: `160000 ${oid}\t${file}\0`,
   }));
   const engine = options.engine;
-  for (const file of files) {
-    safeTreePath(file);
-    if (engine) {
-      const absolute = path.join(cwd, file);
-      await noSymlinkAncestors(path.dirname(absolute));
-      const st = await fs.lstat(absolute, { bigint: true });
-      const mode = st.isSymbolicLink() ? "120000" : Number(st.mode) & 0o111 ? "100755" : "100644";
-      let oid = st.isFile() ? engine.blob(file, st) : null;
-      if (!oid) {
-        if (st.isSymbolicLink()) oid = (await git(repo, ["hash-object", "--stdin", "--no-filters"], await readSourceEntry(absolute))).toString().trim();
-        else {
-          if (st.isFile() && Number(st.size) > engine.fileBytes)
-            throw new WorkspaceError("too_large", `${JSON.stringify(file)} is ${formatBytes(Number(st.size))}, over the ${formatBytes(engine.fileBytes)} file limit, and not as this worker's Git last wrote it: the Git page commits a file over the limit only as the head holds it (commit it with Git in a terminal)`);
-          if ((size += Number(st.size)) > engine.totalBytes)
-            throw new WorkspaceError("too_large", `The checkout's files this worker hashes again total more than ${formatBytes(engine.totalBytes)}, the workspace's limit`);
-          oid = await hashRegularStream(repo, absolute, engine.fileBytes);
-        }
-      }
-      records.push({ file, value: `${mode} ${oid}\t${file}\0` });
-      continue;
-    }
+  for (const file of files) safeTreePath(file);
+  if (engine) records.push(...(await engineEntries(repo, cwd, files, engine, scratch, (file, oid) => headFiles.get(file) === oid || indexedFiles.get(file) === oid)));
+  else for (const file of files) {
     const bytes = await readSourceEntry(path.join(cwd, file));
     if ((size += bytes.length) > maxBytes)
       throw new WorkspaceError("too_large", `The checkout's files total more than ${formatBytes(maxBytes)}, the most a snapshot carries`);
     const st = await fs.lstat(path.join(cwd, file));
-    const oid = (await git(repo, ["hash-object", "-w", "--stdin", "--no-filters"], bytes)).toString().trim();
+    const oid = (await git(repo, ["hash-object", "-w", "--stdin", "--no-filters"], bytes, undefined, undefined, written)).toString().trim();
     records.push({ file, value: `${st.isSymbolicLink() ? "120000" : st.mode & 0o111 ? "100755" : "100644"} ${oid}\t${file}\0` });
   }
-  await git(repo, ["update-index", "-z", "--index-info"], records.sort((a, b) => a.file.localeCompare(b.file)).map(record => record.value).join(""));
-  if (!engine) return (await git(repo, ["write-tree"])).toString().trim();
-  // The engine's tree is only compared, never kept: written into a scratch
-  // object directory beside the repository's (removed after), so no check
-  // leaves a dangling tree behind.
-  const objects = path.resolve(repo, (await git(repo, ["rev-parse", "--git-path", "objects"])).toString().trim());
-  const scratch = await fs.mkdtemp(path.join(repo, "tree-check-"));
+  await git(repo, ["update-index", "-z", "--index-info"], records.sort((a, b) => a.file.localeCompare(b.file)).map(record => record.value).join(""), treeIndex);
+  if (!engine) return (await git(repo, ["write-tree"], undefined, treeIndex, undefined, written)).toString().trim();
+  const writeTree = async (env: Record<string, string>) => (await git(repo, ["write-tree", "--missing-ok"], undefined, treeIndex, undefined, { env })).toString().trim();
+  // Only compared, a tree is never kept: no check leaves a dangling one behind.
+  return scratch ? writeTree(scratch.env) : withGitScratch(repo, ({ env }) => writeTree(env));
+}
+/** A regular file opened to be hashed: without following a link, single-link, at most `limit` bytes. */
+async function openBounded(file: string, limit: number) {
+  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const st = await handle.stat().catch(async (error) => { await handle.close(); throw error; });
+  if (st.isFile() && st.nlink === 1 && st.size <= limit) return { handle, size: st.size };
+  await handle.close();
+  throw new WorkspaceError("unsafe_file", "Only bounded single-link regular files accepted");
+}
+/** The id `git hash-object --no-filters` gives a regular file (`openBounded`),
+ * read in this process; null when its size changed while it was read. */
+async function regularBlobId(file: string, limit: number): Promise<string | null> {
+  const { handle, size } = await openBounded(file, limit);
   try {
-    return (await git(repo, ["write-tree", "--missing-ok"], undefined, undefined, undefined, { env: { GIT_OBJECT_DIRECTORY: scratch, GIT_ALTERNATE_OBJECT_DIRECTORIES: objects } })).toString().trim();
+    const hasher = objectHasher("blob", size), chunk = Buffer.allocUnsafe(Math.min(size, 1024 * 1024) + 1);
+    for (let read = 0; ; ) {
+      const { bytesRead } = await handle.read(chunk, 0, chunk.length, read);
+      if (!bytesRead) return read === size ? hasher.digest() : null;
+      if ((read += bytesRead) > size) return null;
+      hasher.update(chunk.subarray(0, bytesRead));
+    }
   } finally {
-    await fs.rm(scratch, { recursive: true, force: true });
+    await handle.close();
   }
 }
 /** `git hash-object --stdin --no-filters` of a regular file, streamed into
  * Git: opened without following a link, single-link, at most `limit` bytes
- * (also while it is read: a file growing past it fails). Nothing is
- * written to the repository. */
-async function hashRegularStream(repo: string, file: string, limit: number): Promise<string> {
-  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+ * (also while it is read: a file growing past it fails). Written to `scratch`
+ * when there is one, never to the repository. */
+async function hashRegularStream(repo: string, file: string, limit: number, scratch?: GitScratch): Promise<string> {
+  const { handle } = await openBounded(file, limit);
   try {
-    const st = await handle.stat();
-    if (!st.isFile() || st.nlink !== 1 || st.size > limit) throw new WorkspaceError("unsafe_file", "Only bounded single-link regular files accepted");
     return await new Promise<string>((resolve, reject) => {
-      const child = spawnGit(repo, ["hash-object", "--stdin", "--no-filters"]);
+      const child = spawnGit(repo, ["hash-object", ...(scratch ? ["-w"] : []), "--stdin", "--no-filters"], undefined, undefined, scratch ? { env: scratch.env } : {});
       const output: Buffer[] = [];
       let failed: unknown = null,
         settled = false,

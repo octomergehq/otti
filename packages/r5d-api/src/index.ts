@@ -1989,6 +1989,9 @@ export type R5dctlClientIdentity = {
     adopted: boolean;
     startedAt: string;
     matchesWorker: boolean;
+    /** Earlier keepers beside it, newest first: each keeps the processes it runs until they end, while this one runs
+     * every new command. `liveRuns` is null when unknown; `renewing` is false for one that doesn't answer the worker. */
+    predecessors?: Array<{ version: string; startedAt: string; liveRuns: number | null; renewing: boolean }>;
   } | null;
   chromiumVersion: string | null;
   updatePolicy: {
@@ -2543,7 +2546,8 @@ export type R5dctlProcessLogStream = {
   text: string;
   totalBytes: number;
   returnedBytes: number;
-  /** The per-stream byte cap cut the selection short. */
+  /** Lines that were asked for may be missing: the stream is longer than the last `maxBytesPerStream` bytes of it that
+   * were read. False for `tail` lines that are all there. */
   truncated: boolean;
 };
 

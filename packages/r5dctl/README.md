@@ -1188,9 +1188,10 @@ otti transfer cancel <session-id> <operation-id>
   connected. **`ps release`** releases an unresolved run: its worker stops tracking and signalling it, which may leave
   it running, and frees its command slot.
 - **`session process-log`** prints a run's stored stdout and stderr from the server, where Octomerge keeps every run's
-  output (the `logPath` in tool results names that store, not a file on the worker): the whole log, its last lines
-  (`--tail <n>`) or the lines matching a JavaScript regular expression (`--grep`; with `--tail`, the last n matches).
-  Each stream is printed under a `==> stdout <==` or `==> stderr <==` header, and a summary goes to stderr.
+  output (the `logPath` in tool results names that store, not a file on the worker): the last 32 KiB of each stream, of
+  these the last lines (`--tail <n>`), or the lines matching a JavaScript regular expression (`--grep`; with `--tail`,
+  the last n matches). Each stream is printed under a `==> stdout <==` or `==> stderr <==` header, and a summary goes to
+  stderr; it says so when lines you asked for may be missing because the stream is longer.
 - **`transfer list`** lists a conversation's artifact transfers, such as browser downloads and uploads, with their state,
   acknowledged bytes, rate and time remaining. **`transfer cancel`** cancels a running one; the bytes it acknowledged
   are kept for a resume.

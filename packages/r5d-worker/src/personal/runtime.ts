@@ -1355,7 +1355,8 @@ export async function openPersonalWorkerRuntime(options: {
           });
       }
       if (request.kind === "agent") {
-        if (command.method === "status") return workspaceStatus(identity);
+        // Asked before each command an agent starts.
+        if (command.method === "status") return { ...(await authority.commandCheckout(identity)), workerLabel: grant.label ?? grant.resourceId };
         if (command.method === "ensureHydrated") {
           await prepareCheckout(identity);
           return { ready: true };
