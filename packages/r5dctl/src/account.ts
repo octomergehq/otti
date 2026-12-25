@@ -36,7 +36,7 @@ export const ACCOUNT_HELP_ENTRIES = [
   {
     usage: "account workers remove <label> [--keep-files] [--sign-out-machine|--keep-sign-in] [--force]",
     description:
-      "Remove a worker or remote from your account, as its settings' Remove does: its sign-in loses what the machine needs, it leaves your lists, and its registration and update history is deleted (chats keep what ran there). A connected one first publishes what it can, then stops for good (its commands and terminals end) and deletes its data directory on its machine: its copy of your workspace, its logs and downloaded updates, and files that exist only there, such as ignored files and artifacts. --keep-files leaves its files there. When it can't publish everything, nothing changes and the command lists what; --force removes it anyway and deletes them. An offline one's files stay on its machine: the command says where. By default only that machine's access goes, so otti and anything else on the machine stay signed in; a sign-in nothing else uses, or an enrollment's, is revoked. --sign-out-machine revokes the sign-in, signing out everything on the machine; --keep-sign-in leaves it as it is, so the machine stays signed in (a connected one stops all the same; one whose release can't be asked to stop needs another choice). Changing the sign-in takes Full access.",
+      "Remove a worker or remote from your account, as its settings' Remove does: its sign-in loses what the machine needs, it leaves your lists, and its registration and update history is deleted (chats keep what ran there). A connected one first publishes what it can, then stops for good (its commands and terminals end) and deletes its data directory on its machine: its copy of your workspace, its logs and downloaded updates, and files that exist only there, such as ignored files and artifacts. --keep-files leaves its files there. When it can't publish everything, nothing changes and the command lists what: where a workspace remediation repairs that, remove it again once it is over, and nothing is lost; --force removes it anyway and deletes them. An offline one's files stay on its machine: the command says where. By default only that machine's access goes, so otti and anything else on the machine stay signed in; a sign-in nothing else uses, or an enrollment's, is revoked. --sign-out-machine revokes the sign-in, signing out everything on the machine; --keep-sign-in leaves it as it is, so the machine stays signed in (a connected one stops all the same; one whose release can't be asked to stop needs another choice). Changing the sign-in takes Full access.",
   },
   {
     usage: "account browsers list",
@@ -711,9 +711,10 @@ function filesLines(removal: R5dctlWorkerRemoval, windows: boolean): string[] {
  * the sign-in and forgets the machine; a connected worker whose release takes
  * it publishes what it can, stops for good and, unless `--keep-files`, deletes
  * its data directory first. A removal that paused, because the worker couldn't
- * publish everything, changed nothing: what it couldn't publish is listed and
- * the command exits 1; `--force` removes it anyway. Ctrl+C stops following it,
- * not the removal.
+ * publish everything, changed nothing: what it couldn't publish is listed,
+ * with the workspace remediation that repairs it, if one does, and the command
+ * exits 1; `--force` removes it anyway. Ctrl+C stops following it, not the
+ * removal.
  */
 async function removeWorker(client: R5dctlClient, command: Extract<AccountCommand, { group: "workers"; action: "remove" }>, json: boolean): Promise<void> {
   const { label } = command;
@@ -751,6 +752,8 @@ async function removeWorker(client: R5dctlClient, command: Extract<AccountComman
   if (removal.phase === "paused") {
     // Nothing changed: what it couldn't publish, and how to remove it anyway.
     const count = removal.unpublished.length + removal.unpublishedMore;
+    // The remediation that repairs its workspace now, if one does: once it is over, removing the worker loses nothing.
+    const repair = json ? null : await client.workspace.status().then((workspace) => (workspace.incidents ?? (workspace.incident ? [workspace.incident] : [])).find((incident) => incident.originWorkerLabel === label) ?? null, () => null);
     if (json) process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     else
       process.stderr.write(
@@ -758,6 +761,7 @@ async function removeWorker(client: R5dctlClient, command: Extract<AccountComman
           `${label} has ${count === 1 ? "something" : `${count} things`} it couldn't publish, so nothing was removed:`,
           ...removal.unpublished.map((item) => `  ${item.directory ?? "Its workspace"}: ${item.message}`),
           ...(removal.unpublishedMore ? [`  and ${removal.unpublishedMore} more`] : []),
+          ...(repair ? [`An agent on ${label} repairs that now (session ${repair.remediationSessionId}; ${cli} workspace status shows it). Remove ${label} again once it is done, and nothing is lost.`] : []),
           `To remove it anyway, deleting ${count === 1 ? "it" : "them"} with its files, run the command again with --force; --keep-files keeps its files on its machine instead.`,
           "",
         ].join("\n"),

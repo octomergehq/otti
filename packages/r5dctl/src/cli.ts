@@ -6229,6 +6229,8 @@ function renderConversationUsage(conversations: R5dctlWorkspaceStatus["conversat
 
 export function renderWorkspaceStatus(status: R5dctlWorkspaceStatus, nowMs = Date.now()): string {
   const account = status.accountWorkspace;
+  // An older server names the newest one only.
+  const incidents = status.incidents ?? (status.incident ? [status.incident] : []);
   const lines = [
     account.sequence > 0
       ? `Account workspace: snapshot ${account.sequence}${account.publishedAt ? `, made ${utcTime(account.publishedAt)} (${describeAge(account.publishedAt, nowMs)})` : ""}`
@@ -6240,11 +6242,20 @@ export function renderWorkspaceStatus(status: R5dctlWorkspaceStatus, nowMs = Dat
     ...renderArchiveUsage(status.archive, account.measured === true),
     ...renderConversationUsage(status.conversations, status.storage),
     ...renderStorage(status.storage),
-    `Remediation: ${status.incident ? `${status.incident.kind} ${status.incident.status} (${status.incident.id}) on ${status.incident.originWorkerLabel}` : "none"}`,
-    ...(status.incident?.summary ? [`  Refused: ${status.incident.summary}`] : []),
+    ...(incidents.length
+      ? incidents.flatMap((incident) => [
+          `Remediation: ${incident.kind} ${incident.status} (${incident.id}) on ${incident.originWorkerLabel}`,
+          ...(incident.summary ? [`  Refused: ${incident.summary}`] : []),
+          ...(incident.workerConnected === false
+            ? [`  Waits for ${incident.originWorkerLabel}, which is disconnected: it goes on once that worker is back. If it won't come back, remove it (r5dctl account workers remove ${incident.originWorkerLabel}), which ends the remediation.`]
+            : []),
+        ])
+      : ["Remediation: none"]),
     ...status.workers.flatMap((worker) => [
       renderWorkerHeadline(worker),
-      ...(status.incident?.originWorkerLabel === worker.workerLabel ? [`  Synchronization on this worker is paused while remediation ${status.incident.id} runs.`] : []),
+      ...incidents
+        .filter((incident) => incident.originWorkerLabel === worker.workerLabel)
+        .map((incident) => `  Synchronization on this worker is paused while remediation ${incident.id} runs; your other workers are unaffected.`),
       ...worker.blockedWorkbenches.flatMap((blocked) => renderBlockedCheckout(worker, blocked)),
       ...renderWorkerPublication(worker, nowMs),
       ...renderWorkerSnapshots(worker, nowMs),
@@ -7381,7 +7392,7 @@ function formatMessageDelivery(delivery: R5dctlMessageDelivery): string[] {
       lines.push("Blocked by: this unfinished turn needs an explicit user continuation; a peer message cannot start it.");
       break;
     case "workspace_remediation":
-      lines.push("Blocked by: workspace remediation. The saved input waits for that recovery.");
+      lines.push("Blocked by: the workspace remediation on the recipient's worker. The message waits: the recipient reads it by itself once the remediation ends, usually within minutes.");
       break;
     case "superseded_message":
       lines.push("The source outcome changed; this superseded notice cannot start a generation.");

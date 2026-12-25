@@ -2332,19 +2332,31 @@ export type R5dctlWorkspaceStatus = {
    * agents take no new work and the workspace can't grow. */
   storage?: { shared: boolean; limitBytes: number; source: "plan" | "admin" | "default"; workspaceBytes: number; conversationBytes: number; usedBytes: number };
   workers: R5dctlWorkspaceWorkerStatus[];
-  incident: {
-    id: string;
-    kind: "large_diff" | "unsafe_content" | "sync_conflict";
-    originWorkerLabel: string;
-    remediationSessionId: string;
-    status: "remediating" | "waiting_for_worker";
-    /** What the publisher refused: its code, and a line naming the paths and
-     * rules. Absent from older servers. */
-    error?: string | null;
-    summary?: string | null;
-  } | null;
+  /** The newest active workspace remediation, or null: the first of
+   * `incidents`. */
+  incident: R5dctlWorkspaceIncident | null;
+  /** Every active workspace remediation, newest first: at most one per
+   * worker, and each holds that worker alone. Absent from an older server. */
+  incidents?: R5dctlWorkspaceIncident[];
   /** Active worker operations. */
   operations: R5dctlWorkerOperation[];
+};
+
+/** An active workspace remediation: the worker it repairs and its chat. */
+export type R5dctlWorkspaceIncident = {
+  id: string;
+  kind: "large_diff" | "unsafe_content" | "sync_conflict";
+  originWorkerLabel: string;
+  remediationSessionId: string;
+  status: "remediating" | "waiting_for_worker";
+  /** Whether that worker is connected. While it is away its remediation waits
+   * for it: it goes on once the worker is back, and ends once it is removed.
+   * Absent from an older server. */
+  workerConnected?: boolean;
+  /** What the publisher refused: its code, and a line naming the paths and
+   * rules. Absent from older servers. */
+  error?: string | null;
+  summary?: string | null;
 };
 
 export type R5dctlWorkerOperationKind = "workspace-sync" | "workspace-reset" | "workspace-recover-hydration" | "cli-update";

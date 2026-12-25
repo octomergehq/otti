@@ -276,6 +276,7 @@ export type {
   R5dctlWorkerWorkspaceSync as OctomergeWorkerWorkspaceSync,
   R5dctlWorkingTreeMode as OctomergeWorkingTreeMode,
   R5dctlWorkspaceHydrationRecovery as OctomergeWorkspaceHydrationRecovery,
+  R5dctlWorkspaceIncident as OctomergeWorkspaceIncident,
   R5dctlWorkspaceOperationResponse as OctomergeWorkspaceOperationResponse,
   R5dctlWorkspaceOperationStartInput as OctomergeWorkspaceOperationStartInput,
   R5dctlWorkspaceOperationStartResponse as OctomergeWorkspaceOperationStartResponse,
