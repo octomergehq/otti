@@ -21,8 +21,9 @@ export type ShutdownScreen =
 /** The worker's Terminal window runs this script, whose name is in the window's title. */
 const WORKER_SCRIPT = /start-worker\.command/i;
 /** A Terminal window's title: `otti — start-worker.command — node ◂ start-worker.command — 120×30`. It ends with the
- * window's size, which a notification at the top right of the screen can cover or spoil. */
-const TERMINAL_TITLE = /\d{2,3}\s?[×x]\s?\d{2,3}\W*$|\s[-–—]\s.*[-–—]\s?(\d{1,3}\S{0,5})?$/i;
+ * window's size, which a notification at the top right of the screen can cover or spoil. What the worker writes about the
+ * VM's screen, `… (1200×736)`, isn't one. */
+const TERMINAL_TITLE = /(?<![\d(])\d{2,3}\s?[×x]\s?\d{2,3}[^\w)]*$|\s[-–—]\s.*[-–—]\s?(\d{1,3}\S{0,5})?$/i;
 const CLOCK = /^\d{1,2}\s?[:.]\s?\d{2}$/;
 
 const center = (line: TextLine): ScreenPoint => ({ x: Math.round(line.x + line.width / 2), y: Math.round(line.y + line.height / 2) });
@@ -119,8 +120,9 @@ export function readShutdownScreen(
     const question = sentenceLines(sorted, language.confirm);
     if (question) {
       const shutDown = buttonBelow(sorted, question, language.shutDown);
-      // A text that quotes the question has no buttons under it.
-      if ([language.cancel, language.restart, language.sleep].some((label) => label && buttonBelow(sorted, question, label))) {
+      // A text that quotes the question has no buttons under it. One of them will do: recognition misses labels on the
+      // glass of macOS's dialogs, three of these four at once now and then, for as long as what is behind stands still.
+      if (shutDown || [language.cancel, language.restart, language.sleep].some((label) => label && buttonBelow(sorted, question, label))) {
         return { kind: "confirm", button: shutDown ? center(shutDown) : null };
       }
     }
