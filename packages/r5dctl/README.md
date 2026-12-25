@@ -1179,7 +1179,8 @@ otti transfer cancel <session-id> <operation-id>
   under the list names the worker, why and when it last reported. `--json` prints the same array: those processes have
   `stale: true`, `observedAt` says when their worker last reported and `status` what it reported. stderr then says that
   the list is incomplete, and the command exits 1. `ps inspect` shows such a process the same way, without its output,
-  and exits 1.
+  and exits 1. Once the worker reports again, a process that ended meanwhile has the time it really ended as `Completed`
+  (`completedAt`); `Updated` (`updatedAt`) is when its worker learned of it.
 - **`ps stop`** sends `SIGTERM` to every process of a run (a terminal gets a hangup) and waits for it to exit; what still
   runs 10 seconds later is killed. When its worker can't confirm that the processes are gone, it says why and exits 1,
   and the run is listed as unresolved; stopping it again tries again. **`-s <session-id> ps stop --all`** does that for

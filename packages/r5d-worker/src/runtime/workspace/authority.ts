@@ -13,7 +13,7 @@ import { HISTORY_DIVERGED_AFTER_RESTORE_CODE, HISTORY_RESTORE_UNKNOWN_CODE, RESE
 import { RUN_UNREADABLE_CODE } from "@ricsam/r5d-api/worker-execution";
 import { foldedPathRelation } from "@ricsam/r5d-api/branch-names";
 import { STORAGE_LIMITS, GitOid, BranchName, safeTreePath, StorageId } from "./storage-wire";
-import { DISCARD_UNSUPPORTED_MESSAGE, ExecutorError, isDefiniteStartRejection, NUL_INPUT_UNSUPPORTED_MESSAGE, PROCESS_STOP_GRACE_MS, RELEASE_UNSUPPORTED_MESSAGE, ShellPayload, type DiscardResult, type PollResult, type ReleaseResult, type RunIdentity, type RunReceipt, type StopReason, type StreamFrame } from "../protocol";
+import { DISCARD_UNSUPPORTED_MESSAGE, ExecutorError, isDefiniteStartRejection, NUL_INPUT_UNSUPPORTED_MESSAGE, PROCESS_STOP_GRACE_MS, recordedEnd, RELEASE_UNSUPPORTED_MESSAGE, ShellPayload, type DiscardResult, type PollResult, type ReleaseResult, type RunAnswer, type RunIdentity, type RunReceipt, type StopReason, type StreamFrame } from "../protocol";
 import type { ExecutorSubscription } from "../client";
 import type { SqliteCompaction, SqliteCompactionLimits } from "../sqlite-compaction";
 import { recorded, refuseUnrecordedStart } from "../store-problem";
@@ -120,8 +120,9 @@ type Bench = { config: ReturnType<typeof ApprovedWorkbench.parse>; state: Worksp
 export type RunLocation = "workbench" | "record";
 /** A settled run as its record holds it, for the upload of command output
  * (`WorkspaceAuthority.endedRunsAfter`): its run ID (the keeper's operation
- * ID), where it stands in the order runs ended (`completedAt`, `seq`), its
- * checkout and conversation, and what the lists show of it. */
+ * ID), where it stands in the order the ends of runs were recorded
+ * (`recordedAt`, `seq`), its checkout and conversation, and what the lists
+ * show of it. */
 export type EndedRunInfo = {
   runId: string;
   seq: number;
@@ -130,7 +131,7 @@ export type EndedRunInfo = {
   argv: string[] | null;
   cwd: string | null;
   startedAt: string | null;
-  updatedAt: string | null;
+  recordedAt: string | null;
   completedAt: string | null;
 };
 /** How a checkout reaches its project's history: `storage` is the
@@ -1053,7 +1054,7 @@ export class WorkspaceAuthority {
       try {
         this.inspectionCounts.executorPolls++;
         const poll = await this.poll(identity, { userId: identity.userId, sessionId: identity.sessionId, operationId, fence: route.workerFence }, 0, 0, 1);
-        result.push({ ...metadata, ...poll.receipt, workerLabel: route.workerFence.resourceId });
+        result.push({ ...metadata, ...poll.receipt, ...(poll.endedAt ? { completedAt: poll.endedAt } : {}), workerLabel: route.workerFence.resourceId });
       } catch (error) {
         const receipt = unansweredRun(error, { operationId, userId: identity.userId, sessionId: identity.sessionId, payloadHash: metadata.payloadHash, state: metadata.state });
         if (!receipt) throw error;
@@ -1080,13 +1081,13 @@ export class WorkspaceAuthority {
       // each process's original route instead of attributing it to the last chat.
       const sessionId = entry.run.sessionId ?? manifest.sessionId;
       const identity = {userId:manifest.userId,sessionId};
-      let receipt = this.store.retainedReceipt(entry.workbenchId,entry.operationId);
+      let receipt = this.store.retainedReceipt(entry.workbenchId,entry.operationId), endedAt: string | undefined;
       if (!receipt) {
         const route = await this.route(b,identity);
         try {
           const polled = await route.client.poll({operationId:entry.operationId,userId:manifest.userId,sessionId,fence:route.workerFence},0,0,1);
           receipt = polled.receipt;
-          await this.recordRunState(b,entry.operationId,receipt);
+          endedAt = await this.recordRunState(b,entry.operationId,polled);
         } catch (error) {
           receipt = unansweredRun(error, { operationId: entry.operationId, userId: manifest.userId, sessionId, payloadHash: entry.run.payloadHash, state: entry.run.state });
           if (!receipt) throw error;
@@ -1096,20 +1097,22 @@ export class WorkspaceAuthority {
       // Deleted while this report was read (its output is with the server,
       // personal/command-output.ts): it is simply no longer reported.
       if (!metadata) continue;
+      const completedAt = metadata.completedAt ?? endedAt;
       const argv = (metadata.argv ?? ["[command metadata unavailable]"]).slice(0,128).map(value => value.slice(0,4096));
       result.push({operationId:entry.operationId,sessionId,workbenchId:entry.workbenchId,state:receipt.state,argv,
         commandTruncated:!!metadata.argv && (metadata.argv.length>128 || metadata.argv.some(value => value.length>4096)),
         cwd:metadata.cwd??manifest.cwd,startedAt:metadata.startedAt??"1970-01-01T00:00:00.000Z",updatedAt:metadata.updatedAt??metadata.startedAt??"1970-01-01T00:00:00.000Z",
-        ...(metadata.completedAt ? {completedAt:metadata.completedAt} : {}),pid:receipt.pid,pty:receipt.pty,exitCode:receipt.exitCode,signal:boundedText(receipt.signal,32),reason:boundedText(receipt.reason,100),
+        ...(completedAt ? {completedAt} : {}),pid:receipt.pid,pty:receipt.pty,exitCode:receipt.exitCode,signal:boundedText(receipt.signal,32),reason:boundedText(receipt.reason,100),
         stdoutBytes:receipt.stdoutBytes,stderrBytes:receipt.stderrBytes});
     }
     return result;
   }
 
   /**
-   * Settled runs of every checkout in the order they ended, after `after`
-   * (up to `through` when it is given) or, with `endedRunsBefore`, before a
-   * position, the latest first: what the upload of command output takes on
+   * Settled runs of every checkout in the order their ends were recorded,
+   * after `after` (up to `through` when it is given) or, with
+   * `endedRunsBefore`, before a position, the latest first: what the upload of
+   * command output takes on
    * (`personal/command-output.ts`). Each names its conversation (a record from
    * before runs carried their session belongs to its workbench's; null when
    * neither is known), command line, directory and times.
@@ -1129,7 +1132,7 @@ export class WorkspaceAuthority {
     const manifest = this.benches.get(workbenchId)?.config;
     return {
       runId: operationId, seq, workbenchId, sessionId: run.sessionId ?? manifest?.sessionId ?? null, argv: run.argv ?? null, cwd: run.cwd ?? manifest?.cwd ?? null,
-      startedAt: run.startedAt ?? null, updatedAt: run.updatedAt ?? null, completedAt: run.completedAt ?? null,
+      startedAt: run.startedAt ?? null, recordedAt: run.updatedAt ?? null, completedAt: run.completedAt ?? null,
     };
   }
   /** Reads a run's output by its own record, for the upload of command
@@ -1506,34 +1509,33 @@ export class WorkspaceAuthority {
     this.settleRefusedStarts();
     const unsettled = this.store.unsettledRuns(b.config.id);
     if (!unsettled.length) return receipts;
-    const observed: Array<[string, string, RunReceipt | undefined]> = [];
+    const observed: Array<{ operationId: string; state: string; startedAt: string | undefined; answer: RunAnswer | undefined }> = [];
     for (const [operationId, run] of unsettled) {
       let state: string;
-      let receipt: RunReceipt | undefined;
+      let answer: RunAnswer | undefined;
       try {
         const route=await this.route(b,{userId:b.config.userId,sessionId:run.sessionId??b.config.sessionId});
-        const result = await route.client.poll(
+        answer = await route.client.poll(
           { operationId, userId: b.config.userId, sessionId: run.sessionId??b.config.sessionId, fence: route.workerFence },
           0,
           0,
           1,
         );
-        receipt = result.receipt;
-        state = receipt.state;
-        receipts.set(operationId, receipt);
+        state = answer.receipt.state;
+        receipts.set(operationId, answer.receipt);
       } catch {
         state = "unknown";
       }
-      if (state !== run.state) observed.push([operationId, state, receipt]);
+      if (state !== run.state) observed.push({ operationId, state, startedAt: run.startedAt, answer });
     }
     // What the disk does not take now is observed again next time.
     if (observed.length)
       recorded(() =>
         this.store.transaction((tx) => {
           const now = new Date().toISOString();
-          for (const [operationId, state, receipt] of observed) {
-            tx.setRunState(b.config.id, operationId, state, { updatedAt: now, ...(["completed", "cancelled"].includes(state) ? { completedAt: now } : {}) });
-            if (receipt) tx.retainReceipt(b.config.id, receipt);
+          for (const { operationId, state, startedAt, answer } of observed) {
+            tx.setRunState(b.config.id, operationId, state, { updatedAt: now, ...(["completed", "cancelled"].includes(state) ? { completedAt: recordedEnd(answer?.endedAt, startedAt, now) } : {}) });
+            if (answer) tx.retainReceipt(b.config.id, answer.receipt);
           }
         }),
       );
@@ -4008,10 +4010,9 @@ export class WorkspaceAuthority {
             true,
           );
         // Receipt query only, no duplicate start even after unknown delivery.
-        const receipt = (await route.client.poll({ operationId: operation.operationId, userId: identity.userId, sessionId: identity.sessionId, fence: route.workerFence }, 0, 0, 1))
-          .receipt;
-        recorded(() => this.store.transaction((tx) => tx.setRunState(b.config.id, operation.operationId, receipt.state)));
-        return receipt;
+        const answer = await route.client.poll({ operationId: operation.operationId, userId: identity.userId, sessionId: identity.sessionId, fence: route.workerFence }, 0, 0, 1);
+        this.recordStart(b, operation.operationId, previous.startedAt, answer);
+        return answer.receipt;
       }
       await this.configureGitIdentity(b);
       const admittedAt = new Date().toISOString();
@@ -4024,9 +4025,7 @@ export class WorkspaceAuthority {
       for (let attempt = 0; ; attempt++) {
         try {
           const receipt = await route.client.start(operation);
-          // Its record says `unknown` where the disk does not take this:
-          // `refresh` reads the keeper's receipt.
-          recorded(() => this.store.transaction((tx) => tx.setRunState(b.config.id, operation.operationId, receipt.state)));
+          this.recordStart(b, operation.operationId, admittedAt, { receipt });
           return receipt;
         } catch (error) {
           if (!isDefiniteStartRejection(error)) throw error;
@@ -4045,6 +4044,15 @@ export class WorkspaceAuthority {
         }
       }
     });
+  }
+  /** Records the state a start's run is in, as its keeper answered. It may
+   * have ended already: it could not be started, or it is a repeated start of
+   * one that ran while its worker was away. The record says `unknown` where the
+   * disk does not take this: `refresh` reads the keeper's receipt. */
+  private recordStart(b: Bench, operationId: string, startedAt: string | undefined, { receipt, endedAt }: RunAnswer) {
+    const now = new Date().toISOString();
+    const stamp = ["completed", "cancelled"].includes(receipt.state) ? { updatedAt: now, completedAt: recordedEnd(endedAt, startedAt, now) } : undefined;
+    recorded(() => this.store.transaction((tx) => tx.setRunState(b.config.id, operationId, receipt.state, stamp)));
   }
   /** Starts the keeper refused whose records do not say so yet, since the
    * disk did not take it: what each becomes, or null for one that is deleted
@@ -4122,17 +4130,23 @@ export class WorkspaceAuthority {
       // Its durable receipt update belongs to this admitted action and must
       // finish even during shutdown.
       const result = await route.client.poll({ ...run, fence: route.workerFence }, stdoutOffset, stderrOffset, maxBytes, { attach: options.attach, ordered: options.ordered, tail: options.tail });
-      await this.recordRunState(b, run.operationId, result.receipt);
-      return result;
+      return this.withRecordedEnd(b, run.operationId, result);
     });
+  }
+  /** A keeper's answer about a run, once it is recorded (`recordRunState`):
+   * with the end the record gives it, which every list says too. */
+  private async withRecordedEnd<T extends RunAnswer>(b: Bench, operationId: string, answer: T): Promise<T> {
+    const endedAt = await this.recordRunState(b, operationId, answer);
+    return endedAt === undefined ? answer : { ...answer, endedAt };
   }
   /** Run liveness is process state observed from the executor, not a workspace
    * mutation: it is recorded on its own short queue, never behind the checkout's
    * hydration, commit or publication work. Each observation updates only its
    * own record, and a settled outcome is never replaced by a stale one. A crash
    * between observations loses nothing lasting: `refresh` re-reads every
-   * unsettled run from the executor. */
-  private recordRunState(b: Bench, operationId: string, receipt: RunReceipt) {
+   * unsettled run from the executor. Answers when a settled run ended, as its
+   * record says (`recordedEnd`). */
+  private recordRunState(b: Bench, operationId: string, { receipt, endedAt }: RunAnswer): Promise<string | undefined> {
     const state = receipt.state;
     return this.serialKey(
       `runs:${b.config.id}`,
@@ -4141,18 +4155,21 @@ export class WorkspaceAuthority {
         const terminal = ["completed", "cancelled"].includes(state);
         const unchanged = previous?.state === state || ["completed", "cancelled", "rejected_capacity", "rejected_reconciliation"].includes(previous?.state ?? "");
         const retain = terminal && (!unchanged || previous?.state === state) && !this.store.retainedReceipt(b.config.id, operationId);
-        if (unchanged && !retain) return;
         const now = new Date().toISOString();
+        const end = !terminal ? undefined : unchanged ? previous?.completedAt : recordedEnd(endedAt, previous?.startedAt, now);
+        if (unchanged && !retain) return end;
         // A disk that takes nothing fails no read of a run: the next
-        // observation records it.
+        // observation records it. Until then a run whose keeper gives no end
+        // has none: `now` would be another one each time.
         const kept = recorded(() => this.store.transaction(tx => {
-          if (!unchanged) tx.setRunState(b.config.id, operationId, state, { updatedAt: now, ...(terminal ? { completedAt: now } : {}) });
+          if (!unchanged) tx.setRunState(b.config.id, operationId, state, { updatedAt: now, ...(end ? { completedAt: end } : {}) });
           if (retain) tx.retainReceipt(b.config.id, receipt);
         }));
-        if (!kept) return;
+        if (!kept) return unchanged || endedAt ? end : undefined;
         // A shell or terminal run that ended: what it wrote in its checkout
         // (or the workspace root) settled.
         if (terminal && !unchanged) this.sync()?.runEnded(b.config.cwd);
+        return end;
       },
       true,
       false,
@@ -4173,7 +4190,7 @@ export class WorkspaceAuthority {
     const holder: { subscription?: ExecutorSubscription } = {};
     holder.subscription = await route.client.subscribe({ ...run, fence: route.workerFence }, offset, {
       frame: (frame) => {
-        if (frame.event === "exit") void this.recordRunState(b, run.operationId, frame.receipt).catch(() => {});
+        if (frame.event === "exit") void this.recordRunState(b, run.operationId, frame).catch(() => {});
         handlers.frame(frame);
       },
       close: (error) => {
@@ -4262,8 +4279,7 @@ export class WorkspaceAuthority {
       } catch (error) {
         throw definiteReleaseRefusal(error) ?? error;
       }
-      await this.recordRunState(b, run.operationId, result.receipt);
-      return result;
+      return this.withRecordedEnd(b, run.operationId, result);
     });
   }
   /** Settles this workbench's `action_unknown` block for one exact run

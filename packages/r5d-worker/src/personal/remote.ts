@@ -10,7 +10,7 @@ import { selectWorkerShell, shellCommandProblem, shellName, ShellName, WINDOWS_S
 import { currentLockProcess, lockProcessRunning, type LockProcess } from "@ricsam/r5d-api/client-update";
 import { WorkerStateSnapshot } from "@ricsam/r5d-api/worker-state";
 import type { WorkerRemovalProblem } from "@ricsam/r5d-api/worker-removal";
-import { EXECUTOR_PTY_CAPABILITY, EXECUTOR_TERMINAL_CAPABILITY, EXECUTOR_WINDOWS_SHELLS_CAPABILITY, isDefiniteStartRejection, isStartDirectoryRefusal, ShellPayload, WINDOWS_SHELLS_UNSUPPORTED_MESSAGE, type PollResult, type ReleaseResult, type RunReceipt } from "../runtime/protocol";
+import { EXECUTOR_PTY_CAPABILITY, EXECUTOR_TERMINAL_CAPABILITY, EXECUTOR_WINDOWS_SHELLS_CAPABILITY, isDefiniteStartRejection, isStartDirectoryRefusal, recordedEnd, ShellPayload, WINDOWS_SHELLS_UNSUPPORTED_MESSAGE, type ReleaseResult, type RunAnswer, type RunReceipt } from "../runtime/protocol";
 import { interactiveShellArgv } from "../runtime/shell-command";
 import { terminalsUnavailableReason } from "../runtime/pty-support";
 import { privateDirectory, renamePatiently } from "../runtime/storage";
@@ -36,7 +36,9 @@ import { RUN_RECORD_COMPACTION, type CommandOutputSource, type EndedRun } from "
 import { compactSqliteStore } from "../runtime/sqlite-compaction";
 
 const sha256 = (value: Buffer | string) => createHash("sha256").update(value).digest("hex");
-const TERMINAL_STATES = new Set(["completed", "cancelled", "unknown"]);
+/** The states of a run that ended. One its keeper can't confirm (`unknown`) is not among them: its keeper goes on
+ * trying, so it is read again until it says how the run ended. */
+const SETTLED_STATES = new Set(["completed", "cancelled"]);
 /** Refuses, before anything starts, a command in PowerShell or cmd (on a
  * native Windows remote) that the keeper or cmd cannot run as written: one
  * under an adopted keeper that predates running them (an interactive shell
@@ -160,7 +162,8 @@ export async function openPersonalRemoteRuntime(options: {
     CREATE TABLE IF NOT EXISTS runs(seq INTEGER PRIMARY KEY AUTOINCREMENT, operation_id TEXT NOT NULL UNIQUE, session_id TEXT NOT NULL,
       request_hash TEXT NOT NULL, argv TEXT NOT NULL, cwd TEXT NOT NULL, state TEXT NOT NULL, receipt TEXT,
       started_at TEXT NOT NULL, updated_at TEXT NOT NULL, completed_at TEXT);
-    CREATE INDEX IF NOT EXISTS runs_ended ON runs(completed_at DESC, seq DESC) WHERE state IN ('completed','cancelled','unknown') AND receipt IS NOT NULL`);
+    CREATE INDEX IF NOT EXISTS runs_ends_recorded ON runs(updated_at DESC, seq DESC) WHERE state IN ('completed','cancelled') AND receipt IS NOT NULL;
+    DROP INDEX IF EXISTS runs_ended`);
   } catch (error) {
     await host.release();
     await releaseLock();
@@ -169,15 +172,26 @@ export async function openPersonalRemoteRuntime(options: {
   options.onStartupRenew?.(host.renew);
   type RunRow = { operation_id: string; session_id: string; request_hash: string; argv: string; cwd: string; state: string; receipt: string | null; started_at: string; updated_at: string; completed_at: string | null };
   const runRow = (operationId: string) => ledger.query("SELECT * FROM runs WHERE operation_id=?").get(operationId) as RunRow | null;
-  /** A settled outcome is never replaced by a stale one. A disk that takes
-   * nothing fails no read of a run: the next observation records it. */
-  function recordReceipt(receipt: RunReceipt) {
-    const previous = runRow(receipt.operationId);
-    if (!previous || (TERMINAL_STATES.has(previous.state) && previous.receipt)) return;
-    const now = new Date().toISOString(), terminal = TERMINAL_STATES.has(receipt.state);
-    recorded(() =>
-      ledger.query("UPDATE runs SET state=?,receipt=?,updated_at=?,completed_at=COALESCE(completed_at,?) WHERE operation_id=?")
-        .run(receipt.state, canonicalJson(receipt), now, terminal ? now : null, receipt.operationId));
+  /** Records what a run's keeper answered about it: a settled one with when it
+   * ended (`completed_at`, `recordedEnd`) and when that was recorded
+   * (`updated_at`), which is later for one that ended while no process of this
+   * remote ran. A settled outcome is never replaced by a stale one. A disk that
+   * takes nothing fails no read of a run: the next observation records it.
+   * Answers the same with the end its record gives, which every list says too. */
+  function recordAnswer<T extends RunAnswer>(answer: T): T {
+    const { receipt } = answer, previous = runRow(receipt.operationId), settled = SETTLED_STATES.has(receipt.state);
+    if (!previous) return answer;
+    let completedAt = previous.completed_at, kept = true;
+    if (!SETTLED_STATES.has(previous.state) || !previous.receipt) {
+      const now = new Date().toISOString();
+      completedAt = settled ? recordedEnd(answer.endedAt, previous.started_at, now) : null;
+      kept = recorded(() =>
+        ledger.query("UPDATE runs SET state=?,receipt=?,updated_at=?,completed_at=? WHERE operation_id=?")
+          .run(receipt.state, canonicalJson(receipt), now, completedAt, receipt.operationId));
+    }
+    // One that was not recorded holds only where the keeper gave it: `now`
+    // would be another one each time.
+    return settled && completedAt && (kept || answer.endedAt) ? { ...answer, endedAt: completedAt } : answer;
   }
   /** Starts the keeper refused whose records are still here, since the disk
    * did not take their deletion: they are no runs, and go with the next
@@ -254,7 +268,7 @@ export async function openPersonalRemoteRuntime(options: {
     for (let attempt = 0; ; attempt++) {
       try {
         const receipt = await host.client.start({ ...operation, fence: host.current.workerFence });
-        recordReceipt(receipt);
+        recordAnswer({ receipt });
         return receipt;
       } catch (error) {
         // Only the keeper can prove that nothing was admitted; then the record
@@ -445,13 +459,11 @@ export async function openPersonalRemoteRuntime(options: {
           // `attach`: the Shell page reading a terminal's screen keeps it
           // attached; an agent's poll does not. `ordered`/`tail`: the
           // output in the order it was written, where the keeper records it.
-          const result: PollResult = await host.client.poll(runIdentity(sessionId, run.operationId), command.stdoutOffset ?? 0, command.stderrOffset ?? 0, command.maxBytes ?? 32768, {
+          return recordAnswer(await host.client.poll(runIdentity(sessionId, run.operationId), command.stdoutOffset ?? 0, command.stderrOffset ?? 0, command.maxBytes ?? 32768, {
             attach: command.attach === true,
             ordered: command.ordered === true,
             tail: command.tail === true,
-          });
-          recordReceipt(result.receipt);
-          return result;
+          }));
         });
       case "write":
       case "resize":
@@ -488,8 +500,7 @@ export async function openPersonalRemoteRuntime(options: {
           } catch (error) {
             throw definiteReleaseRefusal(error) ?? error;
           }
-          recordReceipt(result.receipt);
-          return result;
+          return recordAnswer(result);
         });
       case "read": {
         const target = resolvePath(command.path), display = displayPath(target);
@@ -529,7 +540,7 @@ export async function openPersonalRemoteRuntime(options: {
     const holder: { subscription?: ExecutorSubscription } = {};
     holder.subscription = await host.client.subscribe(runIdentity(sessionId, input.operationId), input.offset, {
       frame: frame => {
-        if (frame.event === "exit") recordReceipt(frame.receipt);
+        if (frame.event === "exit") recordAnswer(frame);
         handlers.frame(frame);
       },
       close: error => {
@@ -548,23 +559,24 @@ export async function openPersonalRemoteRuntime(options: {
       return host.client.input(runIdentity(sessionId, input.operationId), input.data, input.resize);
     });
   }
-  /** The processes it runs, and the 200 that ended last, for wakes:
+  /** The settled runs, in the index's own terms (`runs_ends_recorded`). */
+  const ENDED = "state IN ('completed','cancelled') AND receipt IS NOT NULL";
+  /** The processes it runs, and the 200 whose end was recorded last, for wakes:
    * a long command a stop ended is among them however many shorter ones were
-   * started after it. */
+   * started after it, and so is one that ended while the remote was away. */
   async function currentState() {
     forgetRefusedStarts();
     const rows = [
-      ...(ledger.query("SELECT * FROM runs WHERE state NOT IN ('completed','cancelled','unknown') OR receipt IS NULL ORDER BY seq DESC LIMIT 1000").all() as RunRow[]),
-      ...(ledger.query("SELECT * FROM runs WHERE state IN ('completed','cancelled','unknown') AND receipt IS NOT NULL ORDER BY completed_at DESC, seq DESC LIMIT 200").all() as RunRow[]),
+      ...(ledger.query("SELECT * FROM runs WHERE state NOT IN ('completed','cancelled') OR receipt IS NULL ORDER BY seq DESC LIMIT 1000").all() as RunRow[]),
+      ...(ledger.query(`SELECT * FROM runs WHERE ${ENDED} ORDER BY updated_at DESC, seq DESC LIMIT 200`).all() as RunRow[]),
     ];
     const processes = [];
-    for (const row of rows) {
+    for (let row of rows) {
       if (refusedStarts.has(row.operation_id)) continue;
-      let receipt: RunReceipt | null = row.receipt ? JSON.parse(row.receipt) : null;
-      if (!receipt || !TERMINAL_STATES.has(receipt.state)) {
+      let receipt: RunReceipt | null = row.receipt ? JSON.parse(row.receipt) : null, endedAt: string | undefined;
+      if (!receipt || !SETTLED_STATES.has(receipt.state)) {
         try {
-          receipt = (await host.client.poll(runIdentity(row.session_id, row.operation_id), 0, 0, 1)).receipt;
-          recordReceipt(receipt);
+          ({ receipt, endedAt } = recordAnswer(await host.client.poll(runIdentity(row.session_id, row.operation_id), 0, 0, 1)));
         } catch (error) {
           // Its admission was never confirmed and no keeper has it, or the
           // keeper that may have it is not open: as it was last recorded then.
@@ -572,13 +584,16 @@ export async function openPersonalRemoteRuntime(options: {
           if (!missing) throw error;
           receipt = missing.reason === null && receipt ? receipt : missing;
         }
-        // Deleted meanwhile (its output is with the server, command-output.ts):
-        // it is no longer reported.
-        if (closing || !runRow(row.operation_id)) continue;
+        // As it is recorded now, with its end when it just settled. Deleted
+        // meanwhile (its output is with the server, command-output.ts), it is
+        // no longer reported.
+        const current = closing ? null : runRow(row.operation_id);
+        if (!current) continue;
+        row = current;
       }
-      const argv = JSON.parse(row.argv) as string[];
+      const argv = JSON.parse(row.argv) as string[], completedAt = row.completed_at ?? endedAt;
       processes.push({ operationId: row.operation_id, sessionId: row.session_id, workbenchId: "remote", state: receipt.state, argv, commandTruncated: false,
-        cwd: row.cwd, startedAt: row.started_at, updatedAt: row.updated_at, ...(row.completed_at ? { completedAt: row.completed_at } : {}),
+        cwd: row.cwd, startedAt: row.started_at, updatedAt: row.updated_at, ...(completedAt ? { completedAt } : {}),
         pid: receipt.pid, pty: receipt.pty, exitCode: receipt.exitCode,
         signal: receipt.signal?.slice(0, 32) ?? null, reason: receipt.reason?.slice(0, 100) ?? null, stdoutBytes: receipt.stdoutBytes, stderrBytes: receipt.stderrBytes });
     }
@@ -587,8 +602,9 @@ export async function openPersonalRemoteRuntime(options: {
   /**
    * What the upload of agents' command output reads and deletes
    * (`command-output.ts`): this remote's run records and its keepers' output.
-   * The settled runs in the order they ended are read with the index of the
-   * state report's ended runs (`runs_ended`), whose terms the queries repeat.
+   * The settled runs in the order their ends were recorded are read with the
+   * index of the state report's ended runs (`runs_ends_recorded`), whose terms
+   * the queries repeat.
    */
   type EndedRow = RunRow & { seq: number };
   const endedRun = (row: EndedRow): EndedRun => {
@@ -598,26 +614,25 @@ export async function openPersonalRemoteRuntime(options: {
     } catch {
       // Unreadable: the upload names the command as unavailable.
     }
-    return { runId: row.operation_id, seq: row.seq, sessionId: row.session_id, argv, cwd: row.cwd, startedAt: row.started_at, updatedAt: row.updated_at, completedAt: row.completed_at };
+    return { runId: row.operation_id, seq: row.seq, sessionId: row.session_id, argv, cwd: row.cwd, startedAt: row.started_at, recordedAt: row.updated_at, completedAt: row.completed_at };
   };
   const refuseWhileClosing = () => {
     if (closing) throw new WorkspaceError("authority_closed", "The remote is stopping", true);
   };
-  const ENDED = "state IN ('completed','cancelled','unknown') AND receipt IS NOT NULL AND state <> 'unknown'";
   const commandOutput: CommandOutputSource = {
     endedRunsAfter(after, limit, through) {
       refuseWhileClosing();
       const rows = through
-        ? ledger.query(`SELECT * FROM runs WHERE ${ENDED} AND (completed_at, seq) > (?1, ?2) AND (completed_at, seq) <= (?3, ?4) ORDER BY completed_at, seq LIMIT ?5`).all(after.at, after.seq, through.at, through.seq, limit)
-        : ledger.query(`SELECT * FROM runs WHERE ${ENDED} AND (completed_at, seq) > (?1, ?2) ORDER BY completed_at, seq LIMIT ?3`).all(after.at, after.seq, limit);
+        ? ledger.query(`SELECT * FROM runs WHERE ${ENDED} AND (updated_at, seq) > (?1, ?2) AND (updated_at, seq) <= (?3, ?4) ORDER BY updated_at, seq LIMIT ?5`).all(after.at, after.seq, through.at, through.seq, limit)
+        : ledger.query(`SELECT * FROM runs WHERE ${ENDED} AND (updated_at, seq) > (?1, ?2) ORDER BY updated_at, seq LIMIT ?3`).all(after.at, after.seq, limit);
       return (rows as EndedRow[]).map(endedRun);
     },
     endedRunsBefore(before, limit) {
       refuseWhileClosing();
       const rows = (before.at !== null
-        ? ledger.query(`SELECT * FROM runs WHERE ${ENDED} AND (completed_at, seq) < (?1, ?2) ORDER BY completed_at DESC, seq DESC LIMIT ?3`).all(before.at, before.seq, limit)
+        ? ledger.query(`SELECT * FROM runs WHERE ${ENDED} AND (updated_at, seq) < (?1, ?2) ORDER BY updated_at DESC, seq DESC LIMIT ?3`).all(before.at, before.seq, limit)
         : []) as EndedRow[];
-      // A remote records every run's end: none comes without one.
+      // A remote's records all say when they changed last: none comes without it.
       return rows.map(endedRun);
     },
     endedRun(run) {

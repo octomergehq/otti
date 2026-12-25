@@ -11,8 +11,8 @@
  * uploaded again), the worker deletes its own copy: the keeper's output and
  * receipt (`discard`), its own record of the run, and its ledger row. A
  * person's own terminals (`terminal:` runs) are never uploaded: their output
- * is deleted TERMINAL_OUTPUT_RETENTION_MS after they ended. Nothing else is
- * ever deleted: output the server refused stays.
+ * is deleted TERMINAL_OUTPUT_RETENTION_MS after the worker recorded their end.
+ * Nothing else is ever deleted: output the server refused stays.
  *
  * The uploader works only while the server's latest poll answer announced the
  * upload (`commandOutput`): a server that does not keep command output gets
@@ -48,7 +48,8 @@ import { formatBytes, formatCount } from "../runtime/workspace/storage-refusals"
  * confirmed it holds all of it. */
 export const COMMAND_OUTPUT_RETENTION_MS = 24 * 60 * 60_000;
 /** How long the worker keeps the output of a person's own terminal (a
- * `terminal:` run, which is never uploaded) after it ended. */
+ * `terminal:` run, which is never uploaded) after it recorded its end: one
+ * that ended while the worker was away stays as long after it is back. */
 export const TERMINAL_OUTPUT_RETENTION_MS = 7 * 24 * 60 * 60_000;
 /** Whether deleting the worker's copy of a run also deletes its receipt and
  * record. Without, only the output goes (`discard` without `forget`): the
@@ -62,8 +63,8 @@ const LEDGER_VERSION = 1;
 /** How often the uploader looks for runs that ended, and goes on. */
 const TICK_MS = 5_000;
 /** How far back from its cursor each look reads the runs that ended again:
- * a run whose end was recorded late, or under a clock that moved back, is
- * still taken on. */
+ * a run whose end was recorded under a clock that moved back is still taken
+ * on. */
 const REREAD_MS = 10 * 60_000;
 /** Records one read of runs that ended takes, and pages a look takes. */
 const PAGE_RUNS = 512;
@@ -118,10 +119,13 @@ const SUMMARY_INTERVAL_MS = 60_000;
 const EPOCH = "1970-01-01T00:00:00.000Z";
 
 /** A settled run as its worker's own record holds it: its run ID (the
- * keeper's operation ID), where it stands in the order runs ended
- * (`completedAt`, then `seq`, the record's sequence number), its checkout (a
- * worker with a workspace) and conversation (null when its record names none
- * and its checkout is unknown), and what the lists show of it. */
+ * keeper's operation ID), where it stands in the order the worker recorded
+ * the ends of runs (`recordedAt`, then `seq`, the record's sequence number),
+ * its checkout (a worker with a workspace) and conversation (null when its
+ * record names none and its checkout is unknown), and what the lists show of
+ * it. `completedAt`, when it ended, is earlier than `recordedAt`, by any
+ * time, for a run that ended while its worker was away: runs are never found
+ * or ordered by it here. */
 export type EndedRun = {
   runId: string;
   seq: number;
@@ -130,7 +134,7 @@ export type EndedRun = {
   argv: string[] | null;
   cwd: string | null;
   startedAt: string | null;
-  updatedAt: string | null;
+  recordedAt: string | null;
   completedAt: string | null;
 };
 /** A run as the uploader names it to its source. */
@@ -141,11 +145,11 @@ export type CommandOutputRun = { runId: string; sessionId: string; workbenchId?:
  * (`remote.ts`).
  */
 export type CommandOutputSource = {
-  /** Settled runs (completed or cancelled) after `after` in the order they
-   * ended, up to `through` (included) when it is given. */
+  /** Settled runs (completed or cancelled) after `after` in the order their
+   * ends were recorded, up to `through` (included) when it is given. */
   endedRunsAfter(after: { at: string; seq: number }, limit: number, through?: { at: string; seq: number }): EndedRun[];
-  /** Settled runs that ended before `before`, the latest first; records
-   * without an end time come after every other, by `seq` (`at` null). */
+  /** Settled runs whose end was recorded before `before`, the latest first;
+   * records without that time come after every other, by `seq` (`at` null). */
   endedRunsBefore(before: { at: string | null; seq: number }, limit: number): EndedRun[];
   /** One run's record, for the facts of a run uploaded again; null once it
    * is gone. */
@@ -413,15 +417,15 @@ function receiptFacts(receipt: RunReceipt): CommandOutputReceipt {
  * directory, its checkout and its times. */
 function recordFacts(run: EndedRun): RecordFacts {
   const argv = run.argv ?? ["[command metadata unavailable]"];
-  const startedAt = run.startedAt ?? run.updatedAt ?? run.completedAt ?? EPOCH;
+  const startedAt = run.startedAt ?? run.recordedAt ?? run.completedAt ?? EPOCH;
   return {
     argv: argv.slice(0, 128).map((value) => value.slice(0, 4096)),
     commandTruncated: !!run.argv && (run.argv.length > 128 || run.argv.some((value) => value.length > 4096)),
     cwd: (run.cwd ?? "").slice(0, 4096),
     ...(run.workbenchId ? { workbenchId: run.workbenchId } : {}),
     startedAt,
-    ...(run.updatedAt ? { updatedAt: run.updatedAt } : {}),
-    completedAt: run.completedAt ?? run.updatedAt ?? startedAt,
+    ...(run.recordedAt ? { updatedAt: run.recordedAt } : {}),
+    completedAt: run.completedAt ?? run.recordedAt ?? startedAt,
   };
 }
 
@@ -490,8 +494,8 @@ export function startCommandOutputUploader(options: {
     if (isAgentCommandRunId(run.runId))
       insert.run(run.runId, run.sessionId, run.workbenchId ?? null, "agent", backlog ? 1 : 0, run.completedAt ?? "", run.seq, "pending", JSON.stringify(recordFacts(run)), null);
     else if (run.runId.startsWith("terminal:")) {
-      const ended = Date.parse(run.completedAt ?? run.updatedAt ?? run.startedAt ?? "");
-      const deleteAt = (Number.isFinite(ended) ? ended : Date.now()) + TERMINAL_OUTPUT_RETENTION_MS;
+      const recorded = Date.parse(run.recordedAt ?? run.completedAt ?? run.startedAt ?? "");
+      const deleteAt = (Number.isFinite(recorded) ? recorded : Date.now()) + TERMINAL_OUTPUT_RETENTION_MS;
       insert.run(run.runId, run.sessionId, run.workbenchId ?? null, "terminal", backlog ? 1 : 0, run.completedAt ?? "", run.seq, "terminal", null, deleteAt);
     }
   }
@@ -509,7 +513,7 @@ export function startCommandOutputUploader(options: {
       const last = runs.at(-1);
       ledger.transaction(() => {
         for (const run of runs) takeOn(run, false);
-        if (last?.completedAt) setCursor("forward", JSON.stringify((forward = { at: last.completedAt, seq: last.seq })));
+        if (last?.recordedAt) setCursor("forward", JSON.stringify((forward = { at: last.recordedAt, seq: last.seq })));
       })();
       if (runs.length < PAGE_RUNS) break;
     }
@@ -528,7 +532,7 @@ export function startCommandOutputUploader(options: {
     const last = runs.at(-1);
     ledger.transaction(() => {
       for (const run of runs) takeOn(run, true);
-      if (last) setCursor("backlog", JSON.stringify({ at: last.completedAt, seq: last.seq }));
+      if (last) setCursor("backlog", JSON.stringify({ at: last.recordedAt, seq: last.seq }));
       if (runs.length < PAGE_RUNS) setCursor("backlog_done", new Date().toISOString());
     })();
   }
@@ -843,11 +847,11 @@ export function startCommandOutputUploader(options: {
   /**
    * Deletes the worker's copy of the runs whose time came: the output nobody
    * can read any more (the server answered `discard`) at once, a person's
-   * terminals TERMINAL_OUTPUT_RETENTION_MS after they ended, and the output
-   * the server holds a retention period after it said so, once it confirmed
-   * again that it still holds it: a restore of the server's database may
-   * have taken the upload back. A run it no longer holds is uploaded again,
-   * from its first chunk.
+   * terminals TERMINAL_OUTPUT_RETENTION_MS after their end was recorded, and
+   * the output the server holds a retention period after it said so, once it
+   * confirmed again that it still holds it: a restore of the server's
+   * database may have taken the upload back. A run it no longer holds is
+   * uploaded again, from its first chunk.
    */
   async function deleteDue() {
     let budget = DELETE_RUNS_PER_TICK;

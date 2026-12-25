@@ -65,6 +65,15 @@ export const DISCARD_MAX_RUNS = 256;
  * keeper without this refuses every start once its store failed, until it is
  * replaced. */
 export const EXECUTOR_STORE_RECOVERY_CAPABILITY = "host-store-recovery-v1";
+/** When runs end: the keeper notes when a command's own process exited, keeps
+ * it beside the run's final receipt and answers it as `endedAt` with every
+ * settled run (`PollResult`, the exit frame, `ReleaseResult`). So a command
+ * that ends while no worker process runs still ends when it did, not when a
+ * worker comes back and learns of it. `endedAt` is never part of the receipt,
+ * nor of the receipts a store keeps: an earlier worker or keeper that meets it
+ * there refuses to record the run. A keeper without this says no end, and the
+ * worker then records when it learned of it. */
+export const EXECUTOR_END_TIME_CAPABILITY = "host-end-time-v1";
 /** A native Windows keeper that runs PowerShell 7, Windows PowerShell and cmd
  * commands by their own rules (`shell-command.ts`).
  * A keeper without it would start `pwsh.exe -c …` as an ordinary program,
@@ -482,10 +491,27 @@ export type ActionReceipt = {
    * still `unknown` with more failures. */
   cleanupRetry?: { failures: number };
 };
+/** When a settled run ended (`EXECUTOR_END_TIME_CAPABILITY`), beside the
+ * receipt its keeper answers: when the command's own process exited, whatever
+ * it left running then. Absent while the run is live or unresolved, from a
+ * keeper without that capability, and for a run whose end no keeper saw: it
+ * was released, or its keeper or its machine went down with it. A worker
+ * answers its server with the end it recorded (`recordedEnd`). */
+export type RunEnd = { endedAt?: string };
+/** What a keeper answers about a run: its receipt and, once it settled, its end. */
+export type RunAnswer = { receipt: RunReceipt } & RunEnd;
+/** The end a worker records for a run that settled, once it learns of it: its
+ * keeper's (`endedAt`), else `now`. Never before the start the worker recorded
+ * nor after `now`: the machine's clock may have been set meanwhile. */
+export function recordedEnd(endedAt: string | undefined, startedAt: string | null | undefined, now: string): string {
+  const ended = Date.parse(endedAt ?? ""), started = Date.parse(startedAt ?? "");
+  if (!Number.isFinite(ended)) return now;
+  return new Date(Math.min(Math.max(ended, Number.isFinite(started) ? started : ended), Date.parse(now))).toISOString();
+}
 /** A `release`: the run's receipt afterwards, and whether this
  * request released it (false: it had settled already, by itself or by an
  * earlier release). */
-export type ReleaseResult = { receipt: RunReceipt; released: boolean };
+export type ReleaseResult = RunAnswer & { released: boolean };
 /** A `discard`, by operation ID: the runs whose output it deleted (and
  * with `forget` their receipts), the runs the store does not have (forgotten
  * already, or never its own), and the runs it refused with a code
@@ -500,7 +526,7 @@ export type DiscardResult = {
 };
 /** Frames written after a subscription's admission reply, one per line. `offset`
  * is the durable stdout offset after the frame's bytes. */
-export type StreamFrame = { event: "output"; offset: number; base64: string } | { event: "exit"; receipt: RunReceipt };
+export type StreamFrame = { event: "output"; offset: number; base64: string } | ({ event: "exit" } & RunAnswer);
 export type SubscribeResult = { receipt: RunReceipt; offset: number };
 export type InputResult = { ok: true };
 /** Transport a subscription pushes into; the daemon binds it to one socket. */
@@ -521,8 +547,7 @@ export type StreamRead = { base64: string; nextOffset: number; offset?: number }
  * always end at a consistent cut: every byte written before the last one
  * returned is returned too, or was before the offsets read from. */
 export type OutputOrder = Array<[0 | 1, number]>;
-export type PollResult = {
-  receipt: RunReceipt;
+export type PollResult = RunAnswer & {
   stdout: StreamRead;
   stderr: StreamRead;
   /** Only for an `ordered` poll of a run whose order the keeper recorded

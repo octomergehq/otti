@@ -133,8 +133,8 @@ function privateDatabase(path: string): Database {
 /** Format of the executor store (`receipts.sqlite`), recorded in its `identity`
  * row. A keeper reports it, so the worker and the server know which store
  * format an adopted keeper writes. The `run_hosts` and `output_rotation`
- * tables and `output_order` (`host-output-order-v1`) are additions an
- * earlier keeper never reads. */
+ * tables, `output_order` (`host-output-order-v1`) and `run_ends`
+ * (`host-end-time-v1`) are additions an earlier keeper never reads. */
 export const EXECUTOR_STORE_FORMAT = 1;
 /** How long a statement of the store waits for a lock another process holds
  * on it, as the worker's other databases wait, instead of failing at once
@@ -239,6 +239,7 @@ export class ExecutorStore {
         CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, receipt TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS actions (run_id TEXT NOT NULL REFERENCES runs(id), id TEXT NOT NULL, hash TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY(run_id,id));
         CREATE TABLE IF NOT EXISTS run_hosts (run_id TEXT PRIMARY KEY, epoch TEXT, start_ticks INTEGER);
+        CREATE TABLE IF NOT EXISTS run_ends (run_id TEXT PRIMARY KEY, ended_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS output_rotation (run_id TEXT NOT NULL, stream TEXT NOT NULL, prev_base INTEGER, base INTEGER NOT NULL, PRIMARY KEY(run_id,stream));
         CREATE TABLE IF NOT EXISTS output_order (run_id TEXT NOT NULL, seq INTEGER NOT NULL, stream INTEGER NOT NULL, start INTEGER NOT NULL, length INTEGER NOT NULL, PRIMARY KEY(run_id,seq)) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS output_order_stream ON output_order(run_id,stream,start);
@@ -303,13 +304,19 @@ export class ExecutorStore {
     const row = this.db.query("SELECT receipt FROM runs WHERE id=?").get(id) as { receipt: string } | null;
     return row ? JSON.parse(row.receipt) : null;
   }
-  put(receipt: RunReceipt): void {
+  /** Records a run's receipt and, with its final one, when the run ended
+   * (`endedAt`), where its keeper saw that. */
+  put(receipt: RunReceipt, endedAt?: string): void {
     const write=()=>this.db.query("INSERT INTO runs VALUES (?,?) ON CONFLICT(id) DO UPDATE SET receipt=excluded.receipt").run(receipt.operationId,JSON.stringify(receipt));
     if(receipt.state!=="completed" && receipt.state!=="cancelled") { write(); return; }
     // A durable final process state refuses every future input/resize and
     // makes cancellation a no-op. It owns retirement of its control ledger;
     // the state and deletion commit together, including after a lost ACK.
-    this.db.transaction(()=>{write();this.db.query("DELETE FROM actions WHERE run_id=?").run(receipt.operationId);}).immediate();
+    this.db.transaction(()=>{
+      write();
+      if (endedAt) this.db.query("INSERT INTO run_ends VALUES (?,?) ON CONFLICT(run_id) DO UPDATE SET ended_at=excluded.ended_at").run(receipt.operationId,endedAt);
+      this.db.query("DELETE FROM actions WHERE run_id=?").run(receipt.operationId);
+    }).immediate();
     // Not yet when it is part of a write that may still fail (`writeOutput`).
     if (!this.db.inTransaction) this.forgetWritten(receipt.operationId);
   }
@@ -363,6 +370,11 @@ export class ExecutorStore {
   host(id: string): { epoch: string | null; startTicks: number | null } | null {
     const row = this.db.query("SELECT epoch,start_ticks FROM run_hosts WHERE run_id=?").get(id) as { epoch: string | null; start_ticks: number | null } | null;
     return row ? { epoch: row.epoch, startTicks: row.start_ticks } : null;
+  }
+  /** When a settled run ended, as the keeper that saw it recorded it; null for
+   * one that an earlier release's keeper ended, or that none saw end. */
+  endedAt(id: string): string | null {
+    return (this.db.query("SELECT ended_at FROM run_ends WHERE run_id=?").get(id) as { ended_at: string } | null)?.ended_at ?? null;
   }
   /** A run's output file. A run's ID may hold `:` (an agent's
    * `shell:agent:…`), which names an alternate data stream on NTFS, and
@@ -812,11 +824,11 @@ export class ExecutorStore {
   /**
    * The second half, in one transaction for the runs whose files
    * `deleteOutputFiles` deleted: their order, rotation, host and action rows
-   * and, with `forget`, their receipts. Without `forget` a receipt stays, with
-   * every byte dropped (`stdoutDroppedBytes` at its count) and a rotation row
-   * that says so. A discard interrupted between the halves is finished by
-   * asking again. The caller checks that the runs are settled; `receipts` are
-   * updated in place.
+   * and, with `forget`, their receipts and when they ended. Without `forget`
+   * both stay, the receipt with every byte dropped (`stdoutDroppedBytes` at
+   * its count) and a rotation row that says so. A discard interrupted between
+   * the halves is finished by asking again. The caller checks that the runs
+   * are settled; `receipts` are updated in place.
    */
   discardOutput(receipts: readonly RunReceipt[], forget: boolean): void {
     this.db.transaction(() => {
@@ -828,6 +840,7 @@ export class ExecutorStore {
         // Before the receipt, which they reference.
         this.db.query("DELETE FROM actions WHERE run_id=?").run(id);
         if (forget) {
+          this.db.query("DELETE FROM run_ends WHERE run_id=?").run(id);
           this.db.query("DELETE FROM runs WHERE id=?").run(id);
           continue;
         }

@@ -32,6 +32,7 @@ import {
   EXECUTOR_CAPABILITY,
   EXECUTOR_CAPACITY_CAPABILITY,
   EXECUTOR_DISCARD_CAPABILITY,
+  EXECUTOR_END_TIME_CAPABILITY,
   EXECUTOR_LIFETIME_CAPABILITY,
   EXECUTOR_NUL_INPUT_CAPABILITY,
   EXECUTOR_OUTPUT_BATCHED_CAPABILITY,
@@ -55,6 +56,7 @@ import {
   type Principal,
   type ReleaseResult,
   type ResolvedConfig,
+  type RunEnd,
   type RunIdentity,
   type RunReceipt,
   type StreamRead,
@@ -92,6 +94,9 @@ type ActiveRun = {
   finishing?: Promise<void>;
   cancelled: boolean;
   exited: boolean;
+  /** When its process exited: the run's end, once it settled (`endOf`). What
+   * it left running, and its last output, may take some seconds more. */
+  endedAt?: string;
   outputClosed: Promise<void>;
   outputSealed?: boolean;
   /** Its processes could not be confirmed stopped: its receipt is
@@ -313,6 +318,7 @@ export class HostExecutor {
         EXECUTOR_OUTPUT_BATCHED_CAPABILITY,
         EXECUTOR_DISCARD_CAPABILITY,
         EXECUTOR_STORE_RECOVERY_CAPABILITY,
+        EXECUTOR_END_TIME_CAPABILITY,
         ...(windows ? [EXECUTOR_WINDOWS_SHELLS_CAPABILITY] : []),
         ...(nativePty ? [EXECUTOR_PTY_CAPABILITY] : []),
       ],
@@ -412,7 +418,7 @@ export class HostExecutor {
     try {
       if (run.unrecordedHost) this.store.recordHost(run.receipt.operationId, this.epoch, run.startTicks);
       run.unrecordedHost = false;
-      this.store.put(run.receipt);
+      this.store.put(run.receipt, run.endedAt);
       run.unrecorded = false;
       return true;
     } catch (error) {
@@ -686,7 +692,7 @@ export class HostExecutor {
             continue;
           }
           if (!this.active.has(subscriber.operationId) || ["completed", "cancelled", "unknown"].includes(receipt.state)) {
-            await subscriber.sink.send({ event: "exit", receipt: this.counted(receipt, held) });
+            await subscriber.sink.send({ event: "exit", receipt: this.counted(receipt, held), ...this.endOf(receipt) });
             this.unsubscribe(subscriber.sink);
             subscriber.sink.end();
           }
@@ -801,6 +807,14 @@ export class HostExecutor {
     const [stdoutBytes, stderrBytes] = heldEnds(held), run = this.active.get(receipt.operationId);
     const waiting = run?.paused && this.storeFailure ? { outputWaiting: { since: new Date(run.pausedAt!).toISOString(), reason: this.storeFailure.code } } : {};
     return { ...receipt, stdoutBytes, stderrBytes, ...waiting };
+  }
+  /** When a settled run ended, beside its receipt: as this keeper has it in
+   * memory, or as the store recorded it. */
+  private endOf(receipt: RunReceipt): RunEnd {
+    if (receipt.state !== "completed" && receipt.state !== "cancelled") return {};
+    const run = this.tracked(receipt.operationId);
+    const endedAt = run ? run.endedAt : this.store.endedAt(receipt.operationId);
+    return endedAt ? { endedAt } : {};
   }
   private async dispatch(input: unknown, sink?: StreamSink): Promise<unknown> {
     if (this.closing) throw new ExecutorError("executor_unavailable");
@@ -1071,6 +1085,7 @@ export class HostExecutor {
         this.record(run);
         const onExit = (code: number | null, signal: string | null) => {
           run.exited = true;
+          run.endedAt = new Date().toISOString();
           // The job host's exit code is the command's, all 32 bits of it.
           if (run.exitHandle) {
             try {
@@ -1139,7 +1154,7 @@ export class HostExecutor {
         }
         const live = this.active.get(operation.operationId);
         if (live) this.record(live);
-        else this.store.put(receipt);
+        else this.store.put(receipt, new Date().toISOString());
         rmSync(secrets, { force: true, recursive: true });
         return receipt;
       }
@@ -1173,6 +1188,7 @@ export class HostExecutor {
       const output = held ? continueHeld(held, read, offsets, max, order) : read;
       return {
         receipt: this.counted(receipt, held),
+        ...this.endOf(receipt),
         ...output,
         stdout: readFromAsked(output.stdout, offsets[0], asked[0]),
         stderr: readFromAsked(output.stderr, offsets[1], asked[1]),
@@ -1405,7 +1421,7 @@ export class HostExecutor {
    * answers as it ended, so a repeated release changes nothing.
    */
   private release(receipt: RunReceipt): ReleaseResult {
-    if (receipt.state === "completed" || receipt.state === "cancelled") return { receipt, released: false };
+    if (receipt.state === "completed" || receipt.state === "cancelled") return { receipt, released: false, ...this.endOf(receipt) };
     if (receipt.state !== "unknown")
       throw new ExecutorError("run_not_unresolved", "This run is still running and its keeper tracks it, so it was not released; stop it instead.");
     const live = this.active.get(receipt.operationId);
@@ -1431,7 +1447,7 @@ export class HostExecutor {
     } else if (this.recoverStore()) this.store.put(released);
     else throw new ExecutorError("store_failed", this.storeFailure!.code);
     this.notify(released.operationId);
-    return { receipt: { ...released }, released: true };
+    return { receipt: { ...released }, released: true, ...this.endOf(released) };
   }
   /**
    * Takes output a run delivered: it waits in the run's queue for the next

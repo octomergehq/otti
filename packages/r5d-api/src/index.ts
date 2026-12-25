@@ -2472,7 +2472,9 @@ export type R5dctlProcessRun = {
   cwd?: string;
   status: R5dctlProcessRunStatus;
   startedAt: string;
+  /** When its worker recorded its latest state: for a run that ended, its end, which it may have learned of later. */
   updatedAt: string;
+  /** When it ended, also while its worker was away. */
   completedAt?: string;
   /** 128 + the signal for a run a signal ended; never 0 for a run its worker ended. */
   exitCode?: number;

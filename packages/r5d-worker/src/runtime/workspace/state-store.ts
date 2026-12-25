@@ -187,11 +187,13 @@ type RunRow = {
   completed_at: string | null;
 };
 const RUN_COLUMNS = "operation_id, session_id, state, payload_hash, mutating, artifact_environment, argv, cwd, started_at, updated_at, completed_at";
-/** A settled run's record in the order runs ended (`endedRunsAfter`,
- * `endedRunsBefore`): its record's sequence number and its workbench. */
+/** A settled run's record in the order the ends of runs were recorded
+ * (`endedRunsAfter`, `endedRunsBefore`): its record's sequence number and its
+ * workbench. */
 export type EndedRunRecord = { seq: number; workbenchId: string; operationId: string; run: WorkspaceRun };
-/** Where a run stands in that order: its `completed_at` (null for a record
- * from before ends were recorded) and its sequence number. */
+/** Where a run stands in that order: its `updated_at`, which a settled record
+ * keeps from when its end was recorded (null for a record from before times
+ * were), and its sequence number. */
 export type EndedRunPosition = { at: string | null; seq: number };
 
 function invalid(message: string): never {
@@ -306,7 +308,9 @@ export class WorkspaceStateTransaction {
     this.logicalBytes += Buffer.byteLength(JSON.stringify({ workbenchId, operationId, ...run }));
   }
   /** Records an observed state. A settled outcome is final: a stale or
-   * reordered observation can never rewrite it or its timestamps.
+   * reordered observation can never rewrite it or its timestamps:
+   * `completed_at`, when the run ended, and `updated_at`, when that was
+   * recorded, which is later for a run that ended while its worker was away.
    * Returns whether the record changed. */
   setRunState(workbenchId: string, operationId: string, state: string, stamp?: { updatedAt: string; completedAt?: string }) {
     if (!(RUN_STATES as readonly string[]).includes(state)) invalid(`Unknown run state ${state}`);
@@ -430,11 +434,13 @@ export class WorkspaceStateStore {
         }
       }
       // The state report's runs (`currentProcessRuns`): the live ones, and
-      // those that ended last. `runs_current_history` ordered them by
-      // admission, which an older release recreates if it runs here again.
+      // those whose end was recorded last. `runs_current_history` ordered
+      // them by admission and `runs_current_ended` by when they ended, which
+      // an older release recreates if it runs here again.
       db.exec(`CREATE INDEX IF NOT EXISTS runs_current_active ON runs(seq DESC) WHERE state NOT IN (${SETTLED_SQL});
-        CREATE INDEX IF NOT EXISTS runs_current_ended ON runs(completed_at DESC, seq DESC) WHERE state IN ('completed','cancelled');
-        DROP INDEX IF EXISTS runs_current_history;`);
+        CREATE INDEX IF NOT EXISTS runs_ends_recorded ON runs(updated_at DESC, seq DESC) WHERE state IN ('completed','cancelled');
+        DROP INDEX IF EXISTS runs_current_history;
+        DROP INDEX IF EXISTS runs_current_ended;`);
       return new WorkspaceStateStore(file, db, false);
     } catch (error) {
       db.close();
@@ -558,16 +564,17 @@ export class WorkspaceStateStore {
     return [...active, ...history].map(row => [row.operation_id, runFromRow(row)]);
   }
   /** Account-wide current inventory, independent of the number of historical
-   * sessions: the active rows, and the 200 runs that ended last. A
+   * sessions: the active rows, and the 200 runs whose end was recorded last. A
    * long command that just ended is among them however many shorter ones were
    * started after it: the 200 most recently admitted ones left out the
    * commands a worker's stop cancelled on a busy worker, so no state report
-   * ever showed how they ended. A record from before `completed_at` comes
-   * after every one that has it. */
+   * ever showed how they ended. So is one that ended long ago, while its
+   * worker was away, once the worker learns of it. A record from before
+   * `updated_at` comes after every one that has it. */
   currentProcessRuns(): Array<{ workbenchId: string; operationId: string; run: WorkspaceRun }> {
     const active = this.db.query(`SELECT workbench_id, ${RUN_COLUMNS} FROM runs WHERE state NOT IN (${SETTLED_SQL}) ORDER BY seq DESC LIMIT 10001`).all() as (RunRow & {workbench_id:string})[];
     if (active.length > 10000) throw new WorkspaceError("inventory_too_large", "Current process inventory exceeds snapshot capacity");
-    const history = this.db.query(`SELECT workbench_id, ${RUN_COLUMNS} FROM runs WHERE state IN ('completed','cancelled') ORDER BY completed_at DESC, seq DESC LIMIT 200`).all() as (RunRow & {workbench_id:string})[];
+    const history = this.db.query(`SELECT workbench_id, ${RUN_COLUMNS} FROM runs WHERE state IN ('completed','cancelled') ORDER BY updated_at DESC, seq DESC LIMIT 200`).all() as (RunRow & {workbench_id:string})[];
     return [...active,...history].map(row => ({workbenchId:row.workbench_id,operationId:row.operation_id,run:runFromRow(row)}));
   }
   retainedReceipt(workbenchId: string, operationId: string): RunReceipt | null {
@@ -579,38 +586,39 @@ export class WorkspaceStateStore {
   }
   /**
    * Settled runs (completed or cancelled), every workbench's, in the order
-   * they ended (`completed_at`, then `seq`): those after `after`, up to
-   * `through` (included) when it is given. The upload of command output
-   * reads the runs that end from a cursor (`personal/command-output.ts`).
-   * The `runs_current_ended` index serves it.
+   * their ends were recorded (`updated_at`, then `seq`): those after `after`,
+   * up to `through` (included) when it is given. The upload of command output
+   * reads the runs that end from a cursor (`personal/command-output.ts`),
+   * which one that ended long before it was recorded comes after too. The
+   * `runs_ends_recorded` index serves it.
    */
   endedRunsAfter(after: { at: string; seq: number }, limit: number, through?: { at: string; seq: number }): EndedRunRecord[] {
     const rows = (
       through
         ? this.db
-            .query(`SELECT seq, workbench_id, ${RUN_COLUMNS} FROM runs WHERE state IN ('completed','cancelled') AND (completed_at, seq) > (?1, ?2) AND (completed_at, seq) <= (?3, ?4) ORDER BY completed_at, seq LIMIT ?5`)
+            .query(`SELECT seq, workbench_id, ${RUN_COLUMNS} FROM runs WHERE state IN ('completed','cancelled') AND (updated_at, seq) > (?1, ?2) AND (updated_at, seq) <= (?3, ?4) ORDER BY updated_at, seq LIMIT ?5`)
             .all(after.at, after.seq, through.at, through.seq, limit)
         : this.db
-            .query(`SELECT seq, workbench_id, ${RUN_COLUMNS} FROM runs WHERE state IN ('completed','cancelled') AND (completed_at, seq) > (?1, ?2) ORDER BY completed_at, seq LIMIT ?3`)
+            .query(`SELECT seq, workbench_id, ${RUN_COLUMNS} FROM runs WHERE state IN ('completed','cancelled') AND (updated_at, seq) > (?1, ?2) ORDER BY updated_at, seq LIMIT ?3`)
             .all(after.at, after.seq, limit)
     ) as Array<RunRow & { seq: number; workbench_id: string }>;
     return rows.map((row) => ({ seq: row.seq, workbenchId: row.workbench_id, operationId: row.operation_id, run: runFromRow(row) }));
   }
-  /** Settled runs that ended before `before`, the latest first. Records
-   * without an end time (from before it was recorded) come after every
+  /** Settled runs whose end was recorded before `before`, the latest first.
+   * Records without that time (from before it was kept) come after every
    * other, by `seq`: `before.at` null walks those. */
   endedRunsBefore(before: EndedRunPosition, limit: number): EndedRunRecord[] {
     const rows = (
       before.at !== null
         ? this.db
-            .query(`SELECT seq, workbench_id, ${RUN_COLUMNS} FROM runs WHERE state IN ('completed','cancelled') AND (completed_at, seq) < (?1, ?2) ORDER BY completed_at DESC, seq DESC LIMIT ?3`)
+            .query(`SELECT seq, workbench_id, ${RUN_COLUMNS} FROM runs WHERE state IN ('completed','cancelled') AND (updated_at, seq) < (?1, ?2) ORDER BY updated_at DESC, seq DESC LIMIT ?3`)
             .all(before.at, before.seq, limit)
         : []
     ) as Array<RunRow & { seq: number; workbench_id: string }>;
     if (rows.length < limit)
       rows.push(
         ...(this.db
-          .query(`SELECT seq, workbench_id, ${RUN_COLUMNS} FROM runs WHERE state IN ('completed','cancelled') AND completed_at IS NULL AND seq < ?1 ORDER BY seq DESC LIMIT ?2`)
+          .query(`SELECT seq, workbench_id, ${RUN_COLUMNS} FROM runs WHERE state IN ('completed','cancelled') AND updated_at IS NULL AND seq < ?1 ORDER BY seq DESC LIMIT ?2`)
           .all(before.at === null ? before.seq : Number.MAX_SAFE_INTEGER, limit - rows.length) as Array<RunRow & { seq: number; workbench_id: string }>),
       );
     return rows.map((row) => ({ seq: row.seq, workbenchId: row.workbench_id, operationId: row.operation_id, run: runFromRow(row) }));

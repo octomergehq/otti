@@ -6,7 +6,7 @@ import { syncDirectory } from "@ricsam/r5d-api/private-access";
 import { RUN_UNREADABLE_CODE } from "@ricsam/r5d-api/worker-execution";
 import type { OperationEnvelope } from "@ricsam/r5d-api/runtime-protocol";
 import type { ExecutorStreamHandlers, HostExecutorClient } from "../runtime/client";
-import { EXECUTOR_DISCARD_CAPABILITY, EXECUTOR_OUTPUT_BATCHED_CAPABILITY, EXECUTOR_STORE_RECOVERY_CAPABILITY, ExecutorError, isDefiniteStartRejection, type DiscardResult, type RunIdentity, type RunReceipt, type StopReason } from "../runtime/protocol";
+import { EXECUTOR_DISCARD_CAPABILITY, EXECUTOR_END_TIME_CAPABILITY, EXECUTOR_OUTPUT_BATCHED_CAPABILITY, EXECUTOR_STORE_RECOVERY_CAPABILITY, ExecutorError, isDefiniteStartRejection, type DiscardResult, type RunIdentity, type RunReceipt, type StopReason } from "../runtime/protocol";
 import { readPrivateJson, renamePatiently } from "../runtime/storage";
 import { WorkspaceError } from "../runtime/workspace/contracts";
 
@@ -45,9 +45,17 @@ import { WorkspaceError } from "../runtime/workspace/contracts";
  * Output that never holds up the keeper (`host-output-batched-v1`); output
  * the worker can delete once its server keeps it (`host-output-discard-v1`): a
  * keeper without it would keep every new run's output for as long as it is
- * never idle; and a store that may fail (`host-store-recovery-v1`): on a full
- * disk, a keeper without it ends what prints and starts nothing again. */
-export const REQUIRED_KEEPER_CAPABILITIES: readonly string[] = [EXECUTOR_OUTPUT_BATCHED_CAPABILITY, EXECUTOR_DISCARD_CAPABILITY, EXECUTOR_STORE_RECOVERY_CAPABILITY];
+ * never idle; a store that may fail (`host-store-recovery-v1`): on a full
+ * disk, a keeper without it ends what prints and starts nothing again; and
+ * when a run ended (`host-end-time-v1`): a run that ends under a keeper
+ * without it while no worker process runs, as during an update, would end
+ * when the worker is back. */
+export const REQUIRED_KEEPER_CAPABILITIES: readonly string[] = [
+  EXECUTOR_OUTPUT_BATCHED_CAPABILITY,
+  EXECUTOR_DISCARD_CAPABILITY,
+  EXECUTOR_STORE_RECOVERY_CAPABILITY,
+  EXECUTOR_END_TIME_CAPABILITY,
+];
 /** The capabilities a keeper lacks of those, by its executor hello. */
 export const missingKeeperCapabilities = (capabilities: readonly string[]) =>
   REQUIRED_KEEPER_CAPABILITIES.filter((capability) => !capabilities.includes(capability));
