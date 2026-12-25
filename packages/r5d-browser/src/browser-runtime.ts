@@ -1781,14 +1781,15 @@ export class BrowserRuntime {
    * state, which this never changes) or its window's. It holds the same
    * target-scoped override set_viewport does, so the two never fight. It does
    * not wait for the page to lay itself out: a tab Chrome does not show may run
-   * no animation frame, and the pictures report their own size. */
-  async takeoverViewport(tabId: string, viewport: BrowserViewport | null): Promise<void> {
+   * no animation frame, and the pictures report their own size. `withinMs`: how
+   * long each of its two waits for Chrome may take. */
+  async takeoverViewport(tabId: string, viewport: BrowserViewport | null, withinMs = VIEWPORT_RESTORE_TIMEOUT_MS): Promise<void> {
     const page = this.pages.get(tabId);
     if (!page || page.isClosed()) return;
     const targetId = this.targetIds.get(page);
     const own = (targetId && this.tabState.peek(targetId)?.viewport) || null;
-    await withTimeout(this.restoring.get(page) ?? Promise.resolve(), VIEWPORT_RESTORE_WAIT_MS).catch(() => undefined);
-    await withTimeout(this.overrideViewport(page, tabId, viewport ?? own), VIEWPORT_RESTORE_TIMEOUT_MS);
+    await withTimeout(this.restoring.get(page) ?? Promise.resolve(), Math.min(withinMs, VIEWPORT_RESTORE_WAIT_MS)).catch(() => undefined);
+    await withTimeout(this.overrideViewport(page, tabId, viewport ?? own), withinMs);
   }
 
   /** The user moved this tab's pointer in a takeover: an agent's last cursor

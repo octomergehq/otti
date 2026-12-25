@@ -65,6 +65,11 @@ const MISSED_PRESSES_BLOCKED = 2;
 /** A takeover's fitted layout outlives it this long, so a viewer that reconnects
  * (a phone back from another app) does not make the page lay out twice. */
 const VIEWPORT_LINGER_MS = 15_000;
+/** How long a tab may take to get its own layout back: while the client runs, and when it stops. Chrome answers within
+ * milliseconds, and drops the layout itself with the client's connection, so a stop, or an update's restart, doesn't wait
+ * for one that hangs. */
+const VIEWPORT_RETURN_MS = 15_000;
+const VIEWPORT_RETURN_ON_STOP_MS = 1_000;
 const GONE = "This tab is gone: it was closed, or Chrome restarted and gave its tabs new IDs.";
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -791,7 +796,13 @@ export function startBrowserTakeoverChannel(options: BrowserTakeoverOptions) {
   let stopped = false;
   const streams = new Map<string, TakeoverStream>();
   const lingering = new Map<string, { runtime: BrowserRuntime; viewport: TakeoverViewport; timer: ReturnType<typeof setTimeout> }>();
-  const restore = (tabId: string, runtime: BrowserRuntime) => withTimeout(runtime.takeoverViewport(tabId, null), 15_000).catch(() => undefined);
+  /** Layouts on their way back that the stop waits for. */
+  const returning: Promise<unknown>[] = [];
+  const restore = (tabId: string, runtime: BrowserRuntime) => {
+    const within = stopped ? VIEWPORT_RETURN_ON_STOP_MS : VIEWPORT_RETURN_MS;
+    const returned = withTimeout(runtime.takeoverViewport(tabId, null, within), within).catch(() => undefined);
+    if (stopped) returning.push(returned);
+  };
   const channel = startTakeoverChannel({
     url: options.url,
     credential: options.credential,
@@ -817,13 +828,13 @@ export function startBrowserTakeoverChannel(options: BrowserTakeoverOptions) {
     linger(tabId, runtime, viewport) {
       clearTimeout(lingering.get(tabId)?.timer);
       lingering.delete(tabId);
-      if (stopped) return void restore(tabId, runtime);
+      if (stopped) return restore(tabId, runtime);
       lingering.set(tabId, {
         runtime,
         viewport,
         timer: setTimeout(() => {
           lingering.delete(tabId);
-          void restore(tabId, runtime);
+          restore(tabId, runtime);
         }, VIEWPORT_LINGER_MS),
       });
     },
@@ -884,15 +895,15 @@ export function startBrowserTakeoverChannel(options: BrowserTakeoverOptions) {
     tabs: () => [...streams.values()].map((stream) => stream.tabId),
     async close() {
       stopped = true;
+      // Fitted layouts go back now, not after their linger: those of the tabs taken over as their streams stop.
       for (const stream of [...streams.values()]) stream.stop("browser_stopping");
-      // Fitted layouts go back now, not after their linger.
-      await Promise.all(
-        [...lingering].map(([tabId, entry]) => {
-          clearTimeout(entry.timer);
-          lingering.delete(tabId);
-          return restore(tabId, entry.runtime);
-        }),
-      );
+      for (const [tabId, entry] of [...lingering]) {
+        clearTimeout(entry.timer);
+        lingering.delete(tabId);
+        restore(tabId, entry.runtime);
+      }
+      // Before the connection to Chrome ends: a call it left open would hold this process until its time is over.
+      await Promise.all(returning);
       channel.close("browser stopping");
     },
   };
