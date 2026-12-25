@@ -252,7 +252,7 @@ class Act {
 
   private async paste(text: string, number: number, login: LoginInput): Promise<void> {
     const sentBefore = this.sent;
-    const { kept, taken } = await pasteText(text, login, { program: this.context.link.program, kvm: (work) => this.kvm(work), press: (events) => this.input(events) }).catch((error: unknown) => {
+    const { kept, taken } = await pasteText(text, login, { program: this.context.link.program, kvm: (work) => this.kvm(work), press: (events) => this.input(events), goOn: () => this.goOn() }).catch((error: unknown) => {
       throw error instanceof PasteUnavailableError ? failure("cannot_type", { message: error.message }) : error;
     });
     // Nothing changed on the screen: the password field took nothing.

@@ -14,6 +14,9 @@
  * - It misreads now and then (`Spotliaht`). That is never taken for a match:
  *   the lines most like the words are named instead, for the agent to choose.
  *
+ * It says how certain it is of a line. Of those it doubts, only what is text
+ * all the same becomes a label: small grey text, which it reads right.
+ *
  * Words that are found several times are never picked from: every place is
  * answered, and the caller refuses.
  */
@@ -21,11 +24,11 @@ import type { ComputerTextLine } from "@ricsam/r5d-api/computer";
 
 /** A line as it was read, with the box of each of its words, and how certain the recognizer is of it, from 0 to 1. */
 export type ReadLine = ComputerTextLine & { words?: ComputerTextLine[]; confidence?: number };
-/** A text of its own on the screen: its box, its words' boxes, and whether the recognizer is sure of it. */
-export type Label = ComputerTextLine & { words: ComputerTextLine[]; sure: boolean };
+/** A text of its own on the screen: its box, its words' boxes, and whether the recognizer is sure of it, or doubts it. */
+export type Label = ComputerTextLine & { words: ComputerTextLine[]; sure: boolean; doubted: boolean };
 
 /** Labels are read with a confidence of 1. At 0.5 stand small or dim texts, single digits and icons taken for characters,
- * at 0.3 almost only the latter and signs (`4口` for an icon, `个张B` for ⇧⌘B). */
+ * at 0.3 icons and signs (`4口` for an icon, `我W` for ⌘W in a menu) beside small grey text (`No.47 >`). */
 const SURE = 0.9;
 const READ = 0.4;
 
@@ -71,9 +74,9 @@ function inRows(labels: Label[]): Label[] {
   return rows.flatMap((row) => row.sort((a, b) => a.x - b.x));
 }
 
-/** The labels of the lines, in reading order, without what the recognizer only guessed. */
+/** The labels of the lines, in reading order, without the icons and signs that the recognizer only guessed at. */
 export function labelsOf(lines: readonly ReadLine[]): Label[] {
-  const labels = lines.filter((line) => (line.confidence ?? 1) >= READ).flatMap((line) => {
+  const labels = lines.flatMap((line) => {
     const parts: ComputerTextLine[][] = [];
     for (const word of wordsOf(line)) {
       const last = parts.at(-1)?.at(-1);
@@ -82,7 +85,8 @@ export function labelsOf(lines: readonly ReadLine[]): Label[] {
       if (last && gap <= LABEL_GAP * line.height) parts.at(-1)!.push(word);
       else parts.push([word]);
     }
-    return parts.map((words) => ({ ...unite(words), words, sure: (line.confidence ?? 1) >= SURE }));
+    const confidence = line.confidence ?? 1, doubted = confidence < READ;
+    return parts.filter((words) => !doubted || readsAsText(words)).map((words) => ({ ...unite(words), words, sure: confidence >= SURE, doubted }));
   });
   return inRows(labels);
 }
@@ -113,6 +117,23 @@ const isText = (text: string) => /[\p{L}\p{N}].*[\p{L}\p{N}]/u.test(text);
  * likely part of the label (`Untitled 2`). */
 const iconBefore = (text: string) => [...text].length === 1 || !holdsLetters(text);
 const iconAfter = (text: string) => !holdsLetters(text) || ([...text].length === 1 && !/\p{N}/u.test(text));
+
+/** A label's words without the icons at its ends. */
+function withoutIcons(words: readonly ComputerTextLine[]): ComputerTextLine[] {
+  const rest = [...words];
+  while (rest.length > 1 && iconBefore(plain(rest[0]!.text))) rest.shift();
+  while (rest.length > 1 && iconAfter(plain(rest.at(-1)!.text))) rest.pop();
+  return rest;
+}
+
+const IDEOGRAPH = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+/** Whether words that the recognizer doubts are text all the same: three letters or digits at least. The signs of a
+ * menu's shortcut read as one or two ideographs beside a letter (`合就P` for ⇧⌘P), which no text is. */
+function readsAsText(words: readonly ComputerTextLine[]): boolean {
+  const letters = withoutIcons(words).flatMap((word) => word.text.match(/[\p{L}\p{N}]/gu) ?? []);
+  const ideographs = letters.filter((letter) => IDEOGRAPH.test(letter)).length;
+  return letters.length >= 3 && (ideographs === 0 || ideographs === letters.length);
+}
 
 type Piece = { key: string; word: number };
 /** Where `wanted` stands in a label's pieces, as ranges of its words: anywhere, or (`whole`) only when nothing but
@@ -145,9 +166,14 @@ function contained(label: Label, wanted: string): Array<[number, number]> {
 /** A place the words are at: their box, and the text of the label they are in. */
 export type Place = ComputerTextLine;
 
-/** The places the words are at. A label that is the words comes before one that only holds them, so that `Continue`
- * is the button and not a sentence about it; and the words as they are before the words read loosely. */
+/** The places the words are at. Labels that the recognizer doubts count only where no other holds the words. */
 export function placesOf(words: string, labels: readonly Label[]): Place[] {
+  const places = placesAmong(words, labels.filter((label) => !label.doubted));
+  return places.length ? places : placesAmong(words, labels.filter((label) => label.doubted));
+}
+/** A label that is the words comes before one that only holds them, so that `Continue` is the button and not a sentence
+ * about it; and the words as they are before the words read loosely. */
+function placesAmong(words: string, labels: readonly Label[]): Place[] {
   const exact = plain(words).split(" ").filter(Boolean), free = words.trim().split(/\s+/).map(loose).filter(Boolean);
   if (!exact.length) return [];
   const pieces = (label: Label, key: (text: string) => string): Piece[] =>
@@ -179,10 +205,7 @@ export function placesOf(words: string, labels: readonly Label[]): Place[] {
 export function textAt(point: { x: number; y: number }, labels: readonly Label[]): string | null {
   let best: { text: string; away: number } | null = null;
   for (const label of labels) {
-    const words = [...label.words];
-    while (words.length > 1 && iconBefore(plain(words[0]!.text))) words.shift();
-    while (words.length > 1 && iconAfter(plain(words.at(-1)!.text))) words.pop();
-    const text = words.map((word) => word.text).join(" ").trim();
+    const text = withoutIcons(label.words).map((word) => word.text).join(" ").trim();
     if (!label.sure || !isText(text)) continue;
     const beside = Math.max(label.x - point.x, point.x - (label.x + label.width), 0), above = Math.max(label.y - point.y, point.y - (label.y + label.height), 0);
     if (beside > label.height || above > label.height / 2) continue;

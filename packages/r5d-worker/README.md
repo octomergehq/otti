@@ -255,6 +255,10 @@ folder, `/Volumes/My Shared Files`, and mounts it again with `diskutil`
 ([`shared-folder.ts`](src/computer/shared-folder.ts)). It leaves the folder of another app's VM alone, and never forces
 an unmount.
 
+What the VM's keyboard has no key for is pasted. The iOS Simulator's devices have clipboards of their own, which get the
+Mac's contents a moment later. So while the Simulator is in front, a paste first waits until its `simctl` shows the text on
+them ([`simulator.ts`](src/computer/simulator.ts)).
+
 `OTTI_COMPUTER_PROGRAM` names another program that behaves the same, on any system, to develop without a VM:
 
 - `<program> guest-screen` speaks the window's protocol on its standard input and output: one line of JSON per request

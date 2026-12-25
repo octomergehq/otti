@@ -374,7 +374,10 @@ export class ScreenHand {
   }
   private async paste(text: string, login: LoginInput): Promise<void> {
     try {
-      const { taken } = await pasteText(text, login, { program: this.options.program, kvm: (work) => this.kvm(work), press: (events) => this.send(events) });
+      const goOn = () => {
+        if (this.closed) throw new Error("the user gave the screen back");
+      };
+      const { taken } = await pasteText(text, login, { program: this.options.program, kvm: (work) => this.kvm(work), press: (events) => this.send(events), goOn });
       if (login.secure && !taken) this.options.notice("paste_refused");
     } catch (error) {
       if (!(error instanceof PasteUnavailableError)) throw error;

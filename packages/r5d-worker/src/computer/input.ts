@@ -43,13 +43,19 @@ export function clickEvents(at: ComputerPoint, click: { button?: "left" | "right
 }
 
 const DRAG_MOVES = 16;
+/** Moves by a pixel aside and back at a drag's end, so that what is dragged rests before it is let go. Without them a list
+ * in the iOS Simulator flies on by the speed of the last move, to more than twice the distance. */
+const DRAG_RESTS = 12;
 export function dragEvents(from: ComputerPoint, to: ComputerPoint, hold: readonly Modifier[] = []): InputEvent[] {
   const events: InputEvent[] = [pointer(from, 1), wait(120)];
   for (let move = 1; move <= DRAG_MOVES; move += 1) {
     const part = move / DRAG_MOVES;
     events.push(pointer({ x: Math.round(from.x + (to.x - from.x) * part), y: Math.round(from.y + (to.y - from.y) * part) }, 1), wait(16));
   }
-  events.push(wait(120), pointer(to, 0));
+  const beside = (value: number) => (value > 0 ? value - 1 : 1);
+  const aside = Math.abs(to.x - from.x) < Math.abs(to.y - from.y) ? { x: beside(to.x), y: to.y } : { x: to.x, y: beside(to.y) };
+  for (let rest = 1; rest <= DRAG_RESTS; rest += 1) events.push(pointer(rest % 2 ? aside : to, 1), wait(16));
+  events.push(pointer(to, 0));
   return [pointer(from, 0), wait(60), ...holding(hold, events), wait(40)];
 }
 
