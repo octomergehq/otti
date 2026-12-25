@@ -55,6 +55,7 @@ import { AGENT_OTTI_CAPABILITY, OTTI_NAMES_CAPABILITY } from "@ricsam/r5d-api/co
 import { COMMAND_OUTPUT_POLL_FIELD, COMMAND_OUTPUT_PROTOCOL, COMMAND_OUTPUT_UPLOAD_CAPABILITY } from "@ricsam/r5d-api/command-output";
 import { COMMAND_OUTPUT_LEDGER, startCommandOutputUploader, type CommandOutputUploader } from "./command-output";
 import { COMPUTER_REQUEST_KIND, COMPUTER_USE_CAPABILITY, COMPUTERS_METADATA_KEY } from "@ricsam/r5d-api/computer";
+import { COMPUTER_TAKEOVER_CAPABILITY, COMPUTER_TAKEOVER_POLL_FIELD } from "@ricsam/r5d-api/computer-takeover-protocol";
 import { WorkerComputers } from "../computer/requests";
 import type { LifeVestLink } from "../life-vest/link";
 import { WORKER_COMMAND, WORKER_LOG, workerNamed } from "../log-prefix";
@@ -863,8 +864,10 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     // A remote request's `release`: a run whose processes could not be
     // confirmed stopped is released on request (`otti ps release`).
     [RUN_RELEASE_CAPABILITY]: true,
-    // Answers requests for the screens it reaches (`COMPUTERS_METADATA_KEY`).
+    // Answers requests for the screens it reaches (`COMPUTERS_METADATA_KEY`),
+    // and streams them to the web app.
     [COMPUTER_USE_CAPABILITY]: true,
+    [COMPUTER_TAKEOVER_CAPABILITY]: true,
   } as Record<string, boolean> : { [ARTIFACT_TRANSFER_FAST_CHUNKS_CAPABILITY]: true, [ARTIFACT_TRANSFER_LARGE_CHUNKS_CAPABILITY]: true, transientReads: true, workerState: true, updateClis: true, durableWorkspace: true, fileWalk: true, fileSearch: true, agentFileReads: true, gitReceipts: true, publishReceipts: true, workerDrain: true, [CLIENT_CUTOVER_CAPABILITY]: true, [CLIENT_REGISTRY_CAPABILITY]: true, [TERMINAL_STREAM_CAPABILITY]: true, artifactTransfers: true, ownedArtifacts: true, artifactSource: true, artifactSync: true, artifactZstd: ARTIFACT_ZSTD_SUPPORTED,
     // Applies the command slots its owner chooses and reports its load.
     [WORKER_COMMAND_SLOTS_CAPABILITY]: true,
@@ -938,8 +941,10 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     // Uploads its agents' command output once a command ended, while the
     // server announces that it keeps it (`commandOutput`).
     [COMMAND_OUTPUT_UPLOAD_CAPABILITY]: true,
-    // Answers requests for the screens it reaches (`COMPUTERS_METADATA_KEY`).
-    [COMPUTER_USE_CAPABILITY]: true };
+    // Answers requests for the screens it reaches (`COMPUTERS_METADATA_KEY`),
+    // and streams them to the web app.
+    [COMPUTER_USE_CAPABILITY]: true,
+    [COMPUTER_TAKEOVER_CAPABILITY]: true };
   /** The latest publication cycle's state for the poll metadata, bound
    * to this process's boot id; null until a cycle completes. */
   const publicationState = (): WorkerPublicationState | null => {
@@ -1636,7 +1641,25 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
       tcp: activeRuntime.tcp,
     });
   };
-  type PollResponse = { actions?: PersonalQueuedAction[]; clientRelease?: unknown; clientCutover?: unknown; clientRegistry?: unknown; workspace?: unknown; forwardStream?: unknown; [COMMAND_OUTPUT_POLL_FIELD]?: unknown };
+  // The live channel of the screens this worker reaches (`computer/screens.ts`):
+  // opened once it reaches one and a poll answer says the server relays it.
+  let screensOpened = false;
+  const startScreens = () => {
+    if (screensOpened || stopped || !activeComputers.reported().length) return;
+    screensOpened = true;
+    const screenUrl = new URL(`${endpoint}/screen-stream`, options.baseUrl);
+    screenUrl.protocol = screenUrl.protocol === "http:" ? "ws:" : "wss:";
+    screenUrl.searchParams.set("instanceId", identity.instanceId);
+    activeComputers.screens.connect({
+      url: () => {
+        screenUrl.searchParams.set("bootId", registeredBootId);
+        return screenUrl.toString();
+      },
+      credential: options.credential,
+      version,
+    });
+  };
+  type PollResponse = { actions?: PersonalQueuedAction[]; clientRelease?: unknown; clientCutover?: unknown; clientRegistry?: unknown; workspace?: unknown; forwardStream?: unknown; [COMPUTER_TAKEOVER_POLL_FIELD]?: unknown; [COMMAND_OUTPUT_POLL_FIELD]?: unknown };
   /** The upload of agents' command output (`command-output.ts`): started
    * once a poll answer announces that the server keeps it, and told every
    * answer's announcement, without which it uploads and deletes nothing. A
@@ -1941,6 +1964,7 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
       if ("clientCutover" in response) updates?.observeCutover(response.clientCutover, grant.installationId, response.clientRegistry);
       if ("clientRelease" in response) updates?.observe(response.clientRelease, grant.installationId, response.clientRegistry);
       if (response.forwardStream === true) startForwards();
+      if (response[COMPUTER_TAKEOVER_POLL_FIELD] === true) startScreens();
       // Agents' command output goes to the server while it says it keeps it.
       observeCommandOutput(response[COMMAND_OUTPUT_POLL_FIELD] === COMMAND_OUTPUT_PROTOCOL);
       // Once the first answer named the release the environment wants (and

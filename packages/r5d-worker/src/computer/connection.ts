@@ -51,7 +51,7 @@ export type ComputerWork = {
   /** The text on the screen, with the box of each word. It is read as English, or with an empty list of `languages` in
    * the language the recognizer tells. */
   text?: { words: true; languages?: string[] };
-  image?: { format: "png"; maxWidth: number; maxHeight: number };
+  image?: { format: "png" | "jpeg"; quality?: number; maxWidth: number; maxHeight: number };
 };
 const coordinate = z.number().transform((value) => Math.round(value));
 const size = z.number().transform((value) => Math.max(0, Math.round(value)));

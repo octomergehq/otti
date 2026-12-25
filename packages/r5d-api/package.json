@@ -103,6 +103,11 @@
       "import": "./dist/mjs/computer-keys.mjs",
       "require": "./dist/cjs/computer-keys.cjs"
     },
+    "./computer-takeover-protocol": {
+      "types": "./dist/types/computer-takeover-protocol.d.ts",
+      "import": "./dist/mjs/computer-takeover-protocol.mjs",
+      "require": "./dist/cjs/computer-takeover-protocol.cjs"
+    },
     "./context-compaction": {
       "types": "./dist/types/context-compaction.d.ts",
       "import": "./dist/mjs/context-compaction.mjs",
@@ -192,6 +197,16 @@
       "types": "./dist/types/session-links.d.ts",
       "import": "./dist/mjs/session-links.mjs",
       "require": "./dist/cjs/session-links.cjs"
+    },
+    "./takeover-channel": {
+      "types": "./dist/types/takeover-channel.d.ts",
+      "import": "./dist/mjs/takeover-channel.mjs",
+      "require": "./dist/cjs/takeover-channel.cjs"
+    },
+    "./takeover-protocol": {
+      "types": "./dist/types/takeover-protocol.d.ts",
+      "import": "./dist/mjs/takeover-protocol.mjs",
+      "require": "./dist/cjs/takeover-protocol.cjs"
     },
     "./team-webhooks": {
       "types": "./dist/types/team-webhooks.d.ts",

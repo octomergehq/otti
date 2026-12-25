@@ -1,10 +1,9 @@
 /**
  * Remote takeover, the r5d-browser side. The user
  * watches a tab as a live picture and clicks, scrolls and types in it from
- * r5d on any device. One WebSocket to the web runtime carries every tab taken
- * over; it is opened once a poll answer says the server relays takeovers and
- * reconnects with backoff, like the worker's terminal channel. A tab streams
- * only while a viewer has it open: nothing is captured otherwise.
+ * r5d on any device. One WebSocket to the web runtime (`takeover-channel`)
+ * carries every tab taken over. A tab streams only while a viewer has it open:
+ * nothing is captured otherwise.
  *
  * Pictures come from Chrome's screencast, which sends one when the page
  * repaints. Chrome paints no tab it does not show (a minimized window, a tab
@@ -22,15 +21,12 @@ import type { CDPSession, Page } from "playwright-core";
 import { createHash } from "node:crypto";
 import type { BrowserRuntime } from "./browser-runtime";
 import type { SessionChrome } from "./browser-sessions";
+import { startTakeoverChannel, type TakeoverSocket } from "@ricsam/r5d-api/takeover-channel";
+import { TAKEOVER_MAX_FRAME_BYTES, TAKEOVER_MODIFIER, TAKEOVER_STALL_MS, TakeoverFlow, encodeTakeoverFrame } from "@ricsam/r5d-api/takeover-protocol";
 import {
   BROWSER_TAKEOVER_CAPABILITY,
   ServerToBrowserTakeoverFrame,
-  TAKEOVER_FRAME_WINDOW,
-  TAKEOVER_HEARTBEAT_MS,
-  TAKEOVER_MAX_FRAME_BYTES,
   TAKEOVER_MAX_STREAMS,
-  TAKEOVER_MODIFIER,
-  encodeTakeoverFrame,
   type BrowserToServerTakeoverFrame,
   type TakeoverConfiguration,
   type TakeoverInput,
@@ -38,18 +34,6 @@ import {
   type TakeoverViewport,
 } from "@ricsam/r5d-api/browser-takeover-protocol";
 import { BROWSER_COMMAND, BROWSER_LOG } from "./log-prefix";
-
-/** The subset of a WebSocket the channel drives; Bun's client fits it. */
-export type TakeoverSocket = {
-  onopen: ((event?: unknown) => void) | null;
-  onmessage: ((event: { data: unknown }) => void) | null;
-  onclose: ((event?: unknown) => void) | null;
-  onerror: ((event?: unknown) => void) | null;
-  binaryType?: string;
-  send(data: string | Uint8Array): void;
-  close(code?: number, reason?: string): void;
-  terminate?(): void;
-};
 
 export type BrowserTakeoverOptions = {
   /** ws(s) URL of this browser's stream endpoint, instance included. */
@@ -64,13 +48,10 @@ export type BrowserTakeoverOptions = {
   backoffMs?: number[];
 };
 
-const DEFAULT_BACKOFF_MS = [1_000, 2_000, 5_000, 10_000, 20_000, 30_000];
 /** A screencast that sent no picture this long after it started is helped by a capture. */
 const FIRST_FRAME_WAIT_MS = 1_200;
 /** How long starting or stopping the screencast waits for Chrome's answer. */
 const SCREENCAST_ANSWER_MS = 2_000;
-/** Without the viewer's acknowledgement this long, pictures go out again (one was lost). */
-const STALL_MS = 4_000;
 /** Capture pacing: soon after a change or input, slower while nothing changes. */
 const CAPTURE_MIN_MS = 120;
 const CAPTURE_IDLE_MS = 700;
@@ -192,9 +173,7 @@ class TakeoverStream {
   private lastScreencastAt = 0;
   private firstFrameTimer?: ReturnType<typeof setTimeout>;
   private stallTimer?: ReturnType<typeof setTimeout>;
-  private frameNumber = 0;
-  private acked = 0;
-  private lastAckAt = Date.now();
+  private readonly flow = new TakeoverFlow();
   /** The newest screencast picture waiting for the viewer, and every picture Chrome waits to have acknowledged. */
   private held: { data: string; width: number; height: number; acks: number[] } | null = null;
   private queue: TakeoverInput[] = [];
@@ -374,19 +353,10 @@ class TakeoverStream {
   private flush(): void {
     const held = this.held;
     if (!held || this.stopped || this.paused) return;
-    if (!this.windowOpen()) return this.scheduleStallCheck();
+    if (!this.flow.open()) return this.scheduleStallCheck();
     this.held = null;
     this.sendImage(held.data, held.width, held.height);
     this.ackChrome(held.acks);
-  }
-
-  private windowOpen(): boolean {
-    if (this.frameNumber - this.acked < TAKEOVER_FRAME_WINDOW) return true;
-    if (Date.now() - this.lastAckAt < STALL_MS) return false;
-    // An acknowledgement was lost: pictures go out again rather than stall.
-    this.acked = this.frameNumber;
-    this.lastAckAt = Date.now();
-    return true;
   }
 
   private scheduleStallCheck(): void {
@@ -395,7 +365,7 @@ class TakeoverStream {
       this.stallTimer = undefined;
       this.flush();
       this.wakeCapture?.();
-    }, STALL_MS + 50);
+    }, TAKEOVER_STALL_MS + 50);
   }
 
   private ackChrome(acks: number[]): void {
@@ -416,17 +386,13 @@ class TakeoverStream {
       void this.serially(() => this.restartScreencast()).catch(() => undefined);
       return false;
     }
-    const frame = this.frameNumber + 1;
-    if (!this.link.binary(encodeTakeoverFrame({ streamId: this.streamId, frame, width, height }, image))) return false;
-    this.frameNumber = frame;
+    if (!this.link.binary(encodeTakeoverFrame({ streamId: this.streamId, frame: this.flow.next, width, height }, image))) return false;
+    this.flow.advance();
     return true;
   }
 
   ack(frame: number): void {
-    if (frame > this.acked && frame <= this.frameNumber) {
-      this.acked = frame;
-      this.lastAckAt = Date.now();
-    }
+    this.flow.acknowledge(frame);
     this.flush();
     this.wakeCapture?.();
   }
@@ -446,7 +412,7 @@ class TakeoverStream {
 
   private async captureLoop(): Promise<void> {
     while (this.capturing && !this.stopped && !this.paused) {
-      if (this.windowOpen()) {
+      if (this.flow.open()) {
         const shot = await this.capture().catch(() => null);
         if (!this.capturing || this.stopped || this.paused) break;
         const hash = shot ? createHash("sha1").update(shot.data).digest("hex") : "";
@@ -821,38 +787,30 @@ class TakeoverStream {
 
 /** The takeover channel: one socket to the web runtime for every tab taken over. */
 export function startBrowserTakeoverChannel(options: BrowserTakeoverOptions) {
-  // Bun's client takes request headers; the DOM signature the typings expose does not.
-  const Socket = WebSocket as unknown as new (url: string, init: { headers: Record<string, string> }) => TakeoverSocket;
-  const connect = options.connect ?? ((url: string, headers: Record<string, string>) => new Socket(url, { headers }));
   const log = options.log ?? ((line: string) => process.stdout.write(`${BROWSER_LOG} ${line}\n`));
-  const backoff = options.backoffMs ?? DEFAULT_BACKOFF_MS;
-  let socket: TakeoverSocket | undefined;
   let stopped = false;
-  let attempt = 0;
-  let announced = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let watchdog: ReturnType<typeof setTimeout> | undefined;
   const streams = new Map<string, TakeoverStream>();
   const lingering = new Map<string, { runtime: BrowserRuntime; viewport: TakeoverViewport; timer: ReturnType<typeof setTimeout> }>();
   const restore = (tabId: string, runtime: BrowserRuntime) => withTimeout(runtime.takeoverViewport(tabId, null), 15_000).catch(() => undefined);
+  const channel = startTakeoverChannel({
+    url: options.url,
+    credential: options.credential,
+    version: options.version,
+    capabilities: [BROWSER_TAKEOVER_CAPABILITY],
+    handle,
+    // The viewers' sockets ended with this one: so do their streams.
+    lost() {
+      for (const stream of [...streams.values()]) stream.stop("server_disconnected");
+    },
+    log,
+    announcement: "Remote takeover is available: open a tab link in the app to see and use a tab from any device.",
+    connect: options.connect,
+    backoffMs: options.backoffMs,
+  });
 
   const link: StreamLink = {
-    text(frame) {
-      try {
-        socket?.send(JSON.stringify(frame));
-      } catch {
-        /* A closing socket; its close ends every stream. */
-      }
-    },
-    binary(bytes) {
-      if (!socket) return false;
-      try {
-        socket.send(bytes);
-        return true;
-      } catch {
-        return false;
-      }
-    },
+    text: (frame) => channel.text(frame),
+    binary: (bytes) => channel.binary(bytes),
     ended(stream) {
       if (streams.get(stream.streamId) === stream) streams.delete(stream.streamId);
     },
@@ -880,19 +838,11 @@ export function startBrowserTakeoverChannel(options: BrowserTakeoverOptions) {
     log,
   };
 
-  function handle(data: unknown) {
-    if (typeof data !== "string") return;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(data);
-    } catch {
-      return;
-    }
-    const frame = ServerToBrowserTakeoverFrame.safeParse(parsed);
+  function handle(received: unknown) {
+    const frame = ServerToBrowserTakeoverFrame.safeParse(received);
     if (!frame.success) return;
     const event = frame.data;
-    if (event.type === "ping") return link.text({ type: "pong" });
-    if (event.type === "hello") return;
+    if (event.type === "hello" || event.type === "ping") return;
     if (event.type === "start") {
       if (streams.has(event.streamId)) return;
       // One viewer per tab; the server ends the other first, this is the backstop.
@@ -929,79 +879,11 @@ export function startBrowserTakeoverChannel(options: BrowserTakeoverOptions) {
     }
   }
 
-  function disconnect(ws: TakeoverSocket) {
-    if (socket !== ws) return;
-    socket = undefined;
-    clearTimeout(watchdog);
-    // The viewers' sockets ended with this one: so do their streams.
-    for (const stream of [...streams.values()]) stream.stop("server_disconnected");
-    try {
-      if (ws.terminate) ws.terminate();
-      else ws.close(1000, "reconnect");
-    } catch {
-      /* already closed */
-    }
-    schedule();
-  }
-
-  function armWatchdog(ws: TakeoverSocket) {
-    clearTimeout(watchdog);
-    watchdog = setTimeout(() => disconnect(ws), TAKEOVER_HEARTBEAT_MS * 3);
-    watchdog.unref?.();
-  }
-
-  function open() {
-    if (stopped) return;
-    let ws: TakeoverSocket;
-    try {
-      ws = connect(options.url, { authorization: `Bearer ${options.credential}` });
-    } catch {
-      schedule();
-      return;
-    }
-    socket = ws;
-    try {
-      ws.binaryType = "arraybuffer";
-    } catch {
-      /* Only text arrives this way. */
-    }
-    armWatchdog(ws);
-    ws.onopen = () => {
-      if (socket !== ws) return;
-      attempt = 0;
-      if (!announced) log("Remote takeover is available: open a tab link in the app to see and use a tab from any device.");
-      announced = true;
-      link.text({ type: "hello", version: options.version, capabilities: [BROWSER_TAKEOVER_CAPABILITY] });
-    };
-    ws.onmessage = (event) => {
-      if (socket !== ws) return;
-      armWatchdog(ws);
-      try {
-        handle(event.data);
-      } catch (error) {
-        log(`A takeover frame failed: ${message(error)}`);
-      }
-    };
-    ws.onerror = () => {};
-    ws.onclose = () => disconnect(ws);
-  }
-
-  function schedule() {
-    if (stopped) return;
-    const delay = backoff[Math.min(attempt, backoff.length - 1)]!;
-    attempt++;
-    timer = setTimeout(open, delay);
-    timer.unref?.();
-  }
-
-  open();
   return {
     /** Tabs taken over now. */
     tabs: () => [...streams.values()].map((stream) => stream.tabId),
     async close() {
       stopped = true;
-      clearTimeout(timer);
-      clearTimeout(watchdog);
       for (const stream of [...streams.values()]) stream.stop("browser_stopping");
       // Fitted layouts go back now, not after their linger.
       await Promise.all(
@@ -1011,13 +893,7 @@ export function startBrowserTakeoverChannel(options: BrowserTakeoverOptions) {
           return restore(tabId, entry.runtime);
         }),
       );
-      const current = socket;
-      socket = undefined;
-      try {
-        current?.close(1000, "browser stopping");
-      } catch {
-        /* already closed */
-      }
+      channel.close("browser stopping");
     },
   };
 }

@@ -172,7 +172,9 @@ export type ComputerRequest = z.infer<typeof ComputerRequest>;
  * - `out_of_time`: the act's time was over before the step;
  * - `cancelled`: the act was cancelled before the step;
  * - `worker_stopped`: the worker stopped while the act ran, and answers this
- *   after its start.
+ *   after its start;
+ * - `user_took_over`: the user took the screen over before the step
+ *   (`computer-takeover-protocol`).
  */
 export const COMPUTER_STEP_FAILURES = [
   "words_not_found",
@@ -189,8 +191,12 @@ export const COMPUTER_STEP_FAILURES = [
   "out_of_time",
   "cancelled",
   "worker_stopped",
+  "user_took_over",
 ] as const;
 export type ComputerStepFailureCode = (typeof COMPUTER_STEP_FAILURES)[number];
+
+/** The code of a request refused because the user has the screen: they took it over and use it themselves. */
+export const COMPUTER_WITH_USER = "computer_with_user";
 
 /** An `act`'s receipt: how many steps ran, from the first, and which one failed. The steps after it didn't run. */
 export const ComputerActReceipt = z.object({

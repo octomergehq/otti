@@ -9,11 +9,12 @@
  */
 import type { ComputerActCommand, ComputerActReceipt, ComputerPoint, ComputerScreen, ComputerStep, ComputerStepFailureCode, ComputerTextLine } from "@ricsam/r5d-api/computer";
 import { COMPUTER_LIMITS } from "@ricsam/r5d-api/computer";
-import { KEY_CODE, parseCombination, parseCombinations, namesCharacters, US_KEYBOARD, type Stroke } from "@ricsam/r5d-api/computer-keys";
+import { parseCombinations, namesCharacters, US_KEYBOARD, type Stroke } from "@ricsam/r5d-api/computer-keys";
 import { ComputerLostError, ComputerRefusedError, type ComputerDone, type ComputerWork } from "./connection";
 import { clickEvents, dragEvents, moveEvents, pressEvents, scrollEvents, strokeEvents, type InputEvent } from "./input";
 import type { ComputerLink } from "./link";
-import { beginPaste, loginInput, type LoginInput } from "./program";
+import { loginInput, type LoginInput } from "./program";
+import { PasteUnavailableError, pasteText, typingParts } from "./typing";
 import { closestTo, labelsOf, placesOf, showsWords, textAt, type Label } from "./words";
 
 /** How the screen comes to rest between two steps, and how long the first of them may take to change something on it. */
@@ -21,15 +22,9 @@ const BETWEEN = { quietMilliseconds: 150, timeoutMilliseconds: 1_500 };
 const REACTS_MS = 300;
 /** How long a step looks for its words, and the password step for a password field. */
 const APPEARS_MS = 3_000;
-/** Text longer than this is pasted: a key takes 22 ms. */
-const LONG_TEXT = 200;
 /** Keys sent in one request: an act that is cancelled stops after it. */
 const STROKES_AT_ONCE = 100;
 const PRESSES_AT_ONCE = 10;
-/** Parts of a short text that are pasted one by one, with the tabs and newlines between them pressed. */
-const PASTED_PARTS = 10;
-/** A program reads the clipboard in its own time after cmd+v: what was there comes back no sooner than this. */
-const PASTE_TAKES_MS = 400;
 /** The last request of an act may go on this long after its time. */
 const OVERTIME_MS = 5_000;
 
@@ -52,7 +47,7 @@ export type ActContext = {
   /** Told before each step what ran so far: a worker that is stopped now knows it after its start. */
   journal(receipt: ComputerActReceipt): void;
   /** Why no more may be done, or null. */
-  halted(): "cancelled" | "worker_stopped" | null;
+  halted(): "cancelled" | "worker_stopped" | "user_took_over" | null;
 };
 
 export async function runSteps(command: ComputerActCommand, context: ActContext): Promise<ComputerActReceipt> {
@@ -239,25 +234,13 @@ class Act {
     });
   }
 
-  /** Types with keys what the computer's layout has keys for. The rest is pasted, and so is a long text, whose newlines
-   * are then pasted with it, except at its end. */
+  /** Types with keys what the computer's layout has keys for, and pastes the rest (typing.ts). */
   private async type(text: string, number: number): Promise<void> {
     const login = await this.login();
-    const strokes = login.known ? [...text].map((character) => login.keyboard.typing(character)) : null;
-    const typable = strokes !== null && strokes.every((stroke) => stroke !== null);
-    const long = [...text].length > LONG_TEXT;
-    if (typable && (!long || login.secure)) return this.strokes(strokes as Stroke[]);
-    const parts = long ? null : text.split(/([\n\t]+)/).filter(Boolean);
-    if (!parts || parts.length > 2 * PASTED_PARTS) {
-      const end = /\n+$/.exec(text)?.[0] ?? "", body = text.slice(0, text.length - end.length);
-      if (body) await this.paste(body, number, login);
-      return this.strokes([...end].map(() => ({ code: KEY_CODE.return, shift: false })));
-    }
-    for (const part of parts) {
-      this.goOn();
-      const keys = [...part].map((character) => (login.known || /[\n\t]/.test(character) ? login.keyboard.typing(character) : null));
-      if (keys.every((stroke) => stroke !== null)) await this.strokes(keys as Stroke[]);
-      else await this.paste(part, number, login);
+    for (const [index, part] of typingParts(text, login).entries()) {
+      if (index) this.goOn();
+      if ("strokes" in part) await this.strokes(part.strokes);
+      else await this.paste(part.paste, number, login);
     }
   }
   private async strokes(strokes: Stroke[]): Promise<void> {
@@ -268,20 +251,10 @@ class Act {
   }
 
   private async paste(text: string, number: number, login: LoginInput): Promise<void> {
-    const clipboard = await beginPaste(this.context.link.program, text).catch((error: unknown) => {
-      throw failure("cannot_type", { message: error instanceof Error ? error.message.slice(0, 300) : String(error) });
-    });
     const sentBefore = this.sent;
-    let taken = false;
-    try {
-      const { picture } = await this.kvm({}), pressed = Date.now();
-      await this.input(pressEvents([parseCombination("cmd+v", login.keyboard)]));
-      const shown = await this.kvm({ after: { picture, timeoutMilliseconds: 1_000 }, settle: BETWEEN });
-      taken = shown.picture !== picture;
-      await sleep(Math.max(0, pressed + PASTE_TAKES_MS - Date.now()));
-    } finally {
-      await clipboard.end();
-    }
+    const { kept, taken } = await pasteText(text, login, { program: this.context.link.program, kvm: (work) => this.kvm(work), press: (events) => this.input(events) }).catch((error: unknown) => {
+      throw error instanceof PasteUnavailableError ? failure("cannot_type", { message: error.message }) : error;
+    });
     // Nothing changed on the screen: the password field took nothing.
     if (login.secure && !taken) {
       this.sent = sentBefore;
@@ -290,7 +263,7 @@ class Act {
     const pasted = (this.receipt.pasted ??= []), earlier = pasted.find((entry) => entry.step === number);
     const entry = earlier ?? { step: number };
     if (!earlier) pasted.push(entry);
-    if (!clipboard.restores) entry.kept = true;
+    if (kept) entry.kept = true;
     if (login.secure) entry.secure = true;
   }
 

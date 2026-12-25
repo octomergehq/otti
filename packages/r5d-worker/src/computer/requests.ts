@@ -11,6 +11,7 @@
 import { createHash } from "node:crypto";
 import {
   COMPUTER_LIMITS,
+  COMPUTER_WITH_USER,
   ComputerActReceipt,
   computerImageSize,
   ComputerRequest,
@@ -22,6 +23,7 @@ import {
 import { WorkspaceError } from "../runtime/workspace/contracts";
 import { ComputerLostError, ComputerRefusedError, type ComputerDone } from "./connection";
 import { ComputerLink } from "./link";
+import { ComputerScreens } from "./screens";
 import { runSteps } from "./steps";
 import { labelsOf } from "./words";
 
@@ -36,6 +38,8 @@ const BACK_MS = 5_000;
 const CANCELLED_KEPT = 200;
 
 export class WorkerComputers {
+  /** The user's own watching and use of the screen, during which agents are held off. */
+  readonly screens: ComputerScreens;
   private readonly link: ComputerLink;
   private readonly acts = new Map<string, { cancelled: boolean }>();
   private readonly cancelled = new Set<string>();
@@ -52,15 +56,18 @@ export class WorkerComputers {
       saveArtifact(sessionId: string, filename: string, bytes: Buffer): Promise<void>;
     },
   ) {
-    this.link = new ComputerLink(options.log);
+    this.screens = new ComputerScreens({ computer: options.label, program: () => this.link.program, agentsIdle: () => this.turn, log: options.log });
+    this.link = new ComputerLink(options.log, (events) => this.screens.agentSends(events));
   }
 
   start(): void {
     this.link.start();
   }
-  /** Lets no further step start: the worker is about to stop, and what runs ends after its current step. */
+  /** Lets no further step start: the worker is about to stop, and what runs ends after its current step. Whoever watches
+   * is told, and connects again once it is back. */
   stop(): void {
     this.stopping = true;
+    this.screens.close();
   }
   async close(): Promise<void> {
     this.stop();
@@ -82,7 +89,7 @@ export class WorkerComputers {
     try {
       return await this.inTurn(async () => {
         await this.answering(command);
-        return runSteps(command, { link: this.link, log: this.options.log, journal, halted: () => (state.cancelled ? "cancelled" : this.stopping ? "worker_stopped" : null) });
+        return runSteps(command, { link: this.link, log: this.options.log, journal, halted: () => (state.cancelled ? "cancelled" : this.stopping ? "worker_stopped" : this.screens.held ? "user_took_over" : null) });
       });
     } finally {
       this.acts.delete(command.id);
@@ -126,6 +133,8 @@ export class WorkerComputers {
   /** Refuses a request for a computer that isn't this one, or whose window doesn't answer. */
   private async answering(command: ComputerActCommand | ComputerLookCommand): Promise<void> {
     if (command.computer !== this.options.label) throw new WorkspaceError("computer_unknown", `This worker reaches no computer named ${command.computer}`, true);
+    await this.screens.finished();
+    if (this.screens.held) throw userHasScreen();
     await this.link.back(BACK_MS);
     if (!this.link.computer) throw new WorkspaceError("computer_unavailable", "The computer's window doesn't answer", true);
   }
@@ -154,6 +163,8 @@ export class WorkerComputers {
       if (attempt > 1 || !command.image || (done.screen.width === asked.width && done.screen.height === asked.height)) break;
       asked = done.screen;
     }
+    // Taken over meanwhile: what the user does there now isn't the agent's to see.
+    if (this.screens.held) throw userHasScreen();
     const answer: ComputerLookAnswer = { computer: command.computer, screen: done.screen, ...(done.settled === undefined ? {} : { settled: done.settled }) };
     if (command.text) answer.lines = labelsOf(done.text ?? []).slice(0, COMPUTER_LIMITS.lines).map(({ text, x, y, width, height }) => ({ text, x, y, width, height }));
     if (command.image && done.image && done.bytes) {
@@ -173,3 +184,4 @@ export class WorkerComputers {
     return answer;
   }
 }
+const userHasScreen = () => new WorkspaceError(COMPUTER_WITH_USER, "The user has taken over the computer's screen", true);

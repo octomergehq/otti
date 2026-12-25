@@ -10,7 +10,7 @@
  */
 import { ComputerConnection, ComputerLostError, type ComputerDone, type ComputerHello, type ComputerWork } from "./connection";
 import { findComputerProgram } from "./program";
-import { inputTimeout } from "./input";
+import { inputTimeout, type InputEvent } from "./input";
 
 const HELLO_TIMEOUT_MS = 15_000;
 /** Reading text takes a fraction of a second, but the first time after an update of macOS 40 s or more, while macOS
@@ -41,7 +41,11 @@ export class ComputerLink {
   /** The picture on the screen after the last input, and when that was. */
   private touched: { picture: number; at: number } | null = null;
 
-  constructor(private readonly log: (line: string) => void) {}
+  constructor(
+    private readonly log: (line: string) => void,
+    /** Told what is sent to the window, as it is sent. */
+    private readonly sends: (events: readonly InputEvent[]) => void,
+  ) {}
 
   /** The computer, while its window answers. */
   get computer(): Pick<ComputerHello, "screen" | "password" | "protocol"> | null {
@@ -82,6 +86,7 @@ export class ComputerLink {
     if (!connection || !this.hello) throw new ComputerLostError("the window doesn't answer");
     const settle = work.settle?.timeoutMilliseconds ?? 0, after = work.after?.timeoutMilliseconds ?? 0;
     const timeout = inputTimeout(work.input ?? []) + settle + after + (work.text ? TEXT_TIMEOUT_MS : 0);
+    if (work.input) this.sends(work.input);
     // A screen is in any language, and may hold several.
     const text = work.text ? { text: { ...work.text, languages: [] } } : {};
     const done = await connection.kvm({ ...work, ...text }, Math.max(1_000, Math.min(timeout, limitMs)));
