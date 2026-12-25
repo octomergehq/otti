@@ -179,6 +179,8 @@ struct AutomatedSetup {
     static let defaultServer = "https://octomerge.dev"
 
     var account: String
+    /// The item of the account's password in this Mac's login keychain.
+    var keychainAccount: String?
     var finished: Bool
     var server: String
 
@@ -193,6 +195,7 @@ struct AutomatedSetup {
         let environment = value["environment"] as? [String: Any]
         return AutomatedSetup(
             account: account,
+            keychainAccount: value["keychainAccount"] as? String,
             finished: done.contains("worker"),
             server: environment?["baseUrl"] as? String ?? defaultServer
         )

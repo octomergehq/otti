@@ -27,6 +27,8 @@ const SETUP_FOLDER_NAME = "Octomerge Setup";
 const GUEST_SETUP_FOLDER = `/Volumes/My Shared Files/${SETUP_FOLDER_NAME}`;
 const DEFAULT_REGISTRY = "https://npm.octomerge.dev";
 const STATE_FILE = "setup.json";
+/** How often setup goes through the panes of System Settings for the permissions Terminal still lacks. */
+const PRIVACY_ATTEMPTS = 2;
 /** This Mac's key for the VM and the VM's host key, in the VM's folder. */
 const SSH_FOLDER_NAME = "ssh";
 
@@ -225,8 +227,9 @@ export async function runSetup(options: SetupOptions, runner: NativeRunner, outp
       begin("permissions", "Checking the privacy permissions of Terminal, where the worker runs…");
       await settleDesktop(report, target, mac, "permissions", vmScreen);
       let missing = await missingPrivacyPermissions(report, target);
-      if (missing.length) {
-        // What setup wrote into the VM's disk didn't hold: switch them on in System Settings, as a person would.
+      // What setup wrote into the VM's disk didn't hold: switch them on in System Settings, as a person would. What is
+      // missing after that gets a second try, since macOS sometimes takes longer for a step than it was given.
+      for (let attempt = 1; missing.length && attempt <= PRIVACY_ATTEMPTS; attempt += 1) {
         report.step("permissions", "running", `Switching on ${permissionNames(missing)} for Terminal in System Settings, with the VM's KVM…`);
         try {
           await switchOnInPrivacySettings(
@@ -241,7 +244,9 @@ export async function runSetup(options: SetupOptions, runner: NativeRunner, outp
             panesFor(missing),
           );
         } catch (error) {
-          report.warning(`The KVM didn't switch every permission on: ${error instanceof Error ? error.message : String(error)}`);
+          const message = `The KVM didn't switch every permission on: ${error instanceof Error ? error.message : String(error)}`;
+          if (attempt < PRIVACY_ATTEMPTS) report.output("permissions", message);
+          else report.warning(message);
         }
         // Terminal has the new permissions from its next start on.
         await runGuestCommand(target, "killall Terminal >/dev/null 2>&1; true", { authentication: "key", timeoutMs: 30_000 });

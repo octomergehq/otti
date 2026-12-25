@@ -14,10 +14,12 @@ const RUNTIME_DIRECTORY_NAME = "dev.octomerge.macos-vm";
 export type ScreenSize = { width: number; height: number };
 
 /** One input event for the runner, in the screen's pixels: the pointer (buttons 1 left, 2 right, 4 middle), a key
- * (a macOS virtual key code) going down or up, a scroll in lines, or a wait. */
+ * (a macOS virtual key code) going down or up, a scroll in pixels or in lines of a mouse wheel (10 points each), or a
+ * wait. A scroll's positive distances show what is below and to the right. */
 export type InputEvent =
   | { type: "pointer"; x: number; y: number; buttons: number }
   | { type: "key"; code: number; down: boolean }
+  | { type: "scroll"; pixelsX: number; pixelsY: number }
   | { type: "scroll"; deltaX: number; deltaY: number }
   | { type: "wait"; milliseconds: number };
 
@@ -26,6 +28,9 @@ export type ScreenRegion = { x?: number; y?: number; width?: number; height?: nu
 
 /** What text to read: `languages` are English by default, and with an empty list the runner tells the language. */
 export type TextRequest = ScreenRegion & { languages?: string[] };
+
+/** How long the screen has to have shown the same, and how long to wait for that (at most 30 seconds). */
+export type Settle = { quietMilliseconds: number; timeoutMilliseconds: number };
 
 /** How long reading text may take: macOS compiles its text recognition's models the first time, which takes half a
  * minute on a fast Mac. */
@@ -36,7 +41,9 @@ export type TextLine = { text: string; x: number; y: number; width: number; heig
 
 export type RuntimeRequest = {
   command: string;
-  kvm?: { input?: InputEvent[]; screenshot?: { path: string; maxWidth?: number; maxHeight?: number }; text?: TextRequest };
+  /** Done in this order: `settle` waits until the screen has shown the same for `quietMilliseconds`, and the screenshot
+   * and the text are of one picture. */
+  kvm?: { input?: InputEvent[]; settle?: Settle; screenshot?: { path: string; maxWidth?: number; maxHeight?: number }; text?: TextRequest };
   /** `stop` and `stop-notice`: how long the command that asked goes on shutting macOS down; 0 when it has given up. */
   seconds?: number;
 };

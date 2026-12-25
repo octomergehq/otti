@@ -20,8 +20,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, NSWindowDelegate, @precon
     private var controlServer: RuntimeControlServer?
     /// The VM's KVM (screen, keyboard and pointer for the CLI's `kvm` commands): nil on a macOS without what it needs.
     private var kvm: VMKVM?
-    /// The last KVM request: each waits for the one before, so two clients' typing never interleaves.
-    private var lastKVMRequest: Task<RuntimeResponse, Never>?
+    /// The KVM's other clients: the programs in the VM that use its own screen.
+    private var screenSocket: ScreenSocket?
     /// Where the KVM's keyboard and pointing device are in the VM's configuration.
     private let kvmKeyboardIndex: Int?
     private let kvmPointerIndex: Int?
@@ -71,7 +71,10 @@ final class VMRunner: NSObject, NSApplicationDelegate, NSWindowDelegate, @precon
             manifest: manifest,
             platform: platform,
             bundle: bundle,
-            paths: paths
+            paths: paths,
+            // A saved state is restored only into the configuration it was saved from: a VM that an earlier version saved
+            // gets the socket when macOS in it next starts up.
+            screenSocket: assignedMACAddress || !FileManager.default.fileExists(atPath: saveStateURL.path) || SavedState.hasScreenSocket(saveStateURL)
         )
         do {
             try configuration.validateSaveRestoreSupport()
@@ -328,6 +331,9 @@ final class VMRunner: NSObject, NSApplicationDelegate, NSWindowDelegate, @precon
     }
 
     private func pauseSaveAndTerminate() async {
+        // The programs in the VM that use its screen see the end of their connection now, rather than one that has gone
+        // while the VM was saved.
+        screenSocket?.close()
         do {
             try await virtualMachine.pause()
             await saveAndTerminate()
@@ -348,6 +354,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, NSWindowDelegate, @precon
         do {
             try? FileManager.default.removeItem(at: temporarySave)
             try await virtualMachine.saveMachineStateTo(url: temporarySave)
+            try SavedState.note(screenSocket: !virtualMachine.socketDevices.isEmpty, on: temporarySave)
             if FileManager.default.fileExists(atPath: saveStateURL.path) {
                 try FileManager.default.removeItem(at: saveStateURL)
             }
@@ -555,23 +562,42 @@ final class VMRunner: NSObject, NSApplicationDelegate, NSWindowDelegate, @precon
             )
             return
         }
-        kvm = VMKVM(virtualMachine: virtualMachine, view: vmView, keyboardIndex: kvmKeyboardIndex, pointerIndex: kvmPointerIndex)
-    }
-
-    /// A `kvm` request: its input events, then its screenshot and the text on the screen; the answer has the screen's
-    /// size. Requests run one at a time, in the order they came.
-    private func handleKVM(_ request: KVMRequest?) async -> RuntimeResponse {
-        let previous = lastKVMRequest
-        let current = Task { @MainActor [weak self] () -> RuntimeResponse in
-            _ = await previous?.value
-            guard let self else { return RuntimeResponse(ok: false, message: "VM runner is exiting.") }
-            return await self.runKVM(request)
+        let password = AccountPassword(bundle: bundle)
+        let kvm = VMKVM(
+            virtualMachine: virtualMachine,
+            view: vmView,
+            keyboardIndex: kvmKeyboardIndex,
+            pointerIndex: kvmPointerIndex,
+            password: { try await password.read() }
+        )
+        self.kvm = kvm
+        if let device = virtualMachine.socketDevices.first as? VZVirtioSocketDevice {
+            offerScreen(kvm, on: device, password: password)
         }
-        lastKVMRequest = current
-        return await current.value
     }
 
-    private func runKVM(_ request: KVMRequest?) async -> RuntimeResponse {
+    /// Lets programs in the VM use its own screen, keyboard and pointer, through the program put into its shared folder.
+    private func offerScreen(_ kvm: VMKVM, on device: VZVirtioSocketDevice, password: AccountPassword) {
+        do {
+            try GuestScreen.offer(in: paths.sharedDirectory(forBundle: bundle))
+        } catch {
+            reporter.emit(
+                "warning",
+                vm: name,
+                phase: "kvm",
+                message: "Programs in the VM can't use its screen: the program for that couldn't be put into its shared folder. \(error.localizedDescription)"
+            )
+            return
+        }
+        let socket = ScreenSocket(kvm: kvm, vmName: name, password: password)
+        socket.listen(on: device)
+        screenSocket = socket
+        Task.detached(priority: .utility) { await TextReader.warmUp() }
+    }
+
+    /// A `kvm` request: its input events, then a look at the screen, whose size the answer has. One client's input goes
+    /// after another's, in the order they came.
+    private func handleKVM(_ request: KVMRequest?) async -> RuntimeResponse {
         let state = Self.stateName(virtualMachine.state)
         guard let kvm else {
             return RuntimeResponse(ok: false, state: state, message: "This VM has no KVM: this macOS doesn't let the app drive the VM's screen, keyboard and pointer.")
@@ -583,18 +609,14 @@ final class VMRunner: NSObject, NSApplicationDelegate, NSWindowDelegate, @precon
         )
         defer { ProcessInfo.processInfo.endActivity(activity) }
         do {
-            if let input = request?.input, !input.isEmpty {
-                try await kvm.perform(input)
-            }
+            if let input = request?.input, !input.isEmpty { try await kvm.send(input, by: KVMHand()) }
             var response = RuntimeResponse(ok: true, state: state, kvm: true, screen: try kvm.screenSize())
-            if let screenshot = request?.screenshot {
-                let written = try kvm.screenshot(screenshot)
-                response.screen = written.screen
-                response.image = written.image
-            }
-            if let text = request?.text {
-                response.text = try await kvm.readText(text)
-            }
+            guard let request, request.settle != nil || request.screenshot != nil || request.text != nil else { return response }
+            let look = try await kvm.look(settle: request.settle, text: request.text)
+            response.screen = look.picture.pixels.size
+            response.settled = look.settled
+            if let screenshot = request.screenshot { response.image = try await kvm.write(look.picture, to: screenshot) }
+            response.text = try await look.lines()
             return response
         } catch {
             return RuntimeResponse(ok: false, state: Self.stateName(virtualMachine.state), message: error.localizedDescription)
@@ -602,6 +624,8 @@ final class VMRunner: NSObject, NSApplicationDelegate, NSWindowDelegate, @precon
     }
 
     private func cleanup() {
+        screenSocket?.close()
+        screenSocket = nil
         kvm = nil
         controlServer?.stop()
         controlServer = nil

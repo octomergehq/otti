@@ -20,8 +20,9 @@ export type ShutdownScreen =
 
 /** The worker's Terminal window runs this script, whose name is in the window's title. */
 const WORKER_SCRIPT = /start-worker\.command/i;
-/** A Terminal window's title ends with its size, such as `120×30`. */
-const TERMINAL_TITLE = /\d{2,3}\s?[×x]\s?\d{2,3}\W*$/i;
+/** A Terminal window's title: `otti — start-worker.command — node ◂ start-worker.command — 120×30`. It ends with the
+ * window's size, which a notification at the top right of the screen can cover or spoil. */
+const TERMINAL_TITLE = /\d{2,3}\s?[×x]\s?\d{2,3}\W*$|\s[-–—]\s.*[-–—]\s?(\d{1,3}\S{0,5})?$/i;
 const CLOCK = /^\d{1,2}\s?[:.]\s?\d{2}$/;
 
 const center = (line: TextLine): ScreenPoint => ({ x: Math.round(line.x + line.width / 2), y: Math.round(line.y + line.height / 2) });

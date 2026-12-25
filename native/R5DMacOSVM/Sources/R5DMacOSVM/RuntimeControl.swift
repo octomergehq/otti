@@ -9,8 +9,9 @@ struct RuntimeResponse: Codable, Sendable {
     var message: String?
     /// Whether the VM has a KVM: `status` reports it; a runner from before the KVM omits it.
     var kvm: Bool?
-    /// In answer to `kvm`: the screen's size, the screenshot written and the text read.
+    /// In answer to `kvm`: the screen's size, whether it came to rest, the screenshot written and the text read.
     var screen: KVMSize?
+    var settled: Bool?
     var image: KVMImage?
     var text: [KVMTextLine]?
 }
@@ -50,7 +51,7 @@ enum RuntimeSocketIO {
     /// The other side sent nothing in time.
     struct TimedOut: Error {}
 
-    static func configure(_ descriptor: Int32, blocking: Bool, receiveTimeout: TimeInterval = 6) throws {
+    static func configure(_ descriptor: Int32, blocking: Bool) throws {
         var enabled: Int32 = 1
         guard setsockopt(
             descriptor,
@@ -68,26 +69,25 @@ enum RuntimeSocketIO {
                 throw posix("make runtime control connection blocking")
             }
         }
-
-        let microseconds = Int(receiveTimeout * 1_000_000)
-        var timeout = timeval(tv_sec: microseconds / 1_000_000, tv_usec: Int32(microseconds % 1_000_000))
-        guard setsockopt(
-            descriptor,
-            SOL_SOCKET,
-            SO_RCVTIMEO,
-            &timeout,
-            socklen_t(MemoryLayout.size(ofValue: timeout))
-        ) == 0 else {
-            throw posix("set runtime control receive timeout")
-        }
     }
 
-    static func readMessage(from descriptor: Int32, limit: Int = maximumMessageBytes) throws -> Data {
+    /// Reads from a socket once something is there, or its end: `read`, but for a flaw of macOS (seen on 27.0.1). A `read`
+    /// that blocks isn't woken when the other side closes just as it goes to sleep, once in some thousand times, and more
+    /// often on a busy Mac. `poll` is. Returns -1 with EAGAIN in `errno` when nothing came within `milliseconds`.
+    static func read(_ descriptor: Int32, _ buffer: UnsafeMutableRawPointer, _ size: Int, within milliseconds: Int32 = -1) -> Int {
+        var state = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+        let ready = poll(&state, 1, milliseconds)
+        if ready == 0 { errno = EAGAIN }
+        return ready > 0 ? Darwin.read(descriptor, buffer, size) : -1
+    }
+
+    /// Reads until the other side ends its message; it may pause for `timeout` seconds.
+    static func readMessage(from descriptor: Int32, limit: Int = maximumMessageBytes, timeout: TimeInterval = 6) throws -> Data {
         var response = Data()
         var buffer = [UInt8](repeating: 0, count: 16_384)
         while response.count < limit {
             let remaining = limit - response.count
-            let count = Darwin.read(descriptor, &buffer, min(buffer.count, remaining))
+            let count = read(descriptor, &buffer, min(buffer.count, remaining), within: Int32(timeout * 1_000))
             if count > 0 {
                 response.append(contentsOf: buffer.prefix(Int(count)))
                 continue
@@ -209,7 +209,7 @@ final class RuntimeControlServer: @unchecked Sendable {
             do {
                 // Accepted descriptors can inherit O_NONBLOCK from the listener. A client is
                 // allowed to connect before its small request has reached the socket, so make
-                // this connection blocking with a finite timeout before attempting the read.
+                // this connection blocking; reading its request has a finite timeout.
                 try RuntimeSocketIO.configure(client, blocking: true)
                 // A KVM request can take seconds (its input waits between events): each
                 // connection has its own thread, so a status or stop request never waits behind it.
@@ -272,7 +272,7 @@ enum RuntimeControlClient {
         let descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
         guard descriptor >= 0 else { throw VMError.runtime("Could not create control client socket.") }
         defer { close(descriptor) }
-        try RuntimeSocketIO.configure(descriptor, blocking: true, receiveTimeout: timeout)
+        try RuntimeSocketIO.configure(descriptor, blocking: true)
         var address = sockaddr_un()
         address.sun_family = sa_family_t(AF_UNIX)
         let bytes = Array(socketURL.path.utf8CString)
@@ -297,7 +297,7 @@ enum RuntimeControlClient {
         _ = shutdown(descriptor, SHUT_WR)
         let response: Data
         do {
-            response = try RuntimeSocketIO.readMessage(from: descriptor)
+            response = try RuntimeSocketIO.readMessage(from: descriptor, timeout: timeout)
         } catch is RuntimeSocketIO.TimedOut {
             throw NoAnswer()
         }

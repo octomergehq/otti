@@ -7,12 +7,13 @@ import { pixelAt, type Pixels } from "../kvm/png";
 import { centerOf, type ScreenPoint, type VmScreen } from "../kvm/screen";
 
 /** A permission setup gives Terminal: the key check-privacy.command reports it under, and its pane in Privacy &
- * Security, by the titles it has had. */
+ * Security, by the titles it has had, the newest first. */
 export type PrivacyPane = { keys: string[]; name: string; titles: RegExp[] };
 
 export const PRIVACY_PANES: readonly PrivacyPane[] = [
   { keys: ["fullDiskAccess"], name: "Full Disk Access", titles: [/^full disk access$/i] },
-  // macOS 27 calls Accessibility "System & App Protection Override". Posting input events comes with it.
+  // macOS 27 calls Accessibility "System & App Protection Override", and has another Accessibility, for the apps made for
+  // it. Posting input events comes with it.
   { keys: ["accessibility", "postEvents"], name: "Accessibility", titles: [/^system & app protection override$/i, /^accessibility$/i] },
   { keys: ["screenRecording"], name: "Screen & System Audio Recording", titles: [/^screen & system audio recording$/i, /^screen recording$/i] },
   { keys: ["inputMonitoring"], name: "Input Monitoring", titles: [/^input monitoring$/i] },
@@ -57,10 +58,19 @@ type PaneState = {
   consentDirection: 1 | -1;
   switchClicks: number;
   addClicks: number;
+  /** Looks in a row that found Terminal's switch off, and ones that found a screen the walker doesn't know. */
+  offLooks: number;
+  strangeLooks: number;
 };
 
 /** How often the walker clicks Terminal's switch, or the + button, before it gives up. */
 const MOST_CLICKS = 3;
+/** How many looks in a row have to find the switch off before the walker clicks it, and a strange screen before it gives
+ * up: after an answer macOS takes a moment to switch the app on, or to close a sheet. */
+const LOOKS_BEFORE_SWITCHING = 2;
+const LOOKS_BEFORE_GIVING_UP = 4;
+/** How far, in pixels, the walker scrolls the list of what a permission allows at a time. */
+const CONSENT_STEP = 100;
 
 /** A dialog System Settings shows on the way, and how the walker answers it. */
 type Dialog = {
@@ -125,16 +135,16 @@ export const PRIVACY_DIALOGS: readonly Dialog[] = [
         await walker.screen.click(centerOf(ok));
         return;
       }
-      // More may be below or above: scroll a step at a time (a step can move it a hundred pixels) to the end of the
-      // list, then back to its start, and press the button once no OK showed on the way.
+      // More may be below or above: scroll a step at a time to the end of the list, then back to its start, and press the
+      // button once no OK showed on the way.
       const within = { x: centerOf(heading).x, y: Math.round((heading.y + button.y) / 2) };
       const shown = lines.filter((line) => line.y > heading.y && line.y < button.y).map(textOf).join("\n");
       if (shown !== state.consentShown) {
         state.consentShown = shown;
-        await walker.screen.scroll(within, state.consentDirection);
+        await walker.screen.scroll(within, state.consentDirection * CONSENT_STEP);
       } else if (state.consentDirection === 1) {
         state.consentDirection = -1;
-        await walker.screen.scroll(within, -1);
+        await walker.screen.scroll(within, -CONSENT_STEP);
       } else {
         state.consentDirection = 1;
         state.consentShown = "";
@@ -161,38 +171,34 @@ async function switchOnInPane(walker: PrivacyWalker, pane: PrivacyPane): Promise
   // The window's right part, where a pane shows, starts left of its title, at its back and forward buttons; the
   // sidebar left of it lists settings with some of the same names, such as Accessibility.
   const inContent = (line: TextLine) => line.x >= toolbar.x - 90;
-  const content = { x: toolbar.x + 200, y: toolbar.y + 350 };
-  let row: TextLine | undefined;
-  for (let attempt = 0; attempt < 20 && !row; attempt += 1) {
-    row = (await screen.text()).find((line) => isTitle(line) && inContent(line) && line.y > toolbar.y + 20);
-    if (!row) {
-      await screen.scroll(content, 8);
-      await sleep(700);
-    }
-  }
+  const row = await findRow(screen, pane, { x: toolbar.x + 200, y: toolbar.y + 350 }, (line) => inContent(line) && line.y > toolbar.y + 20);
   if (!row) throw new Error(`Privacy & Security in the VM has no ${pane.name}.`);
   walker.log(`${pane.name}: opening it`);
   await screen.click(centerOf(row));
   await sleep(2_000);
 
-  const state: PaneState = { passwords: 0, consentShown: "", consentDirection: 1, switchClicks: 0, addClicks: 0 };
+  const state: PaneState = { passwords: 0, consentShown: "", consentDirection: 1, switchClicks: 0, addClicks: 0, offLooks: 0, strangeLooks: 0 };
   for (let round = 0; round < 40; round += 1) {
-    const lines = await screen.text();
+    const { lines, pixels } = await screen.look();
     const dialog = PRIVACY_DIALOGS.find((candidate) => candidate.applies(lines));
     if (dialog) {
+      state.offLooks = state.strangeLooks = 0;
       walker.log(`${pane.name}: ${dialog.name}`);
       await dialog.answer(lines, walker, state);
       await sleep(1_500);
       continue;
     }
     if (!lines.some((line) => isTitle(line) && inContent(line) && Math.abs(line.y - toolbar.y) <= 12)) {
-      throw new Error(`System Settings in the VM left ${pane.name} for a screen setup doesn't know.`);
+      state.strangeLooks += 1;
+      if (state.strangeLooks >= LOOKS_BEFORE_GIVING_UP) throw new Error(`System Settings in the VM left ${pane.name} for a screen setup doesn't know.`);
+      await sleep(1_000);
+      continue;
     }
+    state.strangeLooks = 0;
     // The pane's own heading, under the window's title, and the list under it.
     const heading =
       lines.filter((line) => isTitle(line) && inContent(line) && line.y > toolbar.y + 20).sort((left, right) => left.y - right.y)[0] ?? toolbar;
     const terminal = lines.find((line) => /^terminal$/i.test(textOf(line)) && inContent(line) && line.y > heading.y + 20);
-    const pixels = await screen.pixels();
     if (terminal) {
       // A list without switches (macOS 27's System & App Protection Override) allows the apps in it.
       const control = findSwitch(pixels, terminal);
@@ -200,6 +206,12 @@ async function switchOnInPane(walker: PrivacyWalker, pane: PrivacyPane): Promise
         walker.log(`${pane.name}: Terminal is ${control ? "on" : "in the list"}`);
         return;
       }
+      state.offLooks += 1;
+      if (state.offLooks < LOOKS_BEFORE_SWITCHING) {
+        await sleep(1_500);
+        continue;
+      }
+      state.offLooks = 0;
       state.switchClicks += 1;
       if (state.switchClicks > MOST_CLICKS) throw new Error(`Terminal's switch in ${pane.name} doesn't turn on.`);
       walker.log(`${pane.name}: switching Terminal on`);
@@ -215,6 +227,28 @@ async function switchOnInPane(walker: PrivacyWalker, pane: PrivacyPane): Promise
     await sleep(2_000);
   }
   throw new Error(`Terminal isn't on in ${pane.name} after 40 tries.`);
+}
+
+/** The row of `pane` in Privacy & Security's list, which is around `middle` and holds the lines that are `inList`. Looks
+ * through the whole list for the pane's newest title before it takes an older one, which may be another pane's today. */
+async function findRow(screen: VmScreen, pane: PrivacyPane, middle: ScreenPoint, inList: (line: TextLine) => boolean): Promise<TextLine | null> {
+  for (const title of pane.titles) {
+    let shown = "";
+    // The list ends where two steps more show nothing new.
+    for (let step = 0, still = 0; step < 20 && still < 2; step += 1) {
+      const lines = (await screen.text()).filter(inList);
+      const row = lines.find((line) => title.test(textOf(line)));
+      if (row) return row;
+      const text = lines.map(textOf).join("\n");
+      still = text === shown ? still + 1 : 0;
+      shown = text;
+      await screen.scroll(middle, 400);
+      await sleep(700);
+    }
+    await screen.scroll(middle, -20_000);
+    await sleep(700);
+  }
+  return null;
 }
 
 /** The topmost line matching `pattern`, once one shows, or null after `timeoutMs`. */

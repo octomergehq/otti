@@ -9,6 +9,7 @@ enum R5DMacOSVMMain {
         signal(SIGPIPE, SIG_IGN)
         let arguments = Array(CommandLine.arguments.dropFirst())
         if arguments == [TextReader.command] { exit(TextReader.main()) }
+        if arguments.first == GuestScreen.command { exit(GuestScreen.main(Array(arguments.dropFirst()))) }
         let json = arguments.contains("--json")
 
         do {

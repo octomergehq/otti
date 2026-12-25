@@ -70,13 +70,14 @@ export class VmScreen {
     return { lines: response.text ?? [], size: response.screen ?? { width: 0, height: 0 } };
   }
 
-  /** The screen's pixels, at its full size. */
-  async pixels(): Promise<Pixels> {
+  /** What the screen shows once it has come to rest, or after five seconds: its text and its pixels, both of one
+   * picture. */
+  async look(): Promise<{ lines: TextLine[]; pixels: Pixels }> {
     const directory = fs.mkdtempSync(path.join(path.resolve(os.tmpdir()), "otti-macos-vm-screen-"));
     try {
       const file = path.join(directory, "screen.png");
-      await this.request({ screenshot: { path: file } });
-      return decodePng(fs.readFileSync(file));
+      const response = await this.request({ settle: { quietMilliseconds: 400, timeoutMilliseconds: 5_000 }, screenshot: { path: file }, text: {} }, TEXT_TIMEOUT_MS);
+      return { lines: response.text ?? [], pixels: decodePng(fs.readFileSync(file)) };
     } finally {
       fs.rmSync(directory, { recursive: true, force: true });
     }
@@ -95,10 +96,8 @@ export class VmScreen {
     await this.send(typingEvents(text));
   }
 
-  /** Scrolls at `at` by `steps` lines: down when positive, up when negative. */
-  async scroll(at: ScreenPoint, steps: number): Promise<void> {
-    const events: InputEvent[] = [pointer(at, 0), wait(30)];
-    for (let step = 0; step < Math.abs(steps); step += 1) events.push({ type: "scroll", deltaX: 0, deltaY: Math.sign(steps) }, wait(25));
-    await this.send(events);
+  /** Scrolls what is at `at` by `pixels`: positive shows what is below. */
+  async scroll(at: ScreenPoint, pixels: number): Promise<void> {
+    await this.send([pointer(at, 0), wait(30), { type: "scroll", pixelsX: 0, pixelsY: pixels }, wait(25)]);
   }
 }

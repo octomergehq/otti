@@ -188,7 +188,8 @@ class Stop {
         unreadable = `The VM's screen can't be read: ${error instanceof Error ? error.message : String(error)}`;
       }
       if (shown?.kind === "confirm" || shown?.kind === "worker-window" || shown?.kind === "power-menu") {
-        this.progress = "began";
+        // Terminal also asks when someone closes the worker's window: macOS shuts down only once its button was pressed.
+        if (shown.kind !== "worker-window" || pressedAt) this.progress = "began";
         this.message = "";
         if (shown.button) await screen.click(shown.button);
         else await screen.press("return");

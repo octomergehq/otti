@@ -351,8 +351,7 @@ async function runAction(request: KvmRequest, names: CommandNames, stdout: Outpu
       }
       const at = point(space, request.positionals[0], request.positionals[1]);
       const direction = request.positionals[2]!;
-      // One step scrolls a line or so, as a notch of a mouse wheel does: positive deltas show what is below and to the
-      // right.
+      // One step scrolls a line of a mouse wheel, 10 points: positive deltas show what is below and to the right.
       const delta = { down: { deltaX: 0, deltaY: 1 }, up: { deltaX: 0, deltaY: -1 }, right: { deltaX: 1, deltaY: 0 }, left: { deltaX: -1, deltaY: 0 } }[direction];
       if (!delta) throw new KvmUsageError("Scroll up, down, left or right.");
       const steps = request.positionals[3] === undefined ? 5 : positiveInteger(request.positionals[3], "steps");

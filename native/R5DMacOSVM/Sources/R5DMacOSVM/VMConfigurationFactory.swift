@@ -100,11 +100,14 @@ enum VMConfigurationFactory {
         return platform
     }
 
+    /// The configuration of a VM. `screenSocket`: with the virtio socket through which its programs use its own screen
+    /// (ScreenSocket).
     static func configuration(
         manifest: VMManifest,
         platform: VZMacPlatformConfiguration,
         bundle: URL,
-        paths: VMPaths
+        paths: VMPaths,
+        screenSocket: Bool = false
     ) throws -> VZVirtualMachineConfiguration {
         let configuration = VZVirtualMachineConfiguration()
         configuration.platform = platform
@@ -125,6 +128,7 @@ enum VMConfigurationFactory {
         let fileSystem = VZVirtioFileSystemDeviceConfiguration(tag: VZVirtioFileSystemDeviceConfiguration.macOSGuestAutomountTag)
         fileSystem.share = VZSingleDirectoryShare(directory: share)
         configuration.directorySharingDevices = [fileSystem]
+        if screenSocket { configuration.socketDevices = [VZVirtioSocketDeviceConfiguration()] }
 
         do {
             try configuration.validate()

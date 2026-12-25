@@ -216,7 +216,7 @@ Actions:
 
 - `screenshot [--out <file.png>|-]`: saves the screen as a PNG, by default to a new file in the temporary folder, and prints its path and size (`--out -` writes the PNG to standard output).
 - `click <x> <y> [--button left|right|middle] [--count 2|3]`, `move <x> <y>`, `drag <x1> <y1> <x2> <y2> [--button …]`: the pointer.
-- `scroll <x> <y> up|down|left|right [<steps>]`: scrolls what is under the point, a line or so per step (default 5); `down` shows what is below. A guest with natural scrolling turned off may swap up and down.
+- `scroll <x> <y> up|down|left|right [<steps>]`: scrolls what is under the point, a line of a mouse wheel (10 points) per step (default 5); `down` shows what is below. In a guest with natural scrolling turned off, up and down are swapped until a program in the VM has used its [own screen](#agents-and-the-vms-own-screen) once.
 - `type <text>`, or `type --stdin` for text on standard input (for passwords and long text): types the text with the keys of a U.S. keyboard (letters, digits, punctuation, space, tab and newline), so the guest should use the U.S. or ABC layout.
 - `key <combination>...`: presses keys one combination at a time, such as `return`, `escape`, `tab`, `delete` (backwards), `forwarddelete`, `up`, `pageup`, `f5`, `cmd+space`, `cmd+shift+4`, `ctrl+c` or `option+e`. Modifiers are `cmd`, `option` (or `alt`), `control` (or `ctrl`) and `shift`.
 - `text [--region <x>,<y>,<width>,<height>]`: reads the text on the screen, or in a part of it, with on-device text recognition on the Mac (in English). It prints one line for each line of text, after its box (`x y width height`), from the top; with `--json`, `lines` holds each line's text, box and confidence (0 to 1). Click a line's middle to press a button by its label. The first time on each macOS version, macOS prepares its text recognition for this Mac, which takes up to a minute or two; after that a read takes well under a second.
@@ -224,6 +224,15 @@ Actions:
 Every action takes `--name <name>` (default `otti-macos`), `--json` and `--state-root`. Coordinates are the screen's pixels from the top left. `--max-width <pixels>` and `--max-height <pixels>` scale screenshots down to fit, and make the pointer actions read coordinates in that scaled space: give every command the same values. The screen's size follows the VM's window: resizing the window changes it.
 
 The runner reads the guest display from the framebuffer its window shows and sends input to the VM's own virtual keyboard and USB pointing device, as the window sends a person's typing and clicks. The commands reach it on its control socket, which only the VM's user can open, so nothing listens on the network. Virtualization has no public API for either, so the runner uses the framework's own input events and framebuffer view; on a macOS without them, VMs run as before, without a KVM. A VM started by an earlier version has no KVM until it is started again with this one.
+
+### Agents and the VM's own screen
+
+A VM's window also offers the VM its own screen, keyboard and pointer, over a socket that exists only between the two. The VM's worker uses it to let agents see the screen, click and type, with nothing else running on the Mac: the window may be behind others, and the Mac may be locked.
+
+- The window puts the program for it into the VM's shared folder, `/Volumes/My Shared Files/Octomerge Screen`, where the worker finds it.
+- Any program in the VM can use it, and has with it what a person at the window has. It reaches only this VM's screen: no file of the Mac, no other VM, and nothing that stops or changes the VM.
+- In a VM that `setup` made, a program can have the window type the password of the VM's account from the Mac's login keychain. The window types it where the keyboard's focus is and doesn't hand it over.
+- A VM that was running or saved when this version was installed has no such socket until macOS in it has shut down and started again.
 
 ### Environment variables
 
