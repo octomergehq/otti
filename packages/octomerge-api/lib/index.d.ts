@@ -139,6 +139,7 @@ export type {
   R5dctlProjectUnarchiveResponse as OctomergeProjectUnarchiveResponse,
   R5dctlProjectUpdateInput as OctomergeProjectUpdateInput,
   R5dctlPromptDelivery as OctomergePromptDelivery,
+  R5dctlPrompter as OctomergePrompter,
   R5dctlProviderRepository as OctomergeProviderRepository,
   R5dctlPublicSession as OctomergePublicSession,
   R5dctlPublicSessionInfo as OctomergePublicSessionInfo,

@@ -3001,6 +3001,11 @@ export type R5dctlSharedMember = {
 export type R5dctlShareWithMembersInput = { sessionId: string; members: Array<{ team: string; member: string }>; email: boolean };
 /** Each member's share, as asked for. `created`: false for one that existed already, which emails nobody. */
 export type R5dctlShareWithMembersResponse = { shares: Array<R5dctlSharedMember & { created: boolean }> };
+/** Who may prompt a session now with its owner's prompt access: everyone in a team, or one member, until when (null:
+ * until its owner revokes it). */
+export type R5dctlPrompter =
+  | { kind: "team"; team: { slug: string; name: string }; expiresAt: string | null }
+  | { kind: "member"; person: R5dctlTeamPerson; expiresAt: string | null };
 export type R5dctlShareList = {
   /** `repositoryKey` names the project in team paths. Null for an account workspace conversation, which has no project
    * or branch and is shared by session alone. */
@@ -3011,6 +3016,9 @@ export type R5dctlShareList = {
   /** The members of your teams a session is shared with instead, nearest first; none for a project or branch, and
    * absent from a server that predates them. */
   members?: R5dctlSharedMember[];
+  /** Who of a session's readers has prompt access now: they also send it messages, stop it and answer its agent's
+   * questions. None for a project or branch, and absent from a server that predates it. */
+  prompters?: R5dctlPrompter[];
   /** The branch's page on each team the shares name, which a pull request description links; none without a branch. */
   branchPages: Array<{ team: R5dctlTeamRef; url: string }>;
 };

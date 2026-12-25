@@ -366,9 +366,9 @@ const SHARE_HELP_TEXT = [
   "Share read-only with a team you are a member of: a session with the subagents it starts, every session of a branch, or every",
   "session of a project, earlier and later ones. The team's members can then read the whole transcript, including tool output,",
   "and follow it live, and their agents read it with r5dctl conversation (overview, --last, inspect-node, inspect-work) and fetch",
-  "the files it shares with conversation files and conversation file; they",
-  "can't prompt, stop or fork a session, answer its questions or reach your workers. Trackers that",
-  "follow the team (its API key and event feed) see the shared sessions' status and work items.",
+  "the files it shares with conversation files and conversation file; they can't fork a session or reach your workers.",
+  "Sending it messages, stopping it and answering its questions takes prompt access, which you give in the app (the session's",
+  "Share… dialog). Trackers that follow the team (its API key and event feed) see the shared sessions' status and work items.",
   "share session shares the acting session unless a session ID is given; share branch and share project share its branch or its",
   "project unless -p (and -b) name one. The acting session is -s, else OTTI_SESSION_ID (an agent shell's own session). An account",
   "workspace conversation is shared by session alone: it has no branch or project. Sharing",
@@ -379,9 +379,10 @@ const SHARE_HELP_TEXT = [
   "a project is shared with whole teams alone.",
   "share list lists the shares that cover a session: its own, its branch's and its project's, and those of the session that",
   "started it, with teams and with specific members, with each team's page of its branch, which lists every session shared",
-  "with the team on the branch (link it in a pull request description), and says whether the session is published to the web,",
-  "with its link (anyone with the link reads it without signing in). Revoke a share in the app (the session's Share… dialog, or",
-  "the team's Members and shares page); publish and unpublish a conversation in its Share… dialog.",
+  "with the team on the branch (link it in a pull request description). It says who has prompt access and until when, and",
+  "whether the session is published to the web, with its link (anyone with the link reads it without signing in). Revoke a",
+  "share in the app (the session's Share… dialog, or the team's Members and shares page), and prompt access in the Share…",
+  "dialog, which also publishes and unpublishes a conversation.",
   "",
 ].join("\n");
 
@@ -1020,7 +1021,7 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
     section: "sharing",
     usage: "share session [<session-id>] --team <team> [--member <member>... [--no-email]]",
     description:
-      "Share a session read-only with a team you are a member of, with the subagents it starts: the acting session (-s, else OTTI_SESSION_ID: an agent shell's own session) unless a session ID is given, a project's conversation or an account workspace one. The team's members can then read the whole transcript, including tool output, and follow it live; they can't prompt, stop or fork it, answer its questions or reach your workers. Sharing what is already shared adds nothing. --member shares it with specific members of the team instead (by handle or account ID, comma-separated or repeated): the rest of the team doesn't read it, nor do the team's API key and event feed. Each is told by email, unless they turned these emails off; --no-email tells nobody.",
+      "Share a session read-only with a team you are a member of, with the subagents it starts: the acting session (-s, else OTTI_SESSION_ID: an agent shell's own session) unless a session ID is given, a project's conversation or an account workspace one. The team's members can then read the whole transcript, including tool output, and follow it live; they can't fork it or reach your workers, and need prompt access, which you give in the app, to send it messages, stop it or answer its questions. Sharing what is already shared adds nothing. --member shares it with specific members of the team instead (by handle or account ID, comma-separated or repeated): the rest of the team doesn't read it, nor do the team's API key and event feed. Each is told by email, unless they turned these emails off; --no-email tells nobody.",
   },
   {
     section: "sharing",
@@ -1035,7 +1036,7 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
   {
     section: "sharing",
     usage: "share list [<session-id>]",
-    description: "List the shares that cover a session (the acting session unless a session ID is given): its own, its branch's and its project's, and those of the session that started it, with each team's page of its branch, which lists every session shared with the team on the branch: link it in a pull request description. It also says whether the session is published to the web, by its own publication or as part of the session that started it, with its link, which anyone reads without signing in (publication in --json).",
+    description: "List the shares that cover a session (the acting session unless a session ID is given): its own, its branch's and its project's, and those of the session that started it, with each team's page of its branch, which lists every session shared with the team on the branch: link it in a pull request description. It also says who has prompt access and until when (prompters in --json): they send the session messages, stop it and answer its agent's questions, too. And it says whether the session is published to the web, by its own publication or as part of the session that started it, with its link, which anyone reads without signing in (publication in --json).",
   },
   {
     section: "sharing",
@@ -3627,8 +3628,10 @@ function shareReach(share: R5dctlShareCoverage, projectSlug: string): string {
   return "this session";
 }
 
-const SHARE_READERS =
-  "The team's members can read the whole transcript, including tool output, and follow it live. They can't prompt, stop or fork a session, answer its questions or reach your workers.";
+/** What a reader of a shared session can't do, and what takes its owner's prompt access. */
+const READER_LIMITS =
+  "They can't fork a session or reach your workers. Sending it messages, stopping it and answering its questions takes prompt access, which you give in the app (the session's Share… dialog).";
+const SHARE_READERS = `The team's members can read the whole transcript, including tool output, and follow it live. ${READER_LIMITS}`;
 
 export function renderShareCreated(result: R5dctlShareCreateResponse, what: string): string {
   const team = `team ${result.team.name} (${result.team.slug})`;
@@ -3659,10 +3662,21 @@ export function renderSharedWithMembers(result: R5dctlShareWithMembersResponse, 
   if (emailed.length) lines.push(`${names(emailed)} ${emailed.length === 1 ? "is" : "are"} told by email.`);
   for (const share of made)
     if (share.emailDelivery?.status === "not_sent") lines.push(`Not told by email: ${personLabel(share.member)} (${NOT_EMAILED[share.emailDelivery.reason ?? ""] ?? "it couldn't be sent"}).`);
-  lines.push("They can read the whole transcript, including tool output, and follow it live; the rest of the team can't. They can't prompt, stop or fork a session, answer its questions or reach your workers.");
+  lines.push(`They can read the whole transcript, including tool output, and follow it live; the rest of the team can't. ${READER_LIMITS}`);
   return `${lines.join("\n")}\n`;
 }
 const listOfNames = (names: string[]) => (names.length <= 1 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`);
+
+/** Who of a shared session's readers has prompt access, as `share list` says it: nothing from a server that doesn't
+ * name them. */
+function renderPrompters(prompters: R5dctlShareList["prompters"]): string {
+  if (!prompters) return "";
+  const what = "send the session messages, stop it and answer its agent's questions";
+  if (!prompters.length) return `Nobody has prompt access, which it takes to ${what}.\n`;
+  const names = prompters.map((prompter) =>
+    `${prompter.kind === "team" ? `everyone in team ${prompter.team.name} (${prompter.team.slug})` : personLabel(prompter.person)} until ${prompter.expiresAt ? utcMinute(prompter.expiresAt) : "revoked"}`);
+  return `Prompt access: ${listOfNames(names)}. With it they also ${what}, for its owner; the other readers can't.\n`;
+}
 
 export function renderShareList(sessionId: string, list: R5dctlShareList, publication: R5dctlSessionPublication | null = null): string {
   // An account workspace conversation has no project or branch: it is shared by session alone.
@@ -3683,7 +3697,7 @@ export function renderShareList(sessionId: string, list: R5dctlShareList, public
   const pages = branchPages.length
     ? `Team branch pages, which list every session shared with the team on the branch (link them in a pull request description):\n${branchPages.map((page) => `- team ${page.team.name} (${page.team.slug}): ${page.url}`).join("\n")}\n`
     : "";
-  return `Session ${sessionId} (${where}) is shared read-only with:\n${lines.join("\n")}\n${who} read the whole transcript, including tool output${list.shares.length ? "" : "; the rest of the team can't"}.\n${pages}${published}`;
+  return `Session ${sessionId} (${where}) is shared read-only with:\n${lines.join("\n")}\n${who} read the whole transcript, including tool output${list.shares.length ? "" : "; the rest of the team can't"}.\n${renderPrompters(list.prompters)}${pages}${published}`;
 }
 
 /** A session's publication to the web, as `share list` says it: its link, and whether its

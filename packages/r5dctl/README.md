@@ -1123,8 +1123,9 @@ otti [-s <session-id>] session work-items remove --url <url>
 
 - **`share`** shares, read-only, with a team you are a member of: a session with the subagents it starts, every session
   of its branch, or every session of its project, earlier and later ones, as the web's Share… dialog does. The team's
-  members can read the whole transcript, including tool output, and follow it live; they can't prompt, stop or fork it,
-  answer its questions or reach your workers. `share session` shares the acting session (`-s`, else `OTTI_SESSION_ID`)
+  members can read the whole transcript, including tool output, and follow it live; they can't fork it or reach your
+  workers, and need prompt access, which you give in the app (the session's Share… dialog), to send it messages, stop it
+  or answer its questions. `share session` shares the acting session (`-s`, else `OTTI_SESSION_ID`)
   unless an ID is given; `share branch` and `share project` its branch or project unless `-p` (and `-b`) name one. An
   account workspace chat has no branch or project: share it by session. Sharing what is already shared adds nothing.
   Revoke a share in the app (the session's Share… dialog, or the team's Members and shares page), and publish or
@@ -1135,7 +1136,8 @@ otti [-s <session-id>] session work-items remove --url <url>
   turned these emails off; `--no-email` tells nobody.
 - **`share list`** lists the shares that cover a session (its own, its branch's, its project's and those of the session
   that started it) with each team's page of its branch, which a pull request description can link, names the specific
-  members it is shared with, and says whether the session is published to the web, with its link.
+  members it is shared with, and says who has prompt access and until when (`prompters` in `--json`), and whether the
+  session is published to the web, with its link.
 - **`teams sidebar`** lists a team's projects with whether your sidebar shows each, or shows or hides some: by repository
   key (`github.com/acme/api`), owner and name (`acme/api`), name (`api`) where it is unique, a member's account
   workspace chats as `priya/workspace`, or `--all`. Only you see your choice.
