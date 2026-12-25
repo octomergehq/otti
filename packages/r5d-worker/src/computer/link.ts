@@ -8,6 +8,7 @@
  * pauses while it doesn't. While nothing else is asked, a small request every
  * `PING_MS` tells a window that hangs from one that has nothing to say.
  */
+import { sharedFolder } from "./shared-folder";
 import { ComputerConnection, ComputerLostError, type ComputerDone, type ComputerHello, type ComputerWork } from "./connection";
 import { findComputerProgram } from "./program";
 import { inputTimeout, type InputEvent } from "./input";
@@ -70,6 +71,7 @@ export class ComputerLink {
   }
 
   start(): void {
+    sharedFolder.log = this.log;
     this.running ??= this.run().catch((error: unknown) => this.log(`computer: no screen for agents until the worker starts again: ${error instanceof Error ? error.message : String(error)}`));
   }
   async close(): Promise<void> {
@@ -107,9 +109,11 @@ export class ComputerLink {
         await this.pause(PROGRAM_CHECK_MS);
         continue;
       }
-      const started = Date.now(), why = await this.serve(program);
+      const started = performance.now(), { why, ran } = await this.serve(program);
       if (this.closed) return;
-      failures = Date.now() - started >= WORKED_MS ? 0 : failures + 1;
+      // It is there, but macOS doesn't run it: the folder it is in may have to be mounted anew.
+      if (!ran && sharedFolder.holds(program) && (await sharedFolder.mountAnew(started))) continue;
+      failures = performance.now() - started >= WORKED_MS ? 0 : failures + 1;
       if (this.logged?.why !== why || Date.now() - this.logged.at >= LOG_AGAIN_MS) {
         this.log(failures ? `computer: no screen for agents: ${why}; trying again` : `computer: the connection to the screen ended (${why}); connecting again`);
         this.logged = { why, at: Date.now() };
@@ -117,24 +121,25 @@ export class ComputerLink {
       await this.pause(failures ? Math.min(RETRY_MAX_MS, RETRY_MIN_MS * 2 ** failures) : RETRY_MIN_MS);
     }
   }
-  /** One connection, from its start to its end: resolves with why it ended. */
-  private async serve(program: string): Promise<string> {
+  /** One connection, from its start to its end: resolves with why it ended, and whether the program ran at all. */
+  private async serve(program: string): Promise<{ why: string; ran: boolean }> {
     const connection = new ComputerConnection(program);
     this.connection = connection;
     try {
       const hello = await connection.hello(HELLO_TIMEOUT_MS);
       this.hello = hello;
       this.answeredAt = Date.now();
+      if (sharedFolder.holds(program)) sharedFolder.works();
       this.log(`computer: agents can use this ${process.platform === "darwin" ? "VM's " : ""}screen (${hello.screen.width}×${hello.screen.height})`);
       this.logged = null;
       for (;;) {
         const ended = await Promise.race([connection.ended, this.sleep(CHECK_MS)]);
-        if (typeof ended === "string") return ended;
+        if (typeof ended === "string") return { why: ended, ran: true };
         // Lost: the connection ends with why.
         if (Date.now() - this.answeredAt >= PING_MS) await this.kvm({}, PING_TIMEOUT_MS).catch(() => undefined);
       }
     } catch (error) {
-      return error instanceof Error && error.message ? error.message : "the window refused the connection";
+      return { why: error instanceof Error && error.message ? error.message : "the window refused the connection", ran: connection.ran };
     } finally {
       this.hello = null;
       this.connection = null;

@@ -73,6 +73,10 @@ export class ComputerConnection {
   readonly ended: Promise<string>;
   private readonly child: ChildProcessWithoutNullStreams | null = null;
   private why: string | null = null;
+  /** Whether the program ran: macOS may refuse to start it, or end it at once. */
+  ran = true;
+  /** Whether the window said anything yet. */
+  private heard = false;
   private announceEnd!: (why: string) => void;
   /** Requests wait for the one before them. */
   private tail: Promise<unknown> = Promise.resolve();
@@ -90,14 +94,21 @@ export class ComputerConnection {
     try {
       this.child = spawn(program, ["guest-screen"], { stdio: ["pipe", "pipe", "pipe"], env: hostEnvironment(), windowsHide: true });
     } catch (error) {
+      this.ran = false;
       this.end(error instanceof Error ? error.message : String(error));
       return;
     }
     this.child.stdout.on("data", (chunk: Buffer) => this.receive(chunk));
     this.child.stderr.on("data", (chunk: Buffer) => (this.said = `${this.said}${chunk.toString("utf8")}`.slice(-2_000)));
     this.child.stdin.on("error", () => undefined);
-    this.child.once("error", (error) => this.end(error.message));
-    this.child.once("close", (code) => this.end(lastLine(this.said) || (code ? `its program ended with status ${code}` : "the window closed it")));
+    this.child.once("error", (error) => {
+      this.ran = this.child?.pid !== undefined;
+      this.end(error.message);
+    });
+    this.child.once("close", (code, signal) => {
+      if (this.why === null && signal && !this.heard) this.ran = false;
+      this.end(lastLine(this.said) || (signal ? `its program was ended by ${signal}` : code ? `its program ended with status ${code}` : "the window closed it"));
+    });
   }
 
   /** The first request of a connection. */
@@ -159,6 +170,7 @@ export class ComputerConnection {
   }
 
   private receive(chunk: Buffer): void {
+    this.heard = true;
     let rest = chunk;
     while (rest.length && this.why === null) {
       if (this.picture) {

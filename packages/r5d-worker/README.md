@@ -250,6 +250,11 @@ The worker looks for the program when it runs on macOS in a virtual machine, kee
 while the window answers. Steps an agent asks for run once: a worker that was stopped in the middle says after its start
 which of them ran. Its code is in [`src/computer/`](src/computer/).
 
+After a pause of the VM, macOS there often doesn't find the program in the folder any more. The worker then unmounts the
+folder, `/Volumes/My Shared Files`, and mounts it again with `diskutil`
+([`shared-folder.ts`](src/computer/shared-folder.ts)). It leaves the folder of another app's VM alone, and never forces
+an unmount.
+
 `OTTI_COMPUTER_PROGRAM` names another program that behaves the same, on any system, to develop without a VM:
 
 - `<program> guest-screen` speaks the window's protocol on its standard input and output: one line of JSON per request

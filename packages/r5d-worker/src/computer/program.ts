@@ -19,11 +19,10 @@ import { z } from "zod";
 import { namedKeyLayout, US_KEYBOARD, type Keyboard } from "@ricsam/r5d-api/computer-keys";
 import { hostEnvironment } from "../runtime/host-environment";
 import type { LayoutKeys } from "./input";
+import { sharedFolder, VM_COMPUTER_PROGRAM } from "./shared-folder";
 
 /** Names another program with the same behaviour, on any system: for development and tests. */
 export const COMPUTER_PROGRAM_VARIABLE = "OTTI_COMPUTER_PROGRAM";
-/** Where the window of a macOS VM puts it. */
-export const VM_COMPUTER_PROGRAM = "/Volumes/My Shared Files/Octomerge Screen/OttiMacOSVM.app/Contents/MacOS/OttiMacOSVM";
 const HELPER_TIMEOUT_MS = 10_000;
 /** How long the paste helper may take to put the clipboard back. */
 const PASTE_END_TIMEOUT_MS = 5_000;
@@ -43,15 +42,21 @@ const inVirtualMac = async () => (await run("/usr/sbin/sysctl", ["-n", "kern.hv_
 let virtualMac: Promise<boolean> | undefined;
 
 /** The program's file: undefined on a machine that never has one, and null while it has none, such as a VM whose window
- * is an earlier version. */
+ * is an earlier version. In a VM that was paused, the folder it is in may have to be mounted anew first. */
 export async function findComputerProgram(environment: Record<string, string | undefined> = process.env): Promise<string | null | undefined> {
   const given = environment[COMPUTER_PROGRAM_VARIABLE];
   if (given) return given;
   if (process.platform !== "darwin" || !(await (virtualMac ??= inVirtualMac()))) return undefined;
-  return fs.access(VM_COMPUTER_PROGRAM, constants.X_OK).then(
-    () => VM_COMPUTER_PROGRAM,
-    () => null,
-  );
+  const isThere = () =>
+    fs.access(VM_COMPUTER_PROGRAM, constants.X_OK).then(
+      () => true,
+      () => false,
+    );
+  for (;;) {
+    const since = performance.now();
+    if (await isThere()) return VM_COMPUTER_PROGRAM;
+    if (!(await sharedFolder.mountAnew(since))) return null;
+  }
 }
 
 const LayoutMap = z.record(z.string().min(1).max(16), z.object({ code: z.number().int().min(0).max(127), shift: z.boolean().optional(), option: z.boolean().optional() }));
@@ -71,6 +76,7 @@ export type LoginInput = {
 
 /** Asks the program what has the focus and which keyboard layout is on. */
 export async function loginInput(program: string): Promise<LoginInput> {
+  await sharedFolder.settled();
   const state = InputState.parse(JSON.parse(await run(program, ["guest-screen", "--secure-input"], HELPER_TIMEOUT_MS)));
   if (state.characters && Object.keys(state.characters).length)
     return { secure: state.secure, known: true, characters: state.characters, keyboard: { typing: namedKeyLayout(state.characters), ...(state.command ? { command: namedKeyLayout(state.command) } : {}) } };
@@ -80,7 +86,8 @@ export async function loginInput(program: string): Promise<LoginInput> {
 const PasteReady = z.object({ ready: z.literal(true), restores: z.boolean().optional() });
 
 /** Puts `text` on the clipboard, for a paste. `end` puts back what was there, which `restores` says it can. */
-export function beginPaste(program: string, text: string): Promise<{ restores: boolean; end(): Promise<void> }> {
+export async function beginPaste(program: string, text: string): Promise<{ restores: boolean; end(): Promise<void> }> {
+  await sharedFolder.settled();
   return new Promise((resolve, reject) => {
     const child = spawn(program, ["guest-screen", "--paste"], { stdio: ["pipe", "pipe", "pipe"], env: hostEnvironment(), windowsHide: true });
     const exited = new Promise<void>((done) => {
