@@ -93,6 +93,16 @@
       "import": "./dist/mjs/command-output.mjs",
       "require": "./dist/cjs/command-output.cjs"
     },
+    "./computer": {
+      "types": "./dist/types/computer.d.ts",
+      "import": "./dist/mjs/computer.mjs",
+      "require": "./dist/cjs/computer.cjs"
+    },
+    "./computer-keys": {
+      "types": "./dist/types/computer-keys.d.ts",
+      "import": "./dist/mjs/computer-keys.mjs",
+      "require": "./dist/cjs/computer-keys.cjs"
+    },
     "./context-compaction": {
       "types": "./dist/types/context-compaction.d.ts",
       "import": "./dist/mjs/context-compaction.mjs",

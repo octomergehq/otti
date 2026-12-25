@@ -2084,6 +2084,9 @@ export type R5dctlWorkerSummary = {
   filesDeletable?: boolean;
   /** Its removal or shutdown in progress, or one that ended without doing it in the last 10 minutes. */
   removal?: R5dctlWorkerRemoval | null;
+  /** The screens it reaches now, which agents see and use with their `computer` tool: that of the macOS VM it runs in.
+   * `name` is what the tool calls it. Absent from servers that predate it. */
+  computers?: Array<{ name: string; kind: string; screen: { width: number; height: number } }>;
 };
 
 /** A worker that is connected but takes no work, as `account workers list` and `workspace status` report it. */

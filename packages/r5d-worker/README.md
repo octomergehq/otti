@@ -105,6 +105,7 @@ otti-worker start --remote --label <label> [--cwd <dir>] [the same options excep
 | `OTTI_TOKEN` | the credential, when neither `--token` nor the `--config` file's sign-in for that server is set |
 | `OTTI_WORKER_ROOT` | where the worker's state lives without `--root`; the default is `~/.local/share/otti` |
 | `OTTI_LOG_TIMESTAMPS` | `on` stamps every log line with its time, `off` none (see below) |
+| `OTTI_COMPUTER_PROGRAM` | the program the worker reaches a screen through, for development (see [The screen of a macOS VM](#the-screen-of-a-macos-vm)) |
 
 A named `--config` ignores the `OTTI_*` variables, and a saved or inherited credential is only sent to the server it
 was issued for. The default configuration is `~/.config/otti/config.json`. A root inside another worker's
@@ -237,6 +238,25 @@ run `<shell> -c`, and `zsh -c` also reads `/etc/zshenv` and `~/.zshenv`, which c
 reads no startup file, so on a zsh worker a tool found only that way shows as not found. The check runs in the
 background when the worker starts and again after a reconnect (at most every 5 minutes), each probe in its own
 process group, killed after 5 s ([`src/personal/tools.ts`](src/personal/tools.ts)).
+
+## The screen of a macOS VM
+
+A worker that runs in a macOS VM made with [`otti-macos-vm`](../r5d-macos-vm/README.md) offers the VM's
+screen, keyboard and pointer to the agents of its account, which use it with their `computer` tool. It gets them from
+the VM's own window: the window puts a small program into the folder it shares with the VM, and that program connects to
+the window over a socket that exists only between the two. No permission in macOS is needed for it.
+
+The worker looks for the program when it runs on macOS in a virtual machine, keeps it running, and reports the screen
+while the window answers. Steps an agent asks for run once: a worker that was stopped in the middle says after its start
+which of them ran. Its code is in [`src/computer/`](src/computer/).
+
+`OTTI_COMPUTER_PROGRAM` names another program that behaves the same, on any system, to develop without a VM:
+
+- `<program> guest-screen` speaks the window's protocol on its standard input and output: one line of JSON per request
+  and per answer, a picture's bytes right after its answer ([`connection.ts`](src/computer/connection.ts)).
+- `<program> guest-screen --secure-input` prints whether a password field has the focus and which key types each
+  character, and `<program> guest-screen --paste` puts a text on the clipboard and the old contents back
+  ([`program.ts`](src/computer/program.ts)).
 
 ## Terminals
 

@@ -423,6 +423,8 @@ function workerLine(worker: R5dctlWorkerSummary): string {
     commandSlotsText(worker),
     hostLoadText(worker),
     worker.description ? JSON.stringify(worker.description) : "-",
+    // The screens agents can use through it, by the name their computer tool takes.
+    ...(worker.live ? (worker.computers ?? []).map((computer) => `screen ${computer.name === worker.label ? "" : `${computer.name} `}${computer.screen.width}x${computer.screen.height}`) : []),
   ].join("\t");
 }
 

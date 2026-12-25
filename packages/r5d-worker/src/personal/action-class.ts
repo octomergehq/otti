@@ -30,6 +30,9 @@
  * So do the requests for one run on a conversation's previous worker
  * (`kind: "run"`): its output poll is a read, its input, stop and
  * release are controls; it has no other command.
+ *
+ * And those for a computer's screen (`kind: "computer"`): a look is a read,
+ * the cancellation of steps under way a control, and steps are a mutation.
  */
 export type PersonalActionClass = "read" | "control" | "stream" | "mutation";
 
@@ -64,6 +67,7 @@ export function personalActionClass(request: unknown): PersonalActionClass {
   if (isPersonalTransferAction(request)) return "control";
   if (kind === "remote") return REMOTE_READS.has(method) ? "read" : REMOTE_CONTROLS.has(method) ? "control" : "mutation";
   if (kind === "run") return method === "poll" ? "read" : RUN_REQUEST_CONTROLS.has(method) ? "control" : "mutation";
+  if (kind === "computer") return method === "look" ? "read" : method === "cancel" ? "control" : "mutation";
   if (kind === "inspect") return "read";
   if (RUN_KINDS.has(kind) && RUN_READS.has(method)) return "read";
   if (kind === "agent" && method === "status") return "read";

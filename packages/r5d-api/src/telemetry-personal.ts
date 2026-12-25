@@ -7,8 +7,8 @@ const version = z.string().regex(/^(?:development|\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9
 const duration = z.number().finite().nonnegative().max(Number.MAX_SAFE_INTEGER);
 export const PersonalTelemetryFields = z.object({
   actionId: identifier.optional(),
-  actionKind: z.enum(["inspect", "terminal", "product", "agent", "tcp", "update-clis", "browser", "other"]).optional(),
-  actionMethod: z.enum(["publish", "hydrate", "start", "open", "stop", "cancel", "status", "metadata", "processes", "read", "list", "search", "write", "edit", "other"]).optional(),
+  actionKind: z.enum(["inspect", "terminal", "product", "agent", "tcp", "update-clis", "browser", "computer", "other"]).optional(),
+  actionMethod: z.enum(["publish", "hydrate", "start", "open", "stop", "cancel", "status", "metadata", "processes", "read", "list", "search", "write", "edit", "act", "look", "other"]).optional(),
   transferStep: z.enum(["publish", "hydrate", "none"]).optional(),
   workerLabel: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/).optional(), workerResourceId: identifier.optional(), workerInstanceId: identifier.optional(),
   workerGeneration: z.number().int().nonnegative().optional(), workerVersion: version.optional(),

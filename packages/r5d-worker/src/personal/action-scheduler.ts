@@ -53,7 +53,7 @@ export class PersonalActionScheduler {
       const workbenchId = request.workbench?.id ?? request.sessionId ?? "unknown";
       // A shell's artifact check stands between the agent and its command, so
       // it is answered from the responsive reserve like path metadata.
-      const responsive = action.schedulingPriority === "interactive" || ["terminal", "agent", "tcp", "remote"].includes(request.kind ?? "") || (request.kind === "inspect" && ["metadata", "artifacts"].includes(command?.method ?? ""));
+      const responsive = action.schedulingPriority === "interactive" || ["terminal", "agent", "tcp", "remote", "computer"].includes(request.kind ?? "") || (request.kind === "inspect" && ["metadata", "artifacts"].includes(command?.method ?? ""));
       const runKind = ["terminal", "agent", "remote"].includes(request.kind ?? "");
       const lane = request.kind === "tcp" && typeof request.command?.streamId === "string"
         ? `tcp:${request.sessionId}:${request.command.streamId}`
@@ -68,6 +68,9 @@ export class PersonalActionScheduler {
           ? `execution-action:${request.sessionId}:${executionId}`
         : request.kind === "inspect"
           ? `inspect:${command?.method}:${workbenchId}`
+        // Steps on a screen never wait for the conversation's commands, nor a cancellation for the steps it is for.
+        : request.kind === "computer"
+          ? `computer:${command?.method}`
         // A remote's file reads run side by side with its commands.
         : request.kind === "remote" && !["start", "open", "fileWrite"].includes(command?.method ?? "")
           ? `remote-read:${command?.method}:${workbenchId}`

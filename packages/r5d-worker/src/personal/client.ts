@@ -1,4 +1,4 @@
-import { ARTIFACT_DELETE_CAPABILITY, ARTIFACT_TRANSFER_FAST_CHUNKS_CAPABILITY, ARTIFACT_TRANSFER_LARGE_CHUNKS_CAPABILITY } from "@ricsam/r5d-api/artifact-transfer";
+import { ARTIFACT_DELETE_CAPABILITY, ARTIFACT_TRANSFER_CHUNK_BYTES, ARTIFACT_TRANSFER_FAST_CHUNKS_CAPABILITY, ARTIFACT_TRANSFER_LARGE_CHUNKS_CAPABILITY } from "@ricsam/r5d-api/artifact-transfer";
 import { PersonalActionLifecycle } from "@ricsam/r5d-api/personal-action-lifecycle";
 import { reportCliError, createWorkerTelemetryQueue, personalActionTelemetry } from "@ricsam/r5d-api/telemetry-node";
 import path from "node:path";
@@ -54,6 +54,8 @@ import { clientCommandName, currentClientLaunch, reportedClientLaunch } from "@r
 import { AGENT_OTTI_CAPABILITY, OTTI_NAMES_CAPABILITY } from "@ricsam/r5d-api/command-names";
 import { COMMAND_OUTPUT_POLL_FIELD, COMMAND_OUTPUT_PROTOCOL, COMMAND_OUTPUT_UPLOAD_CAPABILITY } from "@ricsam/r5d-api/command-output";
 import { COMMAND_OUTPUT_LEDGER, startCommandOutputUploader, type CommandOutputUploader } from "./command-output";
+import { COMPUTER_REQUEST_KIND, COMPUTER_USE_CAPABILITY, COMPUTERS_METADATA_KEY } from "@ricsam/r5d-api/computer";
+import { WorkerComputers } from "../computer/requests";
 import type { LifeVestLink } from "../life-vest/link";
 import { WORKER_COMMAND, WORKER_LOG, workerNamed } from "../log-prefix";
 declare const __R5D_CONTENT_DIGEST__: string;
@@ -861,6 +863,8 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     // A remote request's `release`: a run whose processes could not be
     // confirmed stopped is released on request (`otti ps release`).
     [RUN_RELEASE_CAPABILITY]: true,
+    // Answers requests for the screens it reaches (`COMPUTERS_METADATA_KEY`).
+    [COMPUTER_USE_CAPABILITY]: true,
   } as Record<string, boolean> : { [ARTIFACT_TRANSFER_FAST_CHUNKS_CAPABILITY]: true, [ARTIFACT_TRANSFER_LARGE_CHUNKS_CAPABILITY]: true, transientReads: true, workerState: true, updateClis: true, durableWorkspace: true, fileWalk: true, fileSearch: true, agentFileReads: true, gitReceipts: true, publishReceipts: true, workerDrain: true, [CLIENT_CUTOVER_CAPABILITY]: true, [CLIENT_REGISTRY_CAPABILITY]: true, [TERMINAL_STREAM_CAPABILITY]: true, artifactTransfers: true, ownedArtifacts: true, artifactSource: true, artifactSync: true, artifactZstd: ARTIFACT_ZSTD_SUPPORTED,
     // Applies the command slots its owner chooses and reports its load.
     [WORKER_COMMAND_SLOTS_CAPABILITY]: true,
@@ -933,7 +937,9 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     [WORKER_SHUTDOWN_CAPABILITY]: true,
     // Uploads its agents' command output once a command ended, while the
     // server announces that it keeps it (`commandOutput`).
-    [COMMAND_OUTPUT_UPLOAD_CAPABILITY]: true };
+    [COMMAND_OUTPUT_UPLOAD_CAPABILITY]: true,
+    // Answers requests for the screens it reaches (`COMPUTERS_METADATA_KEY`).
+    [COMPUTER_USE_CAPABILITY]: true };
   /** The latest publication cycle's state for the poll metadata, bound
    * to this process's boot id; null until a cycle completes. */
   const publicationState = (): WorkerPublicationState | null => {
@@ -943,6 +949,9 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
   /** The installation this worker registered with, once it did: the names
    * report names its directory. */
   let registeredInstallation: string | null = null;
+  /** The screen this worker reaches, when it runs in a macOS VM whose window
+   * offers it (`computer/`). */
+  let computers: WorkerComputers | null = null;
   // The legacy keys stay beside the typed identity: a server release that
   // predates it reads them.
   const metadata = () => ({
@@ -970,6 +979,8 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     [WORKER_LOAD_METADATA_KEY]: { sampledAt: new Date().toISOString(), slots: runtime?.keeper.slots ?? null, ...sampleHostLoad(root) } satisfies WorkerLoadReport,
     // Whether it takes work: the server holds its work and says why while it does not.
     [WORKER_EXECUTION_METADATA_KEY]: { notTakingWork } satisfies WorkerExecutionReport,
+    // Always sent, so that an empty list replaces what an earlier process reported.
+    [COMPUTERS_METADATA_KEY]: computers?.reported() ?? [],
     [CLIENT_IDENTITY_METADATA_KEY]: personalWorkerIdentity({ version, keeper: runtime?.keeper.identity ?? null, updatePolicy: updates?.policy ?? null, shell, description: options.description, workspace: !options.remote, tools: tools.current(), lifeVest: lifeVest?.report() ?? null, names: personalWorkerNames(options, root, registeredInstallation), capabilities }),
   });
   /** Tells the server that this process stopped in order, as its last
@@ -1297,7 +1308,24 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     }).catch(error => { log(`state synchronization deferred: ${safeError(error)}`); })
       .finally(() => { stateCollection=undefined; });
   }
+  computers = new WorkerComputers({
+    label: options.label,
+    userId: grant.userId,
+    log,
+    // As if the server had sent it: the same folder, the same checks.
+    async saveArtifact(sessionId, filename, bytes) {
+      const transferId = `computer-${randomUUID()}`, sha256 = createHash("sha256").update(bytes).digest("hex");
+      const artifact = (command: Record<string, unknown>) => activeRuntime.dispatch({ kind: "artifact", userId: grant.userId, sessionId, command });
+      await artifact({ op: "begin", transferId, filename, size: bytes.length, sha256 });
+      for (let offset = 0; offset < bytes.length; offset += ARTIFACT_TRANSFER_CHUNK_BYTES)
+        await artifact({ op: "write", transferId, offset, base64: bytes.subarray(offset, offset + ARTIFACT_TRANSFER_CHUNK_BYTES).toString("base64") });
+      await artifact({ op: "finish", transferId, sha256 });
+    },
+  });
+  const activeComputers = computers;
+  activeComputers.start();
   async function dispatch(request: unknown) {
+    if ((request as { kind?: unknown } | null)?.kind === COMPUTER_REQUEST_KIND) return activeComputers.answer(request);
     for (let attempt = 0; ; attempt++) {
       try {
         try { return await activeRuntime.dispatch(request); } finally { if (personalActionClass(request)!=="read") stateDirty=true; }
@@ -1416,6 +1444,12 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
             commands: frontDoors ? FRONT_DOOR_UPDATE_COMMANDS : R5D_UPDATE_COMMANDS,
           });
         } else if (kind === "remove") result = await answerRemoval(input.request);
+        // The steps for a computer's screen run once: the row keeps what ran
+        // so far, and a delivery that finds it pending answers from that.
+        else if (kind === COMPUTER_REQUEST_KIND)
+          result = previous
+            ? activeComputers.interrupted(input.request, result)
+            : await activeComputers.act(input.request, receipt => { activeLedger.query("UPDATE actions SET result=? WHERE id=? AND state='pending'").run(canonicalJson(receipt), input.id); });
         else result = await dispatch(input.request);
         state = "completed";
       } catch (error) {
@@ -1642,12 +1676,12 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     // A replaced keeper changes the identity: report it at once. So does a
     // change in what publication keeps refusing, in the command and
     // terminal slots in use, which the keeper's heartbeat refreshes,
-    // and in the tools a check found; the cycle time and host load
-    // alone refresh with the regular metadata.
+    // in the tools a check found, and in the screens it reaches; the cycle
+    // time and host load alone refresh with the regular metadata.
     const publication = publicationState();
     const status = JSON.stringify([updates?.status ?? null, drain, activeRuntime.keeper.identity, publication && { ...publication, checkedAt: null }, activeRuntime.keeper.slots, tools.current() ?? null, lifeVest?.revision ?? null,
       // A change of whether it takes work is reported at once; its count of attempts goes with the next report.
-      notTakingWork && { since: notTakingWork.since, reason: notTakingWork.reason }]);
+      notTakingWork && { since: notTakingWork.since, reason: notTakingWork.reason }, activeComputers.reported()]);
     const sendMetadata = Date.now() - metadataAt > 60000 || status !== reportedStatus;
     // A stop cancels it: a poll delivers nothing that is lost when its
     // answer is not read, because the server offers every pending action and
@@ -1997,6 +2031,8 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
       commandOutput?.close();
       // Its poll loop ends now: the life vest stops expecting it to turn.
       lifeVest?.phase("stopping");
+      // Steps under way on a screen stop after the current one, and are acknowledged.
+      activeComputers.stop();
       // A user stop cancels the poll in flight and the loop's pauses at once,
       // and starts no action that has not begun: what remains to wait
       // for is what already runs and its acknowledgement, a publication cycle
@@ -2026,6 +2062,7 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
           // Whatever the relay side leaves unsettled, the keeper still ends its
           // runs and releases its lock so that the next start can take it.
           try {
+            await activeComputers.close();
             await activeRuntime.close(closeOptions.handover || closeOptions.keepRuns ? { handover: true } : {});
           } finally {
             activeLedger.close();
