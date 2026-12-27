@@ -11,6 +11,7 @@ export const BrowserAction = z.enum([
   "close_tab",
   "navigate",
   "set_viewport",
+  "emulate_media",
   "read_page",
   "screenshot",
   "move_mouse",

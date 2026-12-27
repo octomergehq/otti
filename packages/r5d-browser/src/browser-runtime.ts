@@ -5,7 +5,7 @@ import { screenshotPoint, type ScreenshotTransform } from "./screenshot-coordina
 import fs from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
-import type { BrowserContext, CDPSession, Download, ElementHandle, Locator, Page } from "playwright-core";
+import type { BrowserContext, CDPSession, Download, ElementHandle, Frame, Locator, Page } from "playwright-core";
 import { preflightBrowserInput, parseViewportInput, type BrowserViewport } from "./browser-input";
 import { BrowserUploadStore } from "./upload-store";
 import { parseUploadTarget } from "@ricsam/r5d-api/browser-upload";
@@ -17,7 +17,7 @@ import { desktopHidden, whileScreencast } from "./keep-drawing";
 import { parseNavigationExpectation, parseWaitInput } from "./browser-wait-input";
 import { waitForBrowserCondition } from "./browser-waits";
 import { observeNavigation } from "./navigation-observer";
-import { BROWSER_RECOVERY, observedActions, parseObservation } from "./browser-control-input";
+import { BROWSER_RECOVERY, MEDIA_FEATURES, observedActions, parseMediaEmulationInput, parseObservation, type MediaEmulation } from "./browser-control-input";
 import { BrowserPageEvents, HTTP_AUTH_RECOVERY, type CredentialsReveal, type HttpAuthPrompt, type PageWakeEvent, type PasskeyPrompt } from "./browser-events";
 import { HTTP_AUTH_DIALOG } from "@ricsam/r5d-api/browser-http-auth-input";
 import type { BrowserWakeEvents } from "./browser-wake-events";
@@ -175,6 +175,15 @@ const clickMade = (error: unknown) => error instanceof Error && /^\s*- click act
 const performed = (error: unknown, action: "click" | "hover") =>
   error instanceof Error && new RegExp(`^\\s*- performing ${action} action\\s*$`, "m").test(plainMessage(error));
 
+/** A URL's origin, or "" for one that has none (about:blank, a data: URL). */
+function urlOrigin(url: string): string {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return "";
+  }
+}
+
 function withTimeout<T>(operation: Promise<T>, ms: number, message = "Timed out"): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   return Promise.race([
@@ -194,6 +203,7 @@ export type BrowserAction =
   | "close_tab"
   | "navigate"
   | "set_viewport"
+  | "emulate_media"
   | "read_page"
   | "screenshot"
   | "move_mouse"
@@ -483,7 +493,10 @@ export class BrowserRuntime {
     page.on("framenavigated", (frame) => {
       const tabId = this.tabIds.get(page);
       if (tabId) this.screenshots.delete(tabId);
-      if (frame !== page.mainFrame()) return;
+      if (frame !== page.mainFrame()) {
+        this.emulateMediaInFrame(page, frame);
+        return;
+      }
       this.health.reset(page);
       this.urls.set(page, frame.url());
     });
@@ -502,7 +515,12 @@ export class BrowserRuntime {
           this.tabIds.set(page, state.tabId);
           this.pages.set(state.tabId, page);
           this.urls.set(page, page.url());
-          if (state.viewport) this.restoring.set(page, this.restoreViewport(page, state.tabId, state.viewport));
+          // A reconnect's new connection: the tab's overrides went with the old one.
+          const restores = [
+            ...(state.viewport ? [this.restoreViewport(page, state.tabId, state.viewport)] : []),
+            ...(state.media ? [this.restoreMedia(page, state.media)] : []),
+          ];
+          if (restores.length) this.restoring.set(page, Promise.all(restores).then(() => undefined));
         }),
       ).catch(() => {
         /* Closed targets are removed by the close event. */
@@ -1660,6 +1678,65 @@ export class BrowserRuntime {
     );
   }
 
+  /** Emulates `media` in the tab, in every frame of the page that has a
+   * session of its own, or ends the emulation (null). The features it does
+   * not name are not overridden: the page sees the user's own settings for
+   * them, as it does with no emulation (Playwright would emulate light mode
+   * and no preference for a feature left out, so each is passed). Chrome
+   * keeps the emulation while the session that set it stays attached:
+   * through navigations, until the client's connection ends. */
+  private async emulateMedia(page: Page, media: MediaEmulation | null): Promise<void> {
+    await page.emulateMedia({
+      colorScheme: media?.colorScheme ?? null,
+      reducedMotion: media?.reducedMotion ?? null,
+      contrast: media?.contrast ?? null,
+      forcedColors: media?.forcedColors ?? null,
+    });
+  }
+
+  /** After a reconnect, reapply a tab's emulate_media, bounded like the viewport's. */
+  private restoreMedia(page: Page, media: MediaEmulation): Promise<void> {
+    return withTimeout(this.emulateMedia(page, media), VIEWPORT_RESTORE_TIMEOUT_MS).then(
+      () => undefined,
+      () => undefined,
+    );
+  }
+
+  /** A cross-site iframe runs in a process and session of its own. Connected
+   * without Playwright's defaults, Playwright gives an iframe that attaches
+   * after emulateMedia no emulation, so an emulating tab's frame that
+   * navigates to another origin gets the tab's emulation again; a same-origin
+   * or local frame shares its parent's process and already has it. */
+  private emulateMediaInFrame(page: Page, frame: Frame): void {
+    const targetId = this.targetIds.get(page);
+    const media = targetId === undefined ? undefined : this.tabState.peek(targetId)?.media;
+    if (!media || page.isClosed()) return;
+    let origin: string;
+    try {
+      const url = new URL(frame.url());
+      if (url.protocol !== "https:" && url.protocol !== "http:") return;
+      origin = url.origin;
+    } catch {
+      return;
+    }
+    if (origin === urlOrigin(page.mainFrame().url())) return;
+    void outsideBrowserActions(() => withTimeout(this.emulateMedia(page, media), VIEWPORT_RESTORE_TIMEOUT_MS)).catch(() => undefined);
+  }
+
+  /** What the page's own matchMedia reports for the emulated features: the
+   * tab's emulation, and the user's settings for the features it leaves out. */
+  private mediaSeen(page: Page) {
+    return page.evaluate(() => {
+      const matches = (query: string) => window.matchMedia(query).matches;
+      return {
+        colorScheme: matches("(prefers-color-scheme: dark)") ? "dark" : "light",
+        reducedMotion: matches("(prefers-reduced-motion: reduce)") ? "reduce" : "no-preference",
+        contrast: matches("(prefers-contrast: more)") ? "more" : matches("(prefers-contrast: less)") ? "less" : matches("(prefers-contrast: custom)") ? "custom" : "no-preference",
+        forcedColors: matches("(forced-colors: active)") ? "active" : "none",
+      };
+    });
+  }
+
   private async setViewport(page: Page, tabId: string, viewport: BrowserViewport | null) {
     await this.overrideViewport(page, tabId, viewport);
     if (viewport) {
@@ -2208,10 +2285,14 @@ export class BrowserRuntime {
         }
         if (input.mode === "handoff" && input.preserveViewport !== true && tab.page && this.viewportSessions.has(tabId))
           await this.setViewport(tab.page, tabId, null);
+        // The user cannot end an emulation themselves: a handoff ends it, as it
+        // resets the viewport, unless the agent hands the tab over to show it.
+        const endsMedia = input.mode === "handoff" && input.preserveMedia !== true && !!state.media;
+        if (endsMedia && tab.page && !tab.page.isClosed()) await withTimeout(this.emulateMedia(tab.page, null), VIEWPORT_RESTORE_WAIT_MS).catch(() => undefined);
         const next = this.tabState.update(targetId, {
           retention: input.mode === "handoff" ? "user" : input.mode === "temporary" ? "temporary" : "retained",
           ...(input.mode === "handoff"
-            ? { ownerSessionId: undefined, ...(input.preserveViewport === true ? {} : { viewport: undefined }) }
+            ? { ownerSessionId: undefined, ...(input.preserveViewport === true ? {} : { viewport: undefined }), ...(endsMedia ? { media: undefined } : {}) }
             : {}),
         });
         return { changed: true, ...next };
@@ -2284,6 +2365,8 @@ export class BrowserRuntime {
           profiling: BrowserProfiler.capabilities(),
           secretFill: true,
           httpAuth: true,
+          // emulate_media: the features and the values each takes.
+          mediaEmulation: MEDIA_FEATURES,
         };
       }
       case "events":
@@ -2450,6 +2533,14 @@ export class BrowserRuntime {
         const result = await this.setViewport(page, tabId, viewport);
         this.tabState.update(targetId, { viewport: viewport ?? undefined });
         return result;
+      }
+      case "emulate_media": {
+        // A call replaces the tab's emulation; reset ends it.
+        const media = parseMediaEmulationInput(input);
+        await this.emulateMedia(page, media);
+        this.tabState.update(targetId, { media: media ?? undefined });
+        const pageSees = await withTimeout(this.mediaSeen(page), VIEWPORT_RESTORE_WAIT_MS).catch(() => undefined);
+        return { tabId, emulated: media ?? {}, ...(media === null ? { reset: true } : {}), ...(pageSees ? { pageSees } : {}) };
       }
       case "read_page": {
         const request = parseSnapshotInput(input);

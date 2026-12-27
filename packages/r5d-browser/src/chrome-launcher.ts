@@ -919,7 +919,7 @@ export function buildChromeLaunchArgs(
     // DestroyProfileOnBrowserClose: on macOS, closing Chrome's last window
     // leaves the process running while unloading its default Profile, so
     // DevTools' GetDefaultBrowserContext() returns null, dropping the download
-    // handler and making connectOverCDP fail on Browser.setDownloadBehavior.
+    // handler and making connecting fail on Browser.setDownloadBehavior.
     "--disable-features=PdfGetSaveDataInBlocks,DestroyProfileOnBrowserClose",
     "--no-first-run",
     "--no-default-browser-check",
@@ -1185,9 +1185,10 @@ function isConnectionTimeout(error: unknown): boolean {
 }
 
 /** Chrome returns this from `Browser.setDownloadBehavior` (without a
- * `browserContextId`) during Playwright's `connectOverCDP` when all windows
- * were closed on macOS and Chrome's `DestroyProfileOnBrowserClose` unloaded
- * the default profile so `GetDefaultBrowserContext()` returns null. */
+ * `browserContextId`), which the gate sends as the client connects and names
+ * in its error, when all windows were closed on macOS and Chrome's
+ * `DestroyProfileOnBrowserClose` unloaded the default profile so
+ * `GetDefaultBrowserContext()` returns null. */
 export function isUnloadedDefaultContextError(error: unknown): boolean {
   return (
     error instanceof Error &&
@@ -1199,18 +1200,28 @@ export function isUnloadedDefaultContextError(error: unknown): boolean {
 /** Connects Playwright through an UnresponsiveTabGate, so that no open tab
  * holds the connection, whether it stopped answering before or while the
  * client connects, and no message from Chrome ends the client. A connection
- * that still times out names the tabs it was waiting
- * for. */
+ * that still times out names the tabs it was waiting for.
+ *
+ * Without Playwright's defaults (`noDefaults`): this is the user's own
+ * Chrome, and they would emulate light mode, no motion or contrast
+ * preference and no forced colors on every page while the client is
+ * connected, whatever the user's appearance and accessibility settings say.
+ * Pages, and what agents read and screenshot of them, follow those settings
+ * instead. The gate applies the two defaults the client relies on: focus
+ * emulation, so that a tab in the background takes focus and keys, and
+ * downloads saved to Playwright's artifacts directory with their events,
+ * which Playwright's download handling reads. */
 async function connectThroughGate(
   transport: ConnectOverCDPTransport,
-  options: ConnectOverCDPOptions,
+  options: ConnectOverCDPOptions & { artifactsDir: string },
   listener?: GateListener,
 ): Promise<{ browser: Browser; gate: UnresponsiveTabGate }> {
-  // Playwright emulates focus on every page it attaches unless `noDefaults`.
-  const gate = new UnresponsiveTabGate(transport, { emulateFocus: !options.noDefaults });
+  const gate = new UnresponsiveTabGate(transport, { emulateFocus: true, downloadsPath: path.resolve(options.artifactsDir) });
   if (listener) gate.listen(listener);
   try {
-    return { browser: await chromium.connectOverCDP(gate, options), gate };
+    const browser = await chromium.connectOverCDP(gate, { ...options, noDefaults: true });
+    await gate.downloadsReady;
+    return { browser, gate };
   } catch (error) {
     const tabs = gate.blockingTabs();
     if (tabs.length && isConnectionTimeout(error)) throw new BlockedChromeConnectionError(tabs, { cause: error });
@@ -1873,7 +1884,6 @@ async function resumeStableChrome(
     const connection = await connectThroughGate(owned.transport, {
       artifactsDir: path.resolve(options.playwrightDownloadsPath),
       isLocal: true,
-      noDefaults: false,
       timeout: options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS,
     });
     browser = connection.browser;
@@ -2140,7 +2150,6 @@ async function launchPreparedChrome(
         const { browser, gate } = await connectThroughGate(ownedEndpoint.transport, {
           artifactsDir: playwrightDownloadsPath,
           isLocal: true,
-          noDefaults: false,
           timeout: startupTimeoutMs,
         });
         const context = browser.contexts()[0];

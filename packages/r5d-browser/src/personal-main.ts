@@ -1,6 +1,6 @@
 import { ARTIFACT_TRANSFER_FAST_CHUNKS_CAPABILITY, ARTIFACT_TRANSFER_LARGE_CHUNKS_CAPABILITY } from "@ricsam/r5d-api/artifact-transfer";
 import { PersonalActionLifecycle } from "@ricsam/r5d-api/personal-action-lifecycle";
-import { BROWSER_CONTROLS_CAPABILITY, BROWSER_PROFILING_CAPABILITY, BROWSER_TAB_FRONT_CAPABILITY } from "./browser-control-input";
+import { BROWSER_CONTROLS_CAPABILITY, BROWSER_MEDIA_EMULATION_CAPABILITY, BROWSER_PROFILING_CAPABILITY, BROWSER_TAB_FRONT_CAPABILITY } from "./browser-control-input";
 import { BRINGS_TABS_TO_FRONT } from "./browser-controls";
 import { BROWSER_SECRET_FILL_CAPABILITY } from "@ricsam/r5d-api/browser-secret-input";
 import { BROWSER_HTTP_AUTH_CAPABILITY, hasHttpAuthCredentials } from "@ricsam/r5d-api/browser-http-auth-input";
@@ -386,6 +386,8 @@ const BROWSER_CAPABILITIES = [
   BROWSER_DOWNLOADS_CAPABILITY,
   BROWSER_HTTP_AUTH_CAPABILITY,
   BROWSER_FORWARD_STREAM_CAPABILITY,
+  // emulate_media; a server sends it only to a client that announces it.
+  BROWSER_MEDIA_EMULATION_CAPABILITY,
   // Octomerge's names: browser_run_js's ottiCreateArtifact and the secret
   // names reserved as OTTI_. The client contract requires it.
   OTTI_NAMES_CAPABILITY,

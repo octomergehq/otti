@@ -1,14 +1,18 @@
 import fs from "node:fs";
 import { assertBrowserActionLive } from "./browser-action-deadline";
+import type { MediaEmulation } from "./browser-control-input";
 
 export type TabState = {
   tabId: string;
   ownerSessionId?: string;
   retention: "user" | "temporary" | "retained";
   viewport?: { width: number; height: number };
+  /** An agent's emulate_media, applied again after a reconnect. */
+  media?: MediaEmulation;
 };
 /** CDP target identity survives client reconnects while Chrome remains alive.
- * Persist only ownership/layout metadata, never cookies, URLs or page contents.
+ * Persist only ownership, layout and media emulation metadata, never cookies,
+ * URLs or page contents.
  * Keyed by target ID, which the browser process reports without the page's
  * renderer, so a tab stuck in a script still has its identity. */
 export class BrowserTabState {

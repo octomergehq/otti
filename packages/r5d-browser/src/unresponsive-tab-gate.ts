@@ -71,9 +71,18 @@ type Attachment = {
 type Initializing = { sessionId: string; tab: GatedTab; waiting: Map<number, number> };
 
 export type UnresponsiveTabGateOptions = {
-  /** Apply Playwright's focus emulation before the probe. Playwright enables
-   * it for every page it attaches unless it connects with `noDefaults`. */
+  /** Apply Playwright's focus emulation to every page as it attaches, so that
+   * a tab in the background takes focus and keys as one in front does. The
+   * client connects with `noDefaults`, and Playwright then leaves it to the
+   * gate. For a tab that was already open it comes before the probe. */
   emulateFocus?: boolean;
+  /** Save downloads in this directory, with download events on Playwright's
+   * own session (`Browser.setDownloadBehavior`, as Playwright does without
+   * `noDefaults`): Playwright's artifacts directory, where it looks for a
+   * download's file. Chrome sends download events only to the session that
+   * turned them on, so it is the gate's, on Playwright's connection, and not
+   * a CDP session of the client's own. */
+  downloadsPath?: string;
 };
 
 function describeTab(targetInfo: TargetInfo | undefined): GatedTab {
@@ -107,16 +116,21 @@ function pageAttachment(message: Message): { sessionId: string; tab: GatedTab } 
  * created later wait for the debugger before running any script; they pass
  * at once.
  *
- * Attaching can make a tab stop answering too: Playwright's focus
- * emulation gives the page's focused element a `focus` event, and a handler
- * may run for a long time. With `emulateFocus` the gate applies that emulation
- * itself, before the probe, so such a tab is withheld rather than stalling
- * the connection, and Playwright's own request later changes nothing. Any
+ * Attaching can make a tab stop answering too: focus emulation gives the
+ * page's focused element a `focus` event, and a handler may run for a long
+ * time. With `emulateFocus` the gate applies that emulation before the
+ * probe, so such a tab is withheld rather than stalling the connection. Any
  * other tab that stops answering while Playwright connects (a request on its
  * page session unanswered for ATTACH_PROBE_MS) leaves the connection: the gate
  * detaches its session, which Playwright takes as the tab closing, and
  * attaches to the tab again, so it is probed and withheld like any tab that
  * does not answer. `settle()` ends this watch once connecting has finished.
+ *
+ * Playwright connects without its defaults: it would emulate light mode, no
+ * motion or contrast preference and no forced colors on every page of the
+ * user's own Chrome. The gate applies the two defaults the client relies on
+ * instead: focus emulation on every page (`emulateFocus`) and download
+ * events (`downloadsPath`).
  *
  * No message from Chrome ends the client. Playwright handles each
  * message in an async function, so what it throws becomes a rejected promise,
@@ -156,6 +170,9 @@ export class UnresponsiveTabGate implements ConnectOverCDPTransport {
   private readonly crashedSessions = new Set<string>();
   private listener: GateListener | undefined;
   private readonly earlyReports: Array<(listener: GateListener) => void> = [];
+  /** Settles once Chrome answered the gate's download setup (`downloadsPath`). */
+  readonly downloadsReady: Promise<void>;
+  private downloadsClosed?: (error: Error) => void;
 
   constructor(
     private readonly inner: ConnectOverCDPTransport,
@@ -173,8 +190,27 @@ export class UnresponsiveTabGate implements ConnectOverCDPTransport {
       for (const timer of this.timers) clearTimeout(timer);
       this.timers.clear();
       this.settle();
+      this.downloadsClosed?.(new Error("The connection to Chrome closed before it set up downloads."));
       this.onclose?.(reason);
     };
+    const downloadPath = options.downloadsPath;
+    // Before any request of Playwright's: Chrome answers a session's requests
+    // in order, so connecting has its answer before Playwright's.
+    this.downloadsReady =
+      downloadPath === undefined
+        ? Promise.resolve()
+        : new Promise<void>((resolve, reject) => {
+            this.downloadsClosed = reject;
+            const sent = this.request({ method: "Browser.setDownloadBehavior", params: { behavior: "allowAndName", downloadPath, eventsEnabled: true } }, (answer) => {
+              this.downloadsClosed = undefined;
+              // It names the request: a Chrome that unloaded its profile is recognized by that (isUnloadedDefaultContextError).
+              if (answer.error) reject(new Error(`Chrome refused to save downloads in ${downloadPath} (Browser.setDownloadBehavior: ${JSON.stringify(answer.error).slice(0, 300)}).`));
+              else resolve();
+            });
+            if (!sent) reject(new Error("The connection to Chrome closed before it set up downloads."));
+          });
+    // Awaited by whoever connects; a connection that fails first must not leave it unhandled.
+    this.downloadsReady.catch(() => undefined);
   }
 
   send(message: object): void {
@@ -260,6 +296,10 @@ export class UnresponsiveTabGate implements ConnectOverCDPTransport {
         this.hold(message, attached);
         return;
       }
+      // A new tab waits for the debugger, so none of its scripts run yet. Its
+      // focus emulation goes ahead of Playwright's requests, which Chrome
+      // runs in order.
+      if (this.options.emulateFocus) this.request({ sessionId, method: "Emulation.setFocusEmulationEnabled", params: { enabled: true } });
     }
     const detachedSession = message.params?.sessionId;
     if (!message.sessionId && message.method === "Target.detachedFromTarget" && typeof detachedSession === "string") {

@@ -12,6 +12,43 @@ export const PROFILE_INPUT_LIMITS = { minDurationMs: 1_000, maxDurationMs: 300_0
 export const BROWSER_TAB_FRONT_CAPABILITY = "browser-tab-front.v1";
 export const hasBrowserTabFront = (metadata: Record<string, unknown>) =>
   Array.isArray(metadata.capabilities) && metadata.capabilities.includes(BROWSER_TAB_FRONT_CAPABILITY);
+/** `emulate_media`: one tab's color scheme, reduced motion, contrast and
+ * forced colors, whatever the user's own settings are. */
+export const BROWSER_MEDIA_EMULATION_CAPABILITY = "browser-media-emulation.v1";
+export const hasBrowserMediaEmulation = (metadata: Record<string, unknown>) =>
+  Array.isArray(metadata.capabilities) && metadata.capabilities.includes(BROWSER_MEDIA_EMULATION_CAPABILITY);
+/** The media features `emulate_media` emulates, and the values each takes:
+ * the CSS media features prefers-color-scheme, prefers-reduced-motion,
+ * prefers-contrast and forced-colors, as Playwright's `page.emulateMedia`
+ * takes them. */
+export const MEDIA_FEATURES = {
+  colorScheme: ["light", "dark"],
+  reducedMotion: ["reduce", "no-preference"],
+  contrast: ["more", "no-preference"],
+  forcedColors: ["active", "none"],
+} as const;
+export type MediaFeature = keyof typeof MEDIA_FEATURES;
+/** A tab's emulation: the features it names; the others follow the user's settings. */
+export type MediaEmulation = { [Feature in MediaFeature]?: (typeof MEDIA_FEATURES)[Feature][number] };
+
+/** The emulation an `emulate_media` input asks for, or null for `reset: true`.
+ * Call after normalizeBrowserInput, so that unused (null) features are gone. */
+export function parseMediaEmulationInput(input: Readonly<Record<string, unknown>>): MediaEmulation | null {
+  if (input.reset !== undefined && typeof input.reset !== "boolean") throw new Error("emulate_media reset must be a boolean.");
+  const named = (Object.keys(MEDIA_FEATURES) as MediaFeature[]).filter((feature) => input[feature] !== undefined);
+  if (input.reset === true) {
+    if (named.length) throw new Error("emulate_media takes features or reset: true, not both.");
+    return null;
+  }
+  if (!named.length) throw new Error("emulate_media requires at least one of colorScheme, reducedMotion, contrast and forcedColors, or reset: true.");
+  const media: Record<string, string> = {};
+  for (const feature of named) {
+    const values: readonly string[] = MEDIA_FEATURES[feature];
+    if (typeof input[feature] !== "string" || !values.includes(input[feature])) throw new Error(`${feature} must be ${values.join(" or ")}.`);
+    media[feature] = input[feature];
+  }
+  return media as MediaEmulation;
+}
 
 // Shared by the server preflight and the local executor. No browser/Node imports.
 export const observedActions = new Set([
@@ -118,7 +155,12 @@ export function validateControlInput(action: string, input: Record<string, unkno
   }
   if (action === "history") choice("direction", ["back", "forward", "reload"]);
   if (action === "present") choice("mode", ["focus", "show", "hide", "front"]);
-  if (action === "tab_lifecycle") choice("mode", ["retain", "temporary", "handoff", "cleanup"]);
+  if (action === "tab_lifecycle") {
+    choice("mode", ["retain", "temporary", "handoff", "cleanup"]);
+    for (const name of ["preserveViewport", "preserveMedia"])
+      if (input[name] !== undefined && typeof input[name] !== "boolean") throw new Error(`${name} must be a boolean.`);
+  }
+  if (action === "emulate_media") parseMediaEmulationInput(input);
   if (action === "handle_dialog") {
     string("dialogId", 100);
     choice("decision", ["accept", "dismiss"]);
