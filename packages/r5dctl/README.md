@@ -380,9 +380,10 @@ otti workspace recover-hydration --worker <label> --transaction <id> --confirm
   in the other workers' and publishes each checkout's history. Workers synchronize by themselves within seconds of a
   change.
 - **`workspace reset`** deletes every project checkout on the worker and copies it afresh from the server, like `rm -rf`
-  followed by a fresh copy. Unpublished changes and ignored files such as `node_modules/` and `.env` are deleted, and no
-  backup is kept. Stop the commands running in those checkouts first. The result lists each checkout's discarded
-  changed and untracked files.
+  followed by a fresh copy. What the server has comes back as it is, whatever its name. Changes not published yet and
+  what the worker never synchronizes (what the project's ignore files exclude, such as an ignored `node_modules/` or
+  `.env`, and submodules) are deleted, and no backup is kept. Stop the commands running in those checkouts first. The
+  result lists what was deleted.
 - **`workspace recover-hydration`** keeps a checkout's current files and the interrupted hydration's records, then sets
   the checkout up again from the previous recorded state. `workspace status` prints the command, with its transaction,
   for a checkout that needs it. Stop the worker's commands in that checkout first.

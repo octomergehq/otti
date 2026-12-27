@@ -614,7 +614,7 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
     section: "workspace",
     usage: "workspace reset [--worker <label>] --confirm",
     description:
-      "Delete every project checkout on the worker (each branch with a conversation there) and copy it afresh from the server, like rm -rf followed by a fresh copy. Unpublished changes and ignored files such as node_modules/ and .env are deleted, and no backup is kept. Stop the commands running in those checkouts first.",
+      "Delete every project checkout on the worker (each branch with a conversation there) and copy it afresh from the server, like rm -rf followed by a fresh copy. What the server has comes back as it is, whatever its name; changes not published yet and what the worker never synchronizes (what the project's ignore rules exclude) are deleted, and no backup is kept. The result lists what was deleted. Stop the commands running in those checkouts first.",
   },
   { section: "projects", usage: "get projects [--archived|--all]", description: "List projects you can access: live ones, the archived ones alone (--archived), or both (--all)." },
   {
@@ -5260,7 +5260,7 @@ function parseWorkspaceWorkerArgs(args: string[], options: { allowConfirm?: bool
   }
   if (options.allowConfirm && !confirmed)
     throw new CliValidationError(
-      "workspace reset deletes every project checkout on the worker (each branch with a conversation there), like rm -rf, and copies it afresh from the server: unpublished changes and ignored files such as node_modules/ and .env are deleted, and no backup is kept. Add --confirm to reset.",
+      "workspace reset deletes every project checkout on the worker (each branch with a conversation there), like rm -rf, and copies it afresh from the server: what the server has comes back as it is, whatever its name, but changes not published yet and what the worker never synchronizes (what the project's ignore rules exclude, such as an ignored node_modules/ or .env) are deleted, and no backup is kept. Add --confirm to reset.",
     );
   return { ...(worker ? { worker } : {}), ...(confirmed ? { confirmed: true } : {}) };
 }
@@ -6322,14 +6322,71 @@ export function renderBranchList(branches: R5dctlBranch[]): string {
   return `${lines.join("\n")}\n`;
 }
 
-export function renderWorkspaceSync(result: R5dctlWorkspaceSyncResult): string {
+export function renderWorkspaceSync(result: R5dctlWorkspaceSyncResult, options: { reset?: boolean } = {}): string {
   const head = result.publishedHead ?? result.localHead ?? result.startingHead ?? null;
   // The version is the snapshot the worker reached.
   const version = head?.startsWith("snapshot:") ? `snapshot ${head.slice("snapshot:".length)}` : "no snapshot";
   const accountWorkspaces = result.affectedSessionIds?.length ? `\nAccount workspaces changed: ${result.affectedSessionIds.join(", ")}` : "";
-  const discarded = result.discardedPaths.length > 0 ? `\nDiscarded paths: ${result.discardedPaths.join(", ")}` : "";
+  const discarded = options.reset ? renderResetLosses(result) : result.discardedPaths.length > 0 ? `\nDiscarded paths: ${result.discardedPaths.join(", ")}` : "";
   const error = result.error ? `\nError: ${result.error}` : "";
+  // A reset reaches no snapshot of its own, and its checkouts' diff sizes
+  // say nothing of what it deleted: it says what it did and lost.
+  if (options.reset) return `Workspace reset ${result.outcome === "failed" ? "failed" : "done"} on ${result.workerLabel}.${accountWorkspaces}${discarded}${error}\n`;
   return `Workspace sync ${result.outcome} on ${result.workerLabel}; ${version}; ${result.diffSizeBytes} bytes.${accountWorkspaces}${discarded}${error}\n`;
+}
+
+/** Directories a package manager fills, whose deletion asks for a reinstall. */
+const PACKAGE_DIRECTORIES = new Set(["node_modules", ".venv", "venv", ".pnpm-store", ".yarn"]);
+const resetBytes = (bytes: number) =>
+  bytes < 1024 ? `${bytes} byte${bytes === 1 ? "" : "s"}` : bytes < 1024 ** 2 ? `${(bytes / 1024).toFixed(1)} KiB` : bytes < 1024 ** 3 ? `${(bytes / 1024 ** 2).toFixed(1)} MiB` : `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
+const baseName = (file: string) => file.replace(/\/$/, "").split("/").pop() ?? file;
+
+/** What a reset did to a checkout nobody says more about. */
+const RESET_IN_GENERAL = "what the server had came back as it was, whatever its name; changes it did not have yet and what the project's ignore rules exclude are gone";
+
+/** What a user's reset deleted on the worker: the server's `resetLosses`, or
+ * that nothing was lost. A server before that report sends none: its
+ * `discardedPaths` are what the checkouts had changed or untracked, most of
+ * which came back. */
+export function renderResetLosses(result: R5dctlWorkspaceSyncResult): string {
+  if (!result.resetLosses) {
+    const changed = result.discardedPaths.length > 0 ? `\nChanged or untracked before the reset: ${result.discardedPaths.join(", ")}` : "";
+    return `${changed}\nThe server did not say what the reset deleted. Each checkout was deleted and copied afresh from the server: ${RESET_IN_GENERAL}.`;
+  }
+  const lines = resetLossLines(result.resetLosses, { everyCheckout: true });
+  if (!lines.length) lines.push("Nothing was lost: each checkout held only what the server has, and it came back as it was.");
+  return lines.map((line) => `\n${line}`).join("");
+}
+
+/** A line for each kind of thing a reset deleted, and the closing advice only
+ * for what is gone; none when nothing was lost. `everyCheckout`: it reset
+ * them all, so whatever no line names came back. */
+function resetLossLines(losses: NonNullable<R5dctlWorkspaceSyncResult["resetLosses"]>, options: { everyCheckout: boolean }): string[] {
+  const lines: string[] = [];
+  const gone = losses.unsynchronized;
+  if (gone.length)
+    lines.push(`Deleted for good, never synchronized (the project's ignore rules exclude it, or a submodule): ${gone
+      .map((item) => `${item.path} (${item.directory ? `${item.files} file${item.files === 1 ? "" : "s"}, ` : ""}${resetBytes(item.bytes)})`)
+      .join(", ")}`);
+  const changes = (change: "added" | "modified" | "deleted") => losses.unpublished.filter((item) => item.change === change).map((item) => item.path);
+  const added = changes("added"), modified = changes("modified"), deleted = changes("deleted");
+  if (added.length) lines.push(`Not published yet, deleted for good: ${added.join(", ")}`);
+  if (modified.length) lines.push(`Changed but not published yet, back as the server has it: ${modified.join(", ")}`);
+  if (deleted.length) lines.push(`Deleted but not published yet, back as the server has it: ${deleted.join(", ")}`);
+  if (losses.omitted) lines.push(`… and ${losses.omitted} more path${losses.omitted === 1 ? "" : "s"} not listed.`);
+  if (losses.unreported.length) {
+    lines.push(`The worker did not say what the reset deleted in ${losses.unreported.map((item) => item.worktree).join(", ")} (an older worker, or a reset that stopped part way and was finished later). There, ${RESET_IN_GENERAL}.`);
+    const changed = losses.unreported.flatMap((item) => item.changedPaths);
+    if (changed.length) lines.push(`Changed or untracked there before the reset: ${changed.join(", ")}`);
+  }
+  const known = gone.length + losses.unpublished.length + (losses.omitted ?? 0);
+  if (options.everyCheckout && known) lines.push("Everything else came back as the server has it, whatever its name.");
+  // The advice only for what the reset deleted.
+  const packages = gone.filter((item) => item.directory && PACKAGE_DIRECTORIES.has(baseName(item.path)));
+  if (packages.length) lines.push(`${packages.map((item) => item.path).join(", ")} ${packages.length === 1 ? "is" : "are"} gone: reinstall dependencies before running ${packages.length === 1 ? "that project" : "those projects"} again.`);
+  const environment = gone.filter((item) => !item.directory && /^\.env(\..+)?$/.test(baseName(item.path)));
+  if (environment.length) lines.push(`${environment.map((item) => item.path).join(", ")} ${environment.length === 1 ? "is" : "are"} gone: create ${environment.length === 1 ? "it" : "them"} again if a project needs ${environment.length === 1 ? "it" : "them"}.`);
+  return lines;
 }
 
 const WORKER_OPERATION_LABELS: Record<R5dctlWorkerOperationKind, string> = {
@@ -6561,6 +6618,9 @@ export async function runWorkspaceOperation(
   if (operation.status === "failed") {
     const failedWorktrees = renderWorkerOperationFailures(operation);
     if (failedWorktrees) options.diagnostics?.(failedWorktrees);
+    // A reset that failed for one checkout still reset the others.
+    const deleted = operation.result?.resetLosses ? resetLossLines(operation.result.resetLosses, { everyCheckout: false }) : [];
+    if (deleted.length) options.diagnostics?.(`In the checkouts that were reset:\n${deleted.join("\n")}\n`);
     throw new Error(operation.error?.message || operation.result?.error || operation.message || `The ${label} ${operation.id} failed`);
   }
   if (!operation.result) throw new Error(`The ${label} ${operation.id} finished without a summary; ${workspaceStatusHint()}.`);
@@ -6593,9 +6653,7 @@ export async function runWorkspaceOperationCommand(
       ...(json ? {} : { progress: writeErr }),
       diagnostics: writeErr,
     });
-    writeDataOutput(json, result, renderWorkspaceSync(result));
-    if (!json && request.action === "reset")
-      writeErr("The checkouts reset above (each branch with a conversation on this worker) were deleted and copied afresh from the server: their unpublished changes and ignored files such as node_modules/ and .env are gone. Reinstall dependencies before running a project again.\n");
+    writeDataOutput(json, result, renderWorkspaceSync(result, { reset: request.action === "reset" }));
   } catch (error) {
     if (error instanceof CliCancellationError && controller.signal.aborted) {
       throw new CliCancellationError(error.message, "user");

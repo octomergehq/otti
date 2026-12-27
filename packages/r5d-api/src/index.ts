@@ -1964,8 +1964,27 @@ export type R5dctlWorkspaceSyncResult = {
   conflictPaths?: string[];
   conflictSnapshotRefs?: { local: string; remote: string };
   verifiedAncestorHeads?: string[];
+  /** A reset: the paths it is known to have deleted on the worker (what
+   * `resetLosses` lists); what the server had came back as it was. */
   discardedPaths: string[];
+  /** A reset deleted something local, or, on a worker that did not say what
+   * it deleted (`resetLosses.unreported`), may have. */
   localChangesDiscarded: boolean;
+  /** A user's reset: what it deleted on the worker (earlier servers don't
+   * say), each path `<project>/<branch>/<path>` (a directory ends in `/`).
+   * `unpublished`: changes no cycle had published yet (`added`: deleted for
+   * good; `modified`, `deleted`: the server's version is back);
+   * `unsynchronized`: what the worker never synchronizes (what the
+   * project's ignore rules exclude, submodules), deleted for good;
+   * `unreported`: worktrees whose worker did not say (one before this
+   * report, or a reset that stopped part way and was finished later), with
+   * what their checkout had changed or untracked before it. */
+  resetLosses?: {
+    unpublished: Array<{ path: string; change: "added" | "modified" | "deleted"; bytes?: number }>;
+    unsynchronized: Array<{ path: string; directory: boolean; files: number; bytes: number; reason: "ignored" | "submodule" | "gitfile" | "other" }>;
+    omitted?: number;
+    unreported: Array<{ worktree: string; changedPaths: string[] }>;
+  };
   dirtyGeneration?: number;
   telemetry?: {
     totalMs: number;

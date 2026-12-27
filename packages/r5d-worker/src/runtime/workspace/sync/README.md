@@ -1033,8 +1033,13 @@ deletes it whole, writes it again from the current snapshot
 the files itself, before the checkout is installed again), installs the
 checkout around it and thaws it; the checkout's stat entries and conflicts
 are cleared. Its log names the files written and those left alone (out of
-this worker's scope). An interrupted reset stays frozen (`reset_unfinished`)
-until it is finished, so what it deleted is never published as deleted.
+this worker's scope). Before it deletes anything, `resetLosses` reads the
+frozen directory as a cycle would and compares it with the snapshot, so that
+the reset's receipt says what it lost: changes no cycle published yet, and
+what this worker never synchronizes there. An interrupted reset stays frozen
+(`reset_unfinished`) until it is finished, so what it deleted is never
+published as deleted; the attempt that finishes it has nothing left to
+compare, and its receipt says nothing of the losses.
 Hydration recovery (a retained reset) does the same, restoring the files
 before its block clears. Neither runs for a checkout whose directory the
 current snapshot does not list (the server has not written the branch's

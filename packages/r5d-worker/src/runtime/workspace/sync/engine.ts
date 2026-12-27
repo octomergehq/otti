@@ -227,6 +227,23 @@ export type PublishedChange = { path: string; status: "added" | "modified" | "de
  * `.gitignore` among them (up to PUBLISHED_IGNORE_FILES_MAX). */
 export type PublishedChanges = { total: number; changes: PublishedChange[]; ignoreFiles: PublishedChange[] };
 export type SyncOutcome = { sequence: number; published: boolean; publishedChanges?: PublishedChanges };
+/** What a reset of a checkout loses on this worker (`resetLosses`), paths
+ * relative to the checkout. `unpublished`: where the disk differs from the
+ * snapshot the reset installs, changes no cycle published yet (`added`: only
+ * the disk has it, deleted for good; `modified`: the snapshot's version
+ * comes back; `deleted`: the disk lacks it, the snapshot's version comes
+ * back). `unsynchronized`: what this worker never synchronizes there (what
+ * the project's ignore rules exclude, a submodule, a gitfile), each by the
+ * outermost path that excludes it, deleted for good. `omitted` counts the
+ * entries past RESET_LOSSES_MAX of either list. */
+export type ResetLosses = {
+  unpublished: Array<{ path: string; change: "added" | "modified" | "deleted"; bytes?: number }>;
+  unsynchronized: Array<{ path: string; directory: boolean; files: number; bytes: number; reason: "ignored" | "submodule" | "gitfile" | "other" }>;
+  omitted?: number;
+};
+const RESET_LOSSES_MAX = 500;
+/** The entries an unsynchronized directory is counted to at most. */
+const RESET_LOSSES_COUNT_MAX = 200_000;
 /** A stat scan that stands in for watching (`scheduleStandInScan`), as its
  * cycle measured it: the directories it scanned whole (`""`: the whole
  * workspace), how long building ours took, whether it found changes beneath
@@ -3345,6 +3362,121 @@ export class WorkspaceSync {
     // once the checkout is installed again (`updateCheckouts`, its new Git
     // directory). Until then its lfs paths follow the snapshot's attributes.
     this.saveProvidedRecords(directory, null);
+  }
+  /**
+   * What a reset of `directory` (a checkout the caller froze for it) loses
+   * on this worker, read before it deletes anything. The reset writes the
+   * directory again as the current snapshot holds it (`restoreDirectory`),
+   * whatever the files' names, so it loses where the disk differs from that
+   * snapshot (changes no cycle published yet) and what this worker never
+   * synchronizes there. Nothing is changed: the disk is read as a cycle
+   * would (the stat cache spares unchanged files), and what it hashes is
+   * left to the collection of unreferenced objects.
+   */
+  async resetLosses(directory: string): Promise<ResetLosses> {
+    return this.exclusive(async () => {
+      await this.initialize();
+      const S = await this.readSnapshot(this.state.base() ?? EMPTY_BASE);
+      const base = this.state.base() ?? EMPTY_BASE;
+      await this.fetchSnapshot(S, base);
+      let omitted = 0;
+      const unsynchronized = await this.unsynchronizedBeneath(directory);
+      if (unsynchronized.length > RESET_LOSSES_MAX) omitted += unsynchronized.splice(RESET_LOSSES_MAX).length;
+      const keep = (file: string) => !!S.checkouts[file];
+      const ours = await buildOurs({
+        caseInsensitive: this.options.caseInsensitive,
+        store: this.objects, workspaceRoot: this.options.workspaceRoot, previous: this.state.meta("oursRoot") ?? base.root,
+        stat: (file) => this.state.stat(file), source: this.disk(), paths: [], scans: [directory],
+        // The directory is frozen for the reset: its own mask keeps nothing out here.
+        excluded: (file) => this.isMasked(file, directory) || shadowedBy(this.caseShadowed, file), keepEmpty: keep,
+      });
+      const tree = (entry: PathEntry | null) => (entry && isDirectoryMode(entry.mode) ? entry.id : null);
+      const disk = tree(await entryAt(this.objects, ours.root, directory));
+      const theirs = tree(S.root ? await entryAt(this.objects, S.root, directory) : null);
+      // A path no publication can carry (its name breaks the path rules, or
+      // the worker cannot read it) is never synchronized either.
+      for (const problem of ours.problems) {
+        if (!within(problem.path, directory) || problem.path === directory) continue;
+        const relative = problem.path.slice(directory.length + 1);
+        if (unsynchronized.some((item) => within(relative, item.path))) continue;
+        const stat = await fs.lstat(path.join(this.options.workspaceRoot, problem.path)).catch(() => null);
+        if (unsynchronized.length >= RESET_LOSSES_MAX) omitted++;
+        else unsynchronized.push({ path: relative, directory: !!stat?.isDirectory(), files: 1, bytes: stat?.isFile() ? stat.size : 0, reason: "other" });
+      }
+      // What this worker never synchronizes is deleted whatever the snapshot
+      // holds there: nothing of it comes back.
+      const gone = unsynchronized.map((item) => item.path);
+      const unpublished: ResetLosses["unpublished"] = [];
+      await diffTrees(this.objects, theirs, disk, async (file, server, local) => {
+        if (gone.some((path) => within(file, path))) return;
+        if (unpublished.length >= RESET_LOSSES_MAX) {
+          omitted++;
+          return;
+        }
+        const full = `${directory}/${file}`;
+        const bytes = local ? (ours.files.get(full)?.size ?? ours.stats.get(full)?.size ?? this.state.stat(full)?.size) : undefined;
+        unpublished.push({ path: file, change: !local ? "deleted" : server ? "modified" : "added", ...(bytes !== undefined ? { bytes } : {}) });
+      });
+      return { unpublished, unsynchronized, ...(omitted ? { omitted } : {}) };
+    });
+  }
+  /** What this worker never synchronizes beneath `directory` (a checkout),
+   * relative to it: each path an exclusion names (an ignored directory
+   * holding tracked files is named once for its untracked ones), with what
+   * it holds on disk. The checkout's own `.git` and the engine's temporary
+   * files are left out: the reset installs the one, and the other is no
+   * one's. */
+  private async unsynchronizedBeneath(directory: string): Promise<ResetLosses["unsynchronized"]> {
+    const inclusion = this.options.inclusion;
+    const root = this.options.workspaceRoot;
+    const groups = new Map<string, ResetLosses["unsynchronized"][number]>();
+    const start = await inclusion.directory(directory, { fresh: true });
+    if ("kind" in start) return [];
+    const measure = async (absolute: string): Promise<{ files: number; bytes: number }> => {
+      let files = 0, bytes = 0, seen = 0;
+      const pending = [absolute];
+      while (pending.length && seen < RESET_LOSSES_COUNT_MAX) {
+        const current = pending.pop()!;
+        const entries = await fs.readdir(current, { withFileTypes: true }).catch(() => []);
+        for (const entry of entries) {
+          seen++;
+          const at = path.join(current, entry.name);
+          if (entry.isDirectory()) pending.push(at);
+          else {
+            files++;
+            bytes += (await fs.lstat(at).catch(() => null))?.size ?? 0;
+          }
+        }
+      }
+      return { files, bytes };
+    };
+    const visit = async (state: Awaited<ReturnType<Inclusion["enter"]>>): Promise<void> => {
+      const entries = await fs.readdir(path.join(root, state.path), { withFileTypes: true }).catch(() => []);
+      for (const entry of entries) {
+        const isDirectory = entry.isDirectory();
+        const child = inclusion.child(state, entry.name);
+        const decided = inclusion.classify(state, child, isDirectory);
+        if (decided.decision !== "excluded") {
+          if (isDirectory) await visit(await inclusion.enter(state, child, decided));
+          continue;
+        }
+        const reason = decided.reason;
+        if (!reason || reason.kind === "checkout-git" || reason.kind === "temporary") continue;
+        // An untracked path in an ignored directory that holds tracked files
+        // is excluded by that directory's rule: it is named once.
+        const at = within(reason.path, directory) && reason.path !== directory ? reason.path : child.path;
+        const relative = at.slice(directory.length + 1);
+        const group = groups.get(relative) ?? { path: relative, directory: at !== child.path || isDirectory, files: 0, bytes: 0,
+          reason: reason.kind === "ignored" || reason.kind === "submodule" || reason.kind === "gitfile" ? reason.kind : "other" as const };
+        const absolute = path.join(root, child.path);
+        const counted = isDirectory ? await measure(absolute) : { files: 1, bytes: (await fs.lstat(absolute).catch(() => null))?.size ?? 0 };
+        group.files += counted.files;
+        group.bytes += counted.bytes;
+        groups.set(relative, group);
+      }
+    };
+    await visit(start);
+    return [...groups.values()].sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0));
   }
   /**
    * The blob id of `file` (workspace-relative) as the disk holds it now,

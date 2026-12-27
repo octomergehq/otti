@@ -41,7 +41,7 @@ import { searchDirectoryTree, type WorkspaceSearch, type WorkspaceSearchResult }
 import { AgentDirectoryList, AgentFileRead, agentFileError, agentTreePath, listAgentDirectory, readAgentFile } from "./agent-files";
 import { WorkspaceStorageClient } from "./storage-client";
 import { refusedBeforeAdmission, SHORT_PLATFORM_FAILURES, shortFailureRetryDelay } from "./storage-refusals";
-import type { KeepAsideOutcome, KeptAsideTarget, SyncCheckout, WorkspaceSync } from "./sync/engine";
+import type { KeepAsideOutcome, KeptAsideTarget, ResetLosses, SyncCheckout, WorkspaceSync } from "./sync/engine";
 import { isKeptAsideEntry, KEPT_AFTER_RESTORE_DIRECTORY } from "./sync/format";
 import {
   completeTree,
@@ -2455,9 +2455,11 @@ export class WorkspaceAuthority {
    *
    * - `retain: false` is a user's reset (`r5dctl workspace reset`,
    *   `r5d-worker start --initial-sync reset`). It is destructive on purpose,
-   *   like `rm -rf` on the checkout followed by a fresh copy: changes the
-   *   server does not have and ignored files such as `node_modules/` and
-   *   `.env` are deleted, and nothing of the old checkout is kept.
+   *   like `rm -rf` on the checkout followed by a fresh copy of what the
+   *   server has, whatever the files' names: changes the server does not
+   *   have yet and what the worker never synchronizes (what the project's
+   *   ignore rules exclude, submodules) are deleted, and nothing of the old
+   *   checkout is kept. Its receipt says what it lost (`losses`).
    * - `retain: true` is hydration recovery (`r5dctl workspace
    *   recover-hydration`). It keeps the complete old tree under
    *   `reset-retained-<id>/source` with a `recovery.json` first. */
@@ -2597,7 +2599,7 @@ export class WorkspaceAuthority {
    * block, naming what stopped it, for the next attempt. `id` is the receipt
    * of the reset this attempt carries out; without one it finishes the reset
    * an earlier attempt began. */
-  private async resetCheckoutIdle(b: Bench, identity: WorkspaceIdentity, id?: string): Promise<{ head: string }> {
+  private async resetCheckoutIdle(b: Bench, identity: WorkspaceIdentity, id?: string): Promise<{ head: string; losses?: ResetLosses }> {
     // The reset an earlier attempt began and this one finishes.
     const earlier = b.state.blocked?.code === RESET_UNFINISHED_CODE ? b.state.blocked.operationId : undefined;
     const operationId = id ?? earlier;
@@ -2614,7 +2616,11 @@ export class WorkspaceAuthority {
       thaw?.();
     }
   }
-  private async resetCheckoutFrozen(b: Bench, identity: WorkspaceIdentity, operationId: string | undefined, earlier: string | undefined, id?: string): Promise<{ head: string }> {
+  private async resetCheckoutFrozen(b: Bench, identity: WorkspaceIdentity, operationId: string | undefined, earlier: string | undefined, id?: string): Promise<{ head: string; losses?: ResetLosses }> {
+    // What the reset loses, read before anything is deleted, by the attempt
+    // that deletes it: after an earlier attempt that began deleting the
+    // checkout, nothing is left to compare. Its receipt reports it.
+    const losses = b.state.blocked?.code === RESET_UNFINISHED_CODE ? undefined : await this.resetLosses(b);
     // A failure before the commit point is saved has deleted nothing.
     await this.markResetUnfinished(b, operationId);
     let head: string;
@@ -2651,7 +2657,19 @@ export class WorkspaceAuthority {
     // it that comes again returns this result rather than resetting again.
     // Should that record fail, such a request only resets once more.
     if (earlier && earlier !== id) await this.completePendingReceipt(b, earlier, { head, reset: true, retained: false }).catch(() => undefined);
-    return { head };
+    return { head, ...(losses ? { losses } : {}) };
+  }
+  /** What a reset of the checkout loses (`WorkspaceSync.resetLosses`), on
+   * the account workspace; undefined elsewhere, or when it cannot be read:
+   * the reset goes ahead, and its receipt says nothing of it. */
+  private async resetLosses(b: Bench): Promise<ResetLosses | undefined> {
+    const root = this.inWorkspace(b) ? this.workspaceRelative(b) : null;
+    if (!root) return undefined;
+    try {
+      return await this.engine().resetLosses(root);
+    } catch {
+      return undefined;
+    }
   }
   /** Records a product action that another attempt carried out as completed,
    * when its receipt is still pending. */
