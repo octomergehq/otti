@@ -178,9 +178,10 @@ const unreadableRun = () =>
  *
  * `run_not_found` is a definite answer (nothing was sent, the run is listed
  * as unknown), so it is given only when every generation said so. While an
- * earlier generation cannot be asked (its keeper has not taken this
- * process's authority yet, as just after a start, or it is not open), the
- * answer is `executor_unavailable` instead: nothing was sent, try again. When
+ * earlier generation cannot be asked (its keeper has not taken the worker's
+ * current authority yet, as just after a start or the server's switch to
+ * another release, or it is not open), the answer is `executor_unavailable`
+ * instead: nothing was sent, try again. When
  * only generations whose keeper ends as it starts could not be asked, it is
  * `run_unreadable`, definitely: asking again soon changes nothing.
  */

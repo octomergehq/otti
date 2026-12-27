@@ -74,6 +74,10 @@ type Generation = {
   keeper: PersonalKeeper;
   client: HostExecutorClient | null;
   hello: string | null;
+  /** The authority its keeper took last. Requests carry the worker's current
+   * one, which an earlier generation takes a moment after the current one
+   * (`authorizedClient`). */
+  authority: string | null;
   renewal: Promise<void> | null;
   nextGrant: PersonalWorkerGrant | null;
   /** Why its keeper last refused its renewal, since when, whether as a
@@ -420,7 +424,7 @@ export async function openPersonalExecutorHost(options: {
         ],
       },
     });
-    return { name, socketPath, controller, keeper, client: null, hello: null, renewal: null, nextGrant: null, refused: null, grantRoots: cwdRoots };
+    return { name, socketPath, controller, keeper, client: null, hello: null, authority: null, renewal: null, nextGrant: null, refused: null, grantRoots: cwdRoots };
   }
 
   let generations = readKeeperGenerations(root);
@@ -713,6 +717,7 @@ export async function openPersonalExecutorHost(options: {
         generation.client = adapterClient(generation, next.workerHello);
         generation.hello = hello;
       } else await generation.controller.setAuthority(next.workerFence, next.leaseExpiresAt);
+      generation.authority = canonicalJson(next.workerFence);
     }
     /** An earlier generation's renewal runs beside the poll loop, one at a
      * time, with the latest grant: a keeper that is slow to answer delays
@@ -1003,12 +1008,17 @@ export async function openPersonalExecutorHost(options: {
     // and says why (`startDirectoryRefusalMessage`).
     if (current.grantRoots.length < cwdRoots.length && (await succeed(`keeper ${current.keeper.pid} was started for another working directory than ${options.cwd}`)))
       await renew(grant);
-    /** An earlier generation's client once its keeper took this process's
-     * authority: right after a start its renewal is still in flight, and a
-     * request about one of its runs waits for it, at most
+    /** An earlier generation's client while its keeper has the authority that
+     * requests carry; one that has yet to take it would refuse them
+     * (`forbidden`, `stale_fence`). */
+    const authorizedClient = (generation: Generation) => (generation.authority === canonicalJson(current_grant.workerFence) ? generation.client : null);
+    /** The same once its keeper took that authority: right after a start, and
+     * after the server's switch to another release, its renewal is still in
+     * flight, and a request about one of its runs waits for it, at most
      * EARLIER_KEEPER_READY_WAIT_MS. */
     async function readyClient(generation: Generation): Promise<HostExecutorClient | null> {
-      if (generation.client) return generation.client;
+      const ready = authorizedClient(generation);
+      if (ready) return ready;
       if (!generation.renewal) renewPrevious(generation, current_grant);
       let timer: ReturnType<typeof setTimeout> | undefined;
       await Promise.race([
@@ -1018,11 +1028,11 @@ export async function openPersonalExecutorHost(options: {
         }),
       ]);
       clearTimeout(timer);
-      return generation.client;
+      return authorizedClient(generation);
     }
     const routed = new RoutedExecutorClient(() => ({
       current: current.client!,
-      previous: previous.map((generation) => ({ client: () => generation.client, ready: () => readyClient(generation) })),
+      previous: previous.map((generation) => ({ client: () => authorizedClient(generation), ready: () => readyClient(generation) })),
       unopened: !unopened.size ? "none" : [...unopened.values()].every(({ ended }) => ended) ? "unreadable" : "unanswered",
     }), async (refusal, refusals) => {
       if (refusals > 1 || !(await replaceFailingKeeper())) throw new ExecutorError(refusal.code, degradedKeeperMessage(current.keeper.capabilities, currentProblem()), true);
