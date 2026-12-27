@@ -487,7 +487,7 @@ export async function runLifeVest(options: LifeVestOptions): Promise<"restart" |
               ? `starts the ${role} again after an exit or a hang`
               : `resumes the ${role} after a stop and starts it again after an exit or a hang; ` +
                 (options.selfResume.armed
-                  ? `it resumes itself every ${seconds(options.selfResume.intervalMs)}, even after a stop of every process of this user (kill -STOP -1)`
+                  ? `it resumes itself within ${seconds(options.selfResume.intervalMs)} of a stop, even one of every process of this user (kill -STOP -1)`
                   : `it can't resume itself here (${options.selfResume.reason}), so a stop of every process of this user at once keeps it stopped too`)),
         );
       else log(`started the ${role} again (PID ${current.pid})`);
