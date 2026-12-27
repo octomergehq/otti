@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
-import { constants, createReadStream, type BigIntStats } from "node:fs";
+import { constants, createReadStream, readFileSync, type BigIntStats } from "node:fs";
 import path from "node:path";
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { safeTreePath, STORAGE_LIMITS } from "./storage-wire";
 import { WorkspaceError } from "./contracts";
@@ -104,6 +104,24 @@ export async function removeTree(target: string) {
   };
   await remove(target);
   if (failure) throw failure;
+}
+/** The mount points of Linux's mount table, sorted. */
+export function linuxMountPoints(): string[] {
+  const unescape = (value: string) => value.replace(/\\([0-7]{3})/g, (_, octal: string) => String.fromCharCode(parseInt(octal, 8)));
+  const points = readFileSync("/proc/self/mountinfo", "utf8").split("\n").map((line) => line.split(" ")[4]);
+  return [...new Set(points.filter((point): point is string => !!point).map(unescape))].sort();
+}
+/** This machine's mount points, for a caller that deletes a tree: `removeTree`
+ * would delete the files of a network folder or a disk image mounted beneath
+ * it. None on Windows, whose mounted folders are links, which nothing follows.
+ * Throws when it can't tell. */
+export async function mountPoints(): Promise<string[]> {
+  if (process.platform === "linux") return linuxMountPoints();
+  if (process.platform !== "darwin") return [];
+  // Each line: `/dev/disk4s1 on /Volumes/Disk (apfs, local, nodev)`.
+  const table = await new Promise<string>((resolve, reject) =>
+    execFile("/sbin/mount", { timeout: 10_000, maxBuffer: 4 * 1024 * 1024 }, (error, stdout) => (error ? reject(error) : resolve(stdout))));
+  return [...new Set(table.split("\n").flatMap((line) => / on (\/.*) \([^()]*\)$/.exec(line)?.[1] ?? []))].sort();
 }
 export async function readRegular(file: string, limit = 32 * 1024 * 1024): Promise<Buffer> {
   await noSymlinkAncestors(file);

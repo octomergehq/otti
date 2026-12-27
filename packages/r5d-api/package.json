@@ -123,6 +123,11 @@
       "import": "./dist/mjs/credential-uses.mjs",
       "require": "./dist/cjs/credential-uses.cjs"
     },
+    "./deleted-sessions": {
+      "types": "./dist/types/deleted-sessions.d.ts",
+      "import": "./dist/mjs/deleted-sessions.mjs",
+      "require": "./dist/cjs/deleted-sessions.cjs"
+    },
     "./env-lifetime": {
       "types": "./dist/types/env-lifetime.d.ts",
       "import": "./dist/mjs/env-lifetime.mjs",

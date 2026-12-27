@@ -426,7 +426,8 @@ otti -p <project> instructions delete
 - **`rename project`** (or `update project --slug`) renames a project's slug across storage and connected workers,
   moving `projects/<old-slug>` to `projects/<new-slug>` and keeping its conversations, branches and settings. It is
   refused while commands run in the project or a workspace worker needs an update.
-- **`delete project`** deletes a project with its branches, checkouts and conversations, in the request.
+- **`delete project`** deletes a project with its branches, checkouts and conversations (as `delete session` deletes
+  one), in the request.
 - **`archive project`** archives a whole project, its primary branch included, as `archive branch` describes; it takes no
   new branch or conversation until it is unarchived. Without `--confirm` it only previews. **`unarchive project`** brings
   back its primary branch and the branches archived with it (`--only-primary`: the primary branch alone).
@@ -504,13 +505,14 @@ otti [-s <session-id>] -p <project> -b <branch> checkout path
   uncommitted changes, like `git switch -c`; `clean` takes its commit only. A `remote:<branch>` source is fetched from
   the remote when the branch is created, and is always clean. Every worker receives the branch's files and installs its
   checkout by itself. The command prints no commit hash: read the branch with git in its checkout.
-- **`delete branch`** removes branches and every session on them. It is the only supported way to remove a branch: the
-  platform owns its checkouts, so never run `git worktree remove`, `git worktree prune` or `git branch -D` in a project
-  checkout. Without `--confirm` it prints each branch and its sessions and exits 1 with nothing deleted. With
-  `--confirm` it deletes them in one request and prints each branch's outcome: deleted, refused with its reason, or
-  failed in a storage step with what remains, which running it again repeats. The exit status is 1 if any branch was not
-  deleted. The primary branch, your own conversation's branch, a branch with an active process, a pending worker switch
-  or a queued launch are refused, and so is a name that only has sessions (delete those with `delete session`).
+- **`delete branch`** removes branches and every session on them (as `delete session` deletes one). It is the only
+  supported way to remove a branch: the platform owns its checkouts, so never run `git worktree remove`, `git worktree
+  prune` or `git branch -D` in a project checkout. Without `--confirm` it prints each branch and its sessions and
+  exits 1 with nothing deleted. With `--confirm` it deletes them in one request and prints each branch's outcome:
+  deleted, refused with its reason, or failed in a storage step with what remains, which running it again repeats. The
+  exit status is 1 if any branch was not deleted. The primary branch, your own conversation's branch, a branch with an
+  active process, a pending worker switch or a queued launch are refused, and so is a name that only has sessions
+  (delete those with `delete session`).
 - **`describe branch-deletion`** shows a deletion's state and who asked for it: `pending`, `failed` with what remains, or
   `completed` (also for a branch ID that no longer exists). A deletion stays bound to its branch ID: a same-name branch
   created later is never deleted by an old request.
@@ -608,6 +610,9 @@ otti unarchive session <session-id> [--team <team>]
 - **`sessions recent`** lists the most recently active sessions, project and workspace chats, with their worker and run
   state (`--limit` 1 to 200).
 - **`describe session`** shows a session's details, including the model, effort and provider it runs on now.
+- **`delete session`** deletes a session for good: its messages, tool results, images and files, and its artifacts
+  folder (`$OTTI_ROOT/artifacts/<session-id>`) on your workers and remotes (one that is offline deletes it when it next
+  connects). Its subagents and its branch stay. To keep its files, archive it instead.
 - **`archive session`** takes a conversation (a main session with all of its subagents) out of your lists and makes it
   read-only, keeping its transcript, files, branch and shares; its schedules pause. A conversation at work is only
   previewed until you pass `--confirm`, which stops its sessions and gives each process 10 s first. An agent can't

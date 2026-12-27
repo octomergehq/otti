@@ -38,6 +38,7 @@ import { WORKER_CANNOT_SAVE_CODE } from "@ricsam/r5d-api/worker-execution";
 import { installationDirectory } from "./state-paths";
 import { repairMovedState } from "./state-repair";
 import { RUN_RECORD_COMPACTION, type CommandOutputSource } from "./command-output";
+import type { SessionFolders } from "./deleted-sessions";
 import { WORKSPACE_STATE_DATABASE } from "../runtime/workspace/state-store";
 
 export { PersonalWorkerGrant } from "./executor-host";
@@ -1504,6 +1505,8 @@ export async function openPersonalWorkerRuntime(options: {
           return result && { name: WORKSPACE_STATE_DATABASE, result, limits: RUN_RECORD_COMPACTION };
         },
       } satisfies CommandOutputSource,
+      /** The conversations' artifacts folders, which go with a deleted conversation (`deleted-sessions.ts`). */
+      sessionFolders: ownedArtifacts satisfies SessionFolders,
       /** The loopback connections of browser port forwards, for their live channel. */
       tcp,
       diagnostics,

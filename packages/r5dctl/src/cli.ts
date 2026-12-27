@@ -636,7 +636,7 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
   },
   ...PROJECT_GIT_IDENTITY_HELP_ENTRIES.map((entry) => ({ ...entry, section: "projects" as const })),
   ...PROJECT_INSTRUCTIONS_HELP_ENTRIES.map((entry) => ({ ...entry, section: "projects" as const })),
-  { section: "projects", usage: "delete project <slug|id> [--wait|--no-wait]", description: `Delete a project with its branches, checkouts and chats, in the request: the command answers once it is deleted, or with the reason it was refused. While a conversation of the project runs: ${WAIT_FLAGS_HELP}` },
+  { section: "projects", usage: "delete project <slug|id> [--wait|--no-wait]", description: `Delete a project with its branches, checkouts and chats (their artifacts folders on your workers and remotes included), in the request: the command answers once it is deleted, or with the reason it was refused. While a conversation of the project runs: ${WAIT_FLAGS_HELP}` },
   {
     section: "projects",
     usage: "-p <project> remote [status]",
@@ -708,7 +708,7 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
     section: "branches",
     usage: "-p <project> delete branch <branch> [<branch>...] [--confirm] [--wait|--no-wait]",
     description:
-      `Delete one or more branches and their sessions through the platform with one request; without --confirm, only preview what would be deleted. The deletion runs in the request and answers each branch: deleted, or refused with the reason (the primary branch, your own conversation's branch, a pending worker switch or launch), or failed in a storage step (delete it again to repeat what remains). A branch with a running conversation: ${WAIT_FLAGS_HELP}`,
+      `Delete one or more branches and their sessions (their artifacts folders on your workers and remotes included) through the platform with one request; without --confirm, only preview what would be deleted. The deletion runs in the request and answers each branch: deleted, or refused with the reason (the primary branch, your own conversation's branch, a pending worker switch or launch), or failed in a storage step (delete it again to repeat what remains). A branch with a running conversation: ${WAIT_FLAGS_HELP}`,
   },
   {
     section: "branches",
@@ -801,7 +801,12 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
   },
   { section: "sessions", usage: "describe session <session-id>", description: "Show session details." },
   { section: "sessions", usage: "-s <session-id> update session --name <name>", description: "Rename a session or clear its name." },
-  { section: "sessions", usage: "-s <session-id> delete session", description: "Delete a session." },
+  {
+    section: "sessions",
+    usage: "-s <session-id> delete session",
+    description:
+      "Delete a session for good: its messages, tool results, images and files, and its artifacts folder ($OTTI_ROOT/artifacts/<session-id>) on your workers and remotes (one that is offline deletes it when it next connects). Its sub-agents and its branch stay. To keep its files, archive it instead (`archive session`).",
+  },
   {
     section: "sessions",
     usage: "conversation <session-id> [--last] [--raw] [--tools] [--system] [-f|--follow|--watch]",

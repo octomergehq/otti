@@ -6,7 +6,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { ArtifactCommand, ArtifactReceipt, ArtifactSourceCommand, ARTIFACT_TRANSFER_CHUNK_BYTES, ARTIFACT_TRANSFER_FAST_CHUNK_BYTES, type ArtifactMetadata } from "@ricsam/r5d-api/artifact-transfer";
 import { RuntimeId } from "@ricsam/r5d-api/runtime-protocol";
-import { noSymlinkAncestors, readRegular } from "./files";
+import { noSymlinkAncestors, readRegular, removeTree } from "./files";
 import { isRetiredPortablePath, RETIRED_PORTABLE_ROOT_MESSAGE } from "./portable-paths";
 import { msysDrivePath } from "@ricsam/r5d-api/host-paths";
 
@@ -128,11 +128,14 @@ const manifestFinalizer = new FinalizationRegistry<Set<Manifest>>((manifests) =>
  * routes retries, it never pins the file's contents. */
 export class OwnedArtifactStore {
   readonly root: string;
+  /** The sessions' folders, each `<session id>/`. */
+  readonly sessionsDirectory: string;
   private closed = false;
   private readonly manifests = new Map<string, Manifest>();
   private readonly ownedManifests = new Set<Manifest>();
   constructor(root: string) {
     this.root = path.resolve(root);
+    this.sessionsDirectory = path.join(this.root, "artifacts");
     manifestFinalizer.register(this, this.ownedManifests);
   }
   async close(): Promise<void> {
@@ -191,19 +194,22 @@ export class OwnedArtifactStore {
     }
   }
   private stateDir(i: Identity) { return path.join(this.root, ".owned-artifact-transfers", digest(i.userId), digest(i.sessionId)); }
-  private publishedDir(i: Identity) { return path.join(this.root, "artifacts", i.sessionId); }
+  private publishedDir(i: Identity) { return path.join(this.sessionsDirectory, i.sessionId); }
   private receipt(s: Stored) {
     const { userId, sessionId, expectedSha256, sha256, ...receipt } = s;
     return { ...receipt, ...(sha256 === undefined ? {} : { sha256 }) };
+  }
+  private ownerFile(i: Identity) { return path.join(this.root, ".owned-artifact-transfers", "owners", digest(i.sessionId)); }
+  private async requireOwner(i: Identity) {
+    if ((await readRegular(this.ownerFile(i), 1024)).toString() !== i.userId) fail("artifact_wrong_principal", "Session artifacts belong to another account");
   }
   private async prepare(i: Identity) {
     const dir = this.stateDir(i);
     await directory(dir);
     // Publication paths omit account IDs for tool compatibility. Bind each session
     // durably to its account, rather than letting another account reuse that path.
-    const owners = path.join(this.root, ".owned-artifact-transfers", "owners");
+    const owner = this.ownerFile(i), owners = path.dirname(owner);
     await directory(owners);
-    const owner = path.join(owners, digest(i.sessionId));
     try { await fs.lstat(owner); }
     catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
@@ -217,7 +223,7 @@ export class OwnedArtifactStore {
         await syncDirectory(owners);
       } finally { await fs.unlink(temp).catch(() => {}); }
     }
-    if ((await readRegular(owner, 1024)).toString() !== i.userId) fail("artifact_wrong_principal", "Session artifacts belong to another account");
+    await this.requireOwner(i);
     await directory(this.publishedDir(i));
     return dir;
   }
@@ -225,29 +231,35 @@ export class OwnedArtifactStore {
     try {
       const i = Identity.parse(identity), c = ArtifactCommand.parse(raw);
       return await serial(`${this.root}:${i.sessionId}`, async () => {
-        const dir = await this.prepare(i);
-        if (c.op === "metadata" || c.op === "read") return this.readFile(path.join(this.publishedDir(i), c.filename), c);
+        const folder = this.publishedDir(i);
+        // Only an upload makes a session's folder: a deleted conversation's
+        // (`removeSession`), whose files a fork of it may still ask for, stays gone.
+        if (c.op === "metadata" || c.op === "read" || c.op === "delete" || c.op === "list") {
+          await this.requireOwner(i).catch((e) => { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; });
+          if (c.op === "metadata" || c.op === "read") return this.readFile(path.join(folder, c.filename), c);
+          const exists = await noSymlinkAncestors(folder).then(() => true, (e) => { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; return false; });
+          if (!exists) return c.op === "list" ? [] : { filename: c.filename, deleted: false };
+        }
         // The user deletes a file they uploaded: one entry of this
         // session's folder, a regular file or a link (the link alone goes).
         if (c.op === "delete") {
-          const published = this.publishedDir(i), file = path.join(published, c.filename);
-          await noSymlinkAncestors(published);
+          const file = path.join(folder, c.filename);
           const stat = await fs.lstat(file).catch((e) => { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; return null; });
           if (!stat) return { filename: c.filename, deleted: false };
           if (!stat.isFile() && !stat.isSymbolicLink()) fail("artifact_unsafe_path", "Only files can be deleted");
           await fs.unlink(file);
-          await syncDirectory(published);
+          await syncDirectory(folder);
           return { filename: c.filename, deleted: true };
         }
         if (c.op === "list") {
           const result = [];
-          const entries = await fs.opendir(this.publishedDir(i));
+          const entries = await fs.opendir(folder);
           for await (const entry of entries) {
             if (!entry.isFile()) continue;
             const name = entry.name;
             const parsed = ArtifactCommand.safeParse({ op: "metadata", filename: name });
             if (!parsed.success) continue;
-            const file = path.join(this.publishedDir(i), name);
+            const file = path.join(folder, name);
             const st = await fs.lstat(file);
             if (!st.isFile() || st.nlink !== 1) continue;
             if (result.length >= 1000) fail("artifact_listing_too_large", "Listing exceeds response budget; use metadata with an exact filename");
@@ -255,6 +267,7 @@ export class OwnedArtifactStore {
           }
           return result;
         }
+        const dir = await this.prepare(i);
         const journal = path.join(dir, `${digest(c.transferId)}.json`), partial = path.join(dir, `${digest(c.transferId)}.part`);
         // Publication links the partial here first, then renames it into place.
         const publishing = path.join(dir, `${digest(c.transferId)}.publish`);
@@ -366,6 +379,43 @@ export class OwnedArtifactStore {
         return this.receipt(s);
       });
     } catch (e) { translated(e); }
+  }
+  /** The sessions that have a folder here, by ID. A plain file is none, nor a
+   * folder whose name is no session's. */
+  async sessions(): Promise<string[]> {
+    try {
+      await noSymlinkAncestors(this.sessionsDirectory);
+      const entries = await fs.readdir(this.sessionsDirectory, { withFileTypes: true });
+      return entries.filter((entry) => !entry.isFile() && RuntimeId.safeParse(entry.name).success).map((entry) => entry.name);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw e;
+    }
+  }
+  /**
+   * Deletes a session's folder with everything in it, for a conversation the
+   * server said is deleted (`personal/deleted-sessions.ts`). Links in it are
+   * deleted, never followed, and so is one in the folder's own place. A folder
+   * in which something is mounted (`mounts`, this machine's mount points)
+   * stays whole: the files there aren't the conversation's. What can't be
+   * deleted stays, and the call fails with the first such path (`removeTree`).
+   * A folder that is gone is no failure: a deletion that was cut off half way
+   * is done again.
+   */
+  async removeSession(sessionId: string, mounts: readonly string[]): Promise<"deleted" | "missing"> {
+    const folder = path.join(this.sessionsDirectory, RuntimeId.parse(sessionId));
+    return serial(`${this.root}:${sessionId}`, async () => {
+      const stat = await noSymlinkAncestors(this.sessionsDirectory).then(() => fs.lstat(folder)).catch((e) => {
+        if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
+        throw e;
+      });
+      if (!stat) return "missing";
+      if (!stat.isDirectory() && !stat.isSymbolicLink()) throw Object.assign(new Error("a file is in its place"), { code: "artifact_unsafe_path", path: folder });
+      const mount = mounts.find((point) => point === folder || point.startsWith(folder + path.sep));
+      if (mount !== undefined) throw Object.assign(new Error("something is mounted there"), { code: "artifact_mounted", path: mount });
+      await removeTree(folder);
+      return "deleted";
+    });
   }
   private async readFile(file: string, command: { op: "read" | "metadata"; offset?: number; maxBytes?: number; sha256?: string }): Promise<any> {
     return serial(`${this.root}:artifact-read`, async () => {

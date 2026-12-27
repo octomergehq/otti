@@ -54,6 +54,8 @@ import { clientCommandName, currentClientLaunch, reportedClientLaunch } from "@r
 import { AGENT_OTTI_CAPABILITY, OTTI_NAMES_CAPABILITY } from "@ricsam/r5d-api/command-names";
 import { COMMAND_OUTPUT_POLL_FIELD, COMMAND_OUTPUT_PROTOCOL, COMMAND_OUTPUT_UPLOAD_CAPABILITY } from "@ricsam/r5d-api/command-output";
 import { COMMAND_OUTPUT_LEDGER, startCommandOutputUploader, type CommandOutputUploader } from "./command-output";
+import { DELETED_SESSIONS_POLL_FIELD } from "@ricsam/r5d-api/deleted-sessions";
+import { startDeletedSessionsCleanup } from "./deleted-sessions";
 import { COMPUTER_REQUEST_KIND, COMPUTER_USE_CAPABILITY, COMPUTERS_METADATA_KEY } from "@ricsam/r5d-api/computer";
 import { COMPUTER_TAKEOVER_CAPABILITY, COMPUTER_TAKEOVER_POLL_FIELD } from "@ricsam/r5d-api/computer-takeover-protocol";
 import { WorkerComputers } from "../computer/requests";
@@ -1659,7 +1661,7 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
       version,
     });
   };
-  type PollResponse = { actions?: PersonalQueuedAction[]; clientRelease?: unknown; clientCutover?: unknown; clientRegistry?: unknown; workspace?: unknown; forwardStream?: unknown; [COMPUTER_TAKEOVER_POLL_FIELD]?: unknown; [COMMAND_OUTPUT_POLL_FIELD]?: unknown };
+  type PollResponse = { actions?: PersonalQueuedAction[]; clientRelease?: unknown; clientCutover?: unknown; clientRegistry?: unknown; workspace?: unknown; forwardStream?: unknown; [COMPUTER_TAKEOVER_POLL_FIELD]?: unknown; [COMMAND_OUTPUT_POLL_FIELD]?: unknown; [DELETED_SESSIONS_POLL_FIELD]?: unknown };
   /** The upload of agents' command output (`command-output.ts`): started
    * once a poll answer announces that the server keeps it, and told every
    * answer's announcement, without which it uploads and deletes nothing. A
@@ -1684,6 +1686,14 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     }
     commandOutput?.observe(announced);
   };
+  /** The files of deleted conversations go from this machine
+   * (`deleted-sessions.ts`): it is told every poll answer's announcement. */
+  const deletedSessions = startDeletedSessionsCleanup({
+    folders: activeRuntime.sessionFolders,
+    ask: async (body, signal, timeoutMs) =>
+      (await request<{ result?: unknown }>(`${endpoint}/deleted-sessions`, { instanceId: identity.instanceId, ...body }, timeoutMs, AbortSignal.any([signal, halt.signal]))).result,
+    log,
+  });
   const poll = async () => {
     if (Date.now() - lastReceiptReconciliation >= 5000) {
       lastReceiptReconciliation = Date.now();
@@ -1967,6 +1977,9 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
       if (response[COMPUTER_TAKEOVER_POLL_FIELD] === true) startScreens();
       // Agents' command output goes to the server while it says it keeps it.
       observeCommandOutput(response[COMMAND_OUTPUT_POLL_FIELD] === COMMAND_OUTPUT_PROTOCOL);
+      // The files of deleted conversations go, from a server that says which those are.
+      const deletions = response[DELETED_SESSIONS_POLL_FIELD];
+      deletedSessions.observe(typeof deletions === "string" ? deletions : null);
       // Once the first answer named the release the environment wants (and
       // any cutover), which the updater then keeps, with the keeper settled
       // (started, adopted or replaced): the releases nothing needs any more
@@ -2053,6 +2066,8 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
       // The upload of command output never holds a stop: one in flight is
       // abandoned, and the next start goes on from its ledger.
       commandOutput?.close();
+      // Nor does the deletion of deleted conversations' files: the next start finds what is left.
+      deletedSessions.close();
       // Its poll loop ends now: the life vest stops expecting it to turn.
       lifeVest?.phase("stopping");
       // Steps under way on a screen stop after the current one, and are acknowledged.

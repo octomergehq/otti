@@ -188,6 +188,21 @@ terminals are not uploaded: their output is deleted from the worker 7 days after
 stays. The upload's progress is in `command-output.sqlite` in the worker's state directory, so a stop or an update
 loses none of it ([runtime](src/runtime/README.md#agents-command-output-kept-by-the-server)).
 
+## Files of deleted conversations
+
+A conversation's uploads, screenshots, downloads and reports are in its own folder on the worker or remote,
+`$OTTI_ROOT/artifacts/<session id>`. Deleting the conversation deletes that folder too: at once on a connected machine,
+on the others when they next connect, and so for conversations that were deleted before the worker did this. Archiving
+a conversation keeps its folder.
+
+- The worker names the conversations it has a folder of, and the server answers which of them are deleted. It asks when
+  it starts, after a conversation was deleted, and every 6 hours, and keeps no record: a deletion that was cut off is
+  found again ([`src/personal/deleted-sessions.ts`](src/personal/deleted-sessions.ts)).
+- It deletes only a folder it listed there itself and that the server's answer names, and nothing outside it: a link is
+  deleted, never followed, and a folder in which something is mounted stays whole.
+- A folder of a conversation the server doesn't know stays, and the log names it. So does what the worker may not
+  delete, such as a file a container wrote as root: the log says why, and it is tried again.
+
 ## The life vest
 
 `otti-worker start` runs the worker under its life vest: the process you start runs `start` again as its child, the

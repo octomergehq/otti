@@ -33,6 +33,7 @@ import { PersonalRemoteRequest, WORKER_WITHOUT_WORKSPACE } from "./remote-protoc
 import { WORKER_COMMAND } from "../log-prefix";
 import { installationDirectory } from "./state-paths";
 import { RUN_RECORD_COMPACTION, type CommandOutputSource, type EndedRun } from "./command-output";
+import type { SessionFolders } from "./deleted-sessions";
 import { compactSqliteStore } from "../runtime/sqlite-compaction";
 
 const sha256 = (value: Buffer | string) => createHash("sha256").update(value).digest("hex");
@@ -665,6 +666,8 @@ export async function openPersonalRemoteRuntime(options: {
     publicationState: () => null,
     /** What the upload of agents' command output reads and deletes. */
     commandOutput,
+    /** The conversations' artifacts folders, which go with a deleted conversation (`deleted-sessions.ts`). */
+    sessionFolders: ownedArtifacts satisfies SessionFolders,
     /** Nor has it anything to publish before its removal. */
     async prepareRemoval(): Promise<WorkerRemovalProblem[]> {
       if (closing) throw new WorkspaceError("authority_closed", "The remote is stopping, so it was not removed", true);

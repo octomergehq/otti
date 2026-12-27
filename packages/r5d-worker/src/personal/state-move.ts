@@ -6,7 +6,7 @@ import { randomBytes } from "node:crypto";
 import { accessSync, closeSync, constants, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync, type Stats } from "node:fs";
 import { selectedClientRelease, type StatePathsFloor } from "@ricsam/r5d-api/client-update";
 import { newClientConfigPath } from "@ricsam/r5d-api/client-connection";
-import { installationDirectoryName } from "../runtime/workspace/files";
+import { installationDirectoryName, linuxMountPoints } from "../runtime/workspace/files";
 import { describeLockHolder, inspectWorkspaceLock } from "../runtime/workspace/lock";
 import { workerNamed } from "../log-prefix";
 import { canonicalPath, DEFAULT_WORKER_ROOT, EARLIER_DEFAULT_WORKER_ROOT, INSTALLATION_PARENTS, installationDirectory, isRealDirectory, isWorkerRoot, MOVE_JOURNAL, moveEntryBeside, occupied, realPathOrNull, within } from "./state-paths";
@@ -276,14 +276,11 @@ function moveRunning(root: string): number | null {
  * can't rename a mount point itself (EBUSY). */
 function mountPointsIn(root: string): string[] {
   if (process.platform !== "linux") return [];
-  let table: string;
   try {
-    table = readFileSync("/proc/self/mountinfo", "utf8");
+    return linuxMountPoints().filter((point) => within(point, root));
   } catch {
     return [];
   }
-  const unescape = (value: string) => value.replace(/\\([0-7]{3})/g, (_, octal: string) => String.fromCharCode(parseInt(octal, 8)));
-  return [...new Set(table.split("\n").map((line) => line.split(" ")[4]).filter((point): point is string => !!point).map(unescape))].filter((point) => within(point, root)).sort();
 }
 
 /** Whether a keeper answers on its socket; `unknown` when connecting fails

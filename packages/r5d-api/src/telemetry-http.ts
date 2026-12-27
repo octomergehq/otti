@@ -3,6 +3,7 @@
 export const HTTP_OPERATIONS = [
   "personal_observe", "personal_observe_cancelled", "personal_read_result", "personal_register", "personal_worker_poll", "personal_browser_poll",
   "personal_ack", "personal_admit", "personal_retire", "personal_storage", "personal_publication", "personal_forward", "personal_output",
+  "personal_deleted_sessions",
   // The device sign-in and credential routes.
   "auth_device_start", "auth_device_poll", "auth_device_enroll", "auth_device_enrollments", "auth_device_enrollment_revoke",
   "auth_device_verify", "auth_device_approve", "auth_device_deny",
