@@ -6,6 +6,7 @@ import type { WorkerTools } from "./client-identity";
 import type { SessionCompactionReceipt } from "./context-compaction";
 import type { AgentMessageKind } from "./message-kind";
 import type { EnvLifetimeFields, EnvLifetimeState } from "./env-lifetime";
+import type { KeepAwakeState } from "./keep-awake";
 import type { ImportProgress } from "./import-progress";
 /**
  * How a prompt reaches a busy session: `steer` lands after the agent's next tool
@@ -2029,6 +2030,8 @@ export type R5dctlBrowserSummary = {
   /** The shutdown asked of the connected browser while it is under way: null once that process reported its stop or
    * another one registered, and absent from servers that predate shutdowns. */
   shutdown?: { id: string; requestedAt: string } | null;
+  /** Whether its computer is kept awake while agents work there; null and absent as for a worker. */
+  keepAwake?: KeepAwakeState | null;
 };
 
 export type R5dctlWorkerSummary = {
@@ -2091,6 +2094,10 @@ export type R5dctlWorkerSummary = {
   /** The screens it reaches now, which agents see and use with their `computer` tool: that of the macOS VM it runs in.
    * `name` is what the tool calls it. Absent from servers that predate it. */
   computers?: Array<{ name: string; kind: string; screen: { width: number; height: number } }>;
+  /** Whether its computer is kept awake while agents work there: the computer's own setting, which all its programs
+   * follow, and since when it is kept awake now. Null for a computer that doesn't go to sleep by itself, a worker that
+   * isn't connected and a release that predates it; absent from servers that predate it. */
+  keepAwake?: KeepAwakeState | null;
 };
 
 /** A worker that is connected but takes no work, as `account workers list` and `workspace status` report it. */
@@ -2590,6 +2597,7 @@ export type R5dctlProjectUpdateInput = {
 };
 
 export type { EnvLifetimeFields, EnvLifetimeState } from "./env-lifetime";
+export type { KeepAwakeState } from "./keep-awake";
 
 /**
  * A project environment variable's value and lifetime (`./env-lifetime`):
@@ -3648,6 +3656,13 @@ export class R5dctlClient {
       /** How many agent commands the worker runs at once; null restores the default. */
       setCommandSlots: (label: string, commandSlots: number | null) => this.request<{ label: string; commandSlots: number | null; defaultCommandSlots: number; updatedAt: string }>({
         method: "PUT", path: `/api/user/workers/${encodeURIComponent(label)}/command-slots`, body: { commandSlots },
+      }),
+      /** Turns on or off that a connected worker's or remote's computer is kept awake while agents work there: the
+       * computer's own setting, which all its programs follow, taken with the worker's next poll. 409 `code`:
+       * `client_offline`, `keep_awake_needs_update` (its release predates it), `keep_awake_not_needed` (its computer
+       * doesn't go to sleep by itself). */
+      setKeepAwake: (label: string, on: boolean) => this.request<{ kind: "worker"; id: string; label: string; keepAwake: KeepAwakeState }>({
+        method: "PUT", path: `/api/user/clients/worker/${encodeURIComponent(label)}/keep-awake`, body: { on },
       }),
       /** Removes a worker or remote: its sign-in
        * changes as `signIn` says (only this machine's access, the whole

@@ -1317,14 +1317,15 @@ export function onStopSignals(stop: (signal: NodeJS.Signals) => void): () => voi
   };
 }
 
-/** A client's arguments for a start that is not the person's own: a
- * user-requested `--initial-sync reset` applies to the first start only, never
- * to an unattended restart of the same worker (an update's, or a life vest's
- * after a crash), which merges instead. */
-export function withoutInitialReset(args: readonly string[]): string[] {
-  return args.map((arg, index, all) =>
-    arg === "--initial-sync=reset" ? "--initial-sync=merge" : all[index - 1] === "--initial-sync" && arg === "reset" ? "merge" : arg,
-  );
+/** A client's arguments for a start that is not the person's own (an update's
+ * restart, or a life vest's after a crash): what the person asked of their own
+ * start isn't asked again. `--initial-sync reset` merges instead, and
+ * `--keep-awake` and `--no-keep-awake` go: they set the computer's setting
+ * once, which someone may have changed since. */
+export function restartArguments(args: readonly string[]): string[] {
+  return args
+    .map((arg, index, all) => (arg === "--initial-sync=reset" ? "--initial-sync=merge" : all[index - 1] === "--initial-sync" && arg === "reset" ? "merge" : arg))
+    .filter((arg) => arg !== "--keep-awake" && arg !== "--no-keep-awake");
 }
 
 /** Whether `named` (a launcher's CHILD) is the store directory `directory`,
@@ -1434,10 +1435,10 @@ export async function runUpdatingClient(input: {
     while (!stopped) {
       const selected = store.current();
       const entrypoint = selected ? store.entrypoint(selected) : path.resolve(process.argv[1]!);
-      // A user-requested initial reset applies once, never to an unattended
-      // update restart of the same running worker.
+      // What the person asked of their own start applies once, never to an
+      // unattended update restart of the same running client.
       const own = process.argv.slice(2);
-      const args = restarted && input.kind === "r5d-worker" ? withoutInitialReset(own) : own;
+      const args = restarted ? restartArguments(own) : own;
       child = spawn(process.execPath, [entrypoint, ...args], {
         stdio: "inherit",
         env: { ...process.env, ...launchVariableValues(CHILD, store.directory) },

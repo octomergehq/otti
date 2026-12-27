@@ -153,6 +153,11 @@
       "import": "./dist/mjs/index.mjs",
       "require": "./dist/cjs/index.cjs"
     },
+    "./keep-awake": {
+      "types": "./dist/types/keep-awake.d.ts",
+      "import": "./dist/mjs/keep-awake.mjs",
+      "require": "./dist/cjs/keep-awake.cjs"
+    },
     "./message-kind": {
       "types": "./dist/types/message-kind.d.ts",
       "import": "./dist/mjs/message-kind.mjs",

@@ -96,6 +96,10 @@ export class BrowserActionDeadlines {
     const oldest = [...this.active.values()].sort((a,b) => a.time-b.time)[0];
     return { oldestInFlight: oldest ? { id: oldest.id, action: oldest.action, startedAt: oldest.startedAt, ageMs: Math.max(0, Date.now()-oldest.time) } : null, lastCompletedAt: this.lastCompletedAt };
   }
+  /** How many actions are under way, without the client's own look at the tabs (`catalog`). */
+  get underWay(): number {
+    return [...this.active.keys()].filter((id) => id !== "catalog").length;
+  }
   /** `recover` overrides the constructor's recovery for this action: with one
    * Chrome per browser session, the Chrome the action addresses. */
   async run<T>(id: string, action: string, execute: () => Promise<T>, recover: () => void = this.recover): Promise<T> {

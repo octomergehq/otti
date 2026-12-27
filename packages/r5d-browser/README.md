@@ -102,6 +102,7 @@ receipts of browser actions stay on the machine through server deployments and c
 | `--chrome-path <path>` | The Chrome executable, instead of the standard installation location. |
 | `--close-browser-on-exit` | Close Chrome, and the Chromes of isolated sessions, when you stop the client. An update's restart still leaves Chrome open. |
 | `--no-auto-update`, `--auto-update` | Turn automatic updates off, or back on. The choice is saved ([Updates](#updates)). |
+| `--no-keep-awake`, `--keep-awake` | Let the computer go to sleep by itself while agents work on it, or keep it awake again. The choice is the computer's ([Staying awake](#staying-awake)). |
 | `--no-passkey-detection` | Keep the passkey script out of pages ([Prompts outside the page](#prompts-outside-the-page)). |
 | `-h`, `--help`; `-v`, `--version` | The usage; the version. |
 
@@ -119,6 +120,17 @@ Exit codes: 0 after a clean stop; 1 for a failed start or stop and for usage err
 or the server refuses it, so that a service manager that restarts failed services leaves it stopped until someone signs
 in, and after a shutdown from its settings (Settings → Browser, Shut down or remove…), which stops it as Ctrl+C does
 and keeps it on your lists; 127 when the launcher finds no Bun.
+
+### Staying awake
+
+While agents work in the browser, the client keeps the computer from going to sleep by itself, on battery too: during
+their actions and recordings, and while a chat that used the browser in the last 10 minutes is in the middle of a step.
+Half a minute after that the computer may sleep again, and at once when the client stops or crashes. The screen may turn
+off. Closing a laptop's lid, or choosing Sleep, still puts the computer to sleep.
+
+It is on by default. Its switch, **Keep awake while agents work**, is in the browser's settings (Settings → Browser). It
+is one setting of the computer, saved in `~/.local/share/otti-computer/settings.json`, which its worker and Otti Connect
+share. A server or a container doesn't go to sleep by itself: there the client does nothing.
 
 ### State
 

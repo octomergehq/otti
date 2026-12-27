@@ -50,6 +50,8 @@ import { OTTI_NAMES_CAPABILITY } from "@ricsam/r5d-api/command-names";
 import { CLIENT_IDENTITY_METADATA_KEY, clientCapabilityNames, clientPackageIdentity, type BrowserClientIdentity, type ClientNames, type ClientUpdatePolicy } from "@ricsam/r5d-api/client-identity";
 import { clientNamesReport } from "@ricsam/r5d-api/client-names";
 import { CLIENT_SHUTDOWN_CAPABILITY, ClientShutdownRequest } from "@ricsam/r5d-api/client-shutdown";
+import { KEEP_AWAKE_METADATA_KEY, KeepAwake } from "@ricsam/r5d-api/keep-awake";
+import { windowsKeepAwake } from "@ricsam/r5d-api/windows-native";
 import {
   CLIENT_CREDENTIAL_EXIT_CODE,
   ClientConnectionError,
@@ -744,6 +746,19 @@ export async function startPersonalBrowser(
       transientReads: true,
       capabilities: BROWSER_CAPABILITIES,
     };
+    // Keeps the computer from going to sleep by itself while agents work in this browser: during their actions and
+    // recordings and, as the poll answers say, while a chat that used it lately is in the middle of a step.
+    const keepAwake = new KeepAwake({
+      program: "otti-browser",
+      working() {
+        if (deadlines.underWay) return "a browser action runs";
+        return profiler.underWay ? "a recording runs" : null;
+      },
+      log,
+      setting: options.keepAwake,
+      windowsHold: windowsKeepAwake,
+    });
+    void keepAwake.start();
     let pollSequence = 0,
       appliedPollSequence = 0,
       pruneStarted = false;
@@ -758,6 +773,7 @@ export async function startPersonalBrowser(
           {
             instanceId,
             metadata: { ...metadata, actionProgress: deadlines.progress(), autoUpdate: updates?.status, portForwards: forwards.list(), wakeEvents: wakeEvents.snapshot(),
+              [KEEP_AWAKE_METADATA_KEY]: keepAwake.report,
               [CLIENT_IDENTITY_METADATA_KEY]: personalBrowserIdentity({ version, chromiumVersion: launch.chromeVersion, updatePolicy: updates?.policy ?? null, names }) },
             ...(updates?.checkRequested() ? { checkForUpdates: true } : {}),
           },
@@ -788,6 +804,8 @@ export async function startPersonalBrowser(
       }
       if (!shutdown.stopping && sequence > appliedPollSequence) {
         appliedPollSequence = sequence;
+        // Whether chats work here now, and what this computer's switch in the settings asked for.
+        keepAwake.observe(result);
         await forwards.reconcile(result.forwards ?? []);
         if (result.takeoverStream === true) startTakeover();
         if (result.forwardStream === true) startForwardStream();
@@ -997,6 +1015,7 @@ export async function startPersonalBrowser(
               `${BROWSER_LOG} Disconnected. Chrome's tabs and windows are still open. Run ${BROWSER_COMMAND} start with the same options to reconnect.\n`,
             );
         } finally {
+          keepAwake.stop({ restarting: restartForUpdate && !userStopped });
           stopSignals();
         }
       }

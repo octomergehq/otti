@@ -25,8 +25,8 @@ export const ACCOUNT_HELP_ENTRIES = [
       "List every worker with its role (workspace, or a remote by what its commands get: remote (full), signed in with Full access, gets your secrets and the agent credential; remote (secrets) gets your secrets without the agent credential; remote (restricted) gets none of your secrets), connection state, platform, running version, shell, agent command slots in use, host load and description. A worker that is connected but takes no work (its keeper doesn't answer) reads as not taking work, with since when and why: its requests are refused and its conversations wait until it takes work again; --json gives it as notTakingWork.",
   },
   {
-    usage: "account workers set <label> [--description <text>] [--command-slots <n|default>]",
-    description: `Describe what a worker is for, in one line of at most 200 characters (agents read it when they choose a worker; an empty text clears it), or choose how many agent commands it runs at once (${MIN_COMMAND_SLOTS} to ${MAX_COMMAND_SLOTS}, or default).`,
+    usage: "account workers set <label> [--description <text>] [--command-slots <n|default>] [--keep-awake <on|off>]",
+    description: `Describe what a worker is for, in one line of at most 200 characters (agents read it when they choose a worker; an empty text clears it), choose how many agent commands it runs at once (${MIN_COMMAND_SLOTS} to ${MAX_COMMAND_SLOTS}, or default), or choose whether its computer is kept awake while agents work on it (on by default).`,
   },
   {
     usage: "account workers shutdown <label> [--sign-out|--sign-out-machine]",
@@ -89,7 +89,7 @@ type ForgetSignIn = "only" | "whole" | "keep";
 export type AccountCommand =
   | { group: "status" }
   | { group: "workers"; action: "list" }
-  | { group: "workers"; action: "set"; label: string; description?: string; commandSlots?: number | null }
+  | { group: "workers"; action: "set"; label: string; description?: string; commandSlots?: number | null; keepAwake?: boolean }
   | { group: "workers"; action: "remove"; label: string; signIn: ForgetSignIn; keepFiles: boolean; force: boolean }
   | { group: "workers"; action: "shutdown"; label: string; signIn: ForgetSignIn }
   | { group: "browsers"; action: "list" }
@@ -251,10 +251,10 @@ function parseBrowserRemove(operands: string[]): AccountCommand {
   return { group: "browsers", action: "remove", browser: browser.trim(), signIn: signIn ?? "only", ...(defaultBrowser ? { defaultBrowser } : {}) };
 }
 
-/** `account workers list`, `account workers set <label> [--description <text>] [--command-slots <n|default>]`, `account workers shutdown <label> [--sign-out|--sign-out-machine]` and `account workers remove <label> [--keep-files] [--sign-out-machine|--keep-sign-in] [--force]`. */
+/** `account workers list`, `account workers set <label> [--description <text>] [--command-slots <n|default>] [--keep-awake <on|off>]`, `account workers shutdown <label> [--sign-out|--sign-out-machine]` and `account workers remove <label> [--keep-files] [--sign-out-machine|--keep-sign-in] [--force]`. */
 function parseWorkersCommand(action: string | undefined, operands: string[]): AccountCommand {
   const usage =
-    "Use account workers list, account workers set <label> [--description <text>] [--command-slots <n|default>], account workers shutdown <label> [--sign-out|--sign-out-machine] or account workers remove <label> [--keep-files] [--sign-out-machine|--keep-sign-in] [--force]";
+    "Use account workers list, account workers set <label> [--description <text>] [--command-slots <n|default>] [--keep-awake <on|off>], account workers shutdown <label> [--sign-out|--sign-out-machine] or account workers remove <label> [--keep-files] [--sign-out-machine|--keep-sign-in] [--force]";
   if (action === "list" && !operands.length) return { group: "workers", action };
   if (action !== "set" && action !== "remove" && action !== "shutdown") throw new CliValidationError(usage);
   const [label, ...flags] = operands;
@@ -284,11 +284,11 @@ function parseWorkersCommand(action: string | undefined, operands: string[]): Ac
     const arg = flags[index]!;
     const equals = arg.indexOf("=");
     const flag = equals < 0 ? arg : arg.slice(0, equals);
-    if (flag !== "--description" && flag !== "--command-slots") throw new CliValidationError(usage);
+    if (flag !== "--description" && flag !== "--command-slots" && flag !== "--keep-awake") throw new CliValidationError(usage);
     if (values.has(flag)) throw new CliValidationError(`${flag} may only be provided once`);
     const value = equals >= 0 ? arg.slice(equals + 1) : flags[++index];
     if (value === undefined)
-      throw new CliValidationError(flag === "--description" ? "Missing value for --description (an empty one clears it)" : "Missing value for --command-slots (a number, or default)");
+      throw new CliValidationError(flag === "--description" ? "Missing value for --description (an empty one clears it)" : flag === "--command-slots" ? "Missing value for --command-slots (a number, or default)" : "Missing value for --keep-awake (on or off)");
     values.set(flag, value);
   }
   if (!values.size) throw new CliValidationError(usage);
@@ -305,6 +305,11 @@ function parseWorkersCommand(action: string | undefined, operands: string[]): Ac
     const parsed = slots.trim() ? parseCommandSlots(slots) : { ok: false as const, error: "Missing value for --command-slots (a number, or default)" };
     if (!parsed.ok) throw new CliValidationError(parsed.error);
     command.commandSlots = parsed.commandSlots;
+  }
+  const keepAwake = values.get("--keep-awake");
+  if (keepAwake !== undefined) {
+    if (keepAwake !== "on" && keepAwake !== "off") throw new CliValidationError("--keep-awake is on or off");
+    command.keepAwake = keepAwake === "on";
   }
   return command;
 }
@@ -323,6 +328,7 @@ export function getAccountHelp(args: string[]): string {
     ] : args[0] === "workers" ? [
       "A worker's description is shown to agents choosing a worker and in every worker list. r5d-worker start --description sets it too; a later start with a different --description replaces an edit made here.",
       "Agent commands of every conversation on a worker share its command slots (terminals have their own); a command that finds them all in use is refused before it starts. The worker applies a new number at its next poll.",
+      "While agents work on a computer, its worker, browser and Otti Connect keep it from going to sleep by itself, on battery too; its screen may turn off, and closing a laptop's lid still puts most laptops to sleep. --keep-awake off turns that off for all of them: it is one setting of the computer, which has to be connected. A server or a container doesn't go to sleep by itself, so there is nothing to set there.",
       "Shutdown and remove wait for the end: a connected worker publishes and stops within seconds, and deleting a large workspace takes longer. Ctrl+C stops waiting, not the shutdown or removal, which Settings → Workers shows. A worker they stop exits with code 78 and doesn't start again by itself, and a systemd unit set up as documented leaves it stopped; a service that restarts it whatever its exit code (launchd, a container's restart policy) starts it again, and it connects if its sign-in still allows it. Signing otti itself out is said as a warning.",
     ] : args[0] === "git-identity" ? [
       ...GIT_IDENTITY_HELP_NOTES,
@@ -423,6 +429,7 @@ function workerLine(worker: R5dctlWorkerSummary): string {
     commandSlotsText(worker),
     hostLoadText(worker),
     worker.description ? JSON.stringify(worker.description) : "-",
+    ...(worker.keepAwake?.awakeSince ? ["kept awake now"] : []),
     // The screens agents can use through it, by the name their computer tool takes.
     ...(worker.live ? (worker.computers ?? []).map((computer) => `screen ${computer.name === worker.label ? "" : `${computer.name} `}${computer.screen.width}x${computer.screen.height}`) : []),
   ].join("\t");
@@ -1263,7 +1270,7 @@ export async function executeAccountCommand(client: R5dctlClient, command: Accou
       return;
     }
     try {
-      // One answer for both settings: a JSON caller reads one document.
+      // One answer for all the settings: a JSON caller reads one document.
       const results: Record<string, unknown> = { label: command.label }, lines: string[] = [];
       if (command.description !== undefined) {
         const result = await client.account.workers.setDescription(command.label, command.description);
@@ -1277,9 +1284,16 @@ export async function executeAccountCommand(client: R5dctlClient, command: Accou
           ? `Worker ${result.label} runs the default ${result.defaultCommandSlots} agent commands at once from its next poll.`
           : `Worker ${result.label} runs ${result.commandSlots} agent commands at once from its next poll.`);
       }
+      if (command.keepAwake !== undefined) {
+        const result = await client.account.workers.setKeepAwake(command.label, command.keepAwake);
+        Object.assign(results, { keepAwake: result.keepAwake });
+        lines.push(result.keepAwake.on ? `The computer of worker ${result.label} is kept awake while agents work on it.` : `The computer of worker ${result.label} isn't kept awake while agents work on it.`);
+      }
       write(results, `${lines.join("\n")}\n`);
     } catch (error) {
       if (error instanceof R5dctlApiError && error.status === 404) throw new Error(`No worker named ${command.label} is registered to your account`);
+      // The server says why the computer's setting can't change now.
+      if (error instanceof R5dctlApiError && error.status === 409) throw new Error(error.message);
       if (error instanceof R5dctlApiError && error.status === 403)
         throw new Error(credentialScopeRefusal(error) ?? `Could not save the worker setting: ${error.message}`);
       throw new Error(`Could not save the worker setting${error instanceof R5dctlApiError ? ` (HTTP ${error.status})` : ""}`);

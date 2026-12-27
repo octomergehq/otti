@@ -12,6 +12,9 @@ export type BrowserCliOptions = {
   chromePath?: string;
   closeBrowserOnExit?: boolean;
   autoUpdate?: boolean;
+  /** `--keep-awake` or `--no-keep-awake`: this computer's setting from this start on, whether it is kept awake while
+   * agents work on it. */
+  keepAwake?: boolean;
   /** `--no-passkey-detection`: pages get no passkey script. */
   passkeyDetection?: boolean;
   help: boolean;
@@ -47,6 +50,11 @@ export function parseBrowserArgs(argv: string[]): { command: BrowserCommand; opt
     if (arg === "--auto-update" || arg === "--no-auto-update") {
       if (options.autoUpdate !== undefined) throw new CliValidationError("Specify only one automatic update option");
       options.autoUpdate = arg === "--auto-update";
+      continue;
+    }
+    if (arg === "--keep-awake" || arg === "--no-keep-awake") {
+      if (options.keepAwake !== undefined) throw new CliValidationError("Specify only one of --keep-awake and --no-keep-awake");
+      options.keepAwake = arg === "--keep-awake";
       continue;
     }
 

@@ -5,8 +5,8 @@
  * exited; the processes of this machine; which boot this is; who owns a file
  * and who may access it, and a directory only this account may enter; which
  * process is in front, and letting another come to the front; whether anyone
- * sees this session's desktop; and the job objects and consoles a native
- * Windows remote runs its commands in.
+ * sees this session's desktop; keeping the computer awake; and the job objects
+ * and consoles a native Windows remote runs its commands in.
  *
  * Elsewhere, and under Node, nothing here loads: `loadWindowsNative` answers
  * false and the other functions throw. The functions are synchronous, as the
@@ -17,6 +17,7 @@
  * (`windowsCloseHandle`).
  */
 import type * as BunFfi from "bun:ffi";
+import { spawn } from "node:child_process";
 
 type Ffi = typeof BunFfi;
 
@@ -39,6 +40,8 @@ const KERNEL32 = {
   FreeConsole: { args: [], returns: "i32" },
   GenerateConsoleCtrlEvent: { args: ["u32", "u32"], returns: "i32" },
   ExitProcess: { args: ["u32"], returns: "void" },
+  PowerCreateRequest: { args: ["ptr"], returns: "ptr" },
+  PowerSetRequest: { args: ["ptr", "i32"], returns: "i32" },
 } as const;
 const NTDLL = {
   NtQueryInformationProcess: { args: ["ptr", "i32", "ptr", "u32", "ptr"], returns: "i32" },
@@ -197,6 +200,75 @@ export function windowsSessionHidden(): boolean {
   } finally {
     WTSFreeMemory(address(pointer));
   }
+}
+
+/** REASON_CONTEXT: { ULONG Version; DWORD Flags; union { a localized reason's 24 bytes; LPWSTR SimpleReasonString } }. */
+const REASON_CONTEXT_SIZE = 32;
+const POWER_REQUEST_CONTEXT_SIMPLE_STRING = 1;
+/** POWER_REQUEST_TYPE PowerRequestSystemRequired: the computer doesn't go to sleep by itself; its screen may turn off. */
+const POWER_REQUEST_SYSTEM_REQUIRED = 1;
+
+/** Holds the computer awake for some seconds, for a process that ends meanwhile: Bun, with a request of its own. */
+function windowsKeepAwakeApart(reason: string, seconds: number): void {
+  const script = `
+    const { dlopen, ptr } = require("bun:ffi");
+    const { PowerCreateRequest, PowerSetRequest } = dlopen("kernel32.dll", ${JSON.stringify({ PowerCreateRequest: KERNEL32.PowerCreateRequest, PowerSetRequest: KERNEL32.PowerSetRequest })}).symbols;
+    const text = Buffer.from(${JSON.stringify(`${reason}\0`)}, "utf16le"), context = new Uint8Array(${REASON_CONTEXT_SIZE}), view = new DataView(context.buffer);
+    view.setUint32(4, ${POWER_REQUEST_CONTEXT_SIMPLE_STRING}, true);
+    view.setBigUint64(8, BigInt(ptr(text)), true);
+    PowerSetRequest(PowerCreateRequest(context), ${POWER_REQUEST_SYSTEM_REQUIRED});
+    setTimeout(() => process.exit(), ${seconds * 1000});`;
+  const child = spawn(process.execPath, ["-e", script], { stdio: "ignore", detached: true, windowsHide: true });
+  child.on("error", () => {
+    // The computer goes to sleep once this process ended, as without it.
+  });
+  child.unref();
+}
+
+/**
+ * Keeps the computer from going to sleep by itself until `release`, or until
+ * this process ends: Windows then ends its power request. `powercfg
+ * /requests` shows `reason` with it. Windows also ends it when the person puts
+ * the computer to sleep, so ask again (`renew`) from time to time. Released,
+ * a computer nobody used for longer than its sleep time goes to sleep within
+ * seconds; `seconds` keeps it awake that much longer, for a process that ends
+ * now and starts again. Throws a WindowsApiError when Windows refuses.
+ */
+export function windowsKeepAwake(reason: string): { held(): boolean; renew(): void; release(seconds?: number): void } {
+  const request = (): WindowsHandle => {
+    const { kernel32, ffi } = loaded();
+    // Both stay referenced until the call returned: Windows copies the text.
+    const text = wide(reason), context = new Uint8Array(REASON_CONTEXT_SIZE);
+    const view = new DataView(context.buffer);
+    view.setUint32(4, POWER_REQUEST_CONTEXT_SIMPLE_STRING, true);
+    view.setBigUint64(8, BigInt(ffi.ptr(text)), true);
+    const handle = kernel32.PowerCreateRequest(context);
+    if (!handle) throw new WindowsApiError("PowerCreateRequest", kernel32.GetLastError());
+    // It also refuses the invalid handle that a request that couldn't be made is.
+    if (kernel32.PowerSetRequest(handle, POWER_REQUEST_SYSTEM_REQUIRED)) return handle;
+    const code = kernel32.GetLastError();
+    kernel32.CloseHandle(handle);
+    throw new WindowsApiError("PowerSetRequest", code);
+  };
+  let current: WindowsHandle | null = request();
+  return {
+    held: () => current !== null,
+    renew() {
+      if (!current) return;
+      const next = request();
+      windowsCloseHandle(current);
+      current = next;
+    },
+    release(seconds) {
+      if (!current) return;
+      const last = current;
+      current = null;
+      if (!seconds) return windowsCloseHandle(last);
+      windowsKeepAwakeApart(reason, seconds);
+      // The other process needs a moment for its own request.
+      setTimeout(() => windowsCloseHandle(last), 5_000).unref();
+    },
+  };
 }
 
 /** A Windows API call that failed, with Windows' error code. */

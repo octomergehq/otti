@@ -278,6 +278,11 @@ export class BrowserProfiler {
     recording.files = [];
   }
 
+  /** How many recordings are under way. */
+  get underWay(): number {
+    return [...this.recordings.values()].filter((recording) => this.active(recording)).length;
+  }
+
   private active(recording: Recording) {
     return recording.state === "recording" || recording.state === "stopping";
   }

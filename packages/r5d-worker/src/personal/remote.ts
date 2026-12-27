@@ -683,6 +683,8 @@ export async function openPersonalRemoteRuntime(options: {
       get identity() { return keeper.identity; },
       /** Command and terminal slots in use, for the load report. */
       get slots() { return host.slots; },
+      /** The agent commands that run now: they keep this computer awake. */
+      get commands() { return host.commands; },
       /** Whether it opens terminals: node-pty loaded there. */
       get terminals(): boolean { return keeper.capabilities.includes(EXECUTOR_PTY_CAPABILITY); },
     },

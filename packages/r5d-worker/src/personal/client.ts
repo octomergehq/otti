@@ -58,6 +58,8 @@ import { DELETED_SESSIONS_POLL_FIELD } from "@ricsam/r5d-api/deleted-sessions";
 import { startDeletedSessionsCleanup } from "./deleted-sessions";
 import { COMPUTER_REQUEST_KIND, COMPUTER_USE_CAPABILITY, COMPUTERS_METADATA_KEY } from "@ricsam/r5d-api/computer";
 import { COMPUTER_TAKEOVER_CAPABILITY, COMPUTER_TAKEOVER_POLL_FIELD } from "@ricsam/r5d-api/computer-takeover-protocol";
+import { KEEP_AWAKE_METADATA_KEY, KeepAwake } from "@ricsam/r5d-api/keep-awake";
+import { windowsKeepAwake } from "@ricsam/r5d-api/windows-native";
 import { WorkerComputers } from "../computer/requests";
 import type { LifeVestLink } from "../life-vest/link";
 import { WORKER_COMMAND, WORKER_LOG, workerNamed } from "../log-prefix";
@@ -135,6 +137,9 @@ export type PersonalWorkerOptions = {
   cwd?: string;
   pollTimeoutMs?: number;
   autoUpdate?: boolean;
+  /** `--keep-awake` or `--no-keep-awake`: this computer's setting from this
+   * start on, whether it is kept awake while agents work on it. */
+  keepAwake?: boolean;
   /** `--archive-workspace-lock`: a workspace lock that cannot tell
    * whether the worker process that took it still runs (one an older release
    * left) is archived instead of refusing the start. A lock whose
@@ -319,7 +324,7 @@ export function parsePersonalWorkerOptions(
   environment: Record<string, string | undefined> = process.env,
 ): PersonalWorkerOptions {
   const values: Record<string, string> = {};
-  let autoUpdate: boolean | undefined, remote = false, archiveWorkspaceLock = false;
+  let autoUpdate: boolean | undefined, keepAwake: boolean | undefined, remote = false, archiveWorkspaceLock = false;
   const allowed = new Set(["label", "base-url", "token", "api-key", "config", "root", "initial-sync", "shell", "description", "cwd"]);
   for (let index = 0; index < args.length; index++) {
     const arg = args[index]!;
@@ -336,6 +341,11 @@ export function parsePersonalWorkerOptions(
     if (arg === "--auto-update" || arg === "--no-auto-update") {
       if (autoUpdate !== undefined) throw new Error("Specify only one automatic update option");
       autoUpdate = arg === "--auto-update";
+      continue;
+    }
+    if (arg === "--keep-awake" || arg === "--no-keep-awake") {
+      if (keepAwake !== undefined) throw new Error("Specify only one of --keep-awake and --no-keep-awake");
+      keepAwake = arg === "--keep-awake";
       continue;
     }
     const match = /^--([^=]+)(?:=(.*))?$/.exec(arg);
@@ -433,6 +443,7 @@ export function parsePersonalWorkerOptions(
     ...(remote ? { remote: true, cwd: cwd ?? os.homedir() } : {}),
     ...(archiveWorkspaceLock ? { archiveWorkspaceLock: true } : {}),
     autoUpdate,
+    keepAwake,
   };
 }
 /** A request that never got an answer is a typed, transient transport
@@ -959,6 +970,21 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
   /** The screen this worker reaches, when it runs in a macOS VM whose window
    * offers it (`computer/`). */
   let computers: WorkerComputers | null = null;
+  /** Keeps this computer from going to sleep by itself while agents work on
+   * it: while a keeper runs one of their commands, or, as the poll answers
+   * say, their chats are in the middle of a step here or read a terminal of
+   * theirs. A person's own terminal doesn't. */
+  const keepAwake = new KeepAwake({
+    program: "otti-worker",
+    working() {
+      const commands = runtime?.keeper.commands ?? 0;
+      return commands ? `${commands} ${commands === 1 ? "command runs" : "commands run"}` : null;
+    },
+    log: (line) => process.stderr.write(`${WORKER_LOG} ${line}\n`),
+    setting: options.keepAwake,
+    windowsHold: windowsKeepAwake,
+  });
+  void keepAwake.start();
   // The legacy keys stay beside the typed identity: a server release that
   // predates it reads them.
   const metadata = () => ({
@@ -988,6 +1014,8 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     [WORKER_EXECUTION_METADATA_KEY]: { notTakingWork } satisfies WorkerExecutionReport,
     // Always sent, so that an empty list replaces what an earlier process reported.
     [COMPUTERS_METADATA_KEY]: computers?.reported() ?? [],
+    // Whether this computer is kept awake while agents work; null for one that needs nothing.
+    [KEEP_AWAKE_METADATA_KEY]: keepAwake.report,
     [CLIENT_IDENTITY_METADATA_KEY]: personalWorkerIdentity({ version, keeper: runtime?.keeper.identity ?? null, updatePolicy: updates?.policy ?? null, shell, description: options.description, workspace: !options.remote, tools: tools.current(), lifeVest: lifeVest?.report() ?? null, names: personalWorkerNames(options, root, registeredInstallation), capabilities }),
   });
   /** Tells the server that this process stopped in order, as its last
@@ -1709,12 +1737,13 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     // A replaced keeper changes the identity: report it at once. So does a
     // change in what publication keeps refusing, in the command and
     // terminal slots in use, which the keeper's heartbeat refreshes,
-    // in the tools a check found, and in the screens it reaches; the cycle
-    // time and host load alone refresh with the regular metadata.
+    // in the tools a check found, in the screens it reaches, and in whether
+    // this computer is kept awake; the cycle time and host load alone refresh
+    // with the regular metadata.
     const publication = publicationState();
     const status = JSON.stringify([updates?.status ?? null, drain, activeRuntime.keeper.identity, publication && { ...publication, checkedAt: null }, activeRuntime.keeper.slots, tools.current() ?? null, lifeVest?.revision ?? null,
       // A change of whether it takes work is reported at once; its count of attempts goes with the next report.
-      notTakingWork && { since: notTakingWork.since, reason: notTakingWork.reason }, activeComputers.reported()]);
+      notTakingWork && { since: notTakingWork.since, reason: notTakingWork.reason }, activeComputers.reported(), keepAwake.report]);
     const sendMetadata = Date.now() - metadataAt > 60000 || status !== reportedStatus;
     // A stop cancels it: a poll delivers nothing that is lost when its
     // answer is not read, because the server offers every pending action and
@@ -1918,6 +1947,8 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
       // A stop while the poll was answered takes nothing it delivered: the
       // server offers it again to the next start.
       if (halted()) break;
+      // Whether chats work here now, and what this computer's switch in the settings asked for.
+      keepAwake.observe(response);
       try {
         await activeRuntime.renew({ ...grant, ...response });
       } catch (error) {
@@ -2105,6 +2136,8 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
             await activeRuntime.close(closeOptions.handover || closeOptions.keepRuns ? { handover: true } : {});
           } finally {
             activeLedger.close();
+            // Nothing works here any more, or the updated worker goes on in seconds.
+            keepAwake.stop({ restarting: closeOptions.update });
           }
         }
       })();

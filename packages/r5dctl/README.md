@@ -256,7 +256,7 @@ See [Sign in](#sign-in) and [API keys](#api-keys).
 ```text
 otti account status
 otti account workers list
-otti account workers set <label> [--description <text>] [--command-slots <n|default>]
+otti account workers set <label> [--description <text>] [--command-slots <n|default>] [--keep-awake <on|off>]
 otti account workers shutdown <label> [--sign-out|--sign-out-machine]
 otti account workers remove <label> [--keep-files] [--sign-out-machine|--keep-sign-in] [--force]
 otti account browsers list
@@ -288,8 +288,9 @@ don't narrow them. They work the same for people and agents.
   `remote (full)`, `remote (secrets)` or `remote (restricted)`), connection state, platform, version, shell, agent
   commands running of its command slots, host load and description.
 - **`account workers set`** describes what a worker is for, in one line of at most 200 characters that agents read when
-  they choose a worker (an empty text clears it), or sets its command slots: how many agent commands it runs at once,
-  1 to 100, or `default` (16).
+  they choose a worker (an empty text clears it), sets its command slots: how many agent commands it runs at once,
+  1 to 100, or `default` (16), or turns off that its computer is kept awake while agents work on it (`--keep-awake off`,
+  and `on`, the default): one setting for every Octomerge program on that computer, which has to be connected.
 - **`account workers shutdown`** shuts a connected worker or remote down, as its settings' Shut down does: it publishes
   what it can, stops and exits with code 78, and it stays on the account's lists, disconnected, until it starts again on
   its machine. Its files stay there. By default its sign-in stays as it is; `--sign-out` takes away only that machine's

@@ -1180,6 +1180,12 @@ export async function openPersonalExecutorHost(options: {
           terminals: { used: terminals, total: terminalTotal },
         };
       },
+      /** The agent commands the keepers run, by their latest statuses. A run
+       * whose processes could not be confirmed stopped keeps its slot in use,
+       * but isn't one of them. */
+      get commands(): number {
+        return [current, ...previous].reduce((sum, generation) => sum + (generation.keeper.lanes?.active.general ?? 0), 0);
+      },
       /** Why the worker should register a new boot id, whose higher epoch
        * every keeper takes, or null: an earlier generation's keeper refuses
        * its lease as stale. A keeper this process started on an existing

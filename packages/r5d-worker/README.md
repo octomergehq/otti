@@ -82,7 +82,7 @@ on both keeps it in a file of its own instead.
 ```sh
 otti-worker start --label <label> [--root <dir>] [--base-url <url>] [--config <file>] [--token <credential>]
   [--initial-sync merge|reset] [--shell bash|zsh|sh|pwsh|powershell|cmd|<path>] [--description <text>]
-  [--auto-update|--no-auto-update] [--archive-workspace-lock]
+  [--auto-update|--no-auto-update] [--keep-awake|--no-keep-awake] [--archive-workspace-lock]
 otti-worker start --remote --label <label> [--cwd <dir>] [the same options except --initial-sync and --archive-workspace-lock]
 ```
 
@@ -95,6 +95,8 @@ otti-worker start --remote --label <label> [--cwd <dir>] [the same options excep
   Windows PowerShell or cmd instead.
 - `--description` says what the machine is for, in one line of at most 200 characters; agents read it when they
   choose a worker. The server keeps it.
+- `--no-keep-awake` lets the computer go to sleep by itself while agents work on it, and `--keep-awake` turns that back
+  ([Staying awake](#staying-awake)).
 - `--archive-workspace-lock` moves aside a workspace lock that cannot tell whether the process that took it still
   runs (one an older release left), where nobody can answer the question a terminal would get (systemd, a
   container).
@@ -177,6 +179,23 @@ identity, but not the agent credential; with Remote alone, none of them (restric
 a machine you do not trust, sign in with `--remote` and approve Remote only.
 
 On Windows the worker runs natively as a remote only; a worker with a workspace runs in WSL2 there.
+
+## Staying awake
+
+While agents work on it, the worker keeps the computer from going to sleep by itself, on battery too: while one of
+their commands or terminals runs, a dev server included, and while a chat on the worker is in the middle of a step (for
+a remote, a chat that used it in the last 10 minutes). A chat that only waits, for you, another agent or a time, doesn't
+count. Half a minute after the work ended the computer may sleep again, and at once when the worker stops or crashes.
+The screen may turn off. Closing a laptop's lid, or choosing Sleep, still puts the computer to sleep.
+
+It is on by default. Its switch, **Keep awake while agents work**, is in the worker's settings (Settings → Workers), and
+`--no-keep-awake` and `otti account workers set <label> --keep-awake off` turn it off too. It is one setting of the
+computer, saved in `~/.local/share/otti-computer/settings.json`, which its browser and Otti Connect share.
+
+The worker asks the system for it: `caffeinate` on macOS; a power request on Windows, also for a worker in WSL; the
+desktop session on Linux with GNOME, KDE Plasma, Xfce, Cinnamon, MATE or Budgie. `pmset -g assertions` on macOS and
+`powercfg /requests` on Windows show it. A server or a container doesn't go to sleep by itself: there the worker does
+nothing, and its settings show no switch ([`keep-awake.ts`](../r5d-api/src/keep-awake.ts)).
 
 ## Agents' command output
 
