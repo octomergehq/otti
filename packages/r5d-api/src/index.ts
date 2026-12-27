@@ -1536,7 +1536,8 @@ export type R5dctlMessageBlocker =
   | { reason: "worker_recovery" }
   | { reason: "interactive_input"; questionIds: string[]; environmentRequest: boolean }
   | { reason: "explicit_continuation_required" }
-  | { reason: "workspace_remediation" }
+  /** `needsUser`: what that remediation needs the user for, as `R5dctlWorkspaceIncident` says it. */
+  | { reason: "workspace_remediation"; needsUser?: "question" | "unanswered" | "stopped" | "ended" | null }
   | { reason: "superseded_message" };
 
 /** Acknowledgement of the original input, separate from the recipient's durable run status.
@@ -2356,6 +2357,14 @@ export type R5dctlWorkspaceIncident = {
    * for it: it goes on once the worker is back, and ends once it is removed.
    * Absent from an older server. */
   workerConnected?: boolean;
+  /** What it needs the user for while no agent works on it: its agent asks
+   * something (`question`), it still waits for the answer to a question that
+   * was dismissed without telling it (`unanswered`), it stopped (`stopped`), or
+   * it ended its turn and left the remediation open (`ended`). The other
+   * sessions on its worker wait until the user goes on with it in its session.
+   * Null while an agent works on it or it goes on by itself, and while its
+   * worker is away. Absent from an older server. */
+  needsUser?: "question" | "unanswered" | "stopped" | "ended" | null;
   /** What the publisher refused: its code, and a line naming the paths and
    * rules. Absent from older servers. */
   error?: string | null;

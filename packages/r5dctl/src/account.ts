@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { R5dctlApiError, R5dctlAccountInstructionsError, type R5dctlClient, type R5dctlAccountEnvironmentEntry, type R5dctlAccountStatus, type R5dctlBrowserSummary, type R5dctlWorkerRemoval, type R5dctlWorkerSummary, type WorkerNotTakingWorkStatus } from "@ricsam/r5d-api";
+import { R5dctlApiError, R5dctlAccountInstructionsError, type R5dctlClient, type R5dctlAccountEnvironmentEntry, type R5dctlAccountStatus, type R5dctlBrowserSummary, type R5dctlWorkerRemoval, type R5dctlWorkerSummary, type R5dctlWorkspaceIncident, type WorkerNotTakingWorkStatus } from "@ricsam/r5d-api";
 import { parseWorkerDescription } from "@ricsam/r5d-api/client-identity";
 import { OTTI_COMMANDS } from "@ricsam/r5d-api/command-names";
 import { CREDENTIAL_SCOPES, describeCredentialScopes, normalizeCredentialScopes, REMOTE_ROLES, type CredentialScope } from "@ricsam/r5d-api/credential-scopes";
@@ -428,6 +428,20 @@ function workerLine(worker: R5dctlWorkerSummary): string {
   ].join("\t");
 }
 
+/** Why a workspace remediation needs the user, as the end of a sentence: no agent works on it meanwhile. */
+export function remediationNeedText(need: NonNullable<R5dctlWorkspaceIncident["needsUser"]>): string {
+  switch (need) {
+    case "question":
+      return "its agent asks the user something";
+    case "unanswered":
+      return "its agent still waits for the user's answer";
+    case "stopped":
+      return "its agent has stopped";
+    default:
+      return "its agent ended without finishing it";
+  }
+}
+
 /** "not taking work since 04:00 UTC (32 min; its keeper doesn't answer)": a worker that is connected but whose
  * keeper doesn't renew its authority, so its requests are refused and its conversations wait. The time is the
  * worker's report, in UTC, with its date when it is not today's. */
@@ -761,7 +775,11 @@ async function removeWorker(client: R5dctlClient, command: Extract<AccountComman
           `${label} has ${count === 1 ? "something" : `${count} things`} it couldn't publish, so nothing was removed:`,
           ...removal.unpublished.map((item) => `  ${item.directory ?? "Its workspace"}: ${item.message}`),
           ...(removal.unpublishedMore ? [`  and ${removal.unpublishedMore} more`] : []),
-          ...(repair ? [`An agent on ${label} repairs that now (session ${repair.remediationSessionId}; ${cli} workspace status shows it). Remove ${label} again once it is done, and nothing is lost.`] : []),
+          ...(repair
+            ? [
+                `${repair.needsUser ? `The remediation that repairs that on ${label} needs the user: ${remediationNeedText(repair.needsUser)}` : `An agent on ${label} repairs that now`} (session ${repair.remediationSessionId}; ${cli} workspace status shows it). Remove ${label} again once it is done, and nothing is lost.`,
+              ]
+            : []),
           `To remove it anyway, deleting ${count === 1 ? "it" : "them"} with its files, run the command again with --force; --keep-files keeps its files on its machine instead.`,
           "",
         ].join("\n"),
