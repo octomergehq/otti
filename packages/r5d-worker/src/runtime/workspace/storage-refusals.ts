@@ -199,14 +199,15 @@ export function formatBytes(bytes: number): string {
     value /= 1024;
     unit++;
   }
-  if (!unit) return `${formatCount(bytes)} bytes`;
+  if (!unit) return `${formatCount(bytes)} ${bytes === 1 ? "byte" : "bytes"}`;
   return `${Number.isInteger(value) ? value : value.toFixed(1)} ${units[unit]}`;
 }
-/** `200,520 files`, `257.6 MiB (270,116,782 bytes)`, `at least 128.1 MiB`. */
+/** `200,520 files`, `1 file`, `257.6 MiB (270,116,782 bytes)`, `at least 128.1 MiB`. */
 export function formatMeasure(value: number, unit: StorageRefusalDetail["unit"], atLeast = false): string {
+  const one = value === 1;
   const amount = unit === "bytes"
     ? formatBytes(value) + (value >= 1024 && !atLeast ? ` (${formatCount(value)} bytes)` : "")
-    : `${formatCount(value)} ${unit === "files" ? "files" : "files and directories"}`;
+    : `${formatCount(value)} ${unit === "files" ? (one ? "file" : "files") : one ? "file or directory" : "files and directories"}`;
   return atLeast ? `at least ${amount}` : amount;
 }
 const formatLimit = (limit: number, unit: StorageRefusalDetail["unit"]) => (unit === "bytes" ? formatBytes(limit) : formatCount(limit));
