@@ -1642,6 +1642,11 @@ export class BrowserRuntime {
     };
   }
 
+  /** Downloads Chrome is still delivering or the client still saving: what drainDownloads waits for. */
+  get downloadsInProgress(): number {
+    return this.savingDownloads.size;
+  }
+
   async drainDownloads(): Promise<void> {
     await Promise.all(this.savingDownloads);
   }

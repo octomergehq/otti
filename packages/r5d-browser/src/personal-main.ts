@@ -451,16 +451,28 @@ function stagedReleaseRunsHere(updates: ClientUpdater): boolean {
   }
 }
 
-/** Waits for `work` at most `ms`. Its timer is cleared either way: the client
- * exits once its work is done, and a pending timer would keep it running
- * until it fired, as a 20-second one did after every stop. */
-async function settleWithin(work: Promise<unknown>, ms: number): Promise<void> {
+/** Waits for `work` at most `ms`, and says whether it settled in time. Its
+ * timer is cleared either way: the client exits once its work is done, and a
+ * pending timer would keep it running until it fired, as a 20-second one did
+ * after every stop. */
+async function settleWithin(work: Promise<unknown>, ms: number): Promise<boolean> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    await Promise.race([work, new Promise<void>((resolve) => { timer = setTimeout(resolve, ms); })]);
+    return await Promise.race([work.then(() => true), new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), ms); })]);
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** How long a stop waits for downloads in progress, and for recordings to be collected. */
+const STOP_DOWNLOADS_WAIT_MS = 2000;
+const STOP_RECORDINGS_WAIT_MS = 20_000;
+
+/** "the trace", "2 recordings (a CPU profile and a trace)": the recordings a stop collects, for its terminal line. */
+function describeRecordings(types: readonly ("cpu" | "trace")[]): string {
+  if (types.length === 1) return types[0] === "cpu" ? "the CPU profile" : "the trace";
+  const named = types.map((type) => (type === "cpu" ? "a CPU profile" : "a trace"));
+  return `${named.length} recordings (${named.slice(0, -1).join(", ")} and ${named.at(-1)})`;
 }
 
 /** The locally retained keeper, profile and ledger outlive every web reconnect.
@@ -994,9 +1006,24 @@ export async function startPersonalBrowser(
         await forwardStream?.close();
         await keeper?.close();
         sessions.closeUploads();
-        await settleWithin(sessions.drainDownloads(), 2000);
-        // Collect recordings in progress, so their results outlive this process.
-        await settleWithin(profiler.close(), 20_000);
+        // A stop waits for work still in progress, as long as it takes and at
+        // most a bound, and says what it waits for: downloads Chrome is still
+        // delivering, and the recordings to collect, so that their results
+        // outlive this process. An update's restart waits too.
+        const downloads = sessions.downloadsInProgress();
+        if (downloads)
+          log(`Waiting for ${downloads === 1 ? "a download" : `${downloads} downloads`} in progress, at most ${STOP_DOWNLOADS_WAIT_MS / 1000} seconds…`);
+        await settleWithin(sessions.drainDownloads(), STOP_DOWNLOADS_WAIT_MS);
+        const recordings = profiler.unfinished();
+        if (recordings.length)
+          log(
+            `Collecting ${describeRecordings(recordings)} that ${recordings.length === 1 ? "an agent" : "agents"} started, so that ${recordings.length === 1 ? "its result is" : "their results are"} available after the next start; at most ${STOP_RECORDINGS_WAIT_MS / 1000} seconds…`,
+          );
+        if (!(await settleWithin(profiler.close(), STOP_RECORDINGS_WAIT_MS))) {
+          // Recorded as interrupted, for the agent's next status or stop.
+          profiler.abandon(STOP_RECORDINGS_WAIT_MS);
+          log(`Chrome did not deliver ${recordings.length === 1 ? describeRecordings(recordings) : "every recording"} within ${STOP_RECORDINGS_WAIT_MS / 1000} seconds; the client stops without ${recordings.length === 1 ? "it" : "them"}.`);
+        }
       } finally {
         // Sessions' Chromes stay open for the next start like the default's,
         // or close with it.

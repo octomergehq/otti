@@ -217,7 +217,8 @@ export class SessionChrome {
    * is not reconnected, nor is one of a Chrome that quit: `launch.exited` ends
    * its session, and the default session's ends the client. The terminal
    * hears once it is reconnected, or that it could not be while Chrome still
-   * runs (`recover`). */
+   * runs (`recover`). The wait never keeps the process running: a client that
+   * stops closes this connection too, and exits as soon as it disconnected. */
   private watch(connection: Browser): void {
     const own = this.generation;
     const lost = () => {
@@ -225,7 +226,7 @@ export class SessionChrome {
         if (own !== this.generation || this.closing || this.quit || this.shared.stopping()) return;
         this.lost = true;
         this.recover();
-      }, EXIT_NOTICE_MS);
+      }, EXIT_NOTICE_MS).unref();
     };
     if (connection.isConnected()) connection.once("disconnected", lost);
     else lost();
@@ -394,7 +395,7 @@ export class SessionChrome {
         // A Chrome that quits closes its endpoint before its process ends: then its exit is what the terminal says.
         const quit = await Promise.race([
           this.launch.exited.then(() => true),
-          new Promise<boolean>((resolve) => setTimeout(() => resolve(false), QUIT_NOTICE_MS)),
+          new Promise<boolean>((resolve) => setTimeout(() => resolve(false), QUIT_NOTICE_MS).unref()),
         ]);
         if (quit || this.closing || this.shared.stopping()) return;
         this.lostReported = true;
@@ -883,6 +884,13 @@ export class BrowserSessions {
 
   closeUploads(): void {
     for (const chrome of this.running.values()) chrome.runtime.closeUploads();
+  }
+
+  /** Downloads in progress in every running session's Chrome, which a stop waits for (drainDownloads). */
+  downloadsInProgress(): number {
+    let count = 0;
+    for (const chrome of this.running.values()) count += chrome.runtime.downloadsInProgress;
+    return count;
   }
 
   async drainDownloads(): Promise<void> {

@@ -131,6 +131,9 @@ function withTimeout<T>(operation: Promise<T>, ms: number, code: string, message
     operation,
     new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new ProfileFailure(code, message)), ms);
+      // It only bounds Chrome's answer: a collection the stopping client gave
+      // up on must not keep the process running after it disconnected.
+      timer.unref?.();
     }),
   ]).finally(() => clearTimeout(timer));
 }
@@ -280,7 +283,7 @@ export class BrowserProfiler {
 
   /** How many recordings are under way. */
   get underWay(): number {
-    return [...this.recordings.values()].filter((recording) => this.active(recording)).length;
+    return this.unfinished().length;
   }
 
   private active(recording: Recording) {
@@ -766,5 +769,25 @@ export class BrowserProfiler {
    * its result is available after the client starts again. */
   async close() {
     await Promise.all([...this.recordings.values()].map((recording) => this.finish(recording, "client_stopped")));
+  }
+
+  /** The types of the recordings still running or being collected: what
+   * `close` waits for, which the stopping client names. */
+  unfinished(): RecordingType[] {
+    return [...this.recordings.values()].filter((recording) => this.active(recording)).map((recording) => recording.type);
+  }
+
+  /** The stopping client waited `waitedMs` for `close` and goes on without the
+   * recordings Chrome has not delivered: they end as interrupted, and a status
+   * or stop after the next start says so instead of finding no recording. */
+  abandon(waitedMs: number) {
+    for (const recording of this.recordings.values())
+      release(
+        this.interrupt(
+          recording,
+          "client_stopped",
+          `The client stopped, and Chrome did not deliver this recording within the ${Math.round(waitedMs / 1000)} seconds it waited; nothing was saved.`,
+        ),
+      );
   }
 }
