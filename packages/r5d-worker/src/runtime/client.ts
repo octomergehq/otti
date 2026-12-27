@@ -12,6 +12,7 @@ import {
   EXECUTOR_NUL_INPUT_CAPABILITY,
   EXECUTOR_OUTPUT_ORDER_CAPABILITY,
   EXECUTOR_RELEASE_CAPABILITY,
+  EXECUTOR_START_CREDENTIALS_CAPABILITY,
   EXECUTOR_TERMINAL_CAPABILITY,
   ExecutorError,
   hasNul,
@@ -24,6 +25,7 @@ import {
   type AdapterRegistration,
   type DiscardResult,
   type ExecutorCommand,
+  type ExecutorCredential,
   type InputResult,
   type Lane,
   type PollResult,
@@ -219,8 +221,17 @@ export class HostExecutorClient {
   setAuthority(fence: OwnershipFence, validUntil: number) {
     return this.request({ method: "authority", fence, validUntil });
   }
-  start(operation: OperationEnvelope) {
-    return this.request<RunReceipt>({ method: "start", operation });
+  /** Whether the executor takes a start's credentials with it
+   * (`host-start-credentials-v1`). One that names no capability at all is a
+   * keeper that died and is being replaced: by one of this release, which
+   * does. */
+  get takesStartCredentials(): boolean {
+    return !this.capabilities().length || this.supports(EXECUTOR_START_CREDENTIALS_CAPABILITY);
+  }
+  /** `credentials`: the snapshots the operation references, only for an
+   * executor that takes them (`takesStartCredentials`). */
+  start(operation: OperationEnvelope, credentials: ExecutorCredential[] = []) {
+    return this.request<RunReceipt>({ method: "start", operation, ...(credentials.length ? { credentials } : {}) });
   }
   /** `attach`: a terminal client reads its screen, which keeps the terminal
    * attached. Inventories and agent reads leave it out. `ordered`:

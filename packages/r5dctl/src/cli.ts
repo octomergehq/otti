@@ -4716,7 +4716,7 @@ export function r5dctlUnauthorizedHint(connection: ClientConnection): string {
   const credential = connection.credential;
   if (!credential) return `${missingClientCredentialMessage(connection, "r5dctl")}\n`;
   const kind = clientCredentialKind(credential.value);
-  const agent = kind === "agent" ? " It is this agent shell's conversation credential, which works while its conversation exists and the worker it was issued on keeps its sign-in with Full access; a new shell command receives a fresh one." : "";
+  const agent = kind === "agent" ? " It is this agent shell's conversation credential, which works while its conversation exists and the machine it was issued on, a worker or a remote, stays in your account, signed in with Full access; a new shell command receives a fresh one." : "";
   return `${connection.origin} refused the credential from ${describeCredentialSource(credential.source)}.${agent}\n`;
 }
 

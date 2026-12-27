@@ -402,9 +402,8 @@ export async function openPersonalRemoteRuntime(options: {
           const requestHash = sha256(canonicalJson({ intent, credentials: references }));
           const payload = shellPayload(sessionId, references, z.object({ argv: z.array(z.string()).min(1) }).passthrough().parse(operation.payload) as any);
           refuseUnrunnableShellCommand(payload.argv, keeper.capabilities);
-          await host.installCredentials(credentials);
           try {
-            return await startRun(sessionId, { ...operation, payload }, requestHash, payload.argv);
+            return await host.withCredentials(credentials, () => startRun(sessionId, { ...operation, payload }, requestHash, payload.argv));
           } catch (error) {
             // Every command slot is in use: the refusal names the limit
             // and who can change it, and the slots unresolved runs keep;
@@ -440,10 +439,9 @@ export async function openPersonalRemoteRuntime(options: {
           const payload = shellPayload(sessionId, references, { argv, ...terminal });
           const operation = OperationEnvelope.parse({ protocol: 1, installationId: grant.installationId, operationId: `terminal:${input.id}`, userId: grant.userId, sessionId,
             kind: "host.shell", fence: host.current.workerFence, payload });
-          await host.installCredentials(credentials);
           const requestHash = sha256(canonicalJson({ input, credentials: references }));
           try {
-            return { ...(await startRun(sessionId, operation, requestHash, argv)), workerLabel: grant.label ?? grant.resourceId };
+            return { ...(await host.withCredentials(credentials, () => startRun(sessionId, operation, requestHash, argv))), workerLabel: grant.label ?? grant.resourceId };
           } catch (error) {
             if (isDefiniteStartRejection(error) && error.code === "capacity_busy")
               throw new WorkspaceError("capacity_busy", terminalLimitMessage(keeper.capabilities.includes(EXECUTOR_TERMINAL_CAPABILITY), keeper.lanes?.unresolved?.[TERMINAL_LANE]), true);

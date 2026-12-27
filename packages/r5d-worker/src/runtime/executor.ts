@@ -41,12 +41,14 @@ import {
   EXECUTOR_PIPE_TERMINAL_CAPABILITY,
   EXECUTOR_PTY_CAPABILITY,
   EXECUTOR_RELEASE_CAPABILITY,
+  EXECUTOR_START_CREDENTIALS_CAPABILITY,
   EXECUTOR_STORE_RECOVERY_CAPABILITY,
   EXECUTOR_STREAM_CAPABILITY,
   EXECUTOR_TERMINAL_CAPABILITY,
   EXECUTOR_WINDOWS_SHELLS_CAPABILITY,
   KEEPER_STORE_FAILED_MESSAGE,
   PROCESS_STOP_GRACE_MS,
+  PRODUCT_CREDENTIAL_ID,
   STREAM_CHUNK_BYTES,
   ShellPayload,
   type ActionReceipt,
@@ -326,6 +328,7 @@ export class HostExecutor {
         EXECUTOR_STORE_RECOVERY_CAPABILITY,
         EXECUTOR_END_TIME_CAPABILITY,
         EXECUTOR_LAST_KNOWN_END_CAPABILITY,
+        EXECUTOR_START_CREDENTIALS_CAPABILITY,
         ...(windows ? [EXECUTOR_WINDOWS_SHELLS_CAPABILITY] : []),
         ...(nativePty ? [EXECUTOR_PTY_CAPABILITY] : []),
       ],
@@ -844,6 +847,42 @@ export class HostExecutor {
     const endedAt = run ? run.endedAt : this.store.endedAt(receipt.operationId);
     return endedAt ? { endedAt } : {};
   }
+  /** The credential snapshot a start references: one of the executor's own
+   * configuration, granted to the principal, or one of a personal worker's
+   * server, for the run's own user. That one the start carries
+   * (`host-start-credentials-v1`); a worker of an earlier release staged it in
+   * a file instead. Refused before anything is admitted. */
+  private startCredential(principal: Principal, userId: string, reference: { id: string; generation: number }, carried: readonly ExecutorCredential[]): ExecutorCredential {
+    const refused = () => new ExecutorError("forbidden_credential");
+    const named = (credential: ExecutorCredential) => credential.id === reference.id && credential.generation === reference.generation;
+    const configured = this.config.credentials.find((credential) => named(credential) && credential.userId === userId);
+    if (configured) {
+      if (!principal.credentialIds.includes(reference.id)) throw refused();
+      return configured;
+    }
+    const directory = this.config.productCredentialDirectory;
+    if (!directory || !PRODUCT_CREDENTIAL_ID.test(reference.id)) throw refused();
+    const credential = carried.find(named) ?? this.stagedCredential(directory, reference);
+    if (!named(credential) || credential.userId !== userId || credential.installationId !== this.config.installationId || !principal.userIds.includes(userId)) throw refused();
+    return credential;
+  }
+  /** A snapshot that a worker of a release before `host-start-credentials-v1`
+   * staged in a private file. */
+  private stagedCredential(directory: string, reference: { id: string; generation: number }): ExecutorCredential {
+    const stat = lstatSync(directory);
+    if (!stat.isDirectory() || stat.isSymbolicLink() || realpathSync(directory) !== directory) throw new ExecutorError("forbidden_credential");
+    try {
+      privateDirectory(directory);
+    } catch {
+      throw new ExecutorError("forbidden_credential");
+    }
+    const fd = openPrivateFile(join(directory, `${reference.id}-${reference.generation}.json`), "forbidden_credential", 1024 * 1024, { singleLink: true });
+    try {
+      return ExecutorCredential.parse(JSON.parse(readFileSync(fd, "utf8")));
+    } finally {
+      closeSync(fd);
+    }
+  }
   private async dispatch(input: unknown, sink?: StreamSink): Promise<unknown> {
     if (this.closing) throw new ExecutorError("executor_unavailable");
     const request = ExecutorRequest.parse(input);
@@ -972,25 +1011,7 @@ export class HostExecutor {
       const cwd = realpathSync(payload.cwd);
       // Refused before anything is admitted (`isStartDirectoryRefusal`).
       if (!principal.cwdRoots.some((root) => underCwdRoot(root, cwd))) throw new ExecutorError("forbidden_cwd");
-      const credentials = payload.credentials.map((reference) => {
-        let credential = this.config.credentials.find(
-          (c) => c.id === reference.id && c.generation === reference.generation && c.userId === operation.userId,
-        );
-        let product = false;
-        if (!credential && this.config.productCredentialDirectory && /^product-[a-f0-9]{40}$/.test(reference.id)) {
-          const root=this.config.productCredentialDirectory, stat=lstatSync(root);
-          if(!stat.isDirectory()||stat.isSymbolicLink()||realpathSync(root)!==root) throw new ExecutorError("forbidden_credential");
-          try { privateDirectory(root); } catch { throw new ExecutorError("forbidden_credential"); }
-          const fd=openPrivateFile(join(root,`${reference.id}-${reference.generation}.json`),"forbidden_credential",1024*1024,{singleLink:true});
-          try {
-            credential=ExecutorCredential.parse(JSON.parse(readFileSync(fd,"utf8")));
-            product=credential.id===reference.id&&credential.generation===reference.generation&&credential.userId===operation.userId&&credential.installationId===this.config.installationId&&principal.userIds.includes(operation.userId);
-            if(!product) throw new ExecutorError("forbidden_credential");
-          } finally {closeSync(fd);}
-        }
-        if (!credential || (!product && !principal.credentialIds.includes(reference.id))) throw new ExecutorError("forbidden_credential");
-        return credential;
-      });
+      const credentials = payload.credentials.map((reference) => this.startCredential(principal, operation.userId, reference, command.credentials ?? []));
       const receipt: RunReceipt = {
         operationId: operation.operationId,
         userId: operation.userId,

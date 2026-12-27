@@ -195,7 +195,7 @@ export async function openPersonalWorkerRuntime(options: {
   // what cannot be repaired is refused below as before (`state-repair.ts`).
   await repairMovedState({ stateDirectory: root, installationId: grant.installationId, log });
   const host = await openPersonalExecutorHost({ root, grant, version: options.version, cliEntrypoint: options.cliEntrypoint });
-  const keeper = host.keeper, renew = host.renew, installCredentials = host.installCredentials;
+  const keeper = host.keeper, renew = host.renew;
   /** What a start that fails closes again, the last one opened first: left
    * open, it would keep this process alive with the workspace locked, and the
    * worker down. */
@@ -1153,7 +1153,8 @@ export async function openPersonalWorkerRuntime(options: {
       try {
         for (const parent of request.sharedWorkbenches ?? []) await approve(parent);
         await approve(request.workbench);
-        return await dispatchApproved(request);
+        // The commands it starts get the credentials it carries.
+        return await host.withCredentials(request.credentials ?? [], () => dispatchApproved(request));
       } finally {
         for (const id of held) release(id);
       }
@@ -1185,7 +1186,6 @@ export async function openPersonalWorkerRuntime(options: {
         throw problem ? new WorkspaceError(WORKER_CANNOT_SAVE_CODE, unrecordedRequestMessage(problem), true) : error;
       });
     async function dispatchApproved(request: z.infer<typeof PersonalWorkspaceRequest>) {
-      await installCredentials(request.credentials ?? []);
       const identity = { userId: grant.userId, sessionId: request.sessionId },
         command = request.command as any,
         run = (operationId: string) => ({ ...identity, operationId: RuntimeId.parse(operationId), fence: host.current.workerFence });

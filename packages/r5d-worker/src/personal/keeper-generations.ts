@@ -6,7 +6,7 @@ import { syncDirectory } from "@ricsam/r5d-api/private-access";
 import { RUN_UNREADABLE_CODE } from "@ricsam/r5d-api/worker-execution";
 import type { OperationEnvelope } from "@ricsam/r5d-api/runtime-protocol";
 import type { ExecutorStreamHandlers, HostExecutorClient } from "../runtime/client";
-import { EXECUTOR_DISCARD_CAPABILITY, EXECUTOR_END_TIME_CAPABILITY, EXECUTOR_LAST_KNOWN_END_CAPABILITY, EXECUTOR_OUTPUT_BATCHED_CAPABILITY, EXECUTOR_STORE_RECOVERY_CAPABILITY, ExecutorError, isDefiniteStartRejection, type DiscardResult, type RunIdentity, type RunReceipt, type StopReason } from "../runtime/protocol";
+import { EXECUTOR_DISCARD_CAPABILITY, EXECUTOR_END_TIME_CAPABILITY, EXECUTOR_LAST_KNOWN_END_CAPABILITY, EXECUTOR_OUTPUT_BATCHED_CAPABILITY, EXECUTOR_START_CREDENTIALS_CAPABILITY, EXECUTOR_STORE_RECOVERY_CAPABILITY, ExecutorError, isDefiniteStartRejection, type DiscardResult, type RunIdentity, type RunReceipt, type StopReason } from "../runtime/protocol";
 import { readPrivateJson, renamePatiently } from "../runtime/storage";
 import { WorkspaceError } from "../runtime/workspace/contracts";
 
@@ -49,15 +49,18 @@ import { WorkspaceError } from "../runtime/workspace/contracts";
  * disk, a keeper without it ends what prints and starts nothing again; when
  * a run ended (`host-end-time-v1`): a run that ends under a keeper without it
  * while no worker process runs, as during an update, would end when the
- * worker is back; and when a run was last known to run
+ * worker is back; when a run was last known to run
  * (`host-last-known-end-v1`): so would one that goes down with a keeper
- * without it, however long the machine was off. */
+ * without it, however long the machine was off; and credentials inside the
+ * start (`host-start-credentials-v1`): a keeper without it reads each
+ * command's secrets from a file. */
 export const REQUIRED_KEEPER_CAPABILITIES: readonly string[] = [
   EXECUTOR_OUTPUT_BATCHED_CAPABILITY,
   EXECUTOR_DISCARD_CAPABILITY,
   EXECUTOR_STORE_RECOVERY_CAPABILITY,
   EXECUTOR_END_TIME_CAPABILITY,
   EXECUTOR_LAST_KNOWN_END_CAPABILITY,
+  EXECUTOR_START_CREDENTIALS_CAPABILITY,
 ];
 /** The capabilities a keeper lacks of those, by its executor hello. */
 export const missingKeeperCapabilities = (capabilities: readonly string[]) =>
@@ -189,6 +192,8 @@ export class RoutedExecutorClient {
      * one, or a successor), and throws the refusal to answer while none does,
      * or when the keeper that did (`refusals` before) refused it too. */
     private readonly recover: (refusal: ExecutorError, refusals: number) => Promise<void>,
+    /** Hands a start to a keeper, with the credentials it references. */
+    private readonly send: (client: HostExecutorClient, operation: OperationEnvelope) => Promise<RunReceipt>,
   ) {}
   private async route<T>(call: (client: HostExecutorClient) => Promise<T>): Promise<T> {
     const { current, previous, unopened } = this.routes();
@@ -216,7 +221,7 @@ export class RoutedExecutorClient {
   async start(operation: OperationEnvelope): Promise<RunReceipt> {
     for (let refusals = 0; ; refusals++) {
       try {
-        return await this.routes().current.start(operation);
+        return await this.send(this.routes().current, operation);
       } catch (error) {
         // Nothing was admitted: the same start may go to another keeper.
         if (!isDefiniteStartRejection(error) || error.code !== "reconciliation_required") throw error;

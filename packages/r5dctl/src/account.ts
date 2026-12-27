@@ -36,7 +36,7 @@ export const ACCOUNT_HELP_ENTRIES = [
   {
     usage: "account workers remove <label> [--keep-files] [--sign-out-machine|--keep-sign-in] [--force]",
     description:
-      "Remove a worker or remote from your account, as its settings' Remove does: its sign-in loses what the machine needs, it leaves your lists, and its registration and update history is deleted (chats keep what ran there). A connected one first publishes what it can, then stops for good (its commands and terminals end) and deletes its data directory on its machine: its copy of your workspace, its logs and downloaded updates, and files that exist only there, such as ignored files and artifacts. --keep-files leaves its files there. When it can't publish everything, nothing changes and the command lists what: where a workspace remediation repairs that, remove it again once it is over, and nothing is lost; --force removes it anyway and deletes them. An offline one's files stay on its machine: the command says where. By default only that machine's access goes, so otti and anything else on the machine stay signed in; a sign-in nothing else uses, or an enrollment's, is revoked. --sign-out-machine revokes the sign-in, signing out everything on the machine; --keep-sign-in leaves it as it is, so the machine stays signed in (a connected one stops all the same; one whose release can't be asked to stop needs another choice). Changing the sign-in takes Full access.",
+      "Remove a worker or remote from your account, as its settings' Remove does: its sign-in loses what the machine needs, it leaves your lists, and its registration and update history is deleted (chats keep what ran there). A connected one first publishes what it can, then stops for good (its commands and terminals end) and deletes its data directory on its machine: its copy of your workspace, its logs and downloaded updates, and files that exist only there, such as ignored files and artifacts. --keep-files leaves its files there. When it can't publish everything, nothing changes and the command lists what: where a workspace remediation repairs that, remove it again once it is over, and nothing is lost; --force removes it anyway and deletes them. An offline one's files stay on its machine and may include your secrets: the command says where they are and how to delete them. By default only that machine's access goes, so otti and anything else on the machine stay signed in; a sign-in nothing else uses, or an enrollment's, is revoked. --sign-out-machine revokes the sign-in, signing out everything on the machine; --keep-sign-in leaves it as it is, so the machine stays signed in (a connected one stops all the same; one whose release can't be asked to stop needs another choice). Changing the sign-in takes Full access.",
   },
   {
     usage: "account browsers list",
@@ -707,8 +707,9 @@ function signInChangeLines(change: R5dctlWorkerRemoval["signInChange"], label: s
   return lines;
 }
 
-/** What became of a removed worker's files, in lines for people, with the command that deletes what is left. */
-function filesLines(removal: R5dctlWorkerRemoval, windows: boolean): string[] {
+/** What became of a removed worker's files, in lines for people, with the command that deletes what is left. `secrets`:
+ * its commands got the account's secrets, as everywhere but on a restricted remote. */
+function filesLines(removal: R5dctlWorkerRemoval, { windows, secrets }: { windows: boolean; secrets: boolean }): string[] {
   const files = removal.files, directory = files?.directory ?? null;
   const lost = removal.unpublished.length + removal.unpublishedMore;
   const lines: string[] = [];
@@ -717,10 +718,12 @@ function filesLines(removal: R5dctlWorkerRemoval, windows: boolean): string[] {
     lines.push(`It couldn't delete all of its files${files.leftover ? `: delete the rest on its machine with ${deleteCommand(files.leftover, windows)}` : ""}.`);
   else if (files?.state === "unknown")
     lines.push(`It didn't say whether it deleted its files${directory ? ` in ${directory}: check its machine, and delete them there with ${deleteCommand(directory, windows)}` : ": check its machine"}.`);
-  else
-    lines.push(directory
-      ? `Its files stay on its machine in ${directory}: delete them there with ${deleteCommand(directory, windows)}.`
-      : "Its files stay on its machine, under the root it started with (by default ~/.local/share/otti/personal/).");
+  else {
+    const where = directory ? ` in ${directory}` : ", under the root it started with (by default ~/.local/share/otti/personal/)";
+    const what = `${removal.kind === "remote" ? "" : "its copy of your workspace, "}chats' artifacts saved there and its logs`;
+    lines.push(`Its files stay on its machine${where}: ${what}.${secrets ? " They may include your secrets." : ""} Delete them there${directory ? ` with ${deleteCommand(directory, windows)}` : ""}.`);
+    if (secrets && !removal.connected) lines.push("If the machine is lost or someone else has it, replace your secrets with new ones.");
+  }
   // Removed anyway (--force): what it couldn't publish went with its files, or stays with them.
   if (lost) lines.push(`${removal.deleteFiles ? "Deleted with them" : "Still only there"}, as it couldn't publish ${lost === 1 ? "it" : "them"}: ${listText(removal.unpublished.map((item) => item.directory ?? "its workspace"))}${removal.unpublishedMore ? ` and ${removal.unpublishedMore} more` : ""}.`);
   return lines;
@@ -797,7 +800,7 @@ async function removeWorker(client: R5dctlClient, command: Extract<AccountComman
   if (removal.status === "failed") throw new Error(removal.error?.message ?? removal.message);
   const lines = [
     `Removed ${label}: it left your lists, and its registration and update history was deleted.`,
-    ...filesLines(removal, windows),
+    ...filesLines(removal, { windows, secrets: listed.remote?.access !== "restricted" }),
     ...signInChangeLines(removal.signInChange, label),
   ];
   if (removal.connected)

@@ -7,11 +7,9 @@ import { AGENT_COMMAND_DIRECTORIES, type KeeperIdentity } from "@ricsam/r5d-api/
 import { CommandSlots, DEFAULT_COMMAND_SLOTS } from "@ricsam/r5d-api/worker-capacity";
 import { HostExecutorClient } from "../runtime/client";
 import { tokenHash } from "../runtime/executor";
-import { EXECUTOR_CAPABILITY, EXECUTOR_CAPACITY_CAPABILITY, EXECUTOR_PIPE_TERMINAL_CAPABILITY, EXECUTOR_RELEASE_CAPABILITY, EXECUTOR_STORE_RECOVERY_CAPABILITY, ExecutorCredential, ExecutorError, type AdapterGrant, type ExecutorStatus } from "../runtime/protocol";
+import { EXECUTOR_CAPABILITY, EXECUTOR_CAPACITY_CAPABILITY, EXECUTOR_PIPE_TERMINAL_CAPABILITY, EXECUTOR_RELEASE_CAPABILITY, EXECUTOR_STORE_RECOVERY_CAPABILITY, ExecutorError, PRODUCT_CREDENTIAL_ID, type AdapterGrant, type ExecutorCredential, type ExecutorStatus } from "../runtime/protocol";
 import { privateDirectory, readPrivateJson, removePatiently, renamePatiently } from "../runtime/storage";
-import { lacksRoom, storeProblem, storeProblemMessage, storeProblemReason, unrecordedProblem, type StoreProblem } from "../runtime/store-problem";
-import { WorkspaceError } from "../runtime/workspace/contracts";
-import { durableJson } from "../runtime/workspace/files";
+import { lacksRoom, storeProblem, storeProblemMessage, storeProblemReason, type StoreProblem } from "../runtime/store-problem";
 import { environmentName } from "../runtime/host-environment";
 import { createPrivateJson, othersMayChange } from "@ricsam/r5d-api/private-access";
 import { GitIdentity, ProjectGitAttribution } from "../runtime/workspace/git-identity";
@@ -26,6 +24,7 @@ import {
 } from "./keeper-generations";
 import { keeperSocketPath, prepareKeeperSocketDirectory } from "./keeper-socket";
 import { untrustedPackageFile } from "./cli-entrypoint";
+import { StartCredentials } from "./start-credentials";
 import { WORKER_LOG } from "../log-prefix";
 
 /** How often the earlier keeper generations are looked after: one whose
@@ -362,11 +361,25 @@ export async function openPersonalExecutorHost(options: {
   // Where commands may start: what every keeper this process starts allows,
   // and what it grants its adapter where the keeper allows it.
   const cwdRoots = keeperStartDirectories(root, options.cwd);
-  privateDirectory(credentialsRoot);
   const token = await personalExecutorToken(root, grant),
     controllerId = keeperControllerId(grant.instanceId),
     version = options.version ?? "development";
   const log = (line: string) => process.stderr.write(`${WORKER_LOG} ${line}\n`);
+  let cliDirectory: string | undefined;
+  /** The credential snapshots the server sends with each start, which the
+   * keeper hands to that command alone (`start-credentials.ts`). Its search
+   * path is r5d's own directory first (`agentSearchPath`): then
+   * AGENT_COMMAND_DIRECTORIES, where the worker's tools are looked up too, or
+   * on Windows the host's own Path. */
+  const startCredentials = new StartCredentials({
+    root,
+    directory: credentialsRoot,
+    prepare(sent) {
+      if (sent.installationId !== grant.installationId || sent.userId !== grant.userId || !PRODUCT_CREDENTIAL_ID.test(sent.id)) throw new Error("Invalid personal credential scope");
+      return cliDirectory ? { ...sent, env: { ...sent.env, ...agentSearchPath(cliDirectory) } } : sent;
+    },
+    log,
+  });
   // Fields an older adopted keeper would refuse are sent only once its
   // hello advertises them: each generation's clients ask its own keeper.
   const adapterClient = (generation: Generation, hello: RuntimeHello) =>
@@ -511,6 +524,7 @@ export async function openPersonalExecutorHost(options: {
   function stopMaintenance() {
     stopped = true;
     clearInterval(maintenance);
+    startCredentials.close();
   }
   /** When this process last asked for a new epoch for an earlier
    * generation (`needsNewEpoch`). */
@@ -569,7 +583,6 @@ export async function openPersonalExecutorHost(options: {
         log(`the keeper of ${name} (an earlier generation) could not be opened (${error instanceof Error ? error.message : String(error)}); new commands are unaffected, and it is tried again`);
       }
     }
-    let cliDirectory: string | undefined;
     if (options.cliEntrypoint) {
       const cli = await fs.realpath(options.cliEntrypoint),
         executable = await fs.realpath(process.execPath),
@@ -868,62 +881,6 @@ export async function openPersonalExecutorHost(options: {
       if (note !== slotsNote) log(note);
       slotsNote = note;
     }
-    /** Stages a conversation's credential snapshot for the keeper, which hands
-     * it to the shells that reference it. Their search path is r5d's own
-     * directory first (`agentSearchPath`): then AGENT_COMMAND_DIRECTORIES,
-     * where the worker's tools are looked up too, or on Windows the
-     * host's own Path. A credential an earlier start staged with another
-     * search path is restaged with this one: on Windows that path holds the
-     * host's own Path, which differs when the remote starts from another
-     * console (PowerShell 7 puts its own directory first) or after an install
-     * changed it. Any other difference is refused. Every generation's keeper
-     * reads the same directory. What needs them has not begun: when the disk
-     * takes none, it is refused with that reason. */
-    const installCredentials = (values: z.infer<typeof ExecutorCredential>[]) =>
-      stageCredentials(values).catch((error: unknown) => {
-        const problem = unrecordedProblem(error, root);
-        throw problem ? new WorkspaceError("reconciliation_required", storeProblemMessage(problem, true), true) : error;
-      });
-    async function stageCredentials(values: z.infer<typeof ExecutorCredential>[]) {
-      const searchNames = cliDirectory ? Object.keys(agentSearchPath(cliDirectory)).map((name) => name.toLowerCase()) : [];
-      const withoutSearchPath = (value: unknown) => {
-        const record = value && typeof value === "object" ? (value as Record<string, unknown>) : {};
-        const env = record.env && typeof record.env === "object" ? (record.env as Record<string, unknown>) : {};
-        return { ...record, env: Object.fromEntries(Object.entries(env).filter(([name]) => !searchNames.includes(name.toLowerCase()))) };
-      };
-      for (const source of values) {
-        const credential = cliDirectory
-          ? { ...source, env: { ...source.env, ...agentSearchPath(cliDirectory) } }
-          : source;
-        if (
-          credential.installationId !== grant.installationId ||
-          credential.userId !== grant.userId ||
-          !/^product-[a-f0-9]{40}$/.test(credential.id)
-        )
-          throw new Error("Invalid personal credential scope");
-        const destination = path.join(credentialsRoot, `${credential.id}-${credential.generation}.json`);
-        const staged = stagedCredential(destination);
-        if (staged !== undefined) {
-          if (canonicalJson(staged) === canonicalJson(credential)) continue;
-          if (!cliDirectory || canonicalJson(withoutSearchPath(staged)) !== canonicalJson(withoutSearchPath(credential)))
-            throw Object.assign(new Error("Personal credential snapshot differs from the one staged under its generation"), { code: "EEXIST" });
-        }
-        // Written beside it and renamed: a disk that fills meanwhile leaves no
-        // part of one behind.
-        await durableJson(destination, credential);
-      }
-    }
-    /** The credential snapshot staged in a file; undefined where there is none.
-     * One that a full disk cut short, written in place by an earlier release,
-     * counts as none: it would fail every start that needs it. */
-    function stagedCredential(file: string): unknown {
-      try {
-        return readPrivateJson(file);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT" || error instanceof SyntaxError) return undefined;
-        throw error;
-      }
-    }
     /**
      * Every KEEPER_MAINTENANCE_MS, for the earlier generations: a keeper of
      * another release whose processes have all ended is replaced by one of
@@ -1069,7 +1026,7 @@ export async function openPersonalExecutorHost(options: {
       unopened: !unopened.size ? "none" : [...unopened.values()].every(({ ended }) => ended) ? "unreadable" : "unanswered",
     }), async (refusal, refusals) => {
       if (refusals > 1 || !(await replaceFailingKeeper())) throw new ExecutorError(refusal.code, degradedKeeperMessage(current.keeper.capabilities, currentProblem()), true);
-    });
+    }, (client, operation) => startCredentials.send(client, operation));
     /** What the runtime and a remote treat as the keeper: the current
      * generation's, while detaching, stopping and the idle gate cover every
      * generation's. */
@@ -1136,6 +1093,7 @@ export async function openPersonalExecutorHost(options: {
         await allStopped([...previous, current].map((generation) => generation.keeper.shutdown(timeoutMs)));
       },
     } satisfies PersonalKeeper;
+    startCredentials.clearLeftovers();
     return {
       grant,
       keeper,
@@ -1202,7 +1160,8 @@ export async function openPersonalExecutorHost(options: {
           : `the executor authority of the keeper of ${stale.map((generation) => generation.name).join(", ")} (an earlier generation) lapsed while it did not answer`;
       },
       renew,
-      installCredentials,
+      /** Runs a request with the credential snapshots it carries: the starts it makes get them. */
+      withCredentials: <T>(sent: readonly ExecutorCredential[], task: () => Promise<T>) => startCredentials.during(sent, task),
       release,
     };
   } catch (error) {

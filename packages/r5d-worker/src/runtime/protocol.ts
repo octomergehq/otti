@@ -80,6 +80,13 @@ export const EXECUTOR_END_TIME_CAPABILITY = "host-end-time-v1";
  * without this says no end then, and such a run ends when the worker learns
  * of it, however long the machine was off. */
 export const EXECUTOR_LAST_KNOWN_END_CAPABILITY = "host-last-known-end-v1";
+/** Credentials inside the start: `start` carries the snapshots its payload
+ * references (`credentials`), so that the worker keeps them in memory and
+ * writes none to a file. A worker sends them only to an executor that
+ * advertises this; an older one refuses unknown fields and reads each from
+ * the file its worker staged for the start (`productCredentialDirectory`,
+ * `personal/start-credentials.ts`). */
+export const EXECUTOR_START_CREDENTIALS_CAPABILITY = "host-start-credentials-v1";
 /** A native Windows keeper that runs PowerShell 7, Windows PowerShell and cmd
  * commands by their own rules (`shell-command.ts`).
  * A keeper without it would start `pwsh.exe -c …` as an ordinary program,
@@ -217,6 +224,17 @@ export const Principal = z
     credentialIds: z.array(RuntimeId),
   })
   .strict();
+/** A credential snapshot as a start uses it: environment variables, and files
+ * the run gets in its private directory with a variable naming each. */
+export const ExecutorCredential = z.object({
+  id: RuntimeId, installationId: RuntimeId, userId: RuntimeId,
+  generation: z.number().int().positive(),
+  env: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), text),
+  files: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), text),
+}).strict().refine(value => !["OTTI_ROOT", "OTTI_SESSION_ID"].some(name => name in value.env || name in value.files), "Workspace identity environment is authority controlled");
+export type ExecutorCredential = z.output<typeof ExecutorCredential>;
+/** The ids of the snapshots a personal worker's server sends with a start. */
+export const PRODUCT_CREDENTIAL_ID = /^product-[a-f0-9]{40}$/;
 /** Only an authenticated controller may install this immutable generation grant. */
 export const AdapterGrant = z
   .object({
@@ -241,7 +259,10 @@ export const ExecutorCommand = z.discriminatedUnion("method", [
   z.object({ method: z.literal("adapter.retire"), principalId: RuntimeId }).strict(),
   z.object({ method: z.literal("status") }).strict(),
   z.object({ method: z.literal("authority"), fence: OwnershipFence, validUntil: z.number().int().positive() }).strict(),
-  z.object({ method: z.literal("start"), operation: OperationEnvelope }).strict(),
+  // `credentials`: the snapshots the operation's payload references. They are
+  // no part of the operation, whose hash tells a repeated start. Advertised
+  // as `host-start-credentials-v1`.
+  z.object({ method: z.literal("start"), operation: OperationEnvelope, credentials: z.array(ExecutorCredential).min(1).max(32).optional() }).strict(),
   z
     .object({
       method: z.literal("poll"),
@@ -321,12 +342,6 @@ export const ExecutorRequest = z
   })
   .strict();
 
-export const ExecutorCredential = z.object({
-  id: RuntimeId, installationId: RuntimeId, userId: RuntimeId,
-  generation: z.number().int().positive(),
-  env: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), text),
-  files: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), text),
-}).strict().refine(value => !["OTTI_ROOT", "OTTI_SESSION_ID"].some(name => name in value.env || name in value.files), "Workspace identity environment is authority controlled");
 export const ExecutorConfig = z
   .object({
     installationId: RuntimeId,
@@ -339,7 +354,9 @@ export const ExecutorConfig = z
      * personal/keeper-socket.ts): AF_UNIX takes at most 107 bytes there, and
      * Bun has no way around that on Windows. Only a Windows worker sends it. */
     socketPath: absolutePath.optional(),
-    /** Private immutable credential snapshots the personal worker materializes (`installCredentials` in `personal/executor-host.ts`). */
+    /** That starts may use snapshots by a `PRODUCT_CREDENTIAL_ID`, and the
+     * private directory where one is read when the start doesn't carry it: a
+     * worker of a release before `host-start-credentials-v1` staged it there. */
     productCredentialDirectory: absolutePath.optional(),
     capacity: z.object(LaneSlots).strict(),
     maxLeaseMs: z.number().int().min(1000).max(300000).default(300000),
