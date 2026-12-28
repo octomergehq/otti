@@ -63,6 +63,10 @@ export const ComputerTakeoverInput = z.discriminatedUnion("kind", [
 ]);
 export type ComputerTakeoverInput = z.infer<typeof ComputerTakeoverInput>;
 
+/** A part of the screen, in its pixels. */
+export const ComputerArea = z.object({ x: z.number().int().min(0), y: z.number().int().min(0), width: z.number().int().positive(), height: z.number().int().positive() });
+export type ComputerArea = z.infer<typeof ComputerArea>;
+
 /** The computer as the viewer shows it around the picture. */
 export const ComputerTakeoverState = z.object({
   /** Whether its window answers. Pictures stop while it doesn't. */
@@ -71,6 +75,9 @@ export const ComputerTakeoverState = z.object({
   password: z.boolean(),
   /** Whether a password field has the focus: looked at only while the user has the screen. */
   passwordField: z.boolean(),
+  /** Where the window is that takes the typing, in the screen's pixels and cut to the screen; null when the computer
+   * can't tell. Looked at only while the user has the screen; absent from an older worker. */
+  front: ComputerArea.nullable().optional(),
 });
 export type ComputerTakeoverState = z.infer<typeof ComputerTakeoverState>;
 
