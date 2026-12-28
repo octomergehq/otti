@@ -20,7 +20,10 @@ import {
   readKeeperGenerations,
   RoutedExecutorClient,
   writeKeeperGenerations,
+  type KeeperAccess,
   type KeeperGenerations,
+  type KeeperRoute,
+  unanswered,
 } from "./keeper-generations";
 import { keeperSocketPath, prepareKeeperSocketDirectory } from "./keeper-socket";
 import { untrustedPackageFile } from "./cli-entrypoint";
@@ -54,9 +57,10 @@ const RETIRED_GENERATION_PREFIX = ".retired-";
 /** At most this often an earlier generation's lapsed authority asks for a new
  * epoch (`needsNewEpoch`). */
 const KEEPER_EPOCH_RETRY_MS = 5 * 60_000;
-/** How long a request about a run waits for an earlier generation's keeper to
- * take this process's authority (just after a start). */
-const EARLIER_KEEPER_READY_WAIT_MS = 10_000;
+/** How long a request about a run waits for its keeper's renewal: an earlier
+ * generation's that is under way, and any keeper's when the request met the
+ * change of its authority. */
+const KEEPER_RENEWAL_WAIT_MS = 10_000;
 const isStaleFence = (error: unknown) => (error as { code?: unknown } | null)?.code === "stale_fence";
 /** A renewal the keeper refused because its store took no write: it answers
  * `store_failed`, or `invalid_request` from an earlier release, which gives
@@ -64,26 +68,24 @@ const isStaleFence = (error: unknown) => (error as { code?: unknown } | null)?.c
 const isStoreRefusal = (error: unknown) => error instanceof ExecutorError && ["store_failed", "invalid_request"].includes(error.code);
 const reasonOf = (error: unknown) => (error instanceof ExecutorError && error.message === error.code ? error.code : error instanceof Error ? error.message : String(error));
 /** One keeper generation this worker process holds open
- * (keeper-generations.ts): its keeper, its controller, the adapter client of
- * the authority it renewed last and that authority's hello, and the renewal
- * of an earlier generation, which runs beside the poll loop. */
+ * (keeper-generations.ts): its keeper, its controller, how it is asked (the
+ * adapter client of the authority it took last, and that authority), that
+ * client's hello, its renewal in flight (`renewing`), and the renewals of an
+ * earlier generation, which run beside the poll loop (`renewal`). */
 type Generation = {
   name: string;
   socketPath: string;
   controller: HostExecutorClient;
   keeper: PersonalKeeper;
-  client: HostExecutorClient | null;
+  access: KeeperAccess | null;
   hello: string | null;
-  /** The authority its keeper took last. Requests carry the worker's current
-   * one, which an earlier generation takes a moment after the current one
-   * (`authorizedClient`). */
-  authority: string | null;
+  renewing: Promise<void> | null;
   renewal: Promise<void> | null;
   nextGrant: PersonalWorkerGrant | null;
-  /** Why its keeper last refused its renewal, since when, whether as a
-   * stale fence (its authority lapsed) and whether the log said so; null while
-   * it renews. */
-  refused: { reason: string; since: number; stale: boolean; logged: boolean } | null;
+  /** Why its last renewal failed, since when, whether its keeper answered it
+   * at all, whether it refused a stale fence (its authority lapsed), and
+   * whether the log said so; null while it renews. */
+  refused: { reason: string; since: number; answered: boolean; stale: boolean; logged: boolean } | null;
   /** It is being retired: its authority is no longer renewed. */
   retiring?: boolean;
   /** Where its adapter may start commands, as its last registration granted
@@ -424,7 +426,7 @@ export async function openPersonalExecutorHost(options: {
         ],
       },
     });
-    return { name, socketPath, controller, keeper, client: null, hello: null, authority: null, renewal: null, nextGrant: null, refused: null, grantRoots: cwdRoots };
+    return { name, socketPath, controller, keeper, access: null, hello: null, renewing: null, renewal: null, nextGrant: null, refused: null, grantRoots: cwdRoots };
   }
 
   let generations = readKeeperGenerations(root);
@@ -710,14 +712,26 @@ export async function openPersonalExecutorHost(options: {
     /** Renews one generation's authority with `next`: the adapter's grant
      * when its hello changed (or the keeper is new to this process), else the
      * lease alone. */
-    async function renewGeneration(generation: Generation, next: PersonalWorkerGrant) {
-      const hello = canonicalJson(next.workerHello);
-      if (!generation.client || generation.hello !== hello) {
-        await authorize(generation, next);
-        generation.client = adapterClient(generation, next.workerHello);
-        generation.hello = hello;
-      } else await generation.controller.setAuthority(next.workerFence, next.leaseExpiresAt);
-      generation.authority = canonicalJson(next.workerFence);
+    function renewGeneration(generation: Generation, next: PersonalWorkerGrant): Promise<void> {
+      const renewal = (async () => {
+        const hello = canonicalJson(next.workerHello);
+        let client = generation.access?.client;
+        if (!client || generation.hello !== hello) {
+          await authorize(generation, next);
+          client = adapterClient(generation, next.workerHello);
+          generation.hello = hello;
+        } else await generation.controller.setAuthority(next.workerFence, next.leaseExpiresAt);
+        generation.access = { client, fence: next.workerFence };
+      })();
+      const settled = renewal.then(
+        () => undefined,
+        () => undefined,
+      );
+      generation.renewing = settled;
+      void settled.then(() => {
+        if (generation.renewing === settled) generation.renewing = null;
+      });
+      return renewal;
     }
     /** An earlier generation's renewal runs beside the poll loop, one at a
      * time, with the latest grant: a keeper that is slow to answer delays
@@ -747,7 +761,7 @@ export async function openPersonalExecutorHost(options: {
             const logged = generation.refused?.reason === reason ? generation.refused.logged : !expected;
             if (generation.refused?.reason !== reason && !expected)
               log(`the keeper of ${generation.name} (an earlier generation) did not renew its authority (${reason}); its processes keep running, new commands are unaffected, and it is tried again with every poll`);
-            generation.refused = { reason, since: generation.refused?.since ?? Date.now(), stale: isStaleFence(error), logged };
+            generation.refused = { reason, since: generation.refused?.since ?? Date.now(), answered: error instanceof ExecutorError && !unanswered(error), stale: isStaleFence(error), logged };
           }
         }
       })().finally(() => {
@@ -1008,31 +1022,48 @@ export async function openPersonalExecutorHost(options: {
     // and says why (`startDirectoryRefusalMessage`).
     if (current.grantRoots.length < cwdRoots.length && (await succeed(`keeper ${current.keeper.pid} was started for another working directory than ${options.cwd}`)))
       await renew(grant);
-    /** An earlier generation's client while its keeper has the authority that
-     * requests carry; one that has yet to take it would refuse them
-     * (`forbidden`, `stale_fence`). */
-    const authorizedClient = (generation: Generation) => (generation.authority === canonicalJson(current_grant.workerFence) ? generation.client : null);
-    /** The same once its keeper took that authority: right after a start, and
-     * after the server's switch to another release, its renewal is still in
-     * flight, and a request about one of its runs waits for it, at most
-     * EARLIER_KEEPER_READY_WAIT_MS. */
-    async function readyClient(generation: Generation): Promise<HostExecutorClient | null> {
-      const ready = authorizedClient(generation);
-      if (ready) return ready;
-      if (!generation.renewal) renewPrevious(generation, current_grant);
+    /** What a generation's keeper took last from this process: null for an
+     * earlier one that took nothing yet, or left its last renewal unanswered.
+     * One that answered it with a refusal (its store fails, say) may still
+     * answer under what it took before. */
+    const taken = (generation: Generation) => (generation.refused && !generation.refused.answered ? null : generation.access);
+    /** How a generation's keeper is asked now; null also for an earlier one
+     * that is at its renewal. A request waits for that (`renewedAccess`), so
+     * that one whose keeper hangs has certainly not been sent. */
+    const accessOf = (generation: Generation) => (generation.renewal ? null : taken(generation));
+    /** What a generation's keeper has taken once its renewal is over, when that
+     * is another access than `than`: an earlier one's that is under way (or
+     * starts here, when it has nothing to be asked under), and any keeper's
+     * when a request met the change of its authority. Null when it is not over
+     * within KEEPER_RENEWAL_WAIT_MS. */
+    async function renewedAccess(generation: Generation, than: KeeperAccess | null): Promise<KeeperAccess | null> {
+      const other = () => {
+        const access = taken(generation);
+        return access === than ? null : access;
+      };
+      const underWay = () => (generation === current ? generation.renewing : generation.renewal);
+      if (!underWay()) {
+        const ready = other();
+        if (ready) return ready;
+        if (generation !== current) renewPrevious(generation, current_grant);
+      }
       let timer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([
-        generation.renewal?.catch(() => undefined),
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, EARLIER_KEEPER_READY_WAIT_MS);
+      const over = await Promise.race([
+        (underWay() ?? Promise.resolve()).then(
+          () => true,
+          () => true,
+        ),
+        new Promise<false>((resolve) => {
+          timer = setTimeout(() => resolve(false), KEEPER_RENEWAL_WAIT_MS);
         }),
       ]);
       clearTimeout(timer);
-      return authorizedClient(generation);
+      return over ? other() : null;
     }
+    const routeOf = (generation: Generation): KeeperRoute => ({ access: () => accessOf(generation), renewed: (than) => renewedAccess(generation, than) });
     const routed = new RoutedExecutorClient(() => ({
-      current: current.client!,
-      previous: previous.map((generation) => ({ client: () => authorizedClient(generation), ready: () => readyClient(generation) })),
+      current: { ...routeOf(current), access: () => current.access },
+      previous: previous.map(routeOf),
       unopened: !unopened.size ? "none" : [...unopened.values()].every(({ ended }) => ended) ? "unreadable" : "unanswered",
     }), async (refusal, refusals) => {
       if (refusals > 1 || !(await replaceFailingKeeper())) throw new ExecutorError(refusal.code, degradedKeeperMessage(current.keeper.capabilities, currentProblem()), true);
