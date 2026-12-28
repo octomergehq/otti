@@ -184,6 +184,12 @@ function windowsFallbackShell(name: ShellName, env: Record<string, string>, exec
  *   else 1. Plain `-Command` gives only 0 or 1. The check is appended to the
  *   command's own text: `$?` after a script block tells the block's
  *   success, not its last statement's.
+ * - Its output ends in an `Out-Default` of its own before the exit: PowerShell
+ *   holds a table back for up to 0.3 s to measure its columns, and an `exit`
+ *   meanwhile drops it, so `Get-ChildItem | Select-Object Name` alone showed
+ *   nothing. (A table right before an `exit` in the command itself is still
+ *   lost, as in any script.) Native programs write to the run's own pipe all
+ *   the same: PowerShell takes nothing of theirs in front of `Out-Default`.
  *
  * No double quotes: PowerShell 5.1 reads its command line by its own rules.
  * The call is a line of its own, which 5.1 shows under such an error.
@@ -198,8 +204,8 @@ export function powershellCommand(terminal: boolean): string {
     "$null = [System.Management.Automation.Language.Parser]::ParseInput($env:OTTI_SHELL_COMMAND, [ref]$null, [ref]$OttiParseErrors)",
     "if ($OttiParseErrors) { foreach ($OttiParseError in $OttiParseErrors) { [Console]::Error.WriteLine('ParserError: line ' + $OttiParseError.Extent.StartLineNumber + ', column ' + $OttiParseError.Extent.StartColumnNumber + ': ' + $OttiParseError.Message) }; exit 1 }",
     "Remove-Variable OttiParseErrors",
-    "${function:OttiCommand} = [ScriptBlock]::Create($env:OTTI_SHELL_COMMAND + [char]10 + [char]10 + 'if ($?) { exit 0 } elseif ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 }')",
-  ].join("; ") + "\n. OttiCommand";
+    "${function:OttiCommand} = [ScriptBlock]::Create($env:OTTI_SHELL_COMMAND + [char]10 + [char]10 + '$global:OttiExitCode = if ($?) { 0 } elseif ($LASTEXITCODE) { $LASTEXITCODE } else { 1 }')",
+  ].join("; ") + "\n. OttiCommand | Out-Default\nexit $OttiExitCode";
 }
 
 /** Windows PowerShell 5.1's module path, from the one the remote passes on:

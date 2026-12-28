@@ -2533,7 +2533,9 @@ export class WorkspaceSync {
   /** Tells the scope, the dirty paths and the watcher which checkouts there
    * are, when that changed: tracked paths, scopes and what is watched follow.
    * A checkout installed meanwhile (its Git directory known now) is scanned:
-   * what its index tracks is synchronized from now on. */
+   * what its index tracks is synchronized from now on. Its history step runs
+   * too: no event told of a commit made before its Git directory was watched,
+   * such as one that the first command on a new branch makes. */
   private updateCheckouts(S: WorkspaceSnapshot | null) {
     const info = this.checkoutInfo(S);
     const key = JSON.stringify(info);
@@ -2552,6 +2554,7 @@ export class WorkspaceSync {
     let installed = false;
     for (const checkout of info) {
       const known = previous.get(checkout.root);
+      if (checkout.gitDir && known?.gitDir !== checkout.gitDir && this.history !== "all") this.history.add(checkout.root);
       if (!known || !checkout.gitDir || known.gitDir === checkout.gitDir) continue;
       this.dirty.markScan(checkout.root, performance.now());
       void this.watcher?.recheck(checkout.root).catch(() => undefined);
