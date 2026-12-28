@@ -31,6 +31,9 @@ import { WindowList, type ScreenWindow } from "./windows";
 const HOVER_MS = 30;
 const PRESS_MS = 50;
 const RELEASED_MS = 40;
+/** The pointer and the keyboard reach macOS as two devices. So a modifier key stays down for this long after a click or a
+ * scroll: let go at once, it may be up before they are there. */
+const MODIFIERS_STAY_MS = 15;
 /** The longest distance of one scroll event. */
 const MAX_SCROLL = 30_000;
 /** Keys sent in one request: the user's next click waits no longer than for these. */
@@ -330,7 +333,7 @@ export class ScreenHand {
     this.buttons &= ~button;
     events.push(this.pointer(to));
     this.released = this.clock;
-    if (!this.buttons) this.hold([], events);
+    if (!this.buttons) this.letGo(events);
   }
   /** A turn of the wheel: what lies under the pointer scrolls, by itself or, on a simulated phone, by a finger. */
   private async turn(event: Wheel): Promise<void> {
@@ -395,7 +398,7 @@ export class ScreenHand {
     if (!this.buttons) this.hold(modifiers, events);
     const distance = (delta: number) => Math.max(-MAX_SCROLL, Math.min(MAX_SCROLL, delta));
     events.push({ type: "scroll", pixelsX: distance(event.deltaX), pixelsY: distance(event.deltaY) });
-    if (!this.buttons && modifiers.length) this.hold([], events);
+    if (!this.buttons) this.letGo(events);
     await this.send(events);
   }
   /** One press of a key, with the modifiers held around it. `again`: the same press follows in the same request. The
@@ -427,6 +430,12 @@ export class ScreenHand {
       this.wait(12, events);
     }
     this.held = [...wanted];
+  }
+  /** Lets go of the modifiers that were held for a click or a scroll. */
+  private letGo(events: InputEvent[]): void {
+    if (!this.held.length) return;
+    this.wait(MODIFIERS_STAY_MS, events);
+    this.hold([], events);
   }
   private wait(milliseconds: number, events: InputEvent[]): void {
     events.push({ type: "wait", milliseconds });
