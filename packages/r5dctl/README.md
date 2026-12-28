@@ -1228,7 +1228,7 @@ otti [-s <session-id>] session work-items remove --url <url>
 - **`share list`** lists the shares that cover a session (its own, its branch's, its project's and those of the session
   that started it) with each team's page of its branch, which a pull request description can link, names the specific
   members it is shared with, and says who has prompt access and until when (`prompters` in `--json`), and whether the
-  session is published to the web, with its link.
+  session is published to the web, with its link and whether its branch's code shows there.
 - **`teams sidebar`** lists a team's projects with whether your sidebar shows each, or shows or hides some: by repository
   key (`github.com/acme/api`), owner and name (`acme/api`), name (`api`) where it is unique, a member's account
   workspace chats as `priya/workspace`, or `--all`. Only you see your choice.

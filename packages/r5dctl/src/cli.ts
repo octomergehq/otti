@@ -387,9 +387,9 @@ const SHARE_HELP_TEXT = [
   "share list lists the shares that cover a session: its own, its branch's and its project's, and those of the session that",
   "started it, with teams and with specific members, with each team's page of its branch, which lists every session shared",
   "with the team on the branch (link it in a pull request description). It says who has prompt access and until when, and",
-  "whether the session is published to the web, with its link (anyone with the link reads it without signing in). Revoke a",
-  "share in the app (the session's Share… dialog, or the team's Members and shares page), and prompt access in the Share…",
-  "dialog, which also publishes and unpublishes a conversation.",
+  "whether the session is published to the web, with its link (anyone with the link reads it without signing in) and",
+  "whether its branch's code shows there. Revoke a share in the app (the session's Share… dialog, or the team's Members and",
+  "shares page), and prompt access in the Share… dialog, which also publishes and unpublishes a conversation.",
   "",
 ].join("\n");
 
@@ -3758,13 +3758,15 @@ export function renderSessionPublication(publication: R5dctlSessionPublication):
     return `Not published: an administrator took it off the web on ${publication.removal.removedAt.slice(0, 10)}${publication.removal.inherited ? `, with ${above}` : ""}, and it can't be published until one allows it again. Their reason: ${publication.removal.reason}\n`;
   }
   if (!publication.published) return "Not published to the web (the app's Share… dialog publishes it).\n";
+  // A server that always shows the code says nothing of it.
+  const code = (publication.publication ?? publication.inherited)?.code === false ? "without its branch's code" : "with its branch's code and Git";
   if (!publication.publication && publication.inherited) {
     const name = publication.inherited.sessionName ? JSON.stringify(publication.inherited.sessionName) : "the session that started it";
     return `Published to the web as part of ${name} (session ${publication.inherited.sessionId}, on ${publication.inherited.publishedAt.slice(0, 10)}): ${publication.url}\n` +
-      "Anyone with the link reads it, read-only and without signing in, until that session is unpublished.\n";
+      `Anyone with the link reads it, ${code}, read-only and without signing in, until that session is unpublished.\n`;
   }
   const since = publication.publication ? ` on ${publication.publication.publishedAt.slice(0, 10)}` : "";
-  return `Published to the web${since}: ${publication.url}\nAnyone with the link reads it and its subagents, read-only and without signing in.\n`;
+  return `Published to the web${since}: ${publication.url}\nAnyone with the link reads it and its subagents, ${code}, read-only and without signing in.\n`;
 }
 
 /** A session's publication for `share list`, or null from a server that predates publications. */

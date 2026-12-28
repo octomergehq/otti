@@ -3225,7 +3225,7 @@ export type R5dctlPublicSession = {
  * review. */
 export type R5dctlPublicSessionInfo = {
   session: R5dctlPublicSession;
-  publication: { sessionId: string; sessionName: string | null; depth: number; publishedAt: string };
+  publication: { sessionId: string; sessionName: string | null; depth: number; publishedAt: string; code?: boolean };
   parent: R5dctlPublicSession | null;
   subagents: R5dctlPublicSession[];
   unreadableSubagents: number;
@@ -3235,14 +3235,15 @@ export type R5dctlPublicSessionInfo = {
   reportTo?: string | null;
 };
 /** A conversation's publication as its owner reads it (`sessions.publication.*`): whether anyone with `url` reads it,
- * by its own publication (`publication`) or by that of a session above it that started it (`inherited`, the nearest). */
+ * by its own publication (`publication`) or by that of a session above it that started it (`inherited`, the nearest).
+ * `code`: they read its branch's code and Git too (absent from a server that always shows them). */
 export type R5dctlSessionPublication = {
   sessionId: string;
   published: boolean;
   /** Its page, `<origin>/p/<id>`, which answers only while it is published. */
   url: string;
-  publication: { id: string; publishedAt: string } | null;
-  inherited: { sessionId: string; sessionName: string | null; depth: number; publishedAt: string } | null;
+  publication: { id: string; publishedAt: string; code?: boolean } | null;
+  inherited: { sessionId: string; sessionName: string | null; depth: number; publishedAt: string; code?: boolean } | null;
   /** An administrator took it off the web, itself or with the session above it that started it (`inherited`, which
    * `sessionName` names): why, and since when. While this is set, `publish` answers 403 `publication_removed`. Absent
    * from a server that predates it. */
@@ -4893,14 +4894,15 @@ export class R5dctlClient {
     /** One of your conversations published to the web: anyone with its link (`url`,
      * `<origin>/p/<id>`) reads it, with its subagents, read-only and without signing in, through `public.sessions.*`.
      * `get` reads its publication: its own, or that of a session above it that started it (`inherited`); `publish`
-     * publishes it (nothing changes when it is already); `unpublish` ends its own publication (`unpublished`: false
-     * when it had none), after which its link answers as for a conversation that doesn't exist. An agent's credential
-     * reads and unpublishes, as yours does, but never publishes (403 `agent_publish_forbidden`). */
+     * publishes it, its branch's code and Git with it where `code` is true (published already, it changes that alone);
+     * `unpublish` ends its own publication (`unpublished`: false when it had none), after which its link answers as for
+     * a conversation that doesn't exist. An agent's credential reads and unpublishes, as yours does, but never publishes
+     * (403 `agent_publish_forbidden`). */
     publication: {
       get: (sessionId: string) =>
         this.request<R5dctlSessionPublication>({ method: "GET", path: `/api/sessions/${encodeURIComponent(sessionId)}/publication` }),
-      publish: (sessionId: string) =>
-        this.request<R5dctlSessionPublication>({ method: "POST", path: `/api/sessions/${encodeURIComponent(sessionId)}/publication` }),
+      publish: (sessionId: string, input: { code?: boolean } = {}) =>
+        this.request<R5dctlSessionPublication>({ method: "POST", path: `/api/sessions/${encodeURIComponent(sessionId)}/publication`, body: input }),
       unpublish: (sessionId: string) =>
         this.request<R5dctlSessionPublication & { unpublished: boolean }>({ method: "DELETE", path: `/api/sessions/${encodeURIComponent(sessionId)}/publication` }),
     },

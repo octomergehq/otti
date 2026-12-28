@@ -585,12 +585,13 @@ browsers shutdown` and `remove` do these steps in that order.
 `sessions.publication.*` publishes one of the user's conversations to the web, as the **Share…** dialog's **Anyone
 with the link** does: anyone with its link (`url`, `<origin>/p/<id>`) reads it, with its subagents, read-only and
 without signing in, and search engines don't list it ([Publish a chat](https://docs.octomerge.dev/platform/publish-chats)).
-`get` answers `{ sessionId, published, url, publication, inherited, removal }`: `publication` (`{ id, publishedAt }`)
-is its own, `inherited` (`{ sessionId, sessionName, depth, publishedAt }`) the nearest session above it whose
+`get` answers `{ sessionId, published, url, publication, inherited, removal }`: `publication` (`{ id, publishedAt, code }`)
+is its own, `inherited` (`{ sessionId, sessionName, depth, publishedAt, code }`) the nearest session above it whose
 publication covers it, and `removal` (`{ reason, removedAt, inherited, sessionName }`) says that an administrator took
-it off the web, with their reason: `publish` then answers 403 `publication_removed` until one allows it again.
-`publish` publishes it (nothing changes when it is published already; the route answers `201` for a new
-publication, `200` otherwise); `unpublish` ends its own (`unpublished: false` when it had none), after which its link
+it off the web, with their reason: `publish` then answers 403 `publication_removed` until one allows it again. `code`
+says whether visitors read its branch's code and Git too. `publish(sessionId, { code })` publishes it, without the code
+unless `code` is true (published already, it changes that alone, or nothing without `code`; the route answers `201` for
+a new publication, `200` otherwise); `unpublish` ends its own (`unpublished: false` when it had none), after which its link
 answers as for a conversation that doesn't exist. An agent's credential reads and unpublishes, as the user's own do,
 but never publishes: `publish` refuses it with 403 `agent_publish_forbidden`, since putting a conversation on the open
 web is the user's call in the app.
