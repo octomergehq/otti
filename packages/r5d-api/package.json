@@ -138,6 +138,11 @@
       "import": "./dist/mjs/env-lifetime.mjs",
       "require": "./dist/cjs/env-lifetime.cjs"
     },
+    "./environment-limits": {
+      "types": "./dist/types/environment-limits.d.ts",
+      "import": "./dist/mjs/environment-limits.mjs",
+      "require": "./dist/cjs/environment-limits.cjs"
+    },
     "./folders": {
       "types": "./dist/types/folders.d.ts",
       "import": "./dist/mjs/folders.mjs",

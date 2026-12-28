@@ -759,6 +759,11 @@ refuses all three with 409 `admin_managed_entry`. These methods take entry IDs: 
 and lifetime; `projects.env.update(projectId, { NAME: { description, secret?, value? } })` sets them and
 `projects.env.remove(projectId, names)` removes them.
 
+A value can be at most 128 KB (128,000 bytes of UTF-8), whatever its kind: a larger one is refused with 400
+`environment_value_too_large`, which names the entry. What one command gets together, the account's entries and its
+project's variables, can be at most 512 KB: a save that takes a command over that is refused with 400
+`environment_too_large`, which gives the sizes. `@ricsam/r5d-api/environment-limits` holds the limits.
+
 A project's variable and an account entry can have one lifetime: `expiresAt` (listed as expired from then; nothing
 else changes), `deleteAfter` (deleted then) or `ttl` (deleted that long after each new value is saved: a number and
 `s`, `m`, `h` or `d`, from `1m` to `366d`, such as `10m`). Reads answer all three, null when unset, and `expired`.
@@ -796,7 +801,8 @@ The modules outside the main entry, entries of `@ricsam/r5d-api` alone, are what
 
 - `client-connection` and `client-login`: the server, credential and sign-in of the CLIs
   ([above](#the-configuration-file-and-otti_-variables)).
-- `env-lifetime`: the environment lifetimes' rules ([above](#account-instructions-and-environment)).
+- `env-lifetime` and `environment-limits`: the rules of the environment's lifetimes and sizes
+  ([above](#account-instructions-and-environment)).
 - `worker-removal`: what the server and a worker say to each other during a removal
   ([above](#workers-and-browsers)).
 - The others: the clients' updates, telemetry and protocols with the server.

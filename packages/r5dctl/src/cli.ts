@@ -212,6 +212,7 @@ import { commandHelp } from "./help-text";
 import { executeProjectIconCommand, parseProjectIconCommand, PROJECT_ICON_HELP_ENTRIES, PROJECT_ICON_HELP_TEXT, projectIconWords, type ProjectIconCommand } from "./project-icon";
 import { LIFETIME_HELP, LIFETIME_USAGE, LIFETIME_VALUE_FLAGS, lifetimeFlag, NO_LIFETIME_FLAG, storedLifetimeProblem } from "./lifetime-flags";
 import { lifetimeFields, lifetimeText, type EnvLifetimeRule, type EnvLifetimeState } from "@ricsam/r5d-api/env-lifetime";
+import { environmentValueProblem } from "@ricsam/r5d-api/environment-limits";
 import { importProgressWords } from "@ricsam/r5d-api/import-progress";
 import { archiveFrees, archivedOwnPhrase, COUNTED_ONCE_CLAUSE } from "@ricsam/r5d-api/workspace-counting";
 
@@ -7109,6 +7110,8 @@ async function setProjectEnvs(client: R5dctlClient, projectRef: string, args: st
   if (missingDescriptions.length > 0) {
     throw new Error(`--description is required when declaring new envs with -e: ${missingDescriptions.map(({ name }) => name).join(", ")}`);
   }
+  const tooLarge = Object.entries(update).flatMap(([name, { value }]) => (typeof value === "string" ? environmentValueProblem(value, name) ?? [] : []));
+  if (tooLarge.length > 0) throw new Error([...tooLarge, "Nothing was saved."].join("\n"));
 
   if (result.updated.length > 0) {
     await client.projects.env.update(project.id, update);

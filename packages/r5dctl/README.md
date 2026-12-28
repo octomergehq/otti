@@ -344,6 +344,8 @@ don't narrow them. They work the same for people and agents.
   value and lifetime unless the command changes them. `--value` is only for `env`: use `--file` or `--stdin` for
   secrets, so contents stay out of shell arguments and history. Empty input sets an empty value; **`revoke`** removes
   the value and keeps the entry, and **`delete`** removes the entry. There is no command that reads a stored secret.
+  A value can be at most 128 KB (128,000 bytes), and all that a command gets, the account's and its project's, at most
+  512 KB together: a save that goes over either is refused, and the message gives the sizes.
   Changes reach commands started afterwards; running shells keep their environment until restarted, and revoking
   doesn't invalidate a credential at its provider. An entry an administrator set for your account is listed as
   `set by an administrator` (`setByAdministrator: true` in `--json`), and `set`, `revoke` and `delete` refuse it.

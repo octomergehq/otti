@@ -10,6 +10,7 @@ import { CREDENTIAL_SCOPES, describeCredentialScopes, normalizeCredentialScopes,
 import { LOSS_TEXT, machineSignOutPlan, sameUse, type CredentialUse, type MachineSignOutPlan, type MachineUse, type SignInAccess } from "@ricsam/r5d-api/credential-uses";
 import { MAX_COMMAND_SLOTS, MIN_COMMAND_SLOTS, parseCommandSlots } from "@ricsam/r5d-api/worker-capacity";
 import { lifetimeFields, lifetimeText, type EnvLifetimeRule } from "@ricsam/r5d-api/env-lifetime";
+import { ENVIRONMENT_TOO_LARGE, ENVIRONMENT_TOTAL_MAX_BYTES, ENVIRONMENT_VALUE_MAX_BYTES, ENVIRONMENT_VALUE_TOO_LARGE, environmentSize, environmentValueProblem } from "@ricsam/r5d-api/environment-limits";
 import { LIFETIME_HELP, LIFETIME_USAGE, LIFETIME_VALUE_FLAGS, lifetimeFlag, NO_LIFETIME_FLAG, storedLifetimeProblem } from "./lifetime-flags";
 import { ACCOUNT_GIT_IDENTITY_HELP_ENTRIES, executeGitIdentityCommand, GIT_IDENTITY_HELP_NOTES, parseGitIdentityCommand, type GitIdentityCommand } from "./git-identity";
 
@@ -340,6 +341,7 @@ export function getAccountHelp(args: string[]): string {
     ] : [
       "New entries require a description and value source. Omit the value source to preserve an existing value.",
       "Files and stdin are read only when explicitly selected. Input is preserved exactly; empty input saves an empty AGENTS.md (instructions delete removes it) or sets an empty value.",
+      `A value can be at most ${environmentSize(ENVIRONMENT_VALUE_MAX_BYTES)}, and all that a command gets, the account's and its project's, at most ${environmentSize(ENVIRONMENT_TOTAL_MAX_BYTES)} together.`,
       "Secret values are never printed in lists or mutation responses; plain variables (--variable) show their values in lists. Revoke affects future command delivery; restart existing shells to refresh their environment.",
       LIFETIME_HELP,
       "An entry deleted by its lifetime (--delete-after or --ttl) goes with its name and description: lists no longer show it, new commands no longer get it, and an agent can't fill it. Commands already running keep their values.",
@@ -487,10 +489,10 @@ async function accountRequest<T>(request: () => Promise<T>): Promise<T> {
     return await request();
   } catch (error) {
     if (error instanceof R5dctlAccountInstructionsError) throw error;
-    // A refusal for missing access, or for an entry an administrator
-    // holds, is the server's own text: it names the access or the stored entry
-    // and what to do instead, never what was submitted.
-    const refusal = error instanceof R5dctlApiError ? credentialScopeRefusal(error) ?? administratorEntryRefusal(error) : undefined;
+    // A refusal for missing access, for an entry an administrator holds or for
+    // values that are too large is the server's own text: it names the access
+    // or the entry and what to do instead, never what was submitted.
+    const refusal = error instanceof R5dctlApiError ? credentialScopeRefusal(error) ?? administratorEntryRefusal(error) ?? tooLargeRefusal(error) : undefined;
     if (refusal) throw new Error(refusal);
     // Error bodies can reflect submitted content. Never print them for these
     // commands; the refusal's stable code (a server-defined identifier, such
@@ -516,6 +518,14 @@ function credentialScopeRefusal(error: R5dctlApiError): string | undefined {
 function administratorEntryRefusal(error: R5dctlApiError): string | undefined {
   const body = error.body as { error?: unknown; code?: unknown } | null;
   return error.status === 409 && body && typeof body === "object" && body.code === "admin_managed_entry" && typeof body.error === "string"
+    ? plain(body.error).slice(0, 500)
+    : undefined;
+}
+
+/** The message of a 400 for a value that is too large, or values that are too large together: names and sizes. */
+function tooLargeRefusal(error: R5dctlApiError): string | undefined {
+  const body = error.body as { error?: unknown; code?: unknown } | null;
+  return error.status === 400 && body && typeof body === "object" && (body.code === ENVIRONMENT_VALUE_TOO_LARGE || body.code === ENVIRONMENT_TOO_LARGE) && typeof body.error === "string"
     ? plain(body.error).slice(0, 500)
     : undefined;
 }
@@ -1372,8 +1382,9 @@ export async function executeAccountCommand(client: R5dctlClient, command: Accou
     if (entry && !command.source && command.description === undefined && command.secret === undefined && command.lifetime === undefined)
       throw new Error("Provide a value source, --description, --secret/--variable or a lifetime to update the entry");
     const value = command.source ? readSource(command.source) : undefined;
-    if (value !== undefined && (value.length > 1_048_576 || value.includes("\0")))
-      throw new Error("Account values must contain at most 1048576 characters and cannot contain NUL characters");
+    if (value?.includes("\0")) throw new Error("Account values cannot contain NUL characters");
+    const tooLarge = value !== undefined ? environmentValueProblem(value, command.name) : null;
+    if (tooLarge) throw new Error(tooLarge);
     await accountRequest(() =>
       client.account.environment.save({
         ...(entry ? { id: entry.id } : {}),
