@@ -1,7 +1,8 @@
 /**
- * The clipboards of the iOS Simulator's devices.
+ * What differs in the iOS Simulator: the clipboards of its devices, and the
+ * layouts they type by.
  *
- * Each device has one of its own. The Simulator hands it what comes on the
+ * Each device has a clipboard of its own. The Simulator hands it what comes on the
  * Mac's clipboard, but in its own time: after about half a second, and after
  * ten and more right after its start on a busy Mac. cmd+v pastes what the
  * device has by then, which would be what the user copied some time before. So
@@ -14,8 +15,40 @@ import { z } from "zod";
 import { hostEnvironment } from "../runtime/host-environment";
 
 const SIMULATOR = "com.apple.iphonesimulator";
+const LAYOUT_ID = "com.apple.keylayout.";
 /** The runtimes whose devices have a clipboard: a watch and a TV have none. */
 const HAS_CLIPBOARD = /\.SimRuntime\.(?:iOS|xrOS)-/;
+
+/** The layouts by which an iPhone types as macOS does, each with the letters of other languages that its password fields
+ * drop, without a sign, when they come by a dead key. While another layout is on, the iPhone types by the usual one of
+ * its language: by the U.S. one for ABC – Extended. */
+const TYPES_ALIKE: Record<string, string> = {
+  ABC: "",
+  US: "",
+  British: "",
+  Swedish: "",
+  "Swedish-Pro": "",
+  Finnish: "",
+  Norwegian: "",
+  Danish: "èìêîÈÌÊÎÑ",
+  German: "",
+  Austrian: "",
+  French: "",
+  "French-numerical": "",
+  Dutch: "ÿŸ",
+  "Spanish-ISO": "ÿŸ",
+  "Italian-Pro": "ÿŸñÑ",
+  "Brazilian-Pro": "ÿŸ",
+  PolishPro: "üÜěĚďĎňůŮŰ",
+  Czech: "őŐűŰģĢķĶļĻņŅŗŖųŲ",
+};
+/** Whether a character that takes a dead key on this layout, by its ID, comes out the same on an iPhone. An accent alone
+ * may not. */
+export function typesAlike(layout: string | undefined, character: string): boolean {
+  const drops = layout?.startsWith(LAYOUT_ID) ? TYPES_ALIKE[layout.slice(LAYOUT_ID.length)] : undefined;
+  return drops !== undefined && !drops.includes(character) && /[\p{L}^~`]/u.test(character);
+}
+
 const Devices = z.object({ devices: z.record(z.string(), z.array(z.object({ udid: z.string(), name: z.string() }))) });
 
 const run = (file: string, args: readonly string[]) =>

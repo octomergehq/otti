@@ -10,16 +10,18 @@
  * Events arrive as the network brings them: a tap is a move, a press and a
  * release at once. Programs take that for a click only with a moment between
  * them, which is added here where it is missing. Characters are typed by the
- * computer's own keyboard layout, whatever keyboard the user has.
+ * computer's own keyboard layout, whatever keyboard the user has (typing.ts).
  */
 import { COMPUTER_MAX_PASTE, type ComputerNotice, type ComputerTakeoverInput } from "@ricsam/r5d-api/computer-takeover-protocol";
 import type { ComputerPoint, ComputerScreen } from "@ricsam/r5d-api/computer";
 import { KEY_CODE, KeyError, MODIFIER_CODES, parseCombination, US_KEYBOARD, type Modifier, type Stroke } from "@ricsam/r5d-api/computer-keys";
 import { TAKEOVER_MODIFIER } from "@ricsam/r5d-api/takeover-protocol";
 import { ComputerConnection, ComputerRefusedError, type ComputerDone, type ComputerWork } from "./connection";
+import { deadKeys, NO_DEAD_KEYS } from "./dead-keys";
 import { inputTimeout, strokeEvents, type InputEvent } from "./input";
 import { loginInput, type LoginInput } from "./program";
-import { PasteUnavailableError, pasteText, pastingParts, typingParts } from "./typing";
+import { simulatorInFront, typesAlike } from "./simulator";
+import { PasteUnavailableError, pasteText, pastingParts, typedParts, type TypingPart } from "./typing";
 
 /** What a program needs between two things a hand does, in milliseconds: a pointer that arrived somewhere before its
  * button goes down, a button that is down, and one that is up between two clicks. */
@@ -48,6 +50,10 @@ const FOCUS_LATER_MS = [800, 1_500];
 const FOCUS_CHECK_MS = 4_000;
 /** How long typing waits for that, when a click has just changed it. */
 const FOCUS_WAIT_MS = 700;
+/** What was read this short a time ago is still true, also where a wrong guess would spoil a password. */
+const FOCUS_SURE_MS = 1_000;
+/** How long a letter with an accent waits for the layout's dead keys, which are read when the user takes the screen. */
+const DEAD_KEYS_WAIT_MS = 1_000;
 
 const BUTTONS = { left: 1, right: 2, middle: 4 } as const;
 const NAMED_KEYS: Record<string, number> = {
@@ -362,12 +368,24 @@ export class ScreenHand {
   }
 
   private async type(kind: "text" | "paste", text: string): Promise<void> {
-    const login = await this.focus.current();
-    for (const part of kind === "paste" ? pastingParts(text, login) : typingParts(text, login)) {
+    const { login, parts } = kind === "paste" ? await this.pasting(text) : await this.typing(text.normalize("NFC"));
+    for (const part of parts) {
       if (this.closed) return;
       if ("strokes" in part) await this.strokes(part.strokes);
       else await this.paste(part.paste, login);
     }
+  }
+  private async pasting(text: string): Promise<{ login: LoginInput; parts: TypingPart[] }> {
+    const login = await this.focus.current();
+    return { login, parts: pastingParts(text, login) };
+  }
+  private async typing(text: string): Promise<{ login: LoginInput; parts: TypingPart[] }> {
+    const login = await this.focus.current(), single = [...text].every((character) => login.keyboard.typing(character));
+    if (single) return { login, parts: typedParts(text, login, NO_DEAD_KEYS) };
+    // How the others are typed depends on whether a password field has the focus, which it may have got by itself.
+    const now = await this.focus.sure(), dead = await Promise.race([deadKeys(now.layout, this.options.log), sleep(DEAD_KEYS_WAIT_MS).then(() => NO_DEAD_KEYS)]);
+    const alike = [...text].every((character) => now.keyboard.typing(character) || !dead.has(character) || typesAlike(now.layout, character));
+    return { login: now, parts: typedParts(text, now, alike || (await simulatorInFront().catch(() => undefined)) === null ? dead : NO_DEAD_KEYS) };
   }
   private async strokes(strokes: Stroke[]): Promise<void> {
     for (let start = 0; start < strokes.length && !this.closed; start += STROKES_AT_ONCE) await this.send(strokeEvents(strokes.slice(start, start + STROKES_AT_ONCE)));
@@ -406,6 +424,7 @@ const inside = (point: ComputerPoint, screen: ComputerScreen): ComputerPoint => 
  */
 class Focus {
   private known: LoginInput | null = null;
+  private readAt = 0;
   /** Reads one after the other: the last one says what is true now. */
   private reading: Promise<unknown> = Promise.resolve();
   private due: ReturnType<typeof setTimeout> | undefined;
@@ -441,6 +460,11 @@ class Focus {
     const read = new Promise<LoginInput>((resolve) => this.waiting.push(resolve));
     return this.known ? Promise.race([read, sleep(FOCUS_WAIT_MS).then(() => this.known!)]) : read;
   }
+  /** The same, read a moment ago at most. */
+  async sure(): Promise<LoginInput> {
+    const login = await this.current();
+    return Date.now() - this.readAt <= FOCUS_SURE_MS ? login : this.read();
+  }
   read(): Promise<LoginInput> {
     clearTimeout(this.due);
     const read = this.reading.then(() => this.ask());
@@ -456,6 +480,9 @@ class Focus {
       return this.known ?? { secure: false, known: true, keyboard: US_KEYBOARD };
     });
     this.known = login;
+    this.readAt = Date.now();
+    // Ready by the time a letter needs them.
+    void deadKeys(login.layout, this.options.log);
     if (login.secure !== this.told && !this.closed) this.options.passwordField(login.secure);
     this.told = login.secure;
     // Something moved the focus meanwhile: what waits for it waits for the next answer.

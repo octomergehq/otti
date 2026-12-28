@@ -1,9 +1,14 @@
 /**
  * How a text gets onto a computer. Keys type what its keyboard layout has keys
  * for. The rest is pasted, and so is a long text, since each key takes 22 ms.
+ *
+ * What the user types arrives letter by letter, and a paste holds up the
+ * letters behind it, so there keys do all they can (`typedParts`). A text that
+ * an agent types comes in one go, and is best pasted in one, too.
  */
 import { KEY_CODE, parseCombination, type Stroke } from "@ricsam/r5d-api/computer-keys";
 import type { ComputerDone, ComputerWork } from "./connection";
+import { NO_DEAD_KEYS, type DeadKeys } from "./dead-keys";
 import { pressEvents, type InputEvent } from "./input";
 import { beginPaste, type LoginInput } from "./program";
 import { simulatorInFront } from "./simulator";
@@ -26,19 +31,26 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 
 export type TypingPart = { strokes: Stroke[] } | { paste: string };
 
+/** The strokes that type all of `text`, or null when a character of it has none. */
+function strokesOf(text: string, login: LoginInput, dead: DeadKeys = NO_DEAD_KEYS): Stroke[] | null {
+  const strokes: Stroke[] = [];
+  for (const character of text) {
+    const key = login.known || /[\n\t]/.test(character) ? login.keyboard.typing(character) : null, keys = key ? [key] : login.known && dead.get(character);
+    if (!keys) return null;
+    strokes.push(...keys);
+  }
+  return strokes;
+}
+
 /** The strokes and pastes that type `text`, in order. A long text's newlines are pasted with it, except at its end. */
 export function typingParts(text: string, login: LoginInput): TypingPart[] {
-  const strokesOf = (part: string) => {
-    const strokes = [...part].map((character) => (login.known || /[\n\t]/.test(character) ? login.keyboard.typing(character) : null));
-    return strokes.every((stroke) => stroke !== null) ? (strokes as Stroke[]) : null;
-  };
   const long = [...text].length > LONG_TEXT;
-  const strokes = login.known ? strokesOf(text) : null;
+  const strokes = login.known ? strokesOf(text, login) : null;
   if (strokes && (!long || login.secure)) return [{ strokes }];
   const parts = long ? null : text.split(/([\n\t]+)/).filter(Boolean);
   if (parts && parts.length <= 2 * PASTED_PARTS)
     return parts.map((part) => {
-      const keys = strokesOf(part);
+      const keys = strokesOf(part, login);
       return keys ? { strokes: keys } : { paste: part };
     });
   const end = /\n+$/.exec(text)?.[0] ?? "", body = text.slice(0, text.length - end.length);
@@ -46,6 +58,27 @@ export function typingParts(text: string, login: LoginInput): TypingPart[] {
     ...(body ? [{ paste: body }] : []),
     ...(end ? [{ strokes: [...end].map(() => ({ code: KEY_CODE.return, shift: false })) }] : []),
   ];
+}
+
+/** The same for what the user types, which keys type as far as they can: an accent before its letter, too. A word with a
+ * character that no key types is pasted whole, since an app in the iOS Simulator puts a space between a pasted piece and
+ * the word beside it. Such words that follow each other are one paste.
+ *
+ * A password field of macOS drops an accent that comes by a key of its own, and takes the bare letter without a sign:
+ * another password. So there dead keys are left alone. */
+export function typedParts(text: string, login: LoginInput, dead: DeadKeys): TypingPart[] {
+  if (login.secure || [...text].length > LONG_TEXT) return typingParts(text, login);
+  const words = text.split(/([\n\t]+| +)/).filter(Boolean).map((word) => ({ word, strokes: strokesOf(word, login, dead) }));
+  const pasted = (index: number) => words[index]?.strokes === null, parts: TypingPart[] = [];
+  for (const [index, { word, strokes }] of words.entries()) {
+    const last = parts.at(-1);
+    if (!strokes || (word.startsWith(" ") && pasted(index - 1) && pasted(index + 1))) {
+      if (last && "paste" in last) last.paste += word;
+      else parts.push({ paste: word });
+    } else if (last && "strokes" in last) last.strokes.push(...strokes);
+    else parts.push({ strokes });
+  }
+  return parts.filter((part) => "paste" in part).length > PASTED_PARTS ? typingParts(text, login) : parts;
 }
 
 /** The same for a text that the user pastes. Its tabs and newlines are part of it: pressed, they would leave the field,

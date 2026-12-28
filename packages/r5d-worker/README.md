@@ -292,7 +292,9 @@ folder, `/Volumes/My Shared Files`, and mounts it again with `diskutil`
 ([`shared-folder.ts`](src/computer/shared-folder.ts)). It leaves the folder of another app's VM alone, and never forces
 an unmount.
 
-What the VM's keyboard has no key for is pasted. The iOS Simulator's devices have clipboards of their own, which get the
+What the VM's keyboard has no key for is pasted. When someone has taken the screen over in the web app and types, letters
+with accents come by their dead keys instead, which the worker reads from macOS once for each keyboard layout
+([`dead-keys.ts`](src/computer/dead-keys.ts)). The iOS Simulator's devices have clipboards of their own, which get the
 Mac's contents a moment later. So while the Simulator is in front, a paste first waits until its `simctl` shows the text on
 them ([`simulator.ts`](src/computer/simulator.ts)).
 

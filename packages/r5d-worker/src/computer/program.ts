@@ -27,7 +27,8 @@ const HELPER_TIMEOUT_MS = 10_000;
 /** How long the paste helper may take to put the clipboard back. */
 const PASTE_END_TIMEOUT_MS = 5_000;
 
-const run = (file: string, args: readonly string[], timeout: number) =>
+/** What a program prints; rejects with its last word when it fails. */
+export const run = (file: string, args: readonly string[], timeout: number) =>
   new Promise<string>((resolve, reject) => {
     execFile(file, [...args], { timeout, maxBuffer: 1024 * 1024, env: hostEnvironment(), windowsHide: true }, (error, stdout, stderr) => {
       if (error) reject(new Error(lastLine(stderr) || (error.killed ? `It didn't answer within ${timeout / 1000} s.` : error.message.split("\n")[0]!)));
@@ -71,16 +72,18 @@ export type LoginInput = {
   keyboard: Keyboard;
   /** Whether `keyboard` is known to type what it says: false on another layout than a U.S. one whose keys weren't named. */
   known: boolean;
+  /** The ID of the layout, or of the input method that is on instead. */
+  layout?: string;
   characters?: LayoutKeys;
 };
 
 /** Asks the program what has the focus and which keyboard layout is on. */
 export async function loginInput(program: string): Promise<LoginInput> {
   await sharedFolder.settled();
-  const state = InputState.parse(JSON.parse(await run(program, ["guest-screen", "--secure-input"], HELPER_TIMEOUT_MS)));
-  if (state.characters && Object.keys(state.characters).length)
-    return { secure: state.secure, known: true, characters: state.characters, keyboard: { typing: namedKeyLayout(state.characters), ...(state.command ? { command: namedKeyLayout(state.command) } : {}) } };
-  return { secure: state.secure, known: !state.layout || US_LAYOUTS.has(state.layout), keyboard: US_KEYBOARD };
+  const { secure, layout, characters, command } = InputState.parse(JSON.parse(await run(program, ["guest-screen", "--secure-input"], HELPER_TIMEOUT_MS)));
+  const on = { secure, ...(layout ? { layout } : {}) };
+  if (characters && Object.keys(characters).length) return { ...on, known: true, characters, keyboard: { typing: namedKeyLayout(characters), ...(command ? { command: namedKeyLayout(command) } : {}) } };
+  return { ...on, known: !layout || US_LAYOUTS.has(layout), keyboard: US_KEYBOARD };
 }
 
 const PasteReady = z.object({ ready: z.literal(true), restores: z.boolean().optional() });
