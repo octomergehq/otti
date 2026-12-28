@@ -1150,7 +1150,8 @@ otti [-s <session-id>] session work-items remove --url <url>
   unless an ID is given; `share branch` and `share project` its branch or project unless `-p` (and `-b`) name one. An
   account workspace chat has no branch or project: share it by session. Sharing what is already shared adds nothing.
   Revoke a share in the app (the session's Share… dialog, or the team's Members and shares page), and publish or
-  unpublish a conversation in its Share… dialog.
+  unpublish a conversation in its Share… dialog. Where the server sells plans, a team without the Team plan shares only
+  a few sessions at a time and no whole branch or project: the refusal names the ones it shares and who can get the plan.
 - **`share session --member`** shares the session with specific members of the team instead of the whole team, by handle
   or account ID, comma-separated or repeated (`--member priya,sam`). They read it as a member reads what the team reads;
   the rest of the team doesn't, nor do the team's API key, event feed and webhooks. Each is told by email, unless they

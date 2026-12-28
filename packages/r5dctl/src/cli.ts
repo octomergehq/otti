@@ -1031,17 +1031,17 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
     section: "sharing",
     usage: "share session [<session-id>] --team <team> [--member <member>... [--no-email]]",
     description:
-      "Share a session read-only with a team you are a member of, with the subagents it starts: the acting session (-s, else OTTI_SESSION_ID: an agent shell's own session) unless a session ID is given, a project's conversation or an account workspace one. The team's members can then read the whole transcript, including tool output, and follow it live; they can't fork it or reach your workers, and need prompt access, which you give in the app, to send it messages, stop it or answer its questions. Sharing what is already shared adds nothing. --member shares it with specific members of the team instead (by handle or account ID, comma-separated or repeated): the rest of the team doesn't read it, nor do the team's API key and event feed. Each is told by email, unless they turned these emails off; --no-email tells nobody.",
+      "Share a session read-only with a team you are a member of, with the subagents it starts: the acting session (-s, else OTTI_SESSION_ID: an agent shell's own session) unless a session ID is given, a project's conversation or an account workspace one. The team's members can then read the whole transcript, including tool output, and follow it live; they can't fork it or reach your workers, and need prompt access, which you give in the app, to send it messages, stop it or answer its questions. Sharing what is already shared adds nothing. --member shares it with specific members of the team instead (by handle or account ID, comma-separated or repeated): the rest of the team doesn't read it, nor do the team's API key and event feed. Each is told by email, unless they turned these emails off; --no-email tells nobody. Where the server sells plans, a team without the Team plan shares only a few sessions at a time: one more is refused, with the ones it shares and who can get the plan.",
   },
   {
     section: "sharing",
     usage: "share branch --team <team> [-p <project> -b <branch>]",
-    description: "Share every session of a branch read-only with a team, earlier and later ones, with their subagents: the acting session's branch, or the one -p and -b name. An account workspace conversation is on no branch: share it with share session.",
+    description: "Share every session of a branch read-only with a team, earlier and later ones, with their subagents: the acting session's branch, or the one -p and -b name. An account workspace conversation is on no branch: share it with share session. Where the server sells plans, the team needs the Team plan.",
   },
   {
     section: "sharing",
     usage: "share project --team <team> [-p <project>]",
-    description: "Share every session of a project read-only with a team, on every branch: the acting session's project, or the one -p names. An account workspace conversation is in no project: share it with share session.",
+    description: "Share every session of a project read-only with a team, on every branch: the acting session's project, or the one -p names. An account workspace conversation is in no project: share it with share session. Where the server sells plans, the team needs the Team plan.",
   },
   {
     section: "sharing",
@@ -3733,6 +3733,11 @@ export function renderShareList(sessionId: string, list: R5dctlShareList, public
 /** A session's publication to the web, as `share list` says it: its link, and whether its
  * own publication or that of the session above it that started it publishes it. */
 export function renderSessionPublication(publication: R5dctlSessionPublication): string {
+  // Taken down by an administrator, itself or with the session above it: publishing it is refused until one allows it.
+  if (!publication.published && publication.removal) {
+    const above = publication.removal.sessionName ? JSON.stringify(publication.removal.sessionName) : "the session that started it";
+    return `Not published: an administrator took it off the web on ${publication.removal.removedAt.slice(0, 10)}${publication.removal.inherited ? `, with ${above}` : ""}, and it can't be published until one allows it again. Their reason: ${publication.removal.reason}\n`;
+  }
   if (!publication.published) return "Not published to the web (the app's Share… dialog publishes it).\n";
   if (!publication.publication && publication.inherited) {
     const name = publication.inherited.sessionName ? JSON.stringify(publication.inherited.sessionName) : "the session that started it";

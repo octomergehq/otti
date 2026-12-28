@@ -1297,6 +1297,9 @@ export type R5dctlSessionObservation = {
       | "worker_not_taking_work"
       /** The session stopped without a usable worker; selecting one continues it. */
       | "worker_required"
+      /** The session waits until another agent finishes: its account, or the server, runs as many at once as it may.
+       * It starts by itself. */
+      | "agents_at_once"
       | "receipt_reconciliation"
       | "interactive_input"
       | "passive";
@@ -2816,7 +2819,11 @@ export type R5dctlAccountStatus = {
   };
   plan: {
     billingOn: boolean;
+    /** Always true: every account runs agents, on the Free plan without another one. */
     ready: boolean;
+    /** The account's plan, such as `Free` or `Standard`; null without billing and for an administrator, and absent
+     * from a server from before the Free plan. */
+    name?: string | null;
     reason: string;
     status: string | null;
     trialAvailable: boolean;
@@ -3150,6 +3157,9 @@ export type R5dctlPublicSessionInfo = {
   subagents: R5dctlPublicSession[];
   unreadableSubagents: number;
   review: R5dctlBranchReview | null;
+  /** The address a reader writes to about the page; null where the installation names none, absent from a server that
+   * predates it. */
+  reportTo?: string | null;
 };
 /** A conversation's publication as its owner reads it (`sessions.publication.*`): whether anyone with `url` reads it,
  * by its own publication (`publication`) or by that of a session above it that started it (`inherited`, the nearest). */
@@ -3160,6 +3170,10 @@ export type R5dctlSessionPublication = {
   url: string;
   publication: { id: string; publishedAt: string } | null;
   inherited: { sessionId: string; sessionName: string | null; depth: number; publishedAt: string } | null;
+  /** An administrator took it off the web, itself or with the session above it that started it (`inherited`, which
+   * `sessionName` names): why, and since when. While this is set, `publish` answers 403 `publication_removed`. Absent
+   * from a server that predates it. */
+  removal?: { reason: string; removedAt: string; inherited: boolean; sessionName: string | null } | null;
 };
 /** One of a team's projects as a member's sidebar choice lists it: a repository the team reads other members' sessions
  * on (`key`, the team paths' repository key: its identifying remote, or `~<owner>/<project>`), its name (its members'

@@ -1215,15 +1215,10 @@ function renderAccountStatus(status: R5dctlAccountStatus): string {
     lines.push(`    Remotes: ${remoteParts.join(", ")}`);
   }
 
-  // Plan (only required when billing is active)
+  // Plan, where the installation has plans: its name, and a subscription's status when it isn't simply active.
   if (status.plan.billingOn) {
-    if (status.plan.ready) {
-      const detail = status.plan.status ?? status.plan.reason;
-      lines.push(`  ✓ Plan: active (${detail})`);
-    } else {
-      const trial = status.plan.trialAvailable ? " (free trial available)" : "";
-      lines.push(`  ○ Plan: required${trial} — ${status.urls.plans}`);
-    }
+    const subscribed = status.plan.status && status.plan.status !== "active" && status.plan.reason !== "free" ? ` (${status.plan.status.replaceAll("_", " ")})` : "";
+    lines.push(`  ✓ Plan: ${status.plan.name ?? status.plan.reason}${subscribed}`);
   }
 
   // Browser (optional)
