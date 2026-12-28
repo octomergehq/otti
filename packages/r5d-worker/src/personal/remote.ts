@@ -203,10 +203,15 @@ export async function openPersonalRemoteRuntime(options: {
       if (recorded(() => ledger.query("DELETE FROM runs WHERE operation_id=?").run(operationId))) refusedStarts.delete(operationId);
   }
   const ownedArtifacts = new OwnedArtifactStore(remoteRoot);
-  let closing = false, mutations = 0;
+  // `leaving`: the switch to the updated process began. Nothing new starts here
+  // then, but what runs is read, typed into and stopped until the close, as on
+  // a worker with a workspace; what the close cuts off, the updated process
+  // answers.
+  let closing = false, leaving = false, mutations = 0;
   const actions = new Set<Promise<unknown>>(), subscriptions = new Set<ExecutorSubscription>();
   function track<T>(task: () => Promise<T>, mutation = false): Promise<T> {
     if (closing) return Promise.reject(new WorkspaceError("authority_closed", "The remote is stopping", true));
+    if (leaving && mutation) return Promise.reject(new WorkspaceError("personal_worker_updating", "The remote is updating", true));
     if (mutation) mutations++;
     const promise = Promise.resolve().then(task);
     actions.add(promise);
@@ -695,8 +700,8 @@ export async function openPersonalRemoteRuntime(options: {
     /** Handover gate: only a command start or a file write holds it; running
      * shells and PTYs stay with the keeper for the next worker process. */
     async prepareForHandover() {
-      if (closing || mutations) return false;
-      closing = true;
+      if (closing || leaving || mutations) return false;
+      leaving = true;
       return true;
     },
     close(closeOptions: { handover?: boolean } = {}): Promise<void> {
