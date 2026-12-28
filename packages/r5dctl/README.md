@@ -1003,9 +1003,10 @@ accepted. When the input was accepted but the status can't be read afterwards, t
 
 **Drafts.** `session draft` saves a message in a session as a draft for the user to send, instead of sending it. The
 user sees each draft as a chip above the chat's composer, where they read it, edit it, send it or
-discard it. Nothing runs until the user sends a draft, and only the user sends one, from the chat: once sent, it is the
-user's message. Use it for a prompt the user should review before anything runs, in any session the user owns, an
-agent's own (`"$OTTI_SESSION_ID"`) included; `session start --draft` makes one the first message of a new session.
+discard it; so does a teammate they gave prompt access to the chat. Nothing runs until one of them sends the draft, from
+the chat: once sent, it is that person's message. Use it for a prompt the user should review before anything runs, in
+any session the user owns, an agent's own (`"$OTTI_SESSION_ID"`) included; `session start --draft` makes one the first
+message of a new session.
 
 - The draft's text is given as a prompt's is (words, `-`, or `--prompt-file`; see **Prompt text** above), and a draft
   saved with otti carries text only: file references in its text work as in a prompt. A draft holds at most 256,000
@@ -1023,13 +1024,14 @@ agent's own (`"$OTTI_SESSION_ID"`) included; `session start --draft` makes one t
   meanwhile is refused, never overwritten. The new version keeps the draft's model, worker and files unless
   `--model`, one of its options, `--provider` or `--worker` name others. `--discard <draft-id>` withdraws a draft; one that is
   gone already (sent or discarded) is reported, and nothing changes.
-- An agent replaces or withdraws only the drafts it saved, and only until the user changes one: the user's change makes
+- An agent replaces or withdraws only the drafts it saved, and only until a person changes one: their change makes
   the draft theirs. Any other attempt is refused with the reason.
 - **`session drafts`** lists a session's drafts, newest first: each one's ID, revision, when it was last saved, who
-  wrote it (the user, or the agent session that saved it, by its name and the start of its ID, marked `edited by` the
-  user once they changed it), the model and worker it names, and its first line. `--json` gives every field and the
-  whole text. Output read with a person's own credential calls the user `you`. Only the session's owner reads its
-  drafts, with their own credential or an agent's; a teammate reading a shared session never sees them.
+  wrote it (the user, a teammate with prompt access, or the agent session that saved it, by its name and the start of its
+  ID, marked `edited by` the person who changed it, and with the teammate who took it out of the queue, where it waited as
+  a message), the model and worker it names, and its first line. `--json` gives every field and the
+  whole text. Output read with a person's own credential calls the user `you`. Only the session's owner lists its
+  drafts, with their own credential or an agent's; a teammate reads them on the shared session's page.
 
 **The model a session runs on.** `session status` prints the model, effort and provider the conversation's head runs
 on (`Model:`, `Effort:` and `Provider:` lines, with `Speed:` and `Daybreak:` when they aren't the default; `model` in
@@ -1217,7 +1219,7 @@ otti [-s <session-id>] session work-items remove --url <url>
 - **`share`** shares, read-only, with a team you are a member of: a session with the subagents it starts, every session
   of its branch, or every session of its project, earlier and later ones, as the web's Share… dialog does. The team's
   members can read the whole transcript, including tool output, and follow it live; they can't fork it or reach your
-  workers, and need prompt access, which you give in the app (the session's Share… dialog), to send it messages, stop it
+  workers, and need prompt access, which you give in the app (the session's Share… dialog), to write in it, stop it
   or answer its questions. `share session` shares the acting session (`-s`, else `OTTI_SESSION_ID`)
   unless an ID is given; `share branch` and `share project` its branch or project unless `-p` (and `-b`) name one. An
   account workspace chat has no branch or project: share it by session. Sharing what is already shared adds nothing.

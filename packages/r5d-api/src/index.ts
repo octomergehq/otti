@@ -1687,10 +1687,10 @@ export type R5dctlSessionDraftAuthor = { kind: "agent"; sessionId: string; sessi
 
 /**
  * One of a conversation's drafts (`sessions.drafts`): a message saved instead of sent, by the conversation's owner (in
- * the chat, or with their own credential) or by an agent with its credential. The chat shows a conversation's drafts
- * as chips above its composer, where the owner reads, edits, sends or discards each one. Nothing
- * runs until the owner sends a draft, and only the owner sends one, also one an agent saved: it is then the owner's
- * message, whose input ID is the draft's `id`.
+ * the chat, or with their own credential), by a teammate with the owner's prompt access, or by an agent with its
+ * credential. The chat shows a conversation's drafts as chips above its composer, where the owner, and a teammate with
+ * prompt access, reads, edits, sends or discards each one. Nothing runs until one of them sends a draft, also one an
+ * agent saved: it is then their message, whose input ID is the draft's `id`.
  */
 export type R5dctlSessionDraft = {
   /** The draft's identity: it stays across saves and is its message's input ID once it is sent. */
@@ -1706,11 +1706,18 @@ export type R5dctlSessionDraft = {
   context: { connection?: { provider: string; connectionId: string }; model?: string } & ModelRunOptions;
   /** The worker the message is sent to; null: the conversation's. */
   workerLabel: string | null;
-  /** The agent session that saved it; null: the owner wrote it. */
+  /** The agent session that saved it; null: a person wrote it. */
   author: R5dctlSessionDraftAuthor | null;
   /** The owner changed an agent's draft since that agent saved it: the draft is the owner's now, and the agent may no
    * longer replace or withdraw it. */
   editedByOwner: boolean;
+  /** The teammate who saved it last, with the owner's prompt access: it is theirs until the owner saves it, and the agent
+   * that wrote it may no longer replace or withdraw it. Null, or absent from an older server: nobody but the owner and
+   * the agent did. */
+  savedBy?: { userId: string; name: string; handle: string } | null;
+  /** The teammate with the owner's prompt access who took it out of the conversation's queue, where it waited as a
+   * message, until the owner saves, sends or discards it. Null, or absent from an older server, for any other draft. */
+  takenOutBy?: { userId: string; name: string; handle: string } | null;
   createdAt: string;
   updatedAt: string;
 };
@@ -4845,8 +4852,8 @@ export class R5dctlClient {
       }),
 
     /** Saves one of the conversation's drafts (`R5dctlSessionDraftSaveInput`): a new one, or a new revision of one.
-     * Nothing runs: only the conversation's owner sends a draft, from the chat, and it is then the owner's message. An
-     * agent replaces only the drafts it saved, and only until the owner changes them. Refusals answer 409 with the
+     * Nothing runs: only a person sends a draft, from the chat, and it is then their message. An
+     * agent replaces only the drafts it saved, and only until a person changes them. Refusals answer 409 with the
      * reason: such a replacement, a revision that moved, a conversation that holds as many drafts as it may, an `id`
      * already used for other content or already sent as a message. */
     saveDraft: (sessionId: string, input: R5dctlSessionDraftSaveInput) =>
@@ -4857,7 +4864,7 @@ export class R5dctlClient {
       }),
 
     /** Discards one of the conversation's drafts, whatever its revision; one that is gone already (sent or discarded)
-     * answers `discarded: false`. An agent withdraws only the drafts it saved, and only until the owner changes them:
+     * answers `discarded: false`. An agent withdraws only the drafts it saved, and only until a person changes them:
      * other drafts are refused with 409. */
     discardDraft: (sessionId: string, draftId: string) =>
       this.request<R5dctlSessionDraftDiscardResponse>({

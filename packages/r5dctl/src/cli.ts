@@ -375,7 +375,7 @@ const SHARE_HELP_TEXT = [
   "session of a project, earlier and later ones. The team's members can then read the whole transcript, including tool output,",
   "and follow it live, and their agents read it with r5dctl conversation (overview, --last, inspect-node, inspect-work) and fetch",
   "the files it shares with conversation files and conversation file; they can't fork a session or reach your workers.",
-  "Sending it messages, stopping it and answering its questions takes prompt access, which you give in the app (the session's",
+  "Writing in it, stopping it and answering its questions takes prompt access, which you give in the app (the session's",
   "Share… dialog). Trackers that follow the team (its API key and event feed) see the shared sessions' status and work items.",
   "share session shares the acting session unless a session ID is given; share branch and share project share its branch or its",
   "project unless -p (and -b) name one. The acting session is -s, else OTTI_SESSION_ID (an agent shell's own session). An account",
@@ -514,9 +514,9 @@ const SESSION_RUN_HELP_TEXT = [
   "whitespace; an empty one sends nothing. Retrying with --request-id needs the same text again.",
   "draft saves a message in a session as a draft for the user to send, instead of sending it: the user sees it as a chip",
   "above the chat's composer, and reads it, edits it, sends it or discards it there. Nothing runs until",
-  "the user sends it, and only the user sends a draft: once sent, it is the user's message. An agent replaces a draft",
+  "the user sends it, or a teammate with prompt access does: once sent, it is that person's message. An agent replaces a draft",
   "(--replace <draft-id>, which reads its current revision first) or withdraws it (--discard <draft-id>) only when it saved",
-  "the draft and the user hasn't changed it since: the user's change makes a draft theirs. --model and its options",
+  "the draft and nobody has changed it since: a person's change makes a draft theirs. --model and its options",
   "choose the model it is sent with, as for prompt, and --worker <label> the worker it is sent to: sending it to another",
   "worker than the session's moves the session there, as the chat's worker menu does. A draft from r5dctl carries text only,",
   `given as a prompt's is; file references in it work as in a prompt. A session holds at most ${R5DCTL_SESSION_DRAFTS_MAX} drafts. drafts lists a`,
@@ -940,8 +940,8 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
     usage:
       'session draft [--model <id>] [--effort <effort>] [--speed standard|fast] [--daybreak on|off] [--provider <name>] [--worker <label>] [--replace <draft-id>] [--request-id <uuid>] <session-id> ("<prompt>"|-|--prompt-file <path>)',
     description:
-      "Save a message in a session as a draft for the user to send, instead of sending it: the user sees it as a chip above the chat's composer, and reads it, edits it, sends it or discards it there. Nothing runs until the user sends it, and only the user sends a draft, from the chat: once sent it is the user's message, which the session's agent reads as the user's. Use it for a prompt the user should review before anything runs, in any session the user owns, an agent's own ($OTTI_SESSION_ID) included; session start --draft makes one a new session's first message. The output names the draft's ID. " +
-      "--replace <draft-id> saves a new version of a draft in place of the revision it reads first: a change made meanwhile is refused, never overwritten. The new version keeps the draft's model, worker and files unless --model, one of its options (--effort, --speed, --daybreak), --provider or --worker name others. An agent replaces a draft, or withdraws it with --discard, only when it saved the draft and the user hasn't changed it since: the user's change makes a draft theirs. " +
+      "Save a message in a session as a draft for the user to send, instead of sending it: the user sees it as a chip above the chat's composer, and reads it, edits it, sends it or discards it there. Nothing runs until the user sends it, or a teammate with prompt access does, from the chat: once sent it is that person's message, which the session's agent reads as theirs. Use it for a prompt the user should review before anything runs, in any session the user owns, an agent's own ($OTTI_SESSION_ID) included; session start --draft makes one a new session's first message. The output names the draft's ID. " +
+      "--replace <draft-id> saves a new version of a draft in place of the revision it reads first: a change made meanwhile is refused, never overwritten. The new version keeps the draft's model, worker and files unless --model, one of its options (--effort, --speed, --daybreak), --provider or --worker name others. An agent replaces a draft, or withdraws it with --discard, only when it saved the draft and nobody has changed it since: a person's change makes a draft theirs. " +
       "--model, --effort, --speed, --daybreak and --provider choose the model the message is sent with, as for session prompt (an option alone: the model the session runs on now, with that option); without them, a new draft names no model. --worker <label> is the worker it is sent to: sending it to another worker than the session's moves the session there, as the chat's worker menu does (session prompt's --worker only checks); without it, a new draft goes to the session's worker. " +
       "A draft from r5dctl carries text only: file references in its text work as in a prompt. The text is its words, - to read it from stdin, or --prompt-file <path> (- for stdin), as for session prompt: text with code, commands, paths, $ or backticks goes on stdin from a heredoc with a quoted delimiter (r5dctl session draft --prompt-file - <session-id> <<'EOF', the text, then EOF on a line of its own) or in a file, since the shell expands those inside double quotes. " +
       `A session holds at most ${R5DCTL_SESSION_DRAFTS_MAX} drafts, and a draft at most ${R5DCTL_SESSION_DRAFT_MAX_CHARS.toLocaleString("en-US")} characters. A refusal prints only its reason: nothing was saved. A call whose outcome is unknown prints the draft's request ID: check session drafts, then retry the identical command with --request-id <id>, which saves the draft once.`,
@@ -950,13 +950,13 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
     section: "sessions",
     usage: "session draft --discard <draft-id> <session-id>",
     description:
-      "Withdraw a draft from a session: the chat no longer shows its chip. An agent withdraws only the drafts it saved and the user hasn't changed since. A draft that is gone already (sent or discarded) is reported, and nothing changes. session drafts lists a session's drafts with their IDs.",
+      "Withdraw a draft from a session: the chat no longer shows its chip. An agent withdraws only the drafts it saved and nobody has changed since. A draft that is gone already (sent or discarded) is reported, and nothing changes. session drafts lists a session's drafts with their IDs.",
   },
   {
     section: "sessions",
     usage: "session drafts <session-id>",
     description:
-      "List a session's drafts, newest first: the messages saved for the user to send, which the chat shows as chips above its composer. Each has its ID, its revision, when it was last saved, who wrote it (the user, or the agent session that saved it, by its name and the start of its ID, marked edited by the user once the user changed it: the draft is then the user's, and the agent may no longer replace or withdraw it), the model and worker it is sent with when it names them, and its first line; --json gives every field and the whole text. Run with a person's own credential rather than an agent's, it calls the user you. Only the session's owner reads its drafts, with their own credential or an agent's: a teammate reading a shared session never sees them.",
+      "List a session's drafts, newest first: the messages saved for the user to send, which the chat shows as chips above its composer. Each has its ID, its revision, when it was last saved, who wrote it (the user, a teammate with prompt access, or the agent session that saved it, by its name and the start of its ID, marked edited by the person who changed it: the draft is then theirs, and the agent may no longer replace or withdraw it), the model and worker it is sent with when it names them, and its first line; --json gives every field and the whole text. Run with a person's own credential rather than an agent's, it calls the user you. Only the session's owner lists its drafts, with their own credential or an agent's: a teammate reads them on the shared session's page.",
   },
   {
     section: "sessions",
@@ -1040,7 +1040,7 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
     section: "sharing",
     usage: "share session [<session-id>] --team <team> [--member <member>... [--no-email]]",
     description:
-      "Share a session read-only with a team you are a member of, with the subagents it starts: the acting session (-s, else OTTI_SESSION_ID: an agent shell's own session) unless a session ID is given, a project's conversation or an account workspace one. The team's members can then read the whole transcript, including tool output, and follow it live; they can't fork it or reach your workers, and need prompt access, which you give in the app, to send it messages, stop it or answer its questions. Sharing what is already shared adds nothing. --member shares it with specific members of the team instead (by handle or account ID, comma-separated or repeated): the rest of the team doesn't read it, nor do the team's API key and event feed. Each is told by email, unless they turned these emails off; --no-email tells nobody. Where the server sells plans, a team without the Team plan shares only a few sessions at a time: one more is refused, with the ones it shares and who can get the plan.",
+      "Share a session read-only with a team you are a member of, with the subagents it starts: the acting session (-s, else OTTI_SESSION_ID: an agent shell's own session) unless a session ID is given, a project's conversation or an account workspace one. The team's members can then read the whole transcript, including tool output, and follow it live; they can't fork it or reach your workers, and need prompt access, which you give in the app, to write in it, stop it or answer its questions. Sharing what is already shared adds nothing. --member shares it with specific members of the team instead (by handle or account ID, comma-separated or repeated): the rest of the team doesn't read it, nor do the team's API key and event feed. Each is told by email, unless they turned these emails off; --no-email tells nobody. Where the server sells plans, a team without the Team plan shares only a few sessions at a time: one more is refused, with the ones it shares and who can get the plan.",
   },
   {
     section: "sharing",
@@ -1055,7 +1055,7 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
   {
     section: "sharing",
     usage: "share list [<session-id>]",
-    description: "List the shares that cover a session (the acting session unless a session ID is given): its own, its branch's and its project's, and those of the session that started it, with each team's page of its branch, which lists every session shared with the team on the branch: link it in a pull request description. It also says who has prompt access and until when (prompters in --json): they send the session messages, stop it and answer its agent's questions, too. And it says whether the session is published to the web, by its own publication or as part of the session that started it, with its link, which anyone reads without signing in (publication in --json).",
+    description: "List the shares that cover a session (the acting session unless a session ID is given): its own, its branch's and its project's, and those of the session that started it, with each team's page of its branch, which lists every session shared with the team on the branch: link it in a pull request description. It also says who has prompt access and until when (prompters in --json): they write in the session, stop it and answer its agent's questions, too. And it says whether the session is published to the web, by its own publication or as part of the session that started it, with its link, which anyone reads without signing in (publication in --json).",
   },
   {
     section: "sharing",
@@ -3680,7 +3680,7 @@ function shareReach(share: R5dctlShareCoverage, projectSlug: string): string {
 
 /** What a reader of a shared session can't do, and what takes its owner's prompt access. */
 const READER_LIMITS =
-  "They can't fork a session or reach your workers. Sending it messages, stopping it and answering its questions takes prompt access, which you give in the app (the session's Share… dialog).";
+  "They can't fork a session or reach your workers. Writing in it, stopping it and answering its questions takes prompt access, which you give in the app (the session's Share… dialog).";
 const SHARE_READERS = `The team's members can read the whole transcript, including tool output, and follow it live. ${READER_LIMITS}`;
 
 export function renderShareCreated(result: R5dctlShareCreateResponse, what: string): string {
@@ -3721,7 +3721,7 @@ const listOfNames = (names: string[]) => (names.length <= 1 ? names.join("") : `
  * name them. */
 function renderPrompters(prompters: R5dctlShareList["prompters"]): string {
   if (!prompters) return "";
-  const what = "send the session messages, stop it and answer its agent's questions";
+  const what = "write in the session, stop it and answer its agent's questions";
   if (!prompters.length) return `Nobody has prompt access, which it takes to ${what}.\n`;
   const names = prompters.map((prompter) =>
     `${prompter.kind === "team" ? `everyone in team ${prompter.team.name} (${prompter.team.slug})` : personLabel(prompter.person)} until ${prompter.expiresAt ? utcMinute(prompter.expiresAt) : "revoked"}`);
@@ -4254,12 +4254,18 @@ function draftSessionLabel(session: Pick<R5dctlSessionDescription, "id" | "name"
   return name ? `${session.id} (${name})` : session.id;
 }
 
-/** Who wrote a draft: the owner, or the agent session that saved it (its name and the start of its ID). */
+/** Who wrote a draft: the owner, a teammate with their prompt access, or the agent session that saved it (its name and
+ * the start of its ID) and the person who changed it since. */
 function draftAuthorLabel(draft: R5dctlSessionDraft, reader: R5dctlDraftReader): string {
   const owner = reader === "agent" ? "the user" : "you";
-  if (!draft.author) return owner;
+  const named = (person: { name: string; handle: string }) => `teammate ${printableLine(person.name || person.handle)} (@${printableLine(person.handle)})`;
+  const teammate = draft.savedBy ? named(draft.savedBy) : null;
+  // It waited in the queue as a message until a teammate took it out.
+  const taken = draft.takenOutBy ? `, taken out of the queue by ${named(draft.takenOutBy)}` : "";
+  if (!draft.author) return `${teammate ?? owner}${taken}`;
   const name = draft.author.sessionName ? printableLine(draft.author.sessionName) : "";
-  return `agent ${name ? `"${name}" ` : ""}(${draft.author.sessionId.slice(0, 8)})${draft.editedByOwner ? `, edited by ${owner}` : ""}`;
+  const editor = teammate ?? (draft.editedByOwner ? owner : null);
+  return `agent ${name ? `"${name}" ` : ""}(${draft.author.sessionId.slice(0, 8)})${editor ? `, edited by ${editor}` : ""}`;
 }
 
 /** The model and worker a draft is sent with, when it names them. */

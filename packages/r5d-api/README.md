@@ -444,17 +444,19 @@ subagents, and `sessions.recent({ folder: "none", since: "7d" })` this week's ch
 
 ### Drafts
 
-A conversation holds drafts: messages saved instead of sent, by its owner (in the chat, or with their own credential)
-or by an agent with its credential. The chat shows them as chips above the composer, where the owner
-reads, edits, sends or discards each one. Nothing runs until the owner sends a draft, and only the owner sends one: it
-is then the owner's message, whose input ID is the draft's `id`. A teammate reading a shared conversation never sees
-its drafts.
+A conversation holds drafts: messages saved instead of sent, by its owner (in the chat, or with their own credential),
+by a teammate with the owner's prompt access, or by an agent with its credential. The chat shows them as chips above
+the composer, where the owner, and a teammate with prompt access, reads, edits, sends or discards each one. Nothing
+runs until one of them sends a draft: it is then their message, whose input ID is the draft's `id`. Whoever a
+conversation is shared with sees its drafts on its page; these calls are its owner's.
 
 - `sessions.drafts(sessionId)` answers `{ session, drafts }`, newest first (`OctomergeSessionDraft`: `id`, `revision`,
   `message`, `attachments`, the model `context` and `workerLabel` it is sent with, `author`, `editedByOwner`,
-  `createdAt`, `updatedAt`). `author` is the agent session that saved it (`{ kind: "agent", sessionId, sessionName?,
-  workerLabel? }`, as its credential names it), or null when the owner wrote it; `editedByOwner` marks an agent's draft
-  the owner changed since, which is the owner's from then on.
+  `savedBy`, `takenOutBy`, `createdAt`, `updatedAt`). `author` is the agent session that saved it (`{ kind: "agent", sessionId,
+  sessionName?, workerLabel? }`, as its credential names it), or null when a person wrote it; `editedByOwner` marks an
+  agent's draft the owner changed since, which is the owner's from then on. `savedBy` is the teammate with prompt
+  access who saved it last (`{ userId, name, handle }`), null once its owner did. `takenOutBy` is the teammate who took
+  the draft out of the conversation's queue, where it waited as a message, until its owner saves it.
 - `sessions.saveDraft(sessionId, { id, expectedRevision, message, model?, effort?, speed?, daybreak?, provider?, worker? })` answers
   `{ session, draft, created }`. With `expectedRevision: null` it creates draft `id` (a UUID of your choosing): a retry
   with the same `id` and content answers the draft it created (`created: false`), and other content under that `id`
@@ -467,7 +469,7 @@ its drafts.
   `OCTOMERGE_SESSION_DRAFT_MAX_CHARS` (256,000) characters.
 - `sessions.discardDraft(sessionId, draftId)` answers `{ session, draftId, discarded }`; `discarded` is false when
   the draft was gone already (sent or discarded).
-- An agent's credential replaces and discards only the drafts its own session saved, and only until the owner changes
+- An agent's credential replaces and discards only the drafts its own session saved, and only until a person changes
   them. Refusals answer 409 with the reason: another writer's draft, a revision that moved, a conversation that holds
   `OCTOMERGE_SESSION_DRAFTS_MAX` (50) drafts already, an `id` already used or already sent as a message.
 - `projects.sessions.start(...)` and `workspace.sessions.start(...)` with `draft: true` create the conversation with
