@@ -816,7 +816,7 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
     section: "sessions",
     usage: "conversation <session-id> [--last] [--raw] [--tools] [--system] [-f|--follow|--watch]",
     description:
-      "Read the transcript of the conversation's active branch as the agent's model sees it, without waking or resuming the agent: its latest model request, then what came after it. Alternatively select the session with -s <session-id>. Human-readable by default; --raw prints every message part as JSON, --tools adds the request's tool definitions and --system its system prompt. --last prints only the agent's latest message with text; a note on stderr says when the conversation did not end with it, the session was stopped or it is still running. It also reads a session a teammate shares with you, as its agent's model saw it (--tools and --system included), and -f follows it on its team's live stream; a line on stderr says whose it is. It reads a conversation published to the web too, as anyone with its link reads it (as a teammate does, --tools and --system included), also without signing in, and -f follows it on its public live stream; a line on stderr says whose it is and gives its link (published in --json). " +
+      "Read the transcript of the conversation's active branch as the agent's model sees it, without waking or resuming the agent: its latest model request, then what came after it. Alternatively select the session with -s <session-id>. Human-readable by default; --raw prints every message part as JSON, --tools adds the request's tool definitions and --system its system prompt. --last prints only the agent's latest message with text; a note on stderr says when the conversation did not end with it, the session was stopped or it is still running. It also reads a session a teammate shares with you, as its agent's model saw it (--tools and --system included), and -f follows it on its team's live stream; a line on stderr says whose it is. It reads a conversation published to the web too, as anyone with its link reads it (as a teammate does, except its system prompt, which holds its owner's instructions: --system says that it isn't shown), also without signing in, and -f follows it on its public live stream; a line on stderr says whose it is and gives its link (published in --json). " +
       CONVERSATION_LINK_HELP,
   },
   {
@@ -8755,8 +8755,8 @@ async function otherSessionBehind(client: R5dctlConversationReadClient, sessionI
  * in). The owner's routes never serve someone else's session; the team's check the membership and the share on every
  * request, the public ones the publication, and none asks the owner's workers. `shared` or `published` says whose
  * session it is and how it is read. A session the caller reads through no team and nobody published keeps the owner
- * route's refusal. A published conversation reads as a team member reads a shared one, its system prompt and tool
- * definitions included.
+ * route's refusal. A published conversation reads as a team member reads a shared one, its tool definitions included,
+ * but not its system prompt, which holds its owner's instructions.
  */
 export async function readOwnOrSharedConversation<T>(
   client: R5dctlConversationReadClient,

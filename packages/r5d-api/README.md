@@ -583,7 +583,8 @@ const overview = await anyone.public.sessions.conversationOverview(target!.sessi
 The reads are `info`, `conversation`, `conversationOverview`, `lastConversationMessage`, `inspectConversationNode`,
 `inspectConversationWork`, `status`, `events`, `children` and `files.list`/`files.read`. A publication shows what a
 team member sees, so they read what `teams.sessions.*` reads of a shared session, in the same format: `conversation`
-gives the system prompt and tool definitions too (`includeSystem`, `includeTools`). `info` answers the session as a
+gives the tool definitions too (`includeTools`). Its owner's instructions stay out: `includeSystem` gives a line that
+says that the system prompt isn't shown. `info` answers the session as a
 team reads it (`{ id, name, projectSlug, branchName, workspace, repositoryKey, owner, parentSessionId, execution,
 status, agentRunning, agentWaiting, workItems, archived, createdAt, updatedAt, path }`, with `projectSlug` and
 `branchName` null for an account workspace conversation), the publication that covers it (its own, `depth` 0, or that

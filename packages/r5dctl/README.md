@@ -745,9 +745,10 @@ An unavailable outcome doesn't mean that a command failed or still runs, and is 
 **Someone else's conversation.** The reading commands (`conversation` with `--last`, `--raw` and `-f`, `overview`,
 `inspect-node`, `inspect-work`, `files`, `file` and `sessions children`) also read a session a teammate shares with a
 team of yours, or with you as one of its members, through the team, as its agent's model saw it, and a conversation
-published to the web, as anyone with its link reads it, also without signing in. A line on stderr says whose it is and
-gives the team page or the link (`shared` or `published` in `--json`). Nothing reaches its owner's workers, and only the
-files its owner shares are listed. `move-head` and `fork` refuse a conversation that isn't yours.
+published to the web, as anyone with its link reads it, also without signing in. A published one's system prompt isn't
+shown, since it holds its owner's instructions: `--system` says so. A line on stderr says whose it is and gives the team
+page or the link (`shared` or `published` in `--json`). Nothing reaches its owner's workers, and only the files its owner
+shares are listed. `move-head` and `fork` refuse a conversation that isn't yours.
 
 **Links.** These commands take a conversation's link in place of its ID, as a URL or a path: `/p/<id>` (published to the
 web), `/t/<team>/s/<id>` (a team's page), `/b/<project>/<branch>/chat/<id>` or `/workspace/chat/<id>` (its owner's chat),

@@ -4978,7 +4978,8 @@ export class R5dctlClient {
   /**
    * Conversations published to the web, as anyone with the link reads them, signed in or
    * not: these requests carry no credential, so a client without one reads them too. A publication shows what a team
-   * member sees: the reads of `teams.sessions.*`, in the same format, the system prompt and tool definitions included.
+   * member sees, except its owner's instructions: the reads of `teams.sessions.*`, in the same format, the tool
+   * definitions included.
    * A conversation that isn't published (or was unpublished, or doesn't exist) answers 404 `conversation_not_found`;
    * too many reads from one address answer 429 `rate_limited`.
    */
@@ -4989,8 +4990,8 @@ export class R5dctlClient {
       info: (sessionId: string) =>
         this.request<R5dctlPublicSessionInfo>({ method: "GET", path: `${publicSessionApiPath(sessionId)}/info`, auth: "none" }),
 
-      /** `r5dctl conversation <id>`: the transcript as the agent's model saw it, its system prompt and tool definitions
-       * when asked (`includeSystem`, `includeTools`). */
+      /** `r5dctl conversation <id>`: the transcript as the agent's model saw it, its tool definitions when asked
+       * (`includeTools`). `includeSystem` gives a line that says that its system prompt isn't shown. */
       conversation: (sessionId: string, input: R5dctlConversationRenderOptions = {}) =>
         this.request<R5dctlConversationResponse>({
           method: "GET",
