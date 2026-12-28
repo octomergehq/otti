@@ -8,6 +8,7 @@ import type { AgentMessageKind } from "./message-kind";
 import type { EnvLifetimeFields, EnvLifetimeState } from "./env-lifetime";
 import type { KeepAwakeState } from "./keep-awake";
 import type { ImportProgress } from "./import-progress";
+import { requiredApproval, type ApprovalReference } from "./approvals";
 /**
  * How a prompt reaches a busy session: `steer` lands after the agent's next tool
  * result (the server default for r5dctl prompts), `queue` waits for the current
@@ -3211,6 +3212,10 @@ export type R5dctlClientOptions = {
   fetch?: typeof fetch;
   headers?: Record<string, string>;
   authMode?: "bearer" | "headers";
+  /** What gives lasting access waits for the account's owner: called with the request that waits, it resolves once they
+   * approved it, and the request is sent again, once. Without it the refusal is thrown (`R5dctlApiError`, its body's code
+   * `approval_required`). `approvals.status` says where it stands. */
+  onApprovalRequired?: (approval: ApprovalReference) => Promise<void>;
 };
 
 export class R5dctlApiError extends Error {
@@ -3339,6 +3344,7 @@ export class R5dctlClient {
   private apiKey?: string;
   private readonly extraHeaders: Record<string, string>;
   private readonly authMode: "bearer" | "headers";
+  private readonly onApprovalRequired?: (approval: ApprovalReference) => Promise<void>;
 
   constructor(options: R5dctlClientOptions = {}) {
     this.fetchImpl = options.fetch ?? fetch;
@@ -3347,6 +3353,7 @@ export class R5dctlClient {
     this.apiKey = options.apiKey;
     this.extraHeaders = options.headers ?? {};
     this.authMode = options.authMode ?? "bearer";
+    this.onApprovalRequired = options.onApprovalRequired;
   }
 
   setBaseUrl(baseUrl: string): void {
@@ -3391,6 +3398,8 @@ export class R5dctlClient {
     query?: Record<string, string | undefined>;
     body?: unknown;
     signal?: AbortSignal;
+    /** Sent again after its owner approved it: refused once more, it isn't asked about again. */
+    approved?: boolean;
   }): Promise<T> {
     const headers = this.authHeaders(input.path, "application/json", input.auth ?? "auto");
 
@@ -3411,6 +3420,11 @@ export class R5dctlClient {
     const payload = text.length > 0 ? safeJsonParse(text) : null;
 
     if (!response.ok) {
+      const approval = this.onApprovalRequired && !input.approved ? requiredApproval(response.status, payload) : null;
+      if (approval) {
+        await this.onApprovalRequired!(approval);
+        return this.request<T>({ ...input, approved: true });
+      }
       const message =
         typeof payload === "object" && payload && "error" in payload && typeof (payload as { error?: unknown }).error === "string"
           ? (payload as { error: string }).error
@@ -3588,6 +3602,12 @@ export class R5dctlClient {
           body: input,
         }),
     },
+  };
+
+  readonly approvals = {
+    /** Where a request that waits for the account's owner stands, and what it asks (`what`: "create the API key …"). */
+    status: (approvalId: string) =>
+      this.request<ApprovalReference & { what: string }>({ method: "GET", path: `/api/otti/approvals/${encodeURIComponent(approvalId)}` }),
   };
 
   readonly agentFiles = {
@@ -5034,3 +5054,4 @@ export * from "./message-sender";
 export * from "./message-kind";
 export * from "./context-compaction";
 export * from "./session-links";
+export * from "./approvals";

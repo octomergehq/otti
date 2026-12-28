@@ -71,7 +71,7 @@ A credential allows what the person approving the sign-in chose, and only that:
 | Remote with secrets | the same, and the remote's commands get your secrets, never the agent credential: `otti` doesn't work there | `otti-worker auth login --remote --secrets` |
 | otti (read only) | otti's and the API's reads | `otti auth login --read-only` |
 | otti | otti's and the API's reads and changes, such as starting agents on any of your workers | `otti auth login` |
-| Full access | everything: a worker with a workspace, approving sign-ins, managing API keys | `otti-worker auth login` |
+| Full access | everything: a worker with a workspace, managing sign-ins and API keys (new ones wait for your approval) | `otti-worker auth login` |
 
 Each client asks for what it needs, and the approval page shows it preselected; the person approving may change it.
 `--access <list>` asks for something else, comma-separated or repeated: `browser`, `remote`, `remote:secrets`, `otti`
@@ -94,9 +94,17 @@ otti auth api-key revoke <key-id>
 ```
 
 An API key allows otti (reads and changes) unless `--access` names what it allows instead; nothing adds access to a key
-later. Creating one takes a sign-in with Full access, which an agent shell's credential has; Settings → CLI & API
-creates them too. `--save` saves the key in the configuration file, in place of the credential saved there for that
+later. Creating one takes a sign-in with Full access, which an agent shell's credential has, and
+[the owner's approval](#the-owners-approval); Settings → CLI & API creates them too. `--save` saves the key in the configuration file, in place of the credential saved there for that
 server. `auth api-key list` shows each key with what it allows and the browsers, workers and remotes that use it.
+
+### The owner's approval
+
+What gives lasting access to the account waits until its owner approves it in the app: a new API key, and with a script
+or an agent also a computer's sign-in, a team's API key or webhook, an invitation, a team admin, and sharing a project, a
+branch or another session than the agent's own. The command says where the owner decides, waits, and goes on by itself
+once they approved it. An approval counts for that one request, once. Ctrl-C stops waiting, and the request stays for a
+day: run the same command again after the approval, within an hour. With `--json`, these notes go to stderr.
 
 ### Where the credential is saved
 

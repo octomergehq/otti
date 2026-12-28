@@ -85,7 +85,7 @@ An account credential allows what the person approving its sign-in, or the creat
 | `agents` | Connecting a computer as an agent host with Otti Connect, and nothing else. |
 | `r5dctl:read` | The API's reads, for otti and scripts. |
 | `r5dctl:write` | The API's changes too, such as starting agents on any worker. Implies `r5dctl:read`. |
-| `full` | Everything the account can do: all of the above, connecting a worker with a workspace, approving sign-ins and managing credentials. |
+| `full` | Everything the account can do: all of the above, connecting a worker with a workspace and managing sign-ins and API keys. New ones wait for the owner's approval. |
 
 An API key created without `scopes` allows `r5dctl:write`. A request the credential doesn't allow is refused with
 403, and its message names the missing access and how to add it. The main entry exports this vocabulary:

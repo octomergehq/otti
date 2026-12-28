@@ -149,7 +149,7 @@ export const CREDENTIAL_SCOPE_DESCRIPTIONS: Record<CredentialScope, string> = {
   agents: "Connect this computer as an agent host with Otti Connect: it runs the agents signed in there for your chats. It can't read your secrets or reach your workers.",
   "r5dctl:read": "Read your projects, conversations and settings with otti or a script. No changes.",
   "r5dctl:write": "Use otti or a script to read and change anything the product API offers, including starting agents on any of your workers.",
-  full: "Everything your account can do: all of the above, connecting a worker with a workspace, approving sign-ins and managing API keys.",
+  full: "Everything your account can do: all of the above, connecting a worker with a workspace and managing sign-ins and API keys. New ones wait for your approval.",
 };
 
 /** The scopes as a sentence fragment, such as "Browser, otti (read only)". */

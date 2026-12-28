@@ -13,6 +13,11 @@
       "import": "./dist/mjs/index.mjs",
       "require": "./dist/cjs/index.cjs"
     },
+    "./approvals": {
+      "types": "./dist/types/approvals.d.ts",
+      "import": "./dist/mjs/approvals.mjs",
+      "require": "./dist/cjs/approvals.cjs"
+    },
     "./artifact-transfer": {
       "types": "./dist/types/artifact-transfer.d.ts",
       "import": "./dist/mjs/artifact-transfer.mjs",
