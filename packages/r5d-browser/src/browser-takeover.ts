@@ -65,6 +65,8 @@ const CAPTURE_IDLE_MS = 700;
 const INPUT_TIMEOUT_MS = 5_000;
 const MAX_QUEUED_INPUT = 200;
 const STATE_INTERVAL_MS = 1_000;
+/** How long a takeover whose tab closed waits for the window that the tab had just opened: its server may take its time. */
+const COMES_WITHIN_MS = 30_000;
 /** How long a takeover waits to hear which windows are open before it starts without them. */
 const WINDOWS_WAIT_MS = 2_000;
 /** What a window does this soon after a click or a key is taken for the page's answer to it. */
@@ -852,8 +854,10 @@ class TakeoverStream {
   private pressedAt = 0;
   private paused = false;
   private stopped = false;
-  private started = false;
-  private lastState = "";
+  /** What the viewer was told last. */
+  private told?: TakeoverTabState;
+  /** Set while nothing is left to show but a window that is on its way: how the takeover ends without it. */
+  private awaits?: { end(): void; timer: ReturnType<typeof setTimeout> };
 
   constructor(
     readonly streamId: string,
@@ -902,7 +906,11 @@ class TakeoverStream {
       went: (tabId) => {
         if (Date.now() - this.pressedAt < ANSWERS_WITHIN_MS) this.show(tabId);
       },
-      changed: () => this.report(),
+      changed: () => {
+        // The window that was awaited closed without a page, as a download's does.
+        if (this.awaits && !windows.coming) this.awaits.end();
+        else this.report();
+      },
     });
     this.windows = windows;
     await withTimeout(windows.start(), WINDOWS_WAIT_MS);
@@ -911,6 +919,8 @@ class TakeoverStream {
   private show(tabId: string): void {
     if (this.stopped || this.shown?.tabId === tabId) return;
     this.link.shows(this, tabId);
+    clearTimeout(this.awaits?.timer);
+    this.awaits = undefined;
     this.shown?.hide();
     this.order = [...this.order.filter((id) => id !== tabId), tabId];
     const known = this.taken.get(tabId);
@@ -938,9 +948,17 @@ class TakeoverStream {
     this.failed.add(tab.tabId);
     const open = this.windows?.list(tab.tabId).map(({ tabId }) => tabId).filter((tabId) => !this.failed.has(tabId)) ?? [];
     const next = this.order.filter((tabId) => open.includes(tabId)).at(-1) ?? open.at(-1);
-    if (!next) return this.stop(code, text);
     this.shown = undefined;
-    this.show(next);
+    if (next) this.show(next);
+    else this.waitForWindow(() => this.stop(code, text));
+  }
+  /** Nothing is open to show. A tab may close right after it opened a window: that one is shown as soon as it has a page.
+   * Until then the last picture stays, with the news that a window opens. */
+  private waitForWindow(end: () => void): void {
+    if (!this.windows?.coming) return end();
+    this.awaits = { end, timer: setTimeout(end, COMES_WITHIN_MS) };
+    const { told } = this;
+    if (told?.windows) this.tell({ ...told, dialog: null, passkey: null, httpAuth: null, editable: false, windows: { ...told.windows, opening: true } });
   }
 
   /** Tells the viewer what is shown, once it is known and whenever it changed. */
@@ -954,17 +972,17 @@ class TakeoverStream {
     });
     // A dialog, or a site's sign-in, holds up every page of its site: one of a window behind is told all the same.
     const behind = [...this.taken.values()].flatMap(({ current }) => (current && current !== state ? [current] : []));
-    const told: TakeoverTabState = {
+    this.tell({
       ...state,
       dialog: state.dialog ?? behind.find(({ dialog }) => dialog)?.dialog ?? null,
       httpAuth: state.httpAuth ?? behind.find(({ httpAuth }) => httpAuth)?.httpAuth ?? null,
       ...(windows && open ? { windows: { shown: shown.tabId, open, opening: windows.opening } } : {}),
-    };
-    const json = JSON.stringify(told);
-    if (json === this.lastState) return;
-    this.lastState = json;
-    this.link.text({ type: this.started ? "state" : "started", streamId: this.streamId, state: told });
-    this.started = true;
+    });
+  }
+  private tell(state: TakeoverTabState): void {
+    if (this.told && JSON.stringify(state) === JSON.stringify(this.told)) return;
+    this.link.text({ type: this.told ? "state" : "started", streamId: this.streamId, state });
+    this.told = state;
   }
 
   configure(configuration: TakeoverConfiguration): void {
@@ -1007,6 +1025,7 @@ class TakeoverStream {
   stop(reason: string, text?: string): void {
     if (this.stopped) return;
     this.stopped = true;
+    clearTimeout(this.awaits?.timer);
     this.windows?.stop();
     for (const tab of this.taken.values()) tab.stop();
     if (text !== undefined) this.link.text({ type: "stopped", streamId: this.streamId, code: reason, message: text.slice(0, 1_000) });

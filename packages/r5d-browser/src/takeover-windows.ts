@@ -90,9 +90,16 @@ export class OpenedWindows {
   has(tabId: string): boolean {
     return this.members().some(([, window]) => window.tabId === tabId) || (tabId === this.tabId && this.open.has(this.root));
   }
-  /** Whether a window has been on its way for a while. */
+  /** Whether a window is on its way: it opened, and has no page that could be shown. */
+  get coming(): boolean {
+    return this.onTheirWay().length > 0;
+  }
+  /** Whether one has been on its way for a while. */
   get opening(): boolean {
-    return this.members().some(([, window]) => window.isNew && !window.tabId && Date.now() - window.seenAt >= OPENING_MS);
+    return this.onTheirWay().some(({ seenAt }) => Date.now() - seenAt >= OPENING_MS);
+  }
+  private onTheirWay(): Opened[] {
+    return this.members().flatMap(([, window]) => (window.isNew && !window.tabId ? [window] : []));
   }
   /** Counts an open tab as one of the windows: the viewer showed it before, and its opener closed meanwhile. */
   adopt(tabId: string): boolean {
