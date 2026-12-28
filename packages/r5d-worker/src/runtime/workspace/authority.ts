@@ -60,6 +60,7 @@ import {
   repackAfterUnbundle,
 } from "./git-history";
 import { GitIdentity, gitIdentityEnvironment, appendGitCoAuthor } from "./git-identity";
+import { refuseGitLfsCommit } from "./git-lfs";
 import { classifyPushOutcome } from "./push-outcome";
 import { CHECKOUT_SSH_COMMAND, hostKeyChanged, isSshRemoteUrl, validateSshTransport, withSshTransport, type SshTransport } from "./ssh-remote";
 import { httpsTransportEnvironment, tlsFailed, validateHttpsTransport, type HttpsTransport } from "./https-remote";
@@ -2303,6 +2304,8 @@ export class WorkspaceAuthority {
       // fingerprint and result even if the account preference has since changed.
       message = appendGitCoAuthor(input.message, await this.options.resolveGitCoAuthor?.(b.config.userId, b.config.repositoryId) ?? null);
       if(input.expectedHead!==undefined && (input.expectedTreeHash ? (await this.innerHead(b)) !== input.expectedHead : !(await this.headMatches(b,input.expectedHead)))) throw new WorkspaceError("conflict","Workbench head changed",true);
+      const gitDirectory = this.inWorkspace(b) && b.state.initialized ? await this.linkedGitDirectory(b) : null;
+      if (gitDirectory) await refuseGitLfsCommit(b.config.cwd, gitDirectory);
       if(input.expectedTreeHash && (await snapshotTree(b.repo,b.config.cwd,await this.innerHead(b),undefined,{ accepted: () => this.acceptedPaths(b), engine: await this.snapshotEngine(b) })) !== input.expectedTreeHash)
         throw new WorkspaceError("conflict","Worker files differ from the reviewed server snapshot; synchronize and refresh before committing",true);
     }));

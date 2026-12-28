@@ -13,6 +13,7 @@ export type PushFailureCode =
   | "push_stale_lease"
   | "push_rejected"
   | "push_declined"
+  | "push_lfs_missing"
   | "push_auth_failed"
   | "push_remote_not_found"
   | "push_unreachable"
@@ -23,6 +24,7 @@ const messages: Record<PushFailureCode, string> = {
   push_stale_lease: "The remote branch changed since it was reviewed; the lease refused the push",
   push_rejected: "The remote rejected a non-fast-forward push",
   push_declined: "The remote declined the push (branch protection or repository rules)",
+  push_lfs_missing: "The remote declined the push: it lacks the Git LFS files that the commits name, which this push does not upload",
   push_auth_failed: "The remote refused the credentials or write access",
   push_remote_not_found: "The remote repository was not found",
   push_unreachable: "The remote could not be reached; nothing was transferred",
@@ -42,7 +44,9 @@ export function classifyPushOutcome(result: { code: number; stdout: string; stde
     const [, flag, , , summary] = status;
     if (flag !== "!") return { kind: "uncertain" };
     if (/^\[rejected\]/.test(summary!)) return failed(/\(stale info\)/.test(summary!) ? "push_stale_lease" : "push_rejected");
-    if (/^\[remote rejected\]/.test(summary!)) return failed("push_declined");
+    // GitHub (GH008, once the repository uses Git LFS) and GitLab refuse a pointer whose file was never uploaded, and say
+    // so beside the ref's status.
+    if (/^\[remote rejected\]/.test(summary!)) return failed(/\bGH008\b|unknown Git LFS object|LFS objects are missing/i.test(result.stderr) ? "push_lfs_missing" : "push_declined");
     return { kind: "uncertain" };
   }
   // No ref status: the transfer stopped before refs were negotiated. Only
