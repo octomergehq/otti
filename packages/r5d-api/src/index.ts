@@ -1,6 +1,7 @@
 /** A session's mode: agent, or the fixed mode of a workspace remediation session. */
 export type ChatMode = "agent" | "large_diff_remediation";
 import type { ModelEffort } from "./model-efforts";
+import type { ModelRunOptions, ModelSpeed } from "./model-options";
 import type { CredentialClient, CredentialScope, RemoteAccess } from "./credential-scopes";
 import type { WorkerTools } from "./client-identity";
 import type { SessionCompactionReceipt } from "./context-compaction";
@@ -33,6 +34,10 @@ export type R5dctlScheduleCreateInput = {
   model?: string;
   /** One of the model's efforts; omitted, its default effort. */
   effort?: ModelEffort;
+  /** `fast` for a model that offers it (`models.list`); omitted, Standard. */
+  speed?: ModelSpeed;
+  /** OpenAI's Daybreak, for a model that offers it (`models.list`); omitted, off. */
+  daybreak?: boolean;
   /** The provider, needed only when two enabled providers offer the model's ID. */
   provider?: string;
   prompt: string;
@@ -48,6 +53,8 @@ export type R5dctlSchedule = {
   worktree: string;
   model?: string;
   effort?: ModelEffort;
+  speed?: ModelSpeed;
+  daybreak?: boolean;
   provider?: string;
   prompt: string;
   parentSessionId?: string;
@@ -91,7 +98,7 @@ export type R5dctlQueueJob = {
   messageKind: AgentMessageKind | null;
   start: {
     projectId: string; projectPath: string; worker: string; worktree: string;
-    model?: string; effort?: ModelEffort; provider?: string; parentSessionId?: string;
+    model?: string; effort?: ModelEffort; speed?: ModelSpeed; daybreak?: boolean; provider?: string; parentSessionId?: string;
     prompt: string;
   } | null;
   ttlSeconds: number;
@@ -147,7 +154,7 @@ export type R5dctlQueueJobAddInput = {
   placement?: R5dctlQueuePlacement;
   target:
     | { kind: "wake"; sessionId: string; message?: string; messageKind?: AgentMessageKind }
-    | { kind: "start"; project: string; worker: string; worktree: string; model?: string; effort?: ModelEffort; provider?: string; parentSessionId?: string; prompt: string };
+    | ({ kind: "start"; project: string; worker: string; worktree: string; model?: string; provider?: string; parentSessionId?: string; prompt: string } & ModelRunOptions);
 };
 
 export type R5dctlProject = {
@@ -1051,9 +1058,12 @@ export type R5dctlSessionDescription = {
   runState?: R5dctlSessionRunState;
   /** `recent`: the latest of session update, run activity, and input timestamps. */
   lastActivityAt?: string;
-  /** `describe` only: the model, effort and provider the session's current input runs on, or its scope's default. */
+  /** `describe` only: the model, effort and provider the session's current input runs on, or its scope's default; its
+   * speed and Daybreak only when they aren't the default (Standard, off). */
   model?: string | null;
   effort?: ModelEffort | null;
+  speed?: ModelSpeed;
+  daybreak?: boolean;
   provider?: string | null;
 };
 
@@ -1231,6 +1241,10 @@ export type R5dctlSessionModel = {
   /** The model ID. */
   id: string | null;
   effort: ModelEffort | null;
+  /** Only when it isn't Standard: `fast`. */
+  speed?: ModelSpeed;
+  /** Only when it runs with OpenAI's Daybreak. */
+  daybreak?: boolean;
   /** The provider: its connection's name. Absent on a teammate's or a published session, whose reader never sees the owner's connections. */
   provider?: string | null;
   /** `input`: an input on the head's path chose the model; `default`: none did, so the default model runs (at the effort an input chose, else that model's default) and follows that default; null when unknown. */
@@ -1244,6 +1258,9 @@ export type R5dctlSessionModel = {
 export type R5dctlQueuedInputModel = {
   id: string;
   effort: ModelEffort | null;
+  /** As in `R5dctlSessionModel`. */
+  speed?: ModelSpeed;
+  daybreak?: boolean;
   /** Absent on a teammate's or a published session. */
   provider?: string | null;
 };
@@ -1614,8 +1631,8 @@ export type R5dctlSessionDraft = {
    * draft keeps the draft's. */
   attachments: { filename: string; worker?: { label: string; resourceId: string } }[];
   /** The model the message is sent with: its provider connection (`provider` is the connection's kind), model ID and
-   * effort; empty when the draft names none. */
-  context: { connection?: { provider: string; connectionId: string }; model?: string; effort?: ModelEffort };
+   * options; empty when the draft names none. */
+  context: { connection?: { provider: string; connectionId: string }; model?: string } & ModelRunOptions;
   /** The worker the message is sent to; null: the conversation's. */
   workerLabel: string | null;
   /** The agent session that saved it; null: the owner wrote it. */
@@ -1642,8 +1659,8 @@ export type R5dctlSessionDraftsResponse = { session: R5dctlSessionDescription; d
  * owner sends it. With `expectedRevision` null it creates draft `id`: a retry with the same `id` and content answers
  * the draft it created (`created: false`), and the same `id` with other content is refused. A number replaces exactly
  * that revision of draft `id`, and a revision that moved meanwhile is refused (409); a retry whose first answer was
- * lost answers the draft it saved. `model`, `effort` and `provider` choose the model the message is sent with, resolved
- * as for `sessions.prompt`; `worker` the worker it is sent to (null: the conversation's). What a save leaves out, a new
+ * lost answers the draft it saved. `model`, `effort`, `speed`, `daybreak` and `provider` choose the model the message
+ * is sent with, resolved as for `sessions.prompt`; `worker` the worker it is sent to (null: the conversation's). What a save leaves out, a new
  * draft doesn't name, and a replacement keeps from the draft, its files too. A draft saved with the API carries text
  * only.
  */
@@ -1655,6 +1672,9 @@ export type R5dctlSessionDraftSaveInput = {
   model?: string;
   /** One of the model's efforts; alone, the model the conversation runs on now, at that effort. */
   effort?: ModelEffort;
+  /** The speed and OpenAI's Daybreak, for a model that offers them; alone, as the effort. */
+  speed?: ModelSpeed;
+  daybreak?: boolean;
   /** The provider, needed only when two enabled providers offer the model's ID. */
   provider?: string;
   /** The worker the message is sent to: sending it to another worker than the conversation's moves the conversation
@@ -1701,6 +1721,10 @@ type R5dctlSessionStartBaseInput = {
   model?: string;
   /** One of the model's efforts; omitted, its default effort. */
   effort?: ModelEffort;
+  /** `fast` for a model that offers it (`models.list`); omitted, Standard. */
+  speed?: ModelSpeed;
+  /** OpenAI's Daybreak, for a model that offers it (`models.list`); omitted, off. */
+  daybreak?: boolean;
   /** The provider, needed only when two enabled providers offer the model's ID. */
   provider?: string;
   prompt: string;
@@ -1712,7 +1736,7 @@ type R5dctlSessionStartBaseInput = {
   draft?: boolean;
 };
 
-/** A model one of the account's enabled providers offers, by its ID, with the efforts it accepts. */
+/** A model one of the account's enabled providers offers, by its ID, with the efforts it accepts and what else it offers. */
 export type R5dctlModel = {
   model: string;
   /** The provider's (connection's) name, with its kind when another provider has the same name. */
@@ -1724,6 +1748,10 @@ export type R5dctlModel = {
   description?: string;
   efforts: ModelEffort[];
   defaultEffort?: ModelEffort;
+  /** The speeds it runs at beside Standard; absent: none. */
+  speeds?: ModelSpeed[];
+  /** OpenAI's Daybreak: `choice`, a session turns it on or off; `always`, OpenAI keeps it on; absent: not offered. */
+  daybreak?: "choice" | "always";
   contextWindow: number;
   /** The default model of the project and branch asked about (or the account's): what a session there runs on without a model. */
   default: boolean;
@@ -1765,6 +1793,10 @@ export type R5dctlWorkspaceSessionStartInput = {
   model?: string;
   /** One of the model's efforts; omitted, its default effort. */
   effort?: ModelEffort;
+  /** `fast` for a model that offers it (`models.list`); omitted, Standard. */
+  speed?: ModelSpeed;
+  /** OpenAI's Daybreak, for a model that offers it (`models.list`); omitted, off. */
+  daybreak?: boolean;
   /** The provider, needed only when two enabled providers offer the model's ID. */
   provider?: string;
   requestId?: string;
@@ -4535,6 +4567,10 @@ export class R5dctlClient {
         model?: string;
         /** Alone, the session's current model at this effort. */
         effort?: ModelEffort;
+        /** Alone, the session's current model at this speed: `standard` turns `fast` off. */
+        speed?: ModelSpeed;
+        /** Alone, the session's current model with OpenAI's Daybreak or without it. */
+        daybreak?: boolean;
         /** Needed only when two enabled providers offer the model's ID. */
         provider?: string;
         requestId: string;
@@ -4610,6 +4646,8 @@ export class R5dctlClient {
         answers: string[];
         model?: string;
         effort?: ModelEffort;
+        speed?: ModelSpeed;
+        daybreak?: boolean;
         provider?: string;
         requestId: string;
         /** As for `prompt`: whether the sessions stopped together with it continue too. */
@@ -4629,6 +4667,8 @@ export class R5dctlClient {
         additionalContext?: string;
         model?: string;
         effort?: ModelEffort;
+        speed?: ModelSpeed;
+        daybreak?: boolean;
         provider?: string;
         requestId: string;
         /** As for `prompt`: whether the sessions stopped together with it continue too. */
@@ -4645,7 +4685,7 @@ export class R5dctlClient {
      * it, as the chat's Dismiss does: the call `toolCallId` names, else
      * the newest open one. The `note` reaches the asking agent with the
      * dismissal. `quiet` closes it without telling the asking agent, which
-     * then takes no note, model, effort, provider or group. A conversation with
+     * then takes no note, choice of a model or group. A conversation with
      * no such open request is refused (409). `group` is as for `prompt`. */
     dismissRequest: (
       sessionId: string,
@@ -4655,6 +4695,8 @@ export class R5dctlClient {
         quiet?: boolean;
         model?: string;
         effort?: ModelEffort;
+        speed?: ModelSpeed;
+        daybreak?: boolean;
         provider?: string;
         requestId: string;
         group?: R5dctlGroupChoice;
@@ -5047,6 +5089,7 @@ export * from "./runtime/index";
 export * from "./product";
 export * from "./team-webhooks";
 export * from "./model-efforts";
+export * from "./model-options";
 export * from "./credential-scopes";
 export * from "./credential-uses";
 export * from "./branch-names";

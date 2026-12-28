@@ -9,6 +9,7 @@ import { parse as parseDotenv } from "dotenv";
 import { r5dctlIdentityHeaders, ShellName } from "@ricsam/r5d-api/client-identity";
 import { clientCommandName, currentClientLaunch, takeClientLaunch } from "@ricsam/r5d-api/client-launch";
 import { installedCommandNames, withCommandNames } from "@ricsam/r5d-api/command-names";
+import { isModelSpeed, MODEL_SPEEDS, runOptionsOf, type ModelRunOptions } from "@ricsam/r5d-api/model-options";
 import { describeCredentialScopes, normalizeCredentialScopes, parseCredentialScopeArgument, type CredentialScope } from "@ricsam/r5d-api/credential-scopes";
 import {
   clientCredentialKind,
@@ -439,12 +440,12 @@ const AGENT_MESSAGE_KIND_HELP = AGENT_MESSAGE_KINDS.map((kind, index) =>
 
 const SESSION_RUN_HELP_TEXT = [
   "Usage:",
-  '  r5dctl -p <project> session start --worker <label> --worktree <branch> [--model <id>] [--effort <effort>] [--provider <name>] [-f|--follow|--watch] [--tools] [--parent-session <session-id>] [--draft] ("<prompt>"|-|--prompt-file <path>)',
-  '  r5dctl -p <project> session start --worker <label> --new-worktree <branch> --source worktree:<branch>|remote:<branch> [--working-tree carry|clean] [--wait|--no-wait] [--model <id>] [--effort <effort>] [--provider <name>] [-f|--follow|--watch] [--tools] [--parent-session <session-id>] [--draft] ("<prompt>"|-|--prompt-file <path>)',
-  '  r5dctl session start --workspace [--worker <label>] [--model <id>] [--effort <effort>] [--provider <name>] [-f|--follow|--watch] [--tools] [--parent-session <session-id>] [--draft] ("<prompt>"|-|--prompt-file <path>)',
+  '  r5dctl -p <project> session start --worker <label> --worktree <branch> [--model <id>] [--effort <effort>] [--speed standard|fast] [--daybreak on|off] [--provider <name>] [-f|--follow|--watch] [--tools] [--parent-session <session-id>] [--draft] ("<prompt>"|-|--prompt-file <path>)',
+  '  r5dctl -p <project> session start --worker <label> --new-worktree <branch> --source worktree:<branch>|remote:<branch> [--working-tree carry|clean] [--wait|--no-wait] [--model <id>] [--effort <effort>] [--speed standard|fast] [--daybreak on|off] [--provider <name>] [-f|--follow|--watch] [--tools] [--parent-session <session-id>] [--draft] ("<prompt>"|-|--prompt-file <path>)',
+  '  r5dctl session start --workspace [--worker <label>] [--model <id>] [--effort <effort>] [--speed standard|fast] [--daybreak on|off] [--provider <name>] [-f|--follow|--watch] [--tools] [--parent-session <session-id>] [--draft] ("<prompt>"|-|--prompt-file <path>)',
   "  r5dctl session status <session-id>",
-  '  r5dctl session prompt [--worker <label>|--move-to <label>] [--model <id>] [--effort <effort>] [--provider <name>] [--delivery queue|steer|force] [--kind <kind>] [--sender <name>] [--group all|this] [--request-id <uuid>] <session-id> ("<prompt>"|-|--prompt-file <path>)',
-  '  r5dctl session draft [--model <id>] [--effort <effort>] [--provider <name>] [--worker <label>] [--replace <draft-id>] [--request-id <uuid>] <session-id> ("<prompt>"|-|--prompt-file <path>)',
+  '  r5dctl session prompt [--worker <label>|--move-to <label>] [--model <id>] [--effort <effort>] [--speed standard|fast] [--daybreak on|off] [--provider <name>] [--delivery queue|steer|force] [--kind <kind>] [--sender <name>] [--group all|this] [--request-id <uuid>] <session-id> ("<prompt>"|-|--prompt-file <path>)',
+  '  r5dctl session draft [--model <id>] [--effort <effort>] [--speed standard|fast] [--daybreak on|off] [--provider <name>] [--worker <label>] [--replace <draft-id>] [--request-id <uuid>] <session-id> ("<prompt>"|-|--prompt-file <path>)',
   "  r5dctl session draft --discard <draft-id> <session-id>",
   "  r5dctl session drafts <session-id>",
   "  r5dctl session stop <session-id> [--subagents stop|continue] [--parent tell|quiet] [--reason <text>]",
@@ -463,8 +464,8 @@ const SESSION_RUN_HELP_TEXT = [
   "  r5dctl [-s <session-id>] session requests [--tool-call-id <id>]",
   "",
   "Create, inspect, resume, and stop ordinary agent sessions. start runs on --model (else the project and branch's default model);",
-  "prompt and answers to an existing session keep its current model and effort unless --model or --effort is given, which changes",
-  "them from that input on. Omit them in reports, coordination and progress messages to another agent's session.",
+  "prompt and answers to an existing session keep its current model and options unless --model, --effort, --speed or --daybreak",
+  "is given, which changes them from that input on. Omit them in reports, coordination and progress messages to another agent's session.",
   "prompt and answers reach the session on the worker it runs on now and never move it; the receipt names that worker.",
   "--worker <label> only checks: on another worker the input is refused, nothing delivered or moved. --move-to <label> moves an",
   "idle or stopped session there first, and both the receipt and the message the recipient reads say that it moved.",
@@ -509,7 +510,7 @@ const SESSION_RUN_HELP_TEXT = [
   "above the chat's composer, and reads it, edits it, sends it or discards it there. Nothing runs until",
   "the user sends it, and only the user sends a draft: once sent, it is the user's message. An agent replaces a draft",
   "(--replace <draft-id>, which reads its current revision first) or withdraws it (--discard <draft-id>) only when it saved",
-  "the draft and the user hasn't changed it since: the user's change makes a draft theirs. --model, --effort and --provider",
+  "the draft and the user hasn't changed it since: the user's change makes a draft theirs. --model and its options",
   "choose the model it is sent with, as for prompt, and --worker <label> the worker it is sent to: sending it to another",
   "worker than the session's moves the session there, as the chat's worker menu does. A draft from r5dctl carries text only,",
   `given as a prompt's is; file references in it work as in a prompt. A session holds at most ${R5DCTL_SESSION_DRAFTS_MAX} drafts. drafts lists a`,
@@ -551,8 +552,11 @@ const SESSION_RUN_HELP_TEXT = [
   "Use -f/--follow/--watch to attach after a start; Ctrl-C detaches without stopping the session.",
   "--model <id> is a model ID that r5dctl get models lists, with its provider, the efforts it accepts (its default marked *) and",
   `what it is for. --effort <effort> is one of that model's efforts (${MODEL_EFFORT_VALUES}); without it, the model's default`,
-  "effort. An effort alone keeps the session's model (start: the default model) at that effort. --provider <name> (a unique start",
-  "of a name is enough) is needed only when two enabled providers offer the same model ID.",
+  "effort. --speed fast runs a model that get models lists it for in its Fast mode: faster answers at twice the price (Codex's);",
+  "standard is every model's default. --daybreak on runs one that get models lists it for with OpenAI's Daybreak, which refuses",
+  "less in authorized security work, for a ChatGPT account that OpenAI approved. --effort, --speed and --daybreak without --model",
+  "keep the session's model (start: the default model) with that option; standard and off turn off what the session runs with.",
+  "--provider <name> (a unique start of a name is enough) is needed only when two enabled providers offer the same model ID.",
   "Schedule an existing --worktree with --delay <10m> | --schedule <ISO timestamp> | --cron <expression> [--timezone <IANA zone>].",
   "Or add it to a work queue with --queue <queue> --note <text>, to orchestrate several big tasks that share one thing or must follow",
   "each other (not to sequence the steps of one task): the session starts at the job's turn (r5dctl queue --help).",
@@ -864,27 +868,27 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
   {
     section: "sessions",
     usage:
-      '-p <project> session start --worker <label> (--worktree <branch>|--new-worktree <branch> --source worktree:<branch>|remote:<branch> [--working-tree carry|clean] [--wait|--no-wait]) [--model <id>] [--effort <effort>] [--provider <name>] [-f|--follow|--watch] [--tools] [--parent-session <session-id>] [--draft] ("<prompt>"|-|--prompt-file <path>)',
+      '-p <project> session start --worker <label> (--worktree <branch>|--new-worktree <branch> --source worktree:<branch>|remote:<branch> [--working-tree carry|clean] [--wait|--no-wait]) [--model <id>] [--effort <effort>] [--speed standard|fast] [--daybreak on|off] [--provider <name>] [-f|--follow|--watch] [--tools] [--parent-session <session-id>] [--draft] ("<prompt>"|-|--prompt-file <path>)',
     description:
       "Start an ordinary agent session on an explicit existing or new worktree. Schedule an existing worktree with --delay <10m>, --schedule <ISO timestamp>, or --cron <expression> [--timezone <IANA zone>]. Scheduled starts reject follow/tools and new worktrees. --queue <queue> --note <text> [--ttl <duration>] [--to-front|--ahead-of <job>|--behind <job>] adds a job to that work queue instead, whose turn starts the session on an existing worktree: for orchestrating several big tasks that share one thing or must follow each other, not for the steps of one task (see queue --help); it rejects follow/tools, new worktrees and timing. A new worktree is created in the request first, like `create branch`: from --source worktree:<branch>, that branch as the server last synchronized it (from an agent's shell, as the agent's worker has it now), with its uncommitted changes unless --working-tree clean is passed; --source remote:<branch> is fetched from the remote when the branch is created. " +
       `--new-worktree names the branch it creates. When its source never synchronized yet or storage restarts: ${WAIT_FLAGS_HELP} ${BRANCH_NAME_RULE} ` +
       "--parent-session links it like start_subagent: the parent is notified when the run finishes. " +
-      "--model <id> names a model that get models lists (else the project and branch's default model runs it), --effort <effort> one of its efforts (else its default effort), and --provider <name> its provider, needed only when two enabled providers offer the same model ID. " +
+      "--model <id> names a model that get models lists (else the project and branch's default model runs it), --effort <effort> one of its efforts (else its default effort), --speed fast its Fast mode and --daybreak on OpenAI's Daybreak where get models lists them for it (else standard speed, without Daybreak), and --provider <name> its provider, needed only when two enabled providers offer the same model ID. " +
       "--draft creates the session with the prompt as its draft instead of sending it: the user sees it as a chip above the chat's composer and reads it, edits it, sends it or discards it there; nothing runs until the user sends it, and once sent it is the user's message. The output names the draft (draft in --json). With --draft, -f/--follow/--watch, --tools, --delay, --schedule and --cron are refused. " +
       "The prompt is its words, - to read it from stdin, or --prompt-file <path> (- for stdin), as for session prompt: a prompt with code, commands, paths, $ or backticks goes on stdin from a heredoc with a quoted delimiter (<<'EOF') or in a file, since the shell expands those inside double quotes.",
   },
   {
     section: "sessions",
     usage:
-      'session start --workspace [--worker <label>] [--model <id>] [--effort <effort>] [--provider <name>] [-f|--follow|--watch] [--tools] [--parent-session <session-id>] [--draft] ("<prompt>"|-|--prompt-file <path>)',
+      'session start --workspace [--worker <label>] [--model <id>] [--effort <effort>] [--speed standard|fast] [--daybreak on|off] [--provider <name>] [-f|--follow|--watch] [--tools] [--parent-session <session-id>] [--draft] ("<prompt>"|-|--prompt-file <path>)',
     description:
-      "Start a workspace agent session across your account workspace (without a project or worktree). Omit --worker when you have a default worker or a single live workspace worker. Mutually exclusive with -p, --worktree and --new-worktree. Supports --model, --effort, --provider, -f/--follow/--watch, --tools, --parent-session, --draft (the prompt becomes the new session's draft, and nothing runs until the user sends it from the chat, as for a project's session start), and prompt text, - or --prompt-file <path>.",
+      "Start a workspace agent session across your account workspace (without a project or worktree). Omit --worker when you have a default worker or a single live workspace worker. Mutually exclusive with -p, --worktree and --new-worktree. Supports --model, --effort, --speed, --daybreak, --provider, -f/--follow/--watch, --tools, --parent-session, --draft (the prompt becomes the new session's draft, and nothing runs until the user sends it from the chat, as for a project's session start), and prompt text, - or --prompt-file <path>.",
   },
   {
     section: "sessions",
     usage: "[-p <project> [-b <branch>]] get models",
     description:
-      "List the models your enabled providers offer, the --model values of session start and prompt: each model's ID, provider, the efforts it accepts with its default marked *, and what it is for. With -p (and -b), the default marked is the model that project and branch's sessions run on without --model. Enable providers, edit their models and choose the default in Settings → Models.",
+      "List the models your enabled providers offer, the --model values of session start and prompt: each model's ID, provider, the efforts it accepts with its default marked *, the options it offers (fast: --speed fast; daybreak: --daybreak on, or always on), and what it is for. With -p (and -b), the default marked is the model that project and branch's sessions run on without --model. Enable providers, edit their models and choose the default in Settings → Models.",
   },
   {
     section: "sessions",
@@ -913,23 +917,23 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
     section: "sessions",
     usage: "session status <session-id>",
     description:
-      "Show asynchronous session execution status, and the model, effort and provider the conversation's head runs on: what its next model step uses, and what a resume or a prompt without --model and --effort keeps. A queued message that will change them shows the model and effort it switches to once delivered. A value that can't be determined reads unknown, with the reason. It also says which flags a Stop of the session needs (--subagents, with its subagents at work; --parent, naming the session that started it) and, while it is stopped, which a continuation needs (--group, with the sessions stopped together and what --group all does to each: resumes, back to waiting or back to idle, and why one can't continue now), and that the user paused it quietly when they did; nothing when no choice applies (choices in --json).",
+      "Show asynchronous session execution status, and the model, its options (effort, and speed and Daybreak when it runs with them) and provider the conversation's head runs on: what its next model step uses, and what a resume or a prompt that names no model or option keeps. A queued message that will change them shows what it switches to once delivered. A value that can't be determined reads unknown, with the reason. It also says which flags a Stop of the session needs (--subagents, with its subagents at work; --parent, naming the session that started it) and, while it is stopped, which a continuation needs (--group, with the sessions stopped together and what --group all does to each: resumes, back to waiting or back to idle, and why one can't continue now), and that the user paused it quietly when they did; nothing when no choice applies (choices in --json).",
   },
   {
     section: "sessions",
     usage:
-      'session prompt [--worker <label>|--move-to <label>] [--model <id>] [--effort <effort>] [--provider <name>] [--delivery queue|steer|force] [--kind <kind>] [--sender <name>] [--group all|this] [--request-id <uuid>] <session-id> ("<prompt>"|-|--prompt-file <path>)',
+      'session prompt [--worker <label>|--move-to <label>] [--model <id>] [--effort <effort>] [--speed standard|fast] [--daybreak on|off] [--provider <name>] [--delivery queue|steer|force] [--kind <kind>] [--sender <name>] [--group all|this] [--request-id <uuid>] <session-id> ("<prompt>"|-|--prompt-file <path>)',
     description:
-      `Prompt a session: steer after the next tool result, ending a wait (default); queue a follow-up for after the recipient's whole turn (a wait does not end a turn, so that can be hours); or force in place of the current tool round. The prompt is its words, - to read it from stdin, or --prompt-file <path> (- for stdin). Inside double quotes the shell expands $VAR, \`…\` and $(…) before r5dctl runs, and replaces a substitution that fails by nothing while the command still runs, so pass a message with code, commands, paths, $ or backticks on stdin from a heredoc with a quoted delimiter, which the shell leaves as written (r5dctl session prompt --prompt-file - <session-id> <<'EOF', the message, then EOF on a line of its own), or in a file. Text from stdin or a file is UTF-8 without NUL characters; an empty one sends nothing. The prompt reaches the session on the worker it runs on now and never moves it; the receipt names that worker. --worker <label> only checks: when the session runs on another worker the prompt is refused, nothing delivered or moved. --move-to <label> moves an idle or stopped session to that worker first; the receipt says it moved, and so does the message the recipient's agent reads. A command prompting its own session ($OTTI_SESSION_ID) is how a long command wakes the agent that started it once its turn has ended, since a run's exit wakes an agent only while it waits. The first output line says how it was delivered. The session keeps its current model and effort; --model and --effort deliberately change them, so omit them in reports to another agent. An idle unfinished session may require explicit continuation or confirmation of interrupted tools. Blocked delivery reports the saved message/queue ID and reason; inspect the existing queue in the session UI instead of sending duplicates. --kind says what the message asks of its recipient: ${AGENT_MESSAGE_KIND_HELP}; a message that mixes them takes the kind that asks the most. The recipient reads the kind in the message's header, and when its context is reset, its fresh context quotes word for word the latest direction, question or answer of the session that started it and the messages the model writing its summary chose to keep, never a notification; a message without --kind from the starting session counts as a direction. The recipient sees the verified sender session id; --sender only adds a display title of at most ${MESSAGE_SENDER_MAX_LENGTH} characters (in an agent shell it defaults to the session's name, shortened to fit). A refusal prints only its reason: nothing was accepted. A call whose outcome is unknown (no answer, or a server error) prints its request ID: check session status, then retry the identical command with --request-id <id> so the prompt is delivered at most once. An unavailable status on its receipt still means the prompt was accepted. --group is needed when a Stop that reached other sessions too holds the session (it was stopped together with them): --group all continues every one of them (each resumes, goes back to waiting or back to idle, and the stop notices they left are removed), --group this only this session, which reads that the others stay stopped. Without it the prompt is refused, nothing accepted; session status lists the sessions stopped together. --group all is refused where it would run interrupted tool calls again: session resume --confirm --group all confirms them.`,
+      `Prompt a session: steer after the next tool result, ending a wait (default); queue a follow-up for after the recipient's whole turn (a wait does not end a turn, so that can be hours); or force in place of the current tool round. The prompt is its words, - to read it from stdin, or --prompt-file <path> (- for stdin). Inside double quotes the shell expands $VAR, \`…\` and $(…) before r5dctl runs, and replaces a substitution that fails by nothing while the command still runs, so pass a message with code, commands, paths, $ or backticks on stdin from a heredoc with a quoted delimiter, which the shell leaves as written (r5dctl session prompt --prompt-file - <session-id> <<'EOF', the message, then EOF on a line of its own), or in a file. Text from stdin or a file is UTF-8 without NUL characters; an empty one sends nothing. The prompt reaches the session on the worker it runs on now and never moves it; the receipt names that worker. --worker <label> only checks: when the session runs on another worker the prompt is refused, nothing delivered or moved. --move-to <label> moves an idle or stopped session to that worker first; the receipt says it moved, and so does the message the recipient's agent reads. A command prompting its own session ($OTTI_SESSION_ID) is how a long command wakes the agent that started it once its turn has ended, since a run's exit wakes an agent only while it waits. The first output line says how it was delivered. The session keeps its current model and options; --model, --effort, --speed and --daybreak deliberately change them, so omit them in reports to another agent. An idle unfinished session may require explicit continuation or confirmation of interrupted tools. Blocked delivery reports the saved message/queue ID and reason; inspect the existing queue in the session UI instead of sending duplicates. --kind says what the message asks of its recipient: ${AGENT_MESSAGE_KIND_HELP}; a message that mixes them takes the kind that asks the most. The recipient reads the kind in the message's header, and when its context is reset, its fresh context quotes word for word the latest direction, question or answer of the session that started it and the messages the model writing its summary chose to keep, never a notification; a message without --kind from the starting session counts as a direction. The recipient sees the verified sender session id; --sender only adds a display title of at most ${MESSAGE_SENDER_MAX_LENGTH} characters (in an agent shell it defaults to the session's name, shortened to fit). A refusal prints only its reason: nothing was accepted. A call whose outcome is unknown (no answer, or a server error) prints its request ID: check session status, then retry the identical command with --request-id <id> so the prompt is delivered at most once. An unavailable status on its receipt still means the prompt was accepted. --group is needed when a Stop that reached other sessions too holds the session (it was stopped together with them): --group all continues every one of them (each resumes, goes back to waiting or back to idle, and the stop notices they left are removed), --group this only this session, which reads that the others stay stopped. Without it the prompt is refused, nothing accepted; session status lists the sessions stopped together. --group all is refused where it would run interrupted tool calls again: session resume --confirm --group all confirms them.`,
   },
   {
     section: "sessions",
     usage:
-      'session draft [--model <id>] [--effort <effort>] [--provider <name>] [--worker <label>] [--replace <draft-id>] [--request-id <uuid>] <session-id> ("<prompt>"|-|--prompt-file <path>)',
+      'session draft [--model <id>] [--effort <effort>] [--speed standard|fast] [--daybreak on|off] [--provider <name>] [--worker <label>] [--replace <draft-id>] [--request-id <uuid>] <session-id> ("<prompt>"|-|--prompt-file <path>)',
     description:
       "Save a message in a session as a draft for the user to send, instead of sending it: the user sees it as a chip above the chat's composer, and reads it, edits it, sends it or discards it there. Nothing runs until the user sends it, and only the user sends a draft, from the chat: once sent it is the user's message, which the session's agent reads as the user's. Use it for a prompt the user should review before anything runs, in any session the user owns, an agent's own ($OTTI_SESSION_ID) included; session start --draft makes one a new session's first message. The output names the draft's ID. " +
-      "--replace <draft-id> saves a new version of a draft in place of the revision it reads first: a change made meanwhile is refused, never overwritten. The new version keeps the draft's model, worker and files unless --model, --effort, --provider or --worker name others. An agent replaces a draft, or withdraws it with --discard, only when it saved the draft and the user hasn't changed it since: the user's change makes a draft theirs. " +
-      "--model, --effort and --provider choose the model the message is sent with, as for session prompt (an effort alone: the model the session runs on now, at that effort); without them, a new draft names no model. --worker <label> is the worker it is sent to: sending it to another worker than the session's moves the session there, as the chat's worker menu does (session prompt's --worker only checks); without it, a new draft goes to the session's worker. " +
+      "--replace <draft-id> saves a new version of a draft in place of the revision it reads first: a change made meanwhile is refused, never overwritten. The new version keeps the draft's model, worker and files unless --model, one of its options (--effort, --speed, --daybreak), --provider or --worker name others. An agent replaces a draft, or withdraws it with --discard, only when it saved the draft and the user hasn't changed it since: the user's change makes a draft theirs. " +
+      "--model, --effort, --speed, --daybreak and --provider choose the model the message is sent with, as for session prompt (an option alone: the model the session runs on now, with that option); without them, a new draft names no model. --worker <label> is the worker it is sent to: sending it to another worker than the session's moves the session there, as the chat's worker menu does (session prompt's --worker only checks); without it, a new draft goes to the session's worker. " +
       "A draft from r5dctl carries text only: file references in its text work as in a prompt. The text is its words, - to read it from stdin, or --prompt-file <path> (- for stdin), as for session prompt: text with code, commands, paths, $ or backticks goes on stdin from a heredoc with a quoted delimiter (r5dctl session draft --prompt-file - <session-id> <<'EOF', the text, then EOF on a line of its own) or in a file, since the shell expands those inside double quotes. " +
       `A session holds at most ${R5DCTL_SESSION_DRAFTS_MAX} drafts, and a draft at most ${R5DCTL_SESSION_DRAFT_MAX_CHARS.toLocaleString("en-US")} characters. A refusal prints only its reason: nothing was saved. A call whose outcome is unknown prints the draft's request ID: check session drafts, then retry the identical command with --request-id <id>, which saves the draft once.`,
   },
@@ -1058,20 +1062,20 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
   },
   {
     section: "sessions",
-    usage: '-s <session-id> answer-questions [--worker <label>|--move-to <label>] [--model <id>] [--effort <effort>] [--provider <name>] [--group all|this] [--request-id <uuid>] -a1 "<answer>"|- ...',
-    description: "Answer pending questions in order. An answer given as - is read from stdin, one of them at most: from a heredoc with a quoted delimiter (-a1 - <<'EOF') the shell leaves its $, backticks and quotes as written. An agent's answer counts like yours: the asking agent reads that the agent answered, not you. The answer reaches the session on the worker it runs on; --worker and --move-to work as for session prompt. Without --model or --effort the session keeps its current model and effort. --group is needed when a Stop that reached other sessions too holds the session, as for session prompt: all continues every one of them, this only this session; without it the answer is refused. Reuse a failed call's printed --request-id to retry it.",
+    usage: '-s <session-id> answer-questions [--worker <label>|--move-to <label>] [--model <id>] [--effort <effort>] [--speed standard|fast] [--daybreak on|off] [--provider <name>] [--group all|this] [--request-id <uuid>] -a1 "<answer>"|- ...',
+    description: "Answer pending questions in order. An answer given as - is read from stdin, one of them at most: from a heredoc with a quoted delimiter (-a1 - <<'EOF') the shell leaves its $, backticks and quotes as written. An agent's answer counts like yours: the asking agent reads that the agent answered, not you. The answer reaches the session on the worker it runs on; --worker and --move-to work as for session prompt. Without --model or one of its options (--effort, --speed, --daybreak) the session keeps its current model and options. --group is needed when a Stop that reached other sessions too holds the session, as for session prompt: all continues every one of them, this only this session; without it the answer is refused. Reuse a failed call's printed --request-id to retry it.",
   },
   {
     section: "sessions",
-    usage: "-s <session-id> answer-env-request [--worker <label>|--move-to <label>] [--model <id>] [--effort <effort>] [--provider <name>] [--group all|this] [--request-id <uuid>] [-e KEY=value] [--context <text>|-]",
+    usage: "-s <session-id> answer-env-request [--worker <label>|--move-to <label>] [--model <id>] [--effort <effort>] [--speed standard|fast] [--daybreak on|off] [--provider <name>] [--group all|this] [--request-id <uuid>] [-e KEY=value] [--context <text>|-]",
     description:
-      "Answer a pending environment variable request with values, context, or both. Each value gets the lifetime the request suggests for it, if any (when it expires or is deleted). --context - reads the context from stdin, such as a heredoc with a quoted delimiter (<<'EOF'), which the shell leaves as written. An agent's answer counts like yours: the asking agent reads that the agent answered, not you. The answer reaches the session on the worker it runs on; --worker and --move-to work as for session prompt. Without --model or --effort the session keeps its current model and effort. --group is needed when a Stop that reached other sessions too holds the session, as for session prompt; without it the answer is refused. Reuse a failed call's printed --request-id to retry it.",
+      "Answer a pending environment variable request with values, context, or both. Each value gets the lifetime the request suggests for it, if any (when it expires or is deleted). --context - reads the context from stdin, such as a heredoc with a quoted delimiter (<<'EOF'), which the shell leaves as written. An agent's answer counts like yours: the asking agent reads that the agent answered, not you. The answer reaches the session on the worker it runs on; --worker and --move-to work as for session prompt. Without --model or one of its options (--effort, --speed, --daybreak) the session keeps its current model and options. --group is needed when a Stop that reached other sessions too holds the session, as for session prompt; without it the answer is refused. Reuse a failed call's printed --request-id to retry it.",
   },
   {
     section: "sessions",
-    usage: '-s <session-id> dismiss-request [--tool-call-id <id>] [--quiet | --note "<text>"|-] [--worker <label>|--move-to <label>] [--model <id>] [--effort <effort>] [--provider <name>] [--group all|this] [--request-id <uuid>]',
+    usage: '-s <session-id> dismiss-request [--tool-call-id <id>] [--quiet | --note "<text>"|-] [--worker <label>|--move-to <label>] [--model <id>] [--effort <effort>] [--speed standard|fast] [--daybreak on|off] [--provider <name>] [--group all|this] [--request-id <uuid>]',
     description:
-      "Dismiss a pending question or environment request without answering it: the one whose call --tool-call-id names (conversation overview shows each request's toolCallId), else the newest open one. The asking agent is told, as the chat's Dismiss and tell the agent does: a waiting agent wakes, an idle one starts again, and --note reaches it with the dismissal, for example where the answer already is; --note - reads it from stdin, such as a heredoc with a quoted delimiter (<<'EOF'). --quiet closes the request without telling the asking agent, as the chat's Dismiss does: nothing wakes, steers or starts it and its model never reads it (it can look its requests up with session requests), so a quiet dismissal takes no --note, --model, --effort, --provider, --move-to or --group. An agent's dismissal counts like yours: the asking agent and the chat say which agent dismissed it, not you. The agent that asked dismisses its own requests with its dismiss_user_requests tool; an MCP server's request is answered only in the chat. The dismissal reaches the session on the worker it runs on; --worker and --move-to work as for session prompt. Without --model or --effort the session keeps its current model and effort. A dismissal that tells the agent needs --group when a Stop that reached other sessions too holds the session, as for session prompt; without it the dismissal is refused. Reuse a failed call's printed --request-id to retry it.",
+      "Dismiss a pending question or environment request without answering it: the one whose call --tool-call-id names (conversation overview shows each request's toolCallId), else the newest open one. The asking agent is told, as the chat's Dismiss and tell the agent does: a waiting agent wakes, an idle one starts again, and --note reaches it with the dismissal, for example where the answer already is; --note - reads it from stdin, such as a heredoc with a quoted delimiter (<<'EOF'). --quiet closes the request without telling the asking agent, as the chat's Dismiss does: nothing wakes, steers or starts it and its model never reads it (it can look its requests up with session requests), so a quiet dismissal takes no --note, --move-to, --group or choice of a model. An agent's dismissal counts like yours: the asking agent and the chat say which agent dismissed it, not you. The agent that asked dismisses its own requests with its dismiss_user_requests tool; an MCP server's request is answered only in the chat. The dismissal reaches the session on the worker it runs on; --worker and --move-to work as for session prompt. Without --model or one of its options (--effort, --speed, --daybreak) the session keeps its current model and options. A dismissal that tells the agent needs --group when a Stop that reached other sessions too holds the session, as for session prompt; without it the dismissal is refused. Reuse a failed call's printed --request-id to retry it.",
   },
   {
     section: "processes",
@@ -1169,7 +1173,7 @@ const GROUP_HELP_TEXTS: ReadonlyMap<string, string> = new Map([
   ["queue", [
     "Usage:",
     ...QUEUE_HELP_ENTRIES.flatMap((entry) => [`  r5dctl ${entry.usage}`, `    ${entry.description}`]),
-    "  r5dctl -p <project> session start --worker <label> --worktree <branch> --queue <queue> --note <text> [--ttl <duration>] [--to-front|--ahead-of <job>|--behind <job>] [--model <id>] [--effort <effort>] [--provider <name>] [--parent-session <session-id>] (\"<prompt>\"|-|--prompt-file <path>)",
+    "  r5dctl -p <project> session start --worker <label> --worktree <branch> --queue <queue> --note <text> [--ttl <duration>] [--to-front|--ahead-of <job>|--behind <job>] [--model <id>] [--effort <effort>] [--speed standard|fast] [--daybreak on|off] [--provider <name>] [--parent-session <session-id>] (\"<prompt>\"|-|--prompt-file <path>)",
     "    Add a job whose turn starts a new session from the prompt, as a scheduled start does: the same target, model and parent flags.",
     "    Like queue add, it is for orchestrating several big tasks, not for the steps of one.",
     "",
@@ -1381,14 +1385,13 @@ function parseLongOptionWithEquals(arg: string, optionName: string): string | un
 /** `session start --queue <queue> --note <text>`: the session starts at the job's turn in that queue. */
 type R5dctlQueuedStart = { name: string; note: string; ttlSeconds?: number; placement?: R5dctlQueuePlacement };
 
-type R5dctlSessionStartCommon = {
+/** The model a start, an input or a draft names: a model ID (`get models`), its options and the provider's name, needed
+ * only when two enabled providers offer the ID. What a start omits, the default model and its defaults decide; an input
+ * that omits the model keeps the session's, with the options it names. */
+type R5dctlModelChoice = { model?: string; provider?: string } & ModelRunOptions;
+
+type R5dctlSessionStartCommon = R5dctlModelChoice & {
   kind: "start";
-  /** A model ID (`get models`); omitted, the branch's or account's default model. */
-  model?: string;
-  /** One of the model's efforts; omitted, its default effort. */
-  effort?: ModelEffort;
-  /** The provider's name, needed only when two enabled providers offer the model's ID. */
-  provider?: string;
   /** Its words, or stdin or a file to read it from before anything is sent. */
   prompt: R5dctlMessageText;
   follow: boolean;
@@ -1449,11 +1452,7 @@ export type R5dctlSessionRunCommand =
       sender?: string;
       /** What the message asks of its recipient (`--kind`); omitted, it has no kind. */
       messageKind?: AgentMessageKind;
-      /** Omitted keeps the recipient's model; an effort alone keeps its model at that effort. */
-      model?: string;
-      effort?: ModelEffort;
-      /** Only with two enabled providers that offer the model's ID. */
-      provider?: string;
+      choice: R5dctlModelChoice;
       delivery: R5dctlPromptDelivery;
       /** Reused after an uncertain response so the prompt is accepted at most once. */
       requestId?: string;
@@ -1692,6 +1691,38 @@ function parseEffort(value: string | undefined): ModelEffort | undefined {
   const effort = value.trim();
   if (!isModelEffort(effort)) throw new CliValidationError(`Invalid --effort. Expected one of: ${MODEL_EFFORT_VALUES} (r5dctl get models lists each model's)`);
   return effort;
+}
+
+/** The flags that choose a model and its options. */
+const MODEL_CHOICE_FLAGS = ["--model", "--effort", "--speed", "--daybreak", "--provider"] as const;
+
+/** What those flags name; the server checks that the model takes it. */
+function parseModelChoice(values: ReadonlyMap<string, string>): R5dctlModelChoice {
+  const model = parseModel(values.get("--model"));
+  const effort = parseEffort(values.get("--effort"));
+  const speed = values.get("--speed")?.trim();
+  if (speed !== undefined && !isModelSpeed(speed)) throw new CliValidationError(`Invalid --speed. Expected one of: ${MODEL_SPEEDS.join(", ")} (r5dctl get models lists the models that offer fast)`);
+  const daybreak = values.get("--daybreak")?.trim();
+  if (daybreak !== undefined && daybreak !== "on" && daybreak !== "off") throw new CliValidationError("Invalid --daybreak. Expected on or off (r5dctl get models lists the models that offer Daybreak)");
+  const provider = parseProvider(values.get("--provider"));
+  return {
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
+    ...(speed !== undefined ? { speed } : {}),
+    ...(daybreak !== undefined ? { daybreak: daybreak === "on" } : {}),
+    ...(provider ? { provider } : {}),
+  };
+}
+
+/** The model choice of a command, as its request sends it. */
+function modelChoiceOf({ model, provider, ...options }: R5dctlModelChoice): R5dctlModelChoice {
+  return { ...(model ? { model } : {}), ...runOptionsOf(options), ...(provider ? { provider } : {}) };
+}
+
+/** A model's options in words, after its ID: " at high effort and fast speed with Daybreak"; empty at the defaults. */
+function optionsText({ effort, speed, daybreak }: ModelRunOptions): string {
+  const at = [...(effort ? [`${effort} effort`] : []), ...(speed && speed !== "standard" ? [`${speed} speed`] : [])];
+  return `${at.length ? ` at ${at.join(" and ")}` : ""}${daybreak ? " with Daybreak" : ""}`;
 }
 
 function parsePromptDelivery(value: string | undefined): R5dctlPromptDelivery {
@@ -3070,29 +3101,33 @@ export function parseScheduleTiming(values: Map<string, string>): R5dctlSchedule
 export function renderSchedule(schedule: R5dctlSchedule): string {
   const timing = schedule.timing.kind === "delay" ? `after ${schedule.timing.delay}`
     : schedule.timing.kind === "once" ? `at ${schedule.timing.at}` : `cron ${schedule.timing.expression}`;
-  return `Schedule: ${schedule.id}\nStatus: ${schedule.status}\nTiming: ${timing}\nProject: ${schedule.projectPath}\nWorker: ${schedule.worker}\nWorktree: ${schedule.worktree}\nModel: ${schedule.model ?? "the branch's default"}${schedule.effort ? `, ${schedule.effort} effort` : ""}\nProvider: ${schedule.provider ?? "the branch's default"}\nTimezone: ${schedule.timezone}\nNext run: ${schedule.nextRunAt ?? "none"}\nLast run: ${schedule.lastRunAt ?? "none"}\nLast result: ${schedule.lastResult ?? "none"}\nLast session: ${schedule.lastSessionId ?? "none"}\n`;
+  return `Schedule: ${schedule.id}\nStatus: ${schedule.status}\nTiming: ${timing}\nProject: ${schedule.projectPath}\nWorker: ${schedule.worker}\nWorktree: ${schedule.worktree}\nModel: ${schedule.model ?? "the branch's default"}${optionsText(schedule)}\nProvider: ${schedule.provider ?? "the branch's default"}\nTimezone: ${schedule.timezone}\nNext run: ${schedule.nextRunAt ?? "none"}\nLast run: ${schedule.lastRunAt ?? "none"}\nLast result: ${schedule.lastResult ?? "none"}\nLast session: ${schedule.lastSessionId ?? "none"}\n`;
 }
 
 /**
  * `get models`: each model the enabled providers offer, by its ID, with
- * its provider, the efforts it accepts (its default effort marked `*`) and what
- * it is for. The scope's default model is marked `(default)`.
+ * its provider, the efforts it accepts (its default effort marked `*`), the
+ * options beside them where any model offers one, and what it is for. The
+ * scope's default model is marked `(default)`.
  */
 export function renderModelList(list: R5dctlModelList): string {
   if (!list.models.length) return "No models are offered: no enabled model provider has a usable model list. Add or enable one in Settings → Models.\n";
-  const headers = ["MODEL", "PROVIDER", "EFFORTS", "DESCRIPTION"];
-  const rows = list.models.map((model) => [
+  const options = list.models.map((model) => [...(model.speeds ?? []), ...(model.daybreak ? [model.daybreak === "always" ? "daybreak (always on)" : "daybreak"] : [])].join(" "));
+  const anyOption = options.some(Boolean);
+  const headers = ["MODEL", "PROVIDER", "EFFORTS", ...(anyOption ? ["OPTIONS"] : []), "DESCRIPTION"];
+  const rows = list.models.map((model, index) => [
     `${model.model}${model.default ? " (default)" : ""}`,
     model.provider,
     model.efforts.length ? model.efforts.map((effort) => (effort === model.defaultEffort ? `${effort}*` : effort)).join(" ") : "-",
+    ...(anyOption ? [options[index] || "-"] : []),
     (model.description ?? model.displayName ?? "").replace(/\s+/g, " ").trim(),
   ]);
   const widths = headers.map((header, column) => Math.max(header.length, ...rows.map((row) => row[column]!.length)));
   const formatRow = (row: string[]) => row.map((cell, column) => (column === row.length - 1 ? cell : cell.padEnd(widths[column]!))).join("  ").trimEnd();
   const fallback = list.default
-    ? `Without --model: ${list.default.model} (${list.default.provider})${list.default.effort ? ` at ${list.default.effort} effort` : ""}.`
+    ? `Without --model: ${list.default.model} (${list.default.provider})${optionsText({ effort: list.default.effort })}.`
     : "Without --model: no default model is set up here.";
-  return `${[formatRow(headers), ...rows.map(formatRow)].join("\n")}\n* marks a model's default effort. ${fallback}\n`;
+  return `${[formatRow(headers), ...rows.map(formatRow)].join("\n")}\n* marks a model's default effort.${anyOption ? " Options: fast is --speed fast, daybreak is --daybreak on." : ""} ${fallback}\n`;
 }
 
 /**
@@ -3193,7 +3228,7 @@ export function parseSessionRunCommand(
     rejectSessionRunGlobalScopes(options, true);
     const parsed = parseCommandOperands(
       commandArgs,
-      new Set(["--worker", "--worktree", "--new-worktree", "--source", "--working-tree", "--model", "--effort", "--provider", "--parent-session", "--delay", "--schedule", "--cron", "--timezone", "--request-id", "--prompt-file", "--queue", "--note", "--ttl", "--ahead-of", "--behind"]),
+      new Set(["--worker", "--worktree", "--new-worktree", "--source", "--working-tree", ...MODEL_CHOICE_FLAGS, "--parent-session", "--delay", "--schedule", "--cron", "--timezone", "--request-id", "--prompt-file", "--queue", "--note", "--ttl", "--ahead-of", "--behind"]),
       new Map([
         ["--workspace", "--workspace"],
         ["--to-front", "--to-front"],
@@ -3218,9 +3253,7 @@ export function parseSessionRunCommand(
     const timing = parseScheduleTiming(parsed.values);
     const queue = parseQueuedStart(parsed.values, parsed.booleans);
     const requestId = parseRequestId(parsed.values.get("--request-id"));
-    const model = parseModel(parsed.values.get("--model"));
-    const effort = parseEffort(parsed.values.get("--effort"));
-    const provider = parseProvider(parsed.values.get("--provider"));
+    const choice = parseModelChoice(parsed.values);
     // A draft start runs nothing: there is nothing to follow, and it is saved now, not on a schedule.
     const draft = parsed.booleans.has("--draft");
     if (draft) {
@@ -3246,9 +3279,7 @@ export function parseSessionRunCommand(
         workspace: true,
         ...(worker ? { worker } : {}),
         ...(requestId ? { requestId } : {}),
-        ...(model ? { model } : {}),
-        ...(effort ? { effort } : {}),
-        ...(provider ? { provider } : {}),
+        ...choice,
         prompt,
         follow: parsed.booleans.has("--follow"),
         includeTools: parsed.booleans.has("--tools"),
@@ -3276,9 +3307,7 @@ export function parseSessionRunCommand(
       kind: "start",
       project,
       worker: requireWorker(parsed.values),
-      ...(model ? { model } : {}),
-      ...(effort ? { effort } : {}),
-      ...(provider ? { provider } : {}),
+      ...choice,
       prompt,
       follow: parsed.booleans.has("--follow"),
       includeTools: parsed.booleans.has("--tools"),
@@ -3356,7 +3385,7 @@ export function parseSessionRunCommand(
   if (subcommand === "prompt") {
     const parsed = parseCommandOperands(
       commandArgs,
-      new Set(["--worker", "--move-to", "--model", "--effort", "--provider", "--delivery", "--kind", "--sender", "--request-id", "--prompt-file", "--group"]),
+      new Set(["--worker", "--move-to", ...MODEL_CHOICE_FLAGS, "--delivery", "--kind", "--sender", "--request-id", "--prompt-file", "--group"]),
       new Map(),
       "session prompt",
       1,
@@ -3375,9 +3404,6 @@ export function parseSessionRunCommand(
     // the title's limit: a long name never stops an agent from prompting.
     const sessionName = env.OTTI_SESSION_NAME?.trim();
     const sender = explicitSender ?? (sessionName ? shortenMessageSender(sessionName) : undefined);
-    const model = parseModel(parsed.values.get("--model"));
-    const effort = parseEffort(parsed.values.get("--effort"));
-    const provider = parseProvider(parsed.values.get("--provider"));
     const requestId = parseRequestId(parsed.values.get("--request-id"));
     const messageKind = parseMessageKind(parsed.values.get("--kind"));
     const group = parseGroupChoice(parsed.values.get("--group"));
@@ -3391,9 +3417,7 @@ export function parseSessionRunCommand(
       prompt,
       ...(sender ? { sender } : {}),
       ...(messageKind ? { messageKind } : {}),
-      ...(model ? { model } : {}),
-      ...(effort ? { effort } : {}),
-      ...(provider ? { provider } : {}),
+      choice: parseModelChoice(parsed.values),
       delivery: parsePromptDelivery(parsed.values.get("--delivery")),
       ...(requestId ? { requestId } : {}),
       ...(group ? { group } : {}),
@@ -4130,9 +4154,7 @@ export type R5dctlDraftCommand =
       message: R5dctlMessageText;
       /** The draft to replace: its current revision is read first. Omitted: a new draft. */
       replace?: string;
-      model?: string;
-      effort?: ModelEffort;
-      provider?: string;
+      choice: R5dctlModelChoice;
       /** The worker the message is sent to; omitted: a new draft's goes to the conversation's, a replacement keeps the
        * draft's. */
       worker?: string;
@@ -4142,7 +4164,7 @@ export type R5dctlDraftCommand =
   | { action: "discard"; sessionId: string; draftId: string };
 
 /** The flags of a draft's content, which `--discard` takes none of. */
-const DRAFT_CONTENT_FLAGS = ["--model", "--effort", "--provider", "--worker", "--replace", "--request-id", "--prompt-file"] as const;
+const DRAFT_CONTENT_FLAGS = [...MODEL_CHOICE_FLAGS, "--worker", "--replace", "--request-id", "--prompt-file"] as const;
 
 /** `session draft ...` and `session drafts ...`: `args` starts with the command's name. */
 export function parseSessionDraftCommand(args: string[]): R5dctlDraftCommand {
@@ -4168,18 +4190,13 @@ export function parseSessionDraftCommand(args: string[]): R5dctlDraftCommand {
   const requestId = parseRequestId(parsed.values.get("--request-id"));
   if (replace !== undefined && requestId)
     throw new CliValidationError("--request-id names a new draft, and --replace keeps the ID of the draft it replaces: leave out one of them");
-  const model = parseModel(parsed.values.get("--model"));
-  const effort = parseEffort(parsed.values.get("--effort"));
-  const provider = parseProvider(parsed.values.get("--provider"));
   const worker = parsed.values.get("--worker");
   return {
     action: "save",
     sessionId,
     message,
     ...(replace !== undefined ? { replace } : {}),
-    ...(model ? { model } : {}),
-    ...(effort ? { effort } : {}),
-    ...(provider ? { provider } : {}),
+    choice: parseModelChoice(parsed.values),
     ...(worker ? { worker } : {}),
     ...(requestId ? { requestId } : {}),
   };
@@ -4220,9 +4237,9 @@ function draftAuthorLabel(draft: R5dctlSessionDraft, reader: R5dctlDraftReader):
 
 /** The model and worker a draft is sent with, when it names them. */
 function draftSelection(draft: Pick<R5dctlSessionDraft, "context" | "workerLabel">): string[] {
-  const { model, effort } = draft.context ?? {};
+  const { model, ...options } = draft.context ?? {};
   return [
-    ...(model ? [`model ${model}${effort ? ` at ${effort} effort` : ""}`] : effort ? [`${effort} effort`] : []),
+    ...(model ? [`model ${model}${optionsText(options)}`] : options.effort ? [`${options.effort} effort`] : []),
     ...(draft.workerLabel ? [`worker ${draft.workerLabel}`] : []),
   ];
 }
@@ -4314,9 +4331,7 @@ export async function executeDraftCommand(
     throw new CliValidationError(`A draft holds at most ${R5DCTL_SESSION_DRAFT_MAX_CHARS.toLocaleString("en-US")} characters; this one has ${message.length.toLocaleString("en-US")}. Nothing was saved.`);
   const content = {
     message,
-    ...(command.model ? { model: command.model } : {}),
-    ...(command.effort ? { effort: command.effort } : {}),
-    ...(command.provider ? { provider: command.provider } : {}),
+    ...command.choice,
     ...(command.worker ? { worker: command.worker } : {}),
   };
   if (command.replace !== undefined) {
@@ -4777,16 +4792,13 @@ export function parseAnswerFlags(args: string[]): R5dctlMessageText[] {
   return texts;
 }
 
-/** An answer is input to an existing session: without a model or an effort it
- * keeps its own, and without --move-to it stays on its worker. */
-type InteractiveExecutionContext = {
+/** An answer is input to an existing session: what it doesn't name of a model and
+ * its options stays the session's, and without --move-to it stays on its worker. */
+type InteractiveExecutionContext = R5dctlModelChoice & {
   /** Only checked: refused, nothing delivered or moved, when the session runs on another worker. */
   worker?: string;
   /** Moves an idle or stopped session to this worker before the answer is delivered. */
   moveTo?: string;
-  model?: string;
-  effort?: ModelEffort;
-  provider?: string;
   /** Reused after an uncertain response so the answer is accepted at most once. */
   requestId?: string;
   /** Whether the sessions stopped together with it continue too (`--group`); omitted, nothing is chosen. */
@@ -4799,7 +4811,7 @@ function partitionInteractiveExecutionArgs(
 ): { context: InteractiveExecutionContext; payloadArgs: string[] } {
   const values = new Map<string, string>();
   const payloadArgs: string[] = [];
-  const executionFlags = ["--worker", "--move-to", "--model", "--effort", "--provider", "--request-id", "--group"] as const;
+  const executionFlags = ["--worker", "--move-to", ...MODEL_CHOICE_FLAGS, "--request-id", "--group"] as const;
 
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
@@ -4830,17 +4842,12 @@ function partitionInteractiveExecutionArgs(
     payloadArgs.push(arg);
   }
 
-  const model = parseModel(values.get("--model"));
-  const effort = parseEffort(values.get("--effort"));
-  const provider = parseProvider(values.get("--provider"));
   const requestId = parseRequestId(values.get("--request-id"));
   const group = parseGroupChoice(values.get("--group"));
   return {
     context: {
       ...parseInputWorker(values),
-      ...(model ? { model } : {}),
-      ...(effort ? { effort } : {}),
-      ...(provider ? { provider } : {}),
+      ...parseModelChoice(values),
       ...(requestId ? { requestId } : {}),
       ...(group ? { group } : {}),
     },
@@ -5109,7 +5116,7 @@ export function parseDismissRequestCommandArgs(
   const toolCallId = values.get("--tool-call-id");
   const note = values.get("--note");
   if (quiet) {
-    const refused = [note ? "--note" : null, context.model ? "--model" : null, context.effort ? "--effort" : null, context.provider ? "--provider" : null, context.moveTo ? "--move-to" : null, context.group ? "--group" : null].filter(Boolean);
+    const refused = [note ? "--note" : null, context.model ? "--model" : null, context.effort ? "--effort" : null, context.speed ? "--speed" : null, context.daybreak !== undefined ? "--daybreak" : null, context.provider ? "--provider" : null, context.moveTo ? "--move-to" : null, context.group ? "--group" : null].filter(Boolean);
     if (refused.length)
       throw new Error(`--quiet closes the request without telling the asking agent: nothing reaches, runs or continues it, so leave out ${refused.join(", ")}.`);
   }
@@ -6671,7 +6678,7 @@ export async function runWorkspaceOperationCommand(
 function renderSessionDescription(session: Awaited<ReturnType<R5dctlClient["sessions"]["describe"]>>): string {
   // `describe` adds the model, effort and provider the session's current input runs on.
   const model = session.model === undefined ? [] : [`Model: ${session.model ?? "none (no model provider is set up)"}`,
-    ...(session.effort ? [`Effort: ${session.effort}`] : []), ...(session.provider ? [`Provider: ${session.provider}`] : [])];
+    ...(session.effort ? [`Effort: ${session.effort}`] : []), ...chosenOptionLines(session), ...(session.provider ? [`Provider: ${session.provider}`] : [])];
   return [`Session: ${session.id}`, `Project: ${session.projectPath}`, `Branch: ${session.branchName}`, ...model].join("\n") + "\n";
 }
 
@@ -7117,13 +7124,10 @@ export type R5dctlSessionRunClient = {
         moveTo?: string;
         sender?: string;
         kind?: AgentMessageKind;
-        model?: string;
-        effort?: ModelEffort;
-        provider?: string;
         requestId: string;
         delivery?: R5dctlPromptDelivery;
         group?: R5dctlGroupChoice;
-      },
+      } & R5dctlModelChoice,
     ) => Promise<R5dctlCommandResponse>;
     stop: (sessionId: string, input?: { subagents?: R5dctlSubagentChoice; parent?: R5dctlParentChoice; reason?: string }) => Promise<R5dctlCommandResponse>;
     detach: (sessionId: string) => Promise<R5dctlSessionDetachResponse>;
@@ -7361,8 +7365,13 @@ function queuedInputModelOf(value: unknown): R5dctlQueuedInputModel | undefined 
   return typeof model.id === "string" && model.id ? (model as R5dctlQueuedInputModel) : undefined;
 }
 
+/** The speed and Daybreak a session runs with, a line each: none for the ones at their default. */
+function chosenOptionLines(options: Pick<ModelRunOptions, "speed" | "daybreak">): string[] {
+  return [...(options.speed && options.speed !== "standard" ? [`Speed: ${options.speed}`] : []), ...(options.daybreak ? ["Daybreak: on"] : [])];
+}
+
 /**
- * The model, effort and provider the conversation's head runs on: what
+ * The model, its options and the provider the conversation's head runs on: what
  * its next model step uses, unless a queued message changes it first (its
  * line says so). A value that can't be determined says so and why, never a
  * guess. A teammate's or a published session's status names no provider, so
@@ -7378,6 +7387,7 @@ function formatSessionModelLines(session: R5dctlCommandResponse): string[] {
     return [
       `Model: ${model.id ?? "none"} (can't run: ${model.reason ?? "its selection can't run"})`,
       `Effort: ${model.effort ?? "unknown (none is selected, and the model's default can't be read)"}`,
+      ...chosenOptionLines(model as ModelRunOptions),
       ...provider("unknown"),
     ];
   // A workspace conversation has no branch: the account's default model runs it.
@@ -7385,6 +7395,7 @@ function formatSessionModelLines(session: R5dctlCommandResponse): string[] {
   return [
     `Model: ${model.id ?? "unknown"} (${model.source === "input" ? "selected by an input on the conversation's head" : `no input on the conversation's head selected a model, so it runs on ${fallback}`})`,
     `Effort: ${model.effort ?? `not applicable (${model.id ?? "the model"} takes no effort)`}`,
+    ...chosenOptionLines(model as ModelRunOptions),
     ...provider("unknown"),
   ];
 }
@@ -7393,7 +7404,7 @@ function formatSessionModelLines(session: R5dctlCommandResponse): string[] {
 function formatQueuedInputModel(value: unknown): string {
   const model = queuedInputModelOf(value);
   if (!model) return "";
-  return `; switches the model to ${model.id}${model.effort ? ` at effort ${model.effort}` : ""}${model.provider ? ` (provider ${model.provider})` : ""} when delivered`;
+  return `; switches the model to ${model.id}${optionsText(model as ModelRunOptions)}${model.provider ? ` (provider ${model.provider})` : ""} when delivered`;
 }
 
 /**
@@ -7734,9 +7745,7 @@ export async function dispatchSessionRunCommand(
       const workspaceInput: R5dctlWorkspaceSessionStartInput = {
         prompt,
         ...(command.worker ? { worker: command.worker } : {}),
-        ...(command.model ? { model: command.model } : {}),
-        ...(command.effort ? { effort: command.effort } : {}),
-        ...(command.provider ? { provider: command.provider } : {}),
+        ...modelChoiceOf(command),
         requestId,
         ...(command.parentSessionId ? { parentSessionId: command.parentSessionId } : {}),
         ...(command.draft ? { draft: true } : {}),
@@ -7753,9 +7762,7 @@ export async function dispatchSessionRunCommand(
     const commonInput = {
       prompt,
       worker: command.worker,
-      ...(command.model ? { model: command.model } : {}),
-      ...(command.effort ? { effort: command.effort } : {}),
-      ...(command.provider ? { provider: command.provider } : {}),
+      ...modelChoiceOf(command),
       requestId,
       ...(command.parentSessionId ? { parentSessionId: command.parentSessionId } : {}),
     };
@@ -7769,8 +7776,7 @@ export async function dispatchSessionRunCommand(
           ...(command.queue.placement ? { placement: command.queue.placement } : {}),
           target: {
             kind: "start", project: command.project, worker: command.worker, worktree: command.worktree, prompt,
-            ...(command.model ? { model: command.model } : {}), ...(command.effort ? { effort: command.effort } : {}),
-            ...(command.provider ? { provider: command.provider } : {}), ...(command.parentSessionId ? { parentSessionId: command.parentSessionId } : {}),
+            ...modelChoiceOf(command), ...(command.parentSessionId ? { parentSessionId: command.parentSessionId } : {}),
           },
         });
         return { data, human: renderQueueJobAdded(data, false) };
@@ -7831,9 +7837,7 @@ export async function dispatchSessionRunCommand(
         // Neither: delivered where the session runs now, which never moves it.
         ...(command.worker ? { worker: command.worker } : {}),
         ...(command.moveTo ? { moveTo: command.moveTo } : {}),
-        ...(command.model ? { model: command.model } : {}),
-        ...(command.effort ? { effort: command.effort } : {}),
-        ...(command.provider ? { provider: command.provider } : {}),
+        ...command.choice,
         requestId,
         delivery: command.delivery,
         ...(command.sender ? { sender: command.sender } : {}),

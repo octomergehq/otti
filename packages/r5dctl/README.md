@@ -619,7 +619,7 @@ otti unarchive session <session-id> [--team <team>]
   the children you can read, and a line on stderr says whose it is.
 - **`sessions recent`** lists the most recently active sessions, project and workspace chats, with their worker and run
   state (`--limit` 1 to 200).
-- **`describe session`** shows a session's details, including the model, effort and provider it runs on now.
+- **`describe session`** shows a session's details, including the model, its options and the provider it runs on now.
 - **`delete session`** deletes a session for good: its messages, tool results, images and files, and its artifacts
   folder (`$OTTI_ROOT/artifacts/<session-id>`) on your workers and remotes (one that is offline deletes it when it next
   connects). Its subagents and its branch stay. To keep its files, archive it instead.
@@ -771,11 +771,11 @@ otti -p my-project -b main search "create branch" --since 7d
 ### Agents: start, prompt and steer
 
 ```text
-otti -p <project> session start --worker <label> (--worktree <branch> | --new-worktree <branch> --source worktree:<branch>|remote:<branch> [--working-tree carry|clean] [--wait|--no-wait]) [--model <id>] [--effort <effort>] [--provider <name>] [-f|--follow|--watch] [--tools] [--parent-session <session-id>] [--delay <duration> | --schedule <time> | --cron <expression> [--timezone <zone>]] [--draft] [--request-id <uuid>] ("<prompt>"|-|--prompt-file <path>)
-otti session start --workspace [--worker <label>] [--model <id>] [--effort <effort>] [--provider <name>] [-f|--follow|--watch] [--tools] [--parent-session <session-id>] [--draft] [--request-id <uuid>] ("<prompt>"|-|--prompt-file <path>)
+otti -p <project> session start --worker <label> (--worktree <branch> | --new-worktree <branch> --source worktree:<branch>|remote:<branch> [--working-tree carry|clean] [--wait|--no-wait]) [--model <id>] [--effort <effort>] [--speed standard|fast] [--daybreak on|off] [--provider <name>] [-f|--follow|--watch] [--tools] [--parent-session <session-id>] [--delay <duration> | --schedule <time> | --cron <expression> [--timezone <zone>]] [--draft] [--request-id <uuid>] ("<prompt>"|-|--prompt-file <path>)
+otti session start --workspace [--worker <label>] [--model <id>] [--effort <effort>] [--speed standard|fast] [--daybreak on|off] [--provider <name>] [-f|--follow|--watch] [--tools] [--parent-session <session-id>] [--draft] [--request-id <uuid>] ("<prompt>"|-|--prompt-file <path>)
 otti session status <session-id>
-otti session prompt [--worker <label>|--move-to <label>] [--model <id>] [--effort <effort>] [--provider <name>] [--delivery queue|steer|force] [--kind <kind>] [--sender <name>] [--group all|this] [--request-id <uuid>] <session-id> ("<prompt>"|-|--prompt-file <path>)
-otti session draft [--model <id>] [--effort <effort>] [--provider <name>] [--worker <label>] [--replace <draft-id>] [--request-id <uuid>] <session-id> ("<prompt>"|-|--prompt-file <path>)
+otti session prompt [--worker <label>|--move-to <label>] [--model <id>] [--effort <effort>] [--speed standard|fast] [--daybreak on|off] [--provider <name>] [--delivery queue|steer|force] [--kind <kind>] [--sender <name>] [--group all|this] [--request-id <uuid>] <session-id> ("<prompt>"|-|--prompt-file <path>)
+otti session draft [--model <id>] [--effort <effort>] [--speed standard|fast] [--daybreak on|off] [--provider <name>] [--worker <label>] [--replace <draft-id>] [--request-id <uuid>] <session-id> ("<prompt>"|-|--prompt-file <path>)
 otti session draft --discard <draft-id> <session-id>
 otti session drafts <session-id>
 otti session resume <session-id> --confirm [--group all|this] [--request-id <id>]
@@ -784,9 +784,9 @@ otti session stop <session-id> [--subagents stop|continue] [--parent tell|quiet]
 otti session detach <session-id>
 otti session set-worker <session-id> --worker <label> [--wait|--no-wait]
 otti [-s <session-id>] session requests [--tool-call-id <id>]
-otti -s <session-id> answer-questions [--worker <label>|--move-to <label>] [--model <id>] [--effort <effort>] [--provider <name>] [--group all|this] [--request-id <uuid>] -a1 "<answer>"|- ...
-otti -s <session-id> answer-env-request [--worker <label>|--move-to <label>] [--model <id>] [--effort <effort>] [--provider <name>] [--group all|this] [--request-id <uuid>] [-e KEY=value] [--context <text>|-]
-otti -s <session-id> dismiss-request [--tool-call-id <id>] [--quiet | --note "<text>"|-] [--worker <label>|--move-to <label>] [--model <id>] [--effort <effort>] [--provider <name>] [--group all|this] [--request-id <uuid>]
+otti -s <session-id> answer-questions [--worker <label>|--move-to <label>] [--model <id>] [--effort <effort>] [--speed standard|fast] [--daybreak on|off] [--provider <name>] [--group all|this] [--request-id <uuid>] -a1 "<answer>"|- ...
+otti -s <session-id> answer-env-request [--worker <label>|--move-to <label>] [--model <id>] [--effort <effort>] [--speed standard|fast] [--daybreak on|off] [--provider <name>] [--group all|this] [--request-id <uuid>] [-e KEY=value] [--context <text>|-]
+otti -s <session-id> dismiss-request [--tool-call-id <id>] [--quiet | --note "<text>"|-] [--worker <label>|--move-to <label>] [--model <id>] [--effort <effort>] [--speed standard|fast] [--daybreak on|off] [--provider <name>] [--group all|this] [--request-id <uuid>]
 ```
 
 **`session start`** starts an ordinary agent session on an explicit worker and worktree; it never infers the project,
@@ -841,9 +841,9 @@ that worker.
 - `--sender <name>` adds a display title of at most 200 characters; a longer one is refused before anything is sent. It is
   a label, never an identity: the recipient sees the sending session's verified ID and name. In an agent shell it
   defaults to `OTTI_SESSION_NAME`, shortened to fit.
-- The session keeps its current model and effort. `--model` (with `--effort`, else that model's default) changes them
-  from that message on, and `--effort` alone keeps the model at that effort; omit both in reports and coordination
-  messages to another agent.
+- The session keeps its current model and options. `--model` (with the options you name, else that model's defaults)
+  changes them from that message on, and `--effort`, `--speed` or `--daybreak` without `--model` keeps the model with that
+  option; omit them in reports and coordination messages to another agent.
 - A command that prompts its own session (`"$OTTI_SESSION_ID"`) is how a long command wakes the agent that started it
   once its turn has ended, since a command's exit wakes its agent only while the agent waits.
 
@@ -923,11 +923,11 @@ accepted. When the input was accepted but the status can't be read afterwards, t
   counts like yours: the asking agent and the chat name that agent. A prompt never answers a request.
 - **`dismiss-request`** closes a question or environment request without answering it: the one whose call
   `--tool-call-id` names (`conversation overview` shows each request's `toolCallId`), else the newest open one. The
-  asking agent is told, with your `--note`; `--quiet` tells it nothing and takes no `--note`, `--model`, `--effort`,
-  `--provider`, `--move-to` or `--group`. An MCP server's request is answered only in the chat.
+  asking agent is told, with your `--note`; `--quiet` tells it nothing and takes no `--note`, `--move-to`,
+  `--group` or choice of a model. An MCP server's request is answered only in the chat.
 
 `answer-questions`, `answer-env-request` and `dismiss-request` take `--worker`, `--move-to`, `--model`, `--effort`,
-`--provider`, `--group` and `--request-id` as `session prompt` does.
+`--speed`, `--daybreak`, `--provider`, `--group` and `--request-id` as `session prompt` does.
 
 **Drafts.** `session draft` saves a message in a session as a draft for the user to send, instead of sending it. The
 user sees each draft as a chip above the chat's composer, where they read it, edit it, send it or
@@ -938,8 +938,9 @@ agent's own (`"$OTTI_SESSION_ID"`) included; `session start --draft` makes one t
 - The draft's text is given as a prompt's is (words, `-`, or `--prompt-file`; see **Prompt text** above), and a draft
   saved with otti carries text only: file references in its text work as in a prompt. A draft holds at most 256,000
   characters, and a session at most 50 drafts.
-- `--model`, `--effort` and `--provider` choose the model the message is sent with, as for `session prompt` (an
-  effort alone: the model the session runs on now, at that effort); without them, a new draft names no model.
+- `--model`, `--effort`, `--speed`, `--daybreak` and `--provider` choose the model the message is sent with, as for
+  `session prompt` (an option alone: the model the session runs on now, with it); without them, a new draft names no
+  model.
   `--worker <label>` is the worker it is sent to: sending it to another worker than the session's moves the session
   there, as the chat's worker menu does (unlike `session prompt --worker`, which only checks). Without it, a new
   draft goes to the session's worker.
@@ -948,7 +949,7 @@ agent's own (`"$OTTI_SESSION_ID"`) included; `session start --draft` makes one t
   reason.
 - `--replace <draft-id>` saves a new version of a draft in place of the revision it reads first, so a change made
   meanwhile is refused, never overwritten. The new version keeps the draft's model, worker and files unless
-  `--model`, `--effort`, `--provider` or `--worker` name others. `--discard <draft-id>` withdraws a draft; one that is
+  `--model`, one of its options, `--provider` or `--worker` name others. `--discard <draft-id>` withdraws a draft; one that is
   gone already (sent or discarded) is reported, and nothing changes.
 - An agent replaces or withdraws only the drafts it saved, and only until the user changes one: the user's change makes
   the draft theirs. Any other attempt is refused with the reason.
@@ -959,13 +960,13 @@ agent's own (`"$OTTI_SESSION_ID"`) included; `session start --draft` makes one t
   drafts, with their own credential or an agent's; a teammate reading a shared session never sees them.
 
 **The model a session runs on.** `session status` prints the model, effort and provider the conversation's head runs
-on (`Model:`, `Effort:` and `Provider:` lines; `model` in `--json`): what its next model step uses, and what a resume,
-or a prompt without `--model` and `--effort`, keeps. They are those the latest input on the path to the selected head
-chose (a message's model and effort, `--model` or `--effort` on `session start` or `session prompt`, or a model chosen
-with Resume in the chat), else the default model of the project and branch (the account's, for a workspace chat),
+on (`Model:`, `Effort:` and `Provider:` lines, with `Speed:` and `Daybreak:` when they aren't the default; `model` in
+`--json`): what its next model step uses, and what a resume, or a prompt that names no model or option, keeps. They are
+those the latest input on the path to the selected head chose (a message's model and options, the flags on `session
+start` or `session prompt`, or a model chosen with Resume in the chat), else the default model of the project and branch (the account's, for a workspace chat),
 which the session then follows. A delivered message that changes the model, a Resume that chooses one, or
 `conversation move-head` back to an earlier turn changes them. A queued message that will change them says so on its
-line (`; switches the model to <id> at effort <effort> when delivered`). Nothing is guessed:
+line (`; switches the model to <id> at <effort> effort when delivered`). Nothing is guessed:
 
 - `Model:` says `can't run`, with the reason, when what the head selects can't run (a deleted provider or model, an
   effort the model doesn't take, no provider set up): its next model step is refused.
@@ -1039,13 +1040,18 @@ otti [-s <session-id> | -p <project>] get mcp-servers
 ```
 
 - **`get models`** lists the models your enabled providers offer: each model's ID, provider, the efforts it accepts (its
-  default marked `*`) and what it is for. The model marked `(default)` is the one the project and branch given with `-p`
+  default marked `*`), the options beside them where a model offers any, and what it is for. The model marked `(default)` is the one the project and branch given with `-p`
   and `-b` run on without `--model`, else the account's. Settings → Models enables providers and chooses defaults.
 - `--model <id>` takes an ID that list shows, and `--effort <effort>` one of its efforts: `none`, `minimal`, `low`,
   `medium`, `high`, `xhigh` or `max`. A model ID resolves on the provider `--provider <name>` names (a unique start of
   its name is enough), else on the default provider when it offers the ID, else on the one enabled provider that does;
   otherwise it is refused with the matches, so `--provider` is needed only when two providers offer the same ID. Agents
-  look models up the same way, and their `start_subagent` tool takes the same `model`, `effort` and `provider`.
+  look models up the same way, and their `start_subagent` tool takes the same `model`, options and `provider`.
+- `--speed fast` and `--daybreak on` are for models that list `fast` and `daybreak` under OPTIONS: Codex models, through
+  Otti Connect, as far as OpenAI offers them to the ChatGPT account signed in there. Fast is Codex's Fast mode: faster
+  answers at twice the price. Daybreak refuses less in authorized security work, for accounts OpenAI approved. A session
+  runs at `standard` speed without Daybreak unless you name them, or its prompts did; `--speed standard` and `--daybreak
+  off` turn them off. Naming one for a model that doesn't offer it is refused.
 - **`get skills`** lists the skills a conversation can use, which its agent looks up before a task: the account's
   (`$OTTI_ROOT/skills/<name>/SKILL.md`) and its project branch's (`.agents/skills/<name>/SKILL.md` and
   `.claude/skills/<name>/SKILL.md` in the checkout), project skills first, each with its scope, name, description and

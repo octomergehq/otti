@@ -201,7 +201,7 @@ the approved credential in the configuration file), `clientAuthStatus`, `clientL
   conversations you read.
 - `workspace`: `status()`, `sync({ worker? })`, `reset({ worker?, confirmed: true })`,
   `recoverHydration({ worker, transactionId, confirmed: true })`, `startOperation(input)`, `operation(operationId)`,
-  `sessions.start({ prompt, worker?, model?, effort?, provider?, requestId?, parentSessionId?, draft? })` (a
+  `sessions.start({ prompt, worker?, model?, effort?, speed?, daybreak?, provider?, requestId?, parentSessionId?, draft? })` (a
   conversation in the account workspace).
 - `processes`: `list({ project?, branch?, session?, subagents?, worker? })`,
   `history({ project?, branch?, session?, worker?, limit? })`, `inventory(filters?)`, `historyInventory(filters?)`,
@@ -214,7 +214,7 @@ the approved credential in the configuration file), `clientAuthStatus`, `clientL
 - `claims`: `acquire({ topic, sessionId?, scope?, ttlSeconds?, note?, notify? })`,
   `renew({ topic, generation, sessionId?, scope?, ttlSeconds? })`, `release({ topic, generation, sessionId?, scope? })`,
   `list({ sessionId?, topic?, scope? })`; and `checkouts.path({ sessionId?, projectId, branchName })`.
-- `schedules`: `create(projectRef, { requestId, worker, worktree, prompt, timing, model?, effort?, provider?, parentSessionId? })`,
+- `schedules`: `create(projectRef, { requestId, worker, worktree, prompt, timing, model?, effort?, speed?, daybreak?, provider?, parentSessionId? })`,
   `list({ project?, worker? })`, `remove(scheduleId)`.
 - `models.list({ project?, branch? })`, `skills.list({ session?, project?, branch? })`,
   `mcpServers.list({ session?, project? })`, `gitProviders.listRepositories(provider)`,
@@ -241,17 +241,29 @@ one of the model's efforts; omitted, its default. `provider` (a provider's name)
 providers offer the same model ID. The efforts are `MODEL_EFFORTS` (`none`, `minimal`, `low`, `medium`, `high`,
 `xhigh`, `max`), exported with the `ModelEffort` type, `isModelEffort`, `modelEffortSchema` (zod) and
 `MODEL_EFFORT_LABELS`, also from `@octomerge/api/model-efforts`. `sessions.describe(...)` returns the `model`, `effort`
-and `provider` the session runs on now.
+and `provider` the session runs on now, with its `speed` and `daybreak` when they aren't the default.
+
+Codex, through Otti Connect, offers two more options for the models that OpenAI offers them for on the signed-in
+ChatGPT account:
+
+- `speed: "fast"`, its Fast mode, for a model whose `speeds` list it: faster answers at twice the price. Every model
+  runs at `standard` without it.
+- `daybreak: true`, OpenAI's Daybreak, which refuses less in authorized security work, for a model whose `daybreak` is
+  `choice`. Where it is `always`, OpenAI keeps it on.
+
+Naming one for a model that doesn't offer it is refused (400 `model_option_unavailable`). `MODEL_SPEEDS`,
+`ModelSpeed` and `ModelRunOptions` (`effort`, `speed` and `daybreak`) are exported too.
 
 ### Input to a session
 
-Prompts, answers and dismissals are input to an existing session: without `model` or `effort`, the session keeps its
-current model and effort. A supplied `model` changes the session's model from that input on, and an `effort` alone
-keeps the model at that effort. Omit them for reports from one agent to another. `projects.sessions.start(...)`
+Prompts, answers and dismissals are input to an existing session: without a `model`, `effort`, `speed` or
+`daybreak`, the session keeps its current model and options. A supplied `model` changes the session's model from that
+input on, with the options supplied with it, and an option alone keeps the model with that option (`speed: "standard"`
+and `daybreak: false` turn one off). Omit them for reports from one agent to another. `projects.sessions.start(...)`
 without a `model` runs on the branch's default model.
 
 `sessions.prompt(sessionId, input)` takes `prompt` and `requestId`, and optionally, besides `model`, `effort`,
-`provider` and the worker options below:
+`speed`, `daybreak`, `provider` and the worker options below:
 
 - `delivery`: `steer` (the default: the agent reads it after its next tool result), `queue` (held until the agent's
   turn ends) or `force` (it replaces the agent's current tool round);
@@ -326,8 +338,8 @@ a branch of the project's remote, fetched when the branch is created (`"clean"` 
 itself. Repeat a lost answer (a network error, a 502 or 504, a 503 that doesn't say nothing changed) with the same
 `requestId`: the server continues the same creation and answers its outcome.
 
-`projects.sessions.start(...)` takes `worker`, `prompt`, `requestId`, optionally `model`, `effort`, `provider`,
-`parentSessionId` (a session to notify when the run ends) and `draft` ([below](#drafts)), and either an existing
+`projects.sessions.start(...)` takes `worker`, `prompt`, `requestId`, optionally `model`, `effort`, `speed`,
+`daybreak`, `provider`, `parentSessionId` (a session to notify when the run ends) and `draft` ([below](#drafts)), and either an existing
 `worktree`, or a `newWorktree` with a `source`, a `workingTree` and optionally `wait`. A `newWorktree` start creates its
 branch first, as `projects.branches.create(...)` does (it may answer `202` `queued`), then starts the session. A
 `"clean"` request is refused, rather than carried, when the selected worker is too old for it. Poll
@@ -366,8 +378,8 @@ git in its checkout. While a new worktree is provisioning, `provisioningQueuePos
 where the worker's branch creation stands in its queue and since when; a worker that sends no receipt leaves them out.
 
 `sessions.status(...)` also answers `model` (`OctomergeSessionModel`; older servers omit it): the model, effort and
-provider the conversation's head runs on. Its next model step runs on it, and a resume, or an input without `model`
-and `effort`, keeps it. It is what the latest input on the path that ends at the selected head chose (a message's
+provider the conversation's head runs on. Its next model step runs on it, and a resume, or an input that names no
+model or option, keeps it. `speed` and `daybreak` are there when they aren't the default. It is what the latest input on the path that ends at the selected head chose (a message's
 selection, or a Resume's), else the default model of the project and branch (the account's, for a workspace
 conversation), and it follows the head: a message that changes the model, a Resume that chooses one, or a head moved
 back to an earlier turn changes it.
@@ -382,7 +394,7 @@ back to an earlier turn changes it.
 - `provider` is absent on a teammate's or a published session, whose reader never sees the owner's connections.
 
 A queued input that will change the model carries `model` in `queuedInputs.items[]` (`OctomergeQueuedInputModel`:
-`id`, `effort`, `provider`): what the conversation runs on once that input is delivered. Inputs are delivered in
+`id`, `effort`, `speed?`, `daybreak?`, `provider`): what the conversation runs on once that input is delivered. Inputs are delivered in
 order, each from what the one before it left.
 
 `sessions.detach(id)` detaches a subagent from the session that started it: it becomes a top-level session
@@ -416,12 +428,12 @@ its drafts.
   `createdAt`, `updatedAt`). `author` is the agent session that saved it (`{ kind: "agent", sessionId, sessionName?,
   workerLabel? }`, as its credential names it), or null when the owner wrote it; `editedByOwner` marks an agent's draft
   the owner changed since, which is the owner's from then on.
-- `sessions.saveDraft(sessionId, { id, expectedRevision, message, model?, effort?, provider?, worker? })` answers
+- `sessions.saveDraft(sessionId, { id, expectedRevision, message, model?, effort?, speed?, daybreak?, provider?, worker? })` answers
   `{ session, draft, created }`. With `expectedRevision: null` it creates draft `id` (a UUID of your choosing): a retry
   with the same `id` and content answers the draft it created (`created: false`), and other content under that `id`
   is refused. A number replaces exactly that revision of draft `id`: read the draft first, and a revision that moved
-  meanwhile is refused rather than overwritten. `model`, `effort` and `provider` resolve as for `sessions.prompt(...)`
-  (an `effort` alone: the model the conversation runs on now, at that effort); `worker` is the worker the message is
+  meanwhile is refused rather than overwritten. The model, its options and `provider` resolve as for
+  `sessions.prompt(...)` (an option alone: the model the conversation runs on now, with it); `worker` is the worker the message is
   sent to (sending it to another worker than the conversation's moves the conversation there, as the chat's worker
   menu does), null for the conversation's. What a save leaves out, a new draft doesn't name, and a replacement keeps
   from the draft, its files too. A draft saved with the API carries text only, at most

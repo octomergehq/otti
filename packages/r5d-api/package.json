@@ -178,6 +178,11 @@
       "import": "./dist/mjs/model-efforts.mjs",
       "require": "./dist/cjs/model-efforts.cjs"
     },
+    "./model-options": {
+      "types": "./dist/types/model-options.d.ts",
+      "import": "./dist/mjs/model-options.mjs",
+      "require": "./dist/cjs/model-options.cjs"
+    },
     "./personal-action-lifecycle": {
       "types": "./dist/types/personal-action-lifecycle.d.ts",
       "import": "./dist/mjs/personal-action-lifecycle.mjs",
