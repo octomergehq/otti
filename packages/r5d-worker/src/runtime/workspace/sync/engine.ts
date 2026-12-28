@@ -3299,8 +3299,8 @@ export class WorkspaceSync {
    * caller, is written again from the current snapshot; its stat entries
    * and conflicts are cleared, and a stop it held is dropped. The base and
    * the disk tree then hold the snapshot's version there, except where this
-   * worker does not synchronize (neither holds anything there, so it is
-   * written once it comes into scope). */
+   * worker does not synchronize or could not write (neither holds anything
+   * there, so it is written once it comes into scope, or is tried again). */
   async restoreDirectory(directory: string) {
     await this.exclusive(async () => {
       await this.initialize();
@@ -3339,9 +3339,13 @@ export class WorkspaceSync {
       await this.makeAppliedDurable(applied.touched);
       this.followIgnoreFiles(applied.touched);
       const skipped = applied.skipped.map((skip) => skip.path);
-      const outside = applied.skipped.filter((skip) => skip.reason === "excluded").map((skip) => skip.path);
+      // What this worker doesn't synchronize or could not write (a folder it
+      // could not make on a full disk) was not deleted here: the base has none
+      // of it either, so a cycle brings it.
+      const absent: string[] = [];
+      for (const skip of applied.skipped) if (skip.reason === "excluded" || !(await fs.lstat(path.join(this.options.workspaceRoot, skip.path)).then(() => true, () => false))) absent.push(skip.path);
       const ours = await this.overridden(restored, emptied, skipped);
-      const baseRoot = await this.overridden(await editTree(this.objects, base.root, [[directory, entry]], keep), emptied, outside);
+      const baseRoot = await this.overridden(await editTree(this.objects, base.root, [[directory, entry]], keep), emptied, absent);
       const stop = this.state.stop();
       await this.commit((tx) => {
         tx.setBase({ ...base, root: baseRoot });
