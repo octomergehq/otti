@@ -7,6 +7,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { compareChromeVersions } from "@ricsam/r5d-api/chrome-update";
 
 /** Google Chrome as Google's .deb and .rpm packages install it: the wrapper
  * that starts /opt/google/chrome/chrome with Chrome's own environment (its
@@ -157,17 +158,6 @@ export function chromeStartupHint(messages: string): string | undefined {
   return undefined;
 }
 
-/** Chrome versions in order: a negative number when `left` is older. */
-export function compareChromeVersions(left: string, right: string): number {
-  const a = left.split(".").map(Number),
-    b = right.split(".").map(Number);
-  for (let index = 0; index < Math.max(a.length, b.length); index++) {
-    const difference = (a[index] ?? 0) - (b[index] ?? 0);
-    if (difference) return difference;
-  }
-  return 0;
-}
-
 /** Google's apt repository, the source of the Chrome that the browser's
  * container image installs and of the google-chrome-stable package. */
 const CHROME_APT_PACKAGES = (architecture: string) => `https://dl.google.com/linux/chrome/deb/dists/stable/main/binary-${architecture}/Packages`;
@@ -202,6 +192,11 @@ export function isPackagedChromeStable(chromePath: string): boolean {
     return false;
   }
 }
+
+/** Whether this is the browser's container image, whose Chrome only a newer
+ * image updates: it sets OTTI_BROWSER_CONTAINER=1, and images built before
+ * that name R5D_BROWSER_CONTAINER=1. */
+export const inBrowserContainer = (env: NodeJS.ProcessEnv = process.env) => (env.OTTI_BROWSER_CONTAINER || env.R5D_BROWSER_CONTAINER) === "1";
 
 const DAY_MS = 24 * 60 * 60_000;
 
@@ -249,8 +244,7 @@ export class LinuxChromeFreshness {
 
   private behindMessage(newest: string): string {
     const behind = `Chrome ${this.chromeVersion} is older than the newest Google Chrome stable, ${newest}, and misses its security fixes.`;
-    // The browser's container image sets OTTI_BROWSER_CONTAINER=1; images built before set R5D_BROWSER_CONTAINER=1.
-    if (this.options.inContainer ?? (process.env.OTTI_BROWSER_CONTAINER || process.env.R5D_BROWSER_CONTAINER) === "1")
+    if (this.options.inContainer ?? inBrowserContainer())
       return `${behind} Chrome stays the version this container's image installed: pull the image's tag again (docker pull …; a published image gets the newest Chrome within a day) or rebuild it (docker build --pull …), then recreate the container on the same volume, which keeps its sign-ins and state.`;
     return `${behind} Update the google-chrome-stable package (for example with apt), then quit this Chrome and start r5d-browser again.`;
   }

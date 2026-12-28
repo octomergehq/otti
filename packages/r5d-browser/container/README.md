@@ -37,7 +37,8 @@ itself is described in [the package's README](../README.md).
     choice saved on the volume applies, else updates are on.
   - `OTTI_BROWSER_SCREEN`: Xvfb's screen, `1600x1000x24` by default.
   - `OTTI_TOKEN` or `OTTI_API_KEY`: a credential instead of the sign-in on the volume.
-  - The image sets `OTTI_BROWSER_CONTAINER=1`, so that the client's notices about Chrome updates speak of the image.
+  - The image sets `OTTI_BROWSER_CONTAINER=1`, so that what the client, `otti` and the app say about a Chrome update
+    speaks of the image.
 - **Entry:** tini is PID 1. Without arguments, the entrypoint starts Xvfb on `:99` unless `DISPLAY` names a display,
   then runs `exec otti-browser start --close-browser-on-exit`, so that a stop closes Chrome cleanly. Without
   `OTTI_BASE_URL`, or without a sign-in or credential, it says what is missing and exits with code 78, as the client

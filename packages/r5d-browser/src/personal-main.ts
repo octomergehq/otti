@@ -26,7 +26,7 @@ import { BrowserActionDeadlines, BrowserActionTimeout, browserTimeoutResult, ass
 import { BROWSER_TAKEOVER_CAPABILITY, BROWSER_TAKEOVER_WINDOWS_CAPABILITY } from "@ricsam/r5d-api/browser-takeover-protocol";
 import { startBrowserTakeoverChannel } from "./browser-takeover";
 import { prepareStableChrome, USER_CHROME_DOCK_TIP, type StableChromeSession } from "./chrome-launcher";
-import { LinuxChromeFreshness, sharedMemoryNote } from "./linux-chrome";
+import { inBrowserContainer, LinuxChromeFreshness, sharedMemoryNote } from "./linux-chrome";
 import type { BrowserCliOptions } from "./cli-options";
 import { BrowserKeeper } from "./runtime/keeper";
 import { browserRuntimeExecutor } from "./runtime/browser-executor";
@@ -527,6 +527,8 @@ export async function startPersonalBrowser(
     arch: process.arch,
     version,
     ...(CONTENT_DIGEST ? { contentDigest: CONTENT_DIGEST } : {}),
+    // What updates its Chrome: a newer image, or the machine's package manager.
+    ...(process.platform === "linux" ? { container: inBrowserContainer() } : {}),
     capabilities: BROWSER_HOST_CAPABILITIES,
   };
   const request = async (route: string, body: unknown, pollSignal?: AbortSignal, timeoutMs = 30_000) => {

@@ -314,7 +314,8 @@ don't narrow them. They work the same for people and agents.
   Nothing blocks a worker that was shut down or removed: a service that restarts it whatever its exit code (launchd, a
   container's restart policy) starts it again, and it connects if its sign-in still allows it.
 - **`account browsers list`** shows each browser's connection state, which one is the account's default (and, run by an
-  agent, which one its conversation uses), its version, source revision, update policy, label and host.
+  agent, which one its conversation uses), its version, source revision, update policy, label, host and Chrome. Chrome on
+  Linux doesn't update itself: while a newer one is out, the list says so, and what to do.
   **`account browsers default`** makes a browser the default of chats that haven't chosen one, from their next browser
   action.
 - **`account browsers shutdown`** shuts a connected browser down, as its settings' Shut down does: `otti-browser` stops

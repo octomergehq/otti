@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { R5dctlApiError, R5dctlAccountInstructionsError, type R5dctlClient, type R5dctlAccountEnvironmentEntry, type R5dctlAccountStatus, type R5dctlBrowserSummary, type R5dctlWorkerRemoval, type R5dctlWorkerSummary, type R5dctlWorkspaceIncident, type WorkerNotTakingWorkStatus } from "@ricsam/r5d-api";
+import { chromeUpdate, chromeUpdateSteps, chromeVersion } from "@ricsam/r5d-api/chrome-update";
 import { parseWorkerDescription } from "@ricsam/r5d-api/client-identity";
 import { OTTI_COMMANDS } from "@ricsam/r5d-api/command-names";
 import { CREDENTIAL_SCOPES, describeCredentialScopes, normalizeCredentialScopes, REMOTE_ROLES, type CredentialScope } from "@ricsam/r5d-api/credential-scopes";
@@ -41,7 +42,7 @@ export const ACCOUNT_HELP_ENTRIES = [
   },
   {
     usage: "account browsers list",
-    description: "List every browser with its connection state, which one is the account's default (and, run by an agent, which one its conversation uses), its running version, source revision and update policy, its label and its host.",
+    description: "List every browser with its connection state, which one is the account's default (and, run by an agent, which one its conversation uses), its running version, source revision and update policy, its label, its host and its Chrome. Where a newer Chrome is out that the browser can't take by itself, on Linux, the list says so and what to do.",
   },
   {
     usage: "account browsers default <label-or-id>",
@@ -385,11 +386,20 @@ function metadata(entry: R5dctlAccountEnvironmentEntry): R5dctlAccountEnvironmen
 /** One line of the server's text, without control characters. */
 const plain = (text: string) => text.replace(/[\p{Cc}]+/gu, " ").trim();
 
-/** One tab-separated line per browser, the host it reports last (free text):
- * its role (the account's default; this conversation's, for an agent),
- * liveness, then what it runs, its label and host. A server that
- * predates the identity, or a client that does not report it, shows what is
- * unknown. */
+/** The Chrome update a browser could take; none for one that is away, which may have been updated since. */
+const browserChromeUpdate = (browser: R5dctlBrowserSummary) => (browser.liveness === "disconnected" ? null : chromeUpdate(browser));
+/** What to do about each Chrome that is out of date, after the list. */
+const browserChromeNotes = (browsers: R5dctlBrowserSummary[]) =>
+  browsers
+    .map((browser) => ({ browser, update: browserChromeUpdate(browser) }))
+    .map(({ browser, update }) => (update ? `Chrome on ${browser.label} lacks the security fixes of ${update.newest}. ${chromeUpdateSteps(update)}\n` : ""))
+    .join("");
+
+/** One tab-separated line per browser: its role (the account's default; this
+ * conversation's, for an agent), liveness, then what it runs, its label, the
+ * host it reports (free text) and its Chrome, with the newer one it could
+ * have. A server that predates the identity, or a client that does not report
+ * it, shows what is unknown. */
 function browserLine(browser: R5dctlBrowserSummary): string {
   const identity = browser.identity, policy = identity?.updatePolicy;
   const updates = !policy
@@ -399,6 +409,7 @@ function browserLine(browser: R5dctlBrowserSummary): string {
       }`;
   const role = [browser.default ? "default" : null, browser.current ? "this conversation" : null].filter(Boolean).join(", ") || "-";
   const host = typeof browser.hostInfo?.hostname === "string" ? browser.hostInfo.hostname : null;
+  const chrome = chromeVersion(browser), update = browserChromeUpdate(browser);
   return [
     browser.id,
     role,
@@ -408,6 +419,7 @@ function browserLine(browser: R5dctlBrowserSummary): string {
     updates,
     browser.label,
     host ? JSON.stringify(host) : "-",
+    chrome ? `Chrome ${chrome}${update ? `, update available: ${update.newest}` : ""}` : "Chrome unknown",
   ].join("\t");
 }
 
@@ -1313,7 +1325,7 @@ export async function executeAccountCommand(client: R5dctlClient, command: Accou
     if (command.action === "list") {
       const result = await client.account.browsers.list();
       write(result, result.browsers.length
-        ? `${result.browsers.map(browserLine).join("\n")}\n`
+        ? `${result.browsers.map(browserLine).join("\n")}\n${browserChromeNotes(result.browsers)}`
         : "No browsers registered.\n");
     } else if (command.action === "shutdown" || command.action === "remove") {
       await shutDownOrRemoveBrowser(client, command, json);
