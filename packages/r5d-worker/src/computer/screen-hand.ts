@@ -16,13 +16,14 @@ import { COMPUTER_MAX_PASTE, type ComputerArea, type ComputerNotice, type Comput
 import type { ComputerPoint, ComputerScreen } from "@ricsam/r5d-api/computer";
 import { KEY_CODE, KeyError, MODIFIER_CODES, parseCombination, US_KEYBOARD, type Modifier, type Stroke } from "@ricsam/r5d-api/computer-keys";
 import { TAKEOVER_MODIFIER } from "@ricsam/r5d-api/takeover-protocol";
+import { Characters } from "./characters";
 import { ComputerConnection, ComputerRefusedError, type ComputerDone, type ComputerWork } from "./connection";
 import { deadKeys, NO_DEAD_KEYS } from "./dead-keys";
 import { Finger, type Place, type Touch } from "./finger";
 import { inputTimeout, strokeEvents, type InputEvent } from "./input";
 import { loginInput, type LoginInput } from "./program";
 import { SIMULATOR, simulatorInFront, touchScreen, typesAlike, type TouchScreen } from "./simulator";
-import { PasteUnavailableError, pasteText, pastingParts, typedParts, type TypingPart } from "./typing";
+import { LONG_TEXT, PasteUnavailableError, pasteText, pastingParts, typedParts, type TypingPart } from "./typing";
 import { WindowList, type ScreenWindow } from "./windows";
 
 /** What a program needs between two things a hand does, in milliseconds: a pointer that arrived somewhere before its
@@ -36,6 +37,9 @@ const MAX_SCROLL = 30_000;
 const STROKES_AT_ONCE = 40;
 const EVENTS_AT_ONCE = 100;
 const REPEATS_AT_ONCE = 20;
+/** What the window sends and characters without a key come to an app by different ways, and one may overtake the other: each
+ * waits until the other has had this long to arrive. */
+const ARRIVES_MS = 30;
 /** The most events of one press, with its modifiers. */
 const PRESS_EVENTS = 20;
 const MAX_QUEUED = 400;
@@ -145,6 +149,7 @@ export class ScreenHand {
   private connection: ComputerConnection | null = null;
   private readonly focus: Focus;
   private readonly windows: WindowList;
+  private readonly characters: Characters;
   private queue: Queued[] = [];
   private draining = false;
   /** Settles when all that was queued is done. */
@@ -165,10 +170,14 @@ export class ScreenHand {
   private arrived = 0;
   private pressed = 0;
   private released = 0;
+  /** When the window last sent something, and when a character was last typed without a key. */
+  private sent = 0;
+  private typed = 0;
   private complained = 0;
 
   constructor(private readonly options: ScreenHandOptions) {
     this.windows = new WindowList(options.log);
+    this.characters = new Characters(options.log);
     this.focus = new Focus(options, this.windows);
     this.connect();
   }
@@ -209,6 +218,7 @@ export class ScreenHand {
     clearTimeout(this.rests);
     this.focus.close();
     this.windows.close();
+    this.characters.close();
     this.connection?.end("the user gave the screen back");
   }
 
@@ -429,9 +439,16 @@ export class ScreenHand {
   /** Sends events, of which the points are for the screen as the user sees it. */
   private async send(events: InputEvent[]): Promise<void> {
     if (!events.length) return;
+    await this.arrives(this.typed);
     this.options.sends(events);
     const screen = events.some((event) => event.type === "pointer") ? this.options.screen() : null;
     await this.kvm({ ...(screen ? { screen } : {}), input: events });
+    this.sent = Date.now();
+  }
+  /** Waits until what came the other way, at this time, is there. */
+  private async arrives(since: number): Promise<void> {
+    const rest = since + ARRIVES_MS - Date.now();
+    if (rest > 0) await sleep(rest);
   }
   private kvm(work: ComputerWork): Promise<ComputerDone> {
     // While the connection is made again, what the user does is lost, as on any remote desktop.
@@ -463,7 +480,7 @@ export class ScreenHand {
     for (const part of parts) {
       if (this.closed) return;
       if ("strokes" in part) await this.strokes(part.strokes);
-      else await this.paste(part.paste, login);
+      else if (kind === "paste" || !(await this.typeWithoutKeys(part.paste))) await this.paste(part.paste, login);
     }
   }
   private async pasting(text: string): Promise<{ login: LoginInput; parts: TypingPart[] }> {
@@ -481,7 +498,17 @@ export class ScreenHand {
   private async strokes(strokes: Stroke[]): Promise<void> {
     for (let start = 0; start < strokes.length && !this.closed; start += STROKES_AT_ONCE) await this.send(strokeEvents(strokes.slice(start, start + STROKES_AT_ONCE)));
   }
+  /** Types what no key types as characters without a key, where macOS lets this worker (characters.ts). That is all of it
+   * while an input method is on: it takes the keys for its own, and leaves these characters alone. */
+  private async typeWithoutKeys(text: string): Promise<boolean> {
+    if (/[\n\t]/.test(text) || [...text].length > LONG_TEXT) return false;
+    await this.arrives(this.sent);
+    const typed = await this.characters.type(text);
+    if (typed) this.typed = Date.now();
+    return typed;
+  }
   private async paste(text: string, login: LoginInput): Promise<void> {
+    if (this.closed) return;
     try {
       const goOn = () => {
         if (this.closed) throw new Error("the user gave the screen back");

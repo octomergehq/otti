@@ -14,7 +14,7 @@ import { beginPaste, type LoginInput } from "./program";
 import { simulatorInFront } from "./simulator";
 
 /** Text longer than this is pasted: a key takes 22 ms. */
-const LONG_TEXT = 200;
+export const LONG_TEXT = 200;
 /** Parts of a short text that are pasted one by one, with the tabs and newlines between them pressed. */
 const PASTED_PARTS = 10;
 /** A program reads the clipboard in its own time after cmd+v. What was there comes back once the screen changed, for
@@ -65,7 +65,8 @@ export function typingParts(text: string, login: LoginInput): TypingPart[] {
  * the word beside it. Such words that follow each other are one paste.
  *
  * A password field of macOS drops an accent that comes by a key of its own, and takes the bare letter without a sign:
- * another password. So there dead keys are left alone. */
+ * another password. So there dead keys are left alone. What is to be pasted, characters without a key type where they can
+ * (characters.ts). */
 export function typedParts(text: string, login: LoginInput, dead: DeadKeys): TypingPart[] {
   if (login.secure || [...text].length > LONG_TEXT) return typingParts(text, login);
   const words = text.split(/([\n\t]+| +)/).filter(Boolean).map((word) => ({ word, strokes: strokesOf(word, login, dead) }));

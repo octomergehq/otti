@@ -294,9 +294,13 @@ an unmount.
 
 What the VM's keyboard has no key for is pasted. When someone has taken the screen over in the web app and types, letters
 with accents come by their dead keys instead, which the worker reads from macOS once for each keyboard layout
-([`dead-keys.ts`](src/computer/dead-keys.ts)). The iOS Simulator's devices have clipboards of their own, which get the
-Mac's contents a moment later. So while the Simulator is in front, a paste first waits until its `simctl` shows the text on
-them ([`simulator.ts`](src/computer/simulator.ts)).
+([`dead-keys.ts`](src/computer/dead-keys.ts)), and what no key types as characters without a key
+([`characters.ts`](src/computer/characters.ts)). Those need the Accessibility permission, System & App Protection Override
+on macOS 27, for the app the worker runs in, such as Terminal. The worker never asks for it, and pastes where it is missing.
+
+The iOS Simulator's devices have clipboards of their own, which get the Mac's contents a moment later. So while the
+Simulator is in front, a paste first waits until its `simctl` shows the text on them
+([`simulator.ts`](src/computer/simulator.ts)).
 
 An iPhone or iPad in the Simulator takes no wheel, which is how someone who has taken the screen over in the web app
 scrolls. Over its screen the worker turns the wheel into a finger ([`finger.ts`](src/computer/finger.ts)). Where that

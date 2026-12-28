@@ -1,21 +1,15 @@
 /**
  * The windows on a Mac's screen: which one takes what is typed, and what lies
  * under the pointer. macOS tells their places and owners to any program
- * (`CGWindowListCopyWindowInfo`); only their titles need a permission.
- *
- * /usr/bin/osascript asks for them, one process for as long as the user has the
- * screen: it answers in about 5 ms, where starting one takes 80.
+ * (`CGWindowListCopyWindowInfo`), in about 5 ms; only their titles need a
+ * permission.
  */
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { createInterface } from "node:readline";
 import { z } from "zod";
 import type { ComputerPoint, ComputerScreen } from "@ricsam/r5d-api/computer";
 import type { ComputerArea } from "@ricsam/r5d-api/computer-takeover-protocol";
-import { hostEnvironment } from "../runtime/host-environment";
+import { MacScript } from "./mac-script";
 
 const ANSWER_TIMEOUT_MS = 3_000;
-/** After it failed it is asked again no sooner than this. */
-const AGAIN_MS = 30_000;
 
 /**
  * Answers each line of its input with a line of JSON: the app in front, by its process, the size of the display in
@@ -114,73 +108,18 @@ export class Windows {
 
 /** Asks for the windows for as long as it isn't closed. */
 export class WindowList {
-  private child: ChildProcessWithoutNullStreams | null = null;
-  private answer: ((line: string | null) => void) | null = null;
-  /** Questions wait for the one before them. */
-  private tail: Promise<unknown> = Promise.resolve();
-  private failedAt = Number.NEGATIVE_INFINITY;
-  private complained = false;
-  private closed = process.platform !== "darwin";
+  private readonly script: MacScript<z.infer<typeof Listed>>;
 
-  constructor(private readonly log: (line: string) => void) {}
+  constructor(log: (line: string) => void) {
+    this.script = new MacScript(LIST_WINDOWS, Listed, ANSWER_TIMEOUT_MS, (why) => log(`computer: macOS didn't say where the windows are: ${why}`));
+  }
 
   /** The windows on the screen now; null when they can't be told. */
-  now(screen: ComputerScreen): Promise<Windows | null> {
-    const windows = this.tail.then(async () => {
-      if (this.closed || Date.now() - this.failedAt < AGAIN_MS) return null;
-      try {
-        const list = Listed.parse(JSON.parse(await this.ask()));
-        return new Windows(list, screen.width / list.display.width, screen);
-      } catch (error) {
-        if (this.closed) return null;
-        this.failedAt = Date.now();
-        this.end();
-        if (!this.complained) this.log(`computer: macOS didn't say where the windows are: ${error instanceof Error ? error.message.slice(0, 300) : String(error)}`);
-        this.complained = true;
-        return null;
-      }
-    });
-    this.tail = windows;
-    return windows;
+  async now(screen: ComputerScreen): Promise<Windows | null> {
+    const list = await this.script.ask();
+    return list && new Windows(list, screen.width / list.display.width, screen);
   }
   close(): void {
-    this.closed = true;
-    this.end();
-  }
-
-  private ask(): Promise<string> {
-    const child = (this.child ??= this.start());
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`no answer within ${ANSWER_TIMEOUT_MS / 1000} s`)), ANSWER_TIMEOUT_MS);
-      this.answer = (line) => {
-        clearTimeout(timer);
-        this.answer = null;
-        if (line === null) reject(new Error("the program that lists them ended"));
-        else resolve(line);
-      };
-      child.stdin.write("\n");
-    });
-  }
-  private start(): ChildProcessWithoutNullStreams {
-    const child = spawn("/usr/bin/osascript", ["-l", "JavaScript", "-e", LIST_WINDOWS], { stdio: ["pipe", "pipe", "pipe"], env: hostEnvironment() });
-    const ended = () => {
-      if (this.child !== child) return;
-      this.child = null;
-      this.answer?.(null);
-    };
-    child.once("error", ended);
-    child.once("close", ended);
-    child.stdin.on("error", () => undefined);
-    child.stderr.resume();
-    createInterface({ input: child.stdout }).on("line", (line) => {
-      if (this.child === child) this.answer?.(line);
-    });
-    return child;
-  }
-  private end(): void {
-    const child = this.child;
-    this.child = null;
-    this.answer?.(null);
-    child?.kill("SIGKILL");
+    this.script.close();
   }
 }
