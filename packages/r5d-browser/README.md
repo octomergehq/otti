@@ -344,6 +344,12 @@ Playwright's mouse and keyboard. A `configuration.viewport` lays the tab out at 
 override that `set_viewport` holds, and gives the tab its own size back 15 seconds after the takeover ends. Nothing of
 a takeover is written to the receipt ledger or a file.
 
+A client that also announces `browser-takeover-windows.v1` shows the windows that the tab opens, such as a sign-in's
+pop-up, in the same stream, when the server's `start` carries `windows`: a new window as soon as it has a page, and when
+it closes, the one shown before it. Only windows that the tab opened, or that those opened in turn, ever show: Chrome's
+`openerId` says so. The stream's state then lists them, each picture's header names its window, and input names the
+window whose picture you saw.
+
 ### Isolated sessions
 
 A client that announces `browser-sessions.v1` runs isolated browser sessions: one Chrome per named session, each with

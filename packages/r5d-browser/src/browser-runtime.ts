@@ -392,6 +392,10 @@ export type TabInfo = {
   browserSession?: { id: string; name: string };
 };
 
+/** A tab as Chrome's browser process describes it. `openerId` is the target of the tab that opened it: a script, a frame or
+ * a link of its page. It is absent once that tab closed, and for a tab nothing in a page opened. */
+export type OpenTarget = { targetId: string; title: string; url: string; openerId?: string };
+
 /** A tab named in an unresponsive-tab result or a timeout. */
 export type UnresponsiveTab = { tabId: string; url: string; title?: string };
 
@@ -1787,6 +1791,55 @@ export class BrowserRuntime {
   takeoverPage(tabId: string): { page: Page; context: BrowserContext } | null {
     const page = this.pages.get(tabId);
     return page && !page.isClosed() ? { page, context: this.context } : null;
+  }
+
+  /** The target of an open tab that automation has, for a takeover to follow the windows it opens. */
+  targetOfTab(tabId: string): string | undefined {
+    const page = this.pages.get(tabId);
+    return page && !page.isClosed() ? this.targetIds.get(page) : undefined;
+  }
+  /** The tab of a target, once automation has its page: from then on a takeover can show it. */
+  tabOfTarget(targetId: string): string | undefined {
+    const page = this.targetPages.get(targetId);
+    return page && !page.isClosed() ? this.tabIds.get(page) : undefined;
+  }
+
+  /** Hears of every tab of this Chrome as it opens, changes its address or
+   * title and closes, from the browser process: at once, also of one whose
+   * first page hasn't arrived, which Playwright reports only then. The tabs
+   * that are open come first, before this resolves. Returns what ends it. */
+  async watchTabs(listener: { seen(target: OpenTarget): void; gone(targetId: string): void }): Promise<() => void> {
+    const browser = this.context.browser();
+    if (!browser) throw new Error("This browser connection has no browser-level session.");
+    // A session of its own: what it turns on ends with it, and no other listener hears of it.
+    const cdp = await browser.newBrowserCDPSession();
+    const seen = ({ targetInfo }: { targetInfo: OpenTarget & { type: string; subtype?: string } }) => {
+      if (targetInfo.type === "page" && targetInfo.subtype !== "prerender") listener.seen(targetInfo);
+    };
+    cdp.on("Target.targetCreated", seen);
+    cdp.on("Target.targetInfoChanged", seen);
+    cdp.on("Target.targetDestroyed", ({ targetId }) => listener.gone(targetId));
+    const end = () => {
+      try {
+        void cdp.detach().catch(() => undefined);
+      } catch {
+        // The connection to Chrome ended, and with it what this listened to.
+      }
+    };
+    try {
+      await cdp.send("Target.setDiscoverTargets", { discover: true });
+    } catch (error) {
+      end();
+      throw error;
+    }
+    return end;
+  }
+
+  /** Closes a window at the user's request in a takeover, as its own close
+   * button does: a page that asks before it is left shows its dialog first. */
+  async closeWindow(tabId: string): Promise<void> {
+    const page = this.pages.get(tabId);
+    if (page && !page.isClosed()) await page.close({ runBeforeUnload: true });
   }
 
   /** The tab around a takeover's picture: its title and address from the

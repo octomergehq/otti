@@ -5,6 +5,11 @@
  * carries every tab taken over. A tab streams only while a viewer has it open:
  * nothing is captured otherwise.
  *
+ * A viewer's takeover is a `TakeoverStream`. It has the tab, and the windows
+ * the tab opens (takeover-windows.ts), such as a sign-in's pop-up. One of them
+ * is in the picture at a time, each a `TakenTab`: a new window as soon as it
+ * has a page, and when it closes, the one before it.
+ *
  * Pictures come from Chrome's screencast, which sends one when the page
  * repaints. Chrome paints no tab it does not show (a minimized window, a tab
  * behind another in its window), so such a tab is captured instead: a
@@ -26,6 +31,7 @@ import { TAKEOVER_MAX_FRAME_BYTES, TAKEOVER_MODIFIER, TAKEOVER_STALL_MS, Takeove
 import {
   BROWSER_TAKEOVER_CAPABILITY,
   ServerToBrowserTakeoverFrame,
+  BROWSER_TAKEOVER_WINDOWS_CAPABILITY,
   TAKEOVER_MAX_STREAMS,
   type BrowserToServerTakeoverFrame,
   type TakeoverConfiguration,
@@ -34,6 +40,7 @@ import {
   type TakeoverViewport,
 } from "@ricsam/r5d-api/browser-takeover-protocol";
 import { BROWSER_COMMAND, BROWSER_LOG } from "./log-prefix";
+import { OpenedWindows } from "./takeover-windows";
 
 export type BrowserTakeoverOptions = {
   /** ws(s) URL of this browser's stream endpoint, instance included. */
@@ -58,6 +65,10 @@ const CAPTURE_IDLE_MS = 700;
 const INPUT_TIMEOUT_MS = 5_000;
 const MAX_QUEUED_INPUT = 200;
 const STATE_INTERVAL_MS = 1_000;
+/** How long a takeover waits to hear which windows are open before it starts without them. */
+const WINDOWS_WAIT_MS = 2_000;
+/** What a window does this soon after a click or a key is taken for the page's answer to it. */
+const ANSWERS_WITHIN_MS = 2_000;
 /** A click or key press is checked this long after the last one: the page has it by then. */
 const DELIVERY_CHECK_MS = 400;
 /** Presses that never reached the page before the viewer hears that Chrome holds the tab's input. */
@@ -71,6 +82,7 @@ const VIEWPORT_LINGER_MS = 15_000;
 const VIEWPORT_RETURN_MS = 15_000;
 const VIEWPORT_RETURN_ON_STOP_MS = 1_000;
 const GONE = "This tab is gone: it was closed, or Chrome restarted and gave its tabs new IDs.";
+const TAKEN_ELSEWHERE = "You took this tab over in another window.";
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 /** A DevTools call nothing waits for. Once a browser session ends, its fenced
@@ -144,6 +156,8 @@ type StreamLink = {
   text(frame: BrowserToServerTakeoverFrame): void;
   binary(bytes: Uint8Array): boolean;
   ended(stream: TakeoverStream): void;
+  /** The stream shows this tab from now on: no other one does. */
+  shows(stream: TakeoverStream, tabId: string): void;
   /** The stream ended with the tab laid out at `viewport`: give it back later. */
   linger(tabId: string, runtime: BrowserRuntime, viewport: TakeoverViewport): void;
   /** The viewport a lingering takeover of this tab left, for a new stream of it. */
@@ -153,8 +167,19 @@ type StreamLink = {
 
 type ScreencastFrame = { data: string; sessionId: number; metadata: { deviceWidth: number; deviceHeight: number } };
 
-/** One tab taken over by one viewer. */
-class TakeoverStream {
+/** What a taken-over tab needs of its stream. */
+type TabHost = Pick<StreamLink, "linger" | "reclaim" | "log"> & {
+  /** The stream's, across its windows. */
+  flow: TakeoverFlow;
+  picture(tab: TakenTab, size: { width: number; height: number }, image: Uint8Array): boolean;
+  /** Its state was read, or changed. */
+  told(tab: TakenTab): void;
+  /** It ended by itself: it closed, its Chrome reconnected, or it could not stream. */
+  ended(tab: TakenTab, code: string, text: string): void;
+};
+
+/** One tab of a takeover: its pictures while it is shown, the viewer's input, and what the viewer shows around it. */
+class TakenTab {
   private chrome?: SessionChrome;
   private runtime?: BrowserRuntime;
   private page?: Page;
@@ -178,11 +203,12 @@ class TakeoverStream {
   private lastScreencastAt = 0;
   private firstFrameTimer?: ReturnType<typeof setTimeout>;
   private stallTimer?: ReturnType<typeof setTimeout>;
-  private readonly flow = new TakeoverFlow();
   /** The newest screencast picture waiting for the viewer, and every picture Chrome waits to have acknowledged. */
   private held: { data: string; width: number; height: number; acks: number[] } | null = null;
   private queue: TakeoverInput[] = [];
   private draining = false;
+  /** Lets go of everything held once what is queued is done. */
+  private releases = false;
   /** Modifier keys, mouse buttons and keys this stream holds down in the page. */
   private modifiers = 0;
   private readonly buttons = new Set<"left" | "middle" | "right">();
@@ -210,14 +236,14 @@ class TakeoverStream {
   private registered = false;
   private stateTimer?: ReturnType<typeof setInterval>;
   private stating = false;
-  private lastState = "";
   private readonly closed = () => this.fail("browser_tab_closed", "The tab was closed.");
 
   constructor(
-    readonly streamId: string,
     readonly tabId: string,
-    private readonly link: StreamLink,
+    private readonly host: TabHost,
     private readonly chromeOfTab: (tabId: string) => SessionChrome | undefined,
+    /** Its state as last read; null until then. */
+    public current: TakeoverTabState | null = null,
   ) {}
 
   async start(configuration: TakeoverConfiguration): Promise<void> {
@@ -244,6 +270,8 @@ class TakeoverStream {
       cdp.on("Page.screencastVisibilityChanged", ({ visible }: { visible: boolean }) => {
         if (!visible) this.startCapturing();
       });
+      // A page that has just come up may have put the caret into a field itself, as a sign-in does.
+      cdp.on("Page.loadEventFired", () => this.scheduleEditableCheck(150));
       // While r5d holds an HTTP sign-in of the tab, Chrome holds what
       // DevTools sends the page until its navigation goes on: the stream
       // starts at once, so that the viewer can answer the sign-in, and its
@@ -252,7 +280,7 @@ class TakeoverStream {
       // A modal dialog can delay Page.enable; the stream does not wait for it.
       const enabled = withTimeout(cdp.send("Page.enable"), 2_000).catch(() => undefined);
       if (!signIn) await enabled;
-      this.applied = this.link.reclaim(this.tabId, this.runtime);
+      this.applied = this.host.reclaim(this.tabId, this.runtime);
       // The newest settings: the viewer may have changed them while this started.
       const newest = this.configuration ?? configuration;
       this.configuration = undefined;
@@ -261,8 +289,8 @@ class TakeoverStream {
       else await applying;
       const state = await this.state();
       if (!state || this.stopped) return;
-      this.lastState = JSON.stringify(state);
-      this.link.text({ type: "started", streamId: this.streamId, state });
+      this.current = state;
+      this.host.told(this);
       this.stateTimer = setInterval(() => void this.reportState(), STATE_INTERVAL_MS);
       this.scheduleEditableCheck(0);
       // The counts later presses are checked against.
@@ -275,7 +303,7 @@ class TakeoverStream {
   /** A change of the viewer's settings; one that comes while the stream starts applies after it. */
   configure(configuration: TakeoverConfiguration): void {
     if (this.stopped) return;
-    void this.serially(() => this.apply(configuration)).catch((error) => this.link.log(`A takeover could not apply the viewer's settings: ${message(error)}`));
+    void this.serially(() => this.apply(configuration)).catch((error) => this.host.log(`A takeover could not apply the viewer's settings: ${message(error)}`));
   }
 
   private serially(step: () => Promise<void>): Promise<void> {
@@ -305,7 +333,7 @@ class TakeoverStream {
         // The picture keeps the tab's own size. An override that did take is
         // still given back when the takeover ends.
         if (next.viewport) this.applied = next.viewport;
-        this.link.log(`A takeover could not lay the tab out at the viewer's size: ${message(error)}`);
+        this.host.log(`A takeover could not lay the tab out at the viewer's size: ${message(error)}`);
       }
     }
     if (
@@ -358,7 +386,7 @@ class TakeoverStream {
   private flush(): void {
     const held = this.held;
     if (!held || this.stopped || this.paused) return;
-    if (!this.flow.open()) return this.scheduleStallCheck();
+    if (!this.host.flow.open()) return this.scheduleStallCheck();
     this.held = null;
     this.sendImage(held.data, held.width, held.height);
     this.ackChrome(held.acks);
@@ -391,13 +419,11 @@ class TakeoverStream {
       void this.serially(() => this.restartScreencast()).catch(() => undefined);
       return false;
     }
-    if (!this.link.binary(encodeTakeoverFrame({ streamId: this.streamId, frame: this.flow.next, width, height }, image))) return false;
-    this.flow.advance();
-    return true;
+    return this.host.picture(this, { width, height }, image);
   }
 
-  ack(frame: number): void {
-    this.flow.acknowledge(frame);
+  /** The viewer is ready for another picture. */
+  acknowledged(): void {
     this.flush();
     this.wakeCapture?.();
   }
@@ -417,7 +443,7 @@ class TakeoverStream {
 
   private async captureLoop(): Promise<void> {
     while (this.capturing && !this.stopped && !this.paused) {
-      if (this.flow.open()) {
+      if (this.host.flow.open()) {
         const shot = await this.capture().catch(() => null);
         if (!this.capturing || this.stopped || this.paused) break;
         const hash = shot ? createHash("sha1").update(shot.data).digest("hex") : "";
@@ -480,6 +506,14 @@ class TakeoverStream {
     void this.serially(() => this.restartScreencast()).catch(() => undefined);
   }
 
+  /** Another window is in the picture now. What was sent to this one is still done, and then it lets go of what it
+   * holds: the release of a button that opened the other window goes there. */
+  hide(): void {
+    this.pause();
+    this.releases = true;
+    if (!this.draining) void this.drain();
+  }
+
   input(event: TakeoverInput): void {
     if (this.stopped || !this.page) return;
     // Pointer moves and wheel turns queued behind a slow page coalesce.
@@ -512,9 +546,13 @@ class TakeoverStream {
         }
         this.afterInput(event);
       }
+      if (this.releases) await this.releaseInput();
+      this.releases = false;
     } finally {
       this.draining = false;
     }
+    // Input that came while everything was let go of.
+    if (this.queue.length && !this.stopped) void this.drain();
   }
 
   private async dispatch(event: TakeoverInput): Promise<void> {
@@ -548,7 +586,8 @@ class TakeoverStream {
         await page.mouse.down({ button, clickCount });
         return this.notePress({ x: event.x, y: event.y });
       }
-      this.buttons.delete(button);
+      // One that this tab doesn't hold went down in another window.
+      if (!this.buttons.delete(button)) return;
       return await page.mouse.up({ button, clickCount });
     }
     if (event.type === "up") {
@@ -658,7 +697,7 @@ class TakeoverStream {
     if (!blocked) this.missedPresses = 0;
     if (blocked === this.blocked) return;
     this.blocked = blocked;
-    this.link.log(
+    this.host.log(
       blocked
         ? "A takeover's clicks and keys no longer reach the page: Chrome may show a dialog of its own over the tab."
         : "A takeover's clicks and keys reach the page again.",
@@ -687,7 +726,7 @@ class TakeoverStream {
       10_000,
     ).catch(() => undefined);
     if ((answered as { code?: unknown } | undefined)?.code === "browser_http_auth_unavailable")
-      this.link.log(`A takeover's HTTP sign-in was not sent: Playwright's protocol logging (the DEBUG environment variable) would print the password. Restart ${BROWSER_COMMAND} without DEBUG.`);
+      this.host.log(`A takeover's HTTP sign-in was not sent: Playwright's protocol logging (the DEBUG environment variable) would print the password. Restart ${BROWSER_COMMAND} without DEBUG.`);
     await this.reportState();
     this.scheduleEditableCheck(150);
   }
@@ -743,17 +782,15 @@ class TakeoverStream {
     try {
       const state = await this.state();
       if (!state || this.stopped) return;
-      const json = JSON.stringify(state);
-      if (json === this.lastState) return;
-      this.lastState = json;
-      this.link.text({ type: "state", streamId: this.streamId, state });
+      this.current = state;
+      this.host.told(this);
     } finally {
       this.stating = false;
     }
   }
 
-  /** Ends the stream. `notify` tells the server, for an end the browser decided. */
-  stop(reason: string, notify = false, text = ""): void {
+  /** Ends it: the tab gets its own size back, and nothing stays pressed in it. */
+  stop(): void {
     if (this.stopped) return;
     this.stopped = true;
     clearInterval(this.stateTimer);
@@ -776,17 +813,204 @@ class TakeoverStream {
     } catch {
       /* A replaced connection's page: its listeners went with it. */
     }
-    if (this.applied && this.runtime) this.link.linger(this.tabId, this.runtime, this.applied);
+    if (this.applied && this.runtime) this.host.linger(this.tabId, this.runtime, this.applied);
     if (this.registered) {
       this.registered = false;
       this.runtime?.takeoverEnded(this.tabId);
     }
-    if (notify) this.link.text({ type: "stopped", streamId: this.streamId, code: reason, message: text.slice(0, 1_000) });
-    this.link.ended(this);
   }
 
   private fail(code: string, text: string): void {
-    this.stop(code, true, text);
+    if (this.stopped) return;
+    this.stop();
+    this.host.ended(this, code, text);
+  }
+}
+
+/** A window that opened a moment ago, before its state is read. */
+const opening = ({ title, url }: { title: string; url: string }): TakeoverTabState => ({ title, url, dialog: null, passkey: null, httpAuth: null, editable: false, blocked: false });
+
+/**
+ * What one viewer has taken over: a tab, and for a viewer that shows them
+ * (`windows`) the windows it opens. One of them is in the picture and gets the
+ * viewer's input. The others stay as they are, at the viewer's size too, and
+ * send no pictures.
+ */
+class TakeoverStream {
+  private readonly flow = new TakeoverFlow();
+  private readonly host: TabHost;
+  /** The tabs that have been in the picture and are open. */
+  private readonly taken = new Map<string, TakenTab>();
+  private shown?: TakenTab;
+  /** The tabs that were shown, the last one last: where the picture goes when one closes. The tab itself comes first,
+   * also for a viewer that comes back to one of its windows. */
+  private order: string[];
+  /** Tabs that ended when they were to be shown: the picture doesn't go there again by itself. */
+  private readonly failed = new Set<string>();
+  private windows?: OpenedWindows;
+  private configuration!: TakeoverConfiguration;
+  private pressedAt = 0;
+  private paused = false;
+  private stopped = false;
+  private started = false;
+  private lastState = "";
+
+  constructor(
+    readonly streamId: string,
+    readonly tabId: string,
+    private readonly link: StreamLink,
+    private readonly chromeOfTab: (tabId: string) => SessionChrome | undefined,
+    /** The viewer shows the windows the tab opens, and showed this one before; null: only the tab, as ever. */
+    private readonly follows: { shown: string | null } | null,
+  ) {
+    this.order = [tabId];
+    this.host = {
+      flow: this.flow,
+      linger: link.linger,
+      reclaim: link.reclaim,
+      log: link.log,
+      picture: (tab, size, image) => {
+        if (tab !== this.shown) return false;
+        const header = { streamId, frame: this.flow.next, ...size, ...(follows ? { window: tab.tabId } : {}) };
+        if (!link.binary(encodeTakeoverFrame(header, image))) return false;
+        this.flow.advance();
+        return true;
+      },
+      told: () => this.report(),
+      ended: (tab, code, text) => this.ended(tab, code, text),
+    };
+  }
+
+  get shownTabId(): string | undefined {
+    return this.shown?.tabId;
+  }
+
+  async start(configuration: TakeoverConfiguration): Promise<void> {
+    this.configuration = configuration;
+    if (this.follows) await this.follow().catch((error) => this.link.log(`A takeover starts without knowing the windows its tab opened: ${message(error)}`));
+    if (this.stopped) return;
+    const before = this.follows?.shown;
+    this.show(before && before !== this.tabId && this.windows?.adopt(before) ? before : this.tabId);
+  }
+
+  /** Finds the windows the tab has opened, and hears of those that it opens from now on. */
+  private async follow(): Promise<void> {
+    const runtime = this.chromeOfTab(this.tabId)?.runtime, target = runtime?.targetOfTab(this.tabId);
+    if (!runtime || !target) return;
+    const windows = new OpenedWindows(runtime, this.tabId, target, {
+      opened: (tabId) => this.show(tabId),
+      went: (tabId) => {
+        if (Date.now() - this.pressedAt < ANSWERS_WITHIN_MS) this.show(tabId);
+      },
+      changed: () => this.report(),
+    });
+    this.windows = windows;
+    await withTimeout(windows.start(), WINDOWS_WAIT_MS);
+  }
+
+  private show(tabId: string): void {
+    if (this.stopped || this.shown?.tabId === tabId) return;
+    this.link.shows(this, tabId);
+    this.shown?.hide();
+    this.order = [...this.order.filter((id) => id !== tabId), tabId];
+    const known = this.taken.get(tabId);
+    const window = this.windows?.list(tabId).find((entry) => entry.tabId === tabId);
+    const tab = known ?? new TakenTab(tabId, this.host, this.chromeOfTab, tabId !== this.tabId && window ? opening(window) : null);
+    this.shown = tab;
+    if (known) {
+      tab.configure(this.configuration);
+      if (!this.paused) tab.resume();
+    } else {
+      this.taken.set(tabId, tab);
+      if (this.paused) tab.pause();
+      void tab.start(this.configuration);
+    }
+    this.report();
+  }
+
+  /** The tab in the picture, or one behind it, ended by itself. */
+  private ended(tab: TakenTab, code: string, text: string): void {
+    if (this.stopped) return;
+    this.taken.delete(tab.tabId);
+    // Everything on a connection to Chrome ends with it.
+    if (code === "browser_reconnected") return this.stop(code, text);
+    if (tab !== this.shown) return this.report();
+    this.failed.add(tab.tabId);
+    const open = this.windows?.list(tab.tabId).map(({ tabId }) => tabId).filter((tabId) => !this.failed.has(tabId)) ?? [];
+    const next = this.order.filter((tabId) => open.includes(tabId)).at(-1) ?? open.at(-1);
+    if (!next) return this.stop(code, text);
+    this.shown = undefined;
+    this.show(next);
+  }
+
+  /** Tells the viewer what is shown, once it is known and whenever it changed. */
+  private report(): void {
+    const { shown, windows } = this, state = shown?.current;
+    if (this.stopped || !shown || !state) return;
+    // Chrome says of a window it lists when it goes elsewhere, not when its title changes: those shown once are read.
+    const open = windows?.list(shown.tabId).map((window) => {
+      const read = this.taken.get(window.tabId)?.current;
+      return read ? { ...window, title: read.title.slice(0, 300), url: read.url.slice(0, 2_000) } : window;
+    });
+    // A dialog, or a site's sign-in, holds up every page of its site: one of a window behind is told all the same.
+    const behind = [...this.taken.values()].flatMap(({ current }) => (current && current !== state ? [current] : []));
+    const told: TakeoverTabState = {
+      ...state,
+      dialog: state.dialog ?? behind.find(({ dialog }) => dialog)?.dialog ?? null,
+      httpAuth: state.httpAuth ?? behind.find(({ httpAuth }) => httpAuth)?.httpAuth ?? null,
+      ...(windows && open ? { windows: { shown: shown.tabId, open, opening: windows.opening } } : {}),
+    };
+    const json = JSON.stringify(told);
+    if (json === this.lastState) return;
+    this.lastState = json;
+    this.link.text({ type: this.started ? "state" : "started", streamId: this.streamId, state: told });
+    this.started = true;
+  }
+
+  configure(configuration: TakeoverConfiguration): void {
+    this.configuration = configuration;
+    this.shown?.configure(configuration);
+  }
+  pause(): void {
+    this.paused = true;
+    this.shown?.pause();
+  }
+  resume(): void {
+    this.paused = false;
+    this.shown?.resume();
+  }
+  ack(frame: number): void {
+    this.flow.acknowledge(frame);
+    this.shown?.acknowledged();
+  }
+  /** `window`: the one the user saw. By the time their click arrives, another may be shown. */
+  input(event: TakeoverInput, window?: string): void {
+    if ((event.kind === "mouse" || event.kind === "key") && event.type !== "move") this.pressedAt = Date.now();
+    (window === undefined ? this.shown : this.taken.get(window))?.input(event);
+  }
+  dialog(answer: Parameters<TakenTab["dialog"]>[0]): void {
+    const { dialogId } = answer;
+    const asks = [...this.taken.values()].find(({ current }) => [current?.dialog, current?.passkey, current?.httpAuth].some((open) => open?.dialogId === dialogId));
+    void (asks ?? this.shown)?.dialog(answer);
+  }
+  /** The user chose a window, or closes one. The tab itself stays: an agent may need it. */
+  window(tabId: string, action: "show" | "close"): void {
+    if (!this.windows?.has(tabId)) return;
+    if (action === "show") {
+      this.failed.delete(tabId);
+      return this.show(tabId);
+    }
+    if (tabId !== this.tabId) void this.chromeOfTab(tabId)?.runtime.closeWindow(tabId).catch((error) => this.link.log(`A takeover could not close a window: ${message(error)}`));
+  }
+
+  /** Ends the stream. `text` tells the viewer, for an end the browser decided. */
+  stop(reason: string, text?: string): void {
+    if (this.stopped) return;
+    this.stopped = true;
+    this.windows?.stop();
+    for (const tab of this.taken.values()) tab.stop();
+    if (text !== undefined) this.link.text({ type: "stopped", streamId: this.streamId, code: reason, message: text.slice(0, 1_000) });
+    this.link.ended(this);
   }
 }
 
@@ -807,7 +1031,7 @@ export function startBrowserTakeoverChannel(options: BrowserTakeoverOptions) {
     url: options.url,
     credential: options.credential,
     version: options.version,
-    capabilities: [BROWSER_TAKEOVER_CAPABILITY],
+    capabilities: [BROWSER_TAKEOVER_CAPABILITY, BROWSER_TAKEOVER_WINDOWS_CAPABILITY],
     handle,
     // The viewers' sockets ended with this one: so do their streams.
     lost() {
@@ -824,6 +1048,10 @@ export function startBrowserTakeoverChannel(options: BrowserTakeoverOptions) {
     binary: (bytes) => channel.binary(bytes),
     ended(stream) {
       if (streams.get(stream.streamId) === stream) streams.delete(stream.streamId);
+    },
+    shows(stream, tabId) {
+      // A window of this takeover that has a takeover of its own as well: the newest one has it.
+      for (const other of [...streams.values()]) if (other !== stream && other.shownTabId === tabId) other.stop("replaced", TAKEN_ELSEWHERE);
     },
     linger(tabId, runtime, viewport) {
       clearTimeout(lingering.get(tabId)?.timer);
@@ -865,7 +1093,7 @@ export function startBrowserTakeoverChannel(options: BrowserTakeoverOptions) {
           code: "takeover_limit",
           message: `This browser streams at most ${TAKEOVER_MAX_STREAMS} tabs at once. End another takeover first.`,
         });
-      const stream = new TakeoverStream(event.streamId, event.tabId, link, options.chromeOfTab);
+      const stream = new TakeoverStream(event.streamId, event.tabId, link, options.chromeOfTab, event.windows ?? null);
       streams.set(event.streamId, stream);
       void stream.start(event.configuration);
       return;
@@ -882,16 +1110,18 @@ export function startBrowserTakeoverChannel(options: BrowserTakeoverOptions) {
       case "ack":
         return stream.ack(event.frame);
       case "input":
-        return stream.input(event.event);
+        return stream.input(event.event, event.window);
+      case "window":
+        return stream.window(event.tabId, event.action);
       case "dialog":
-        return void stream.dialog(event);
+        return stream.dialog(event);
       case "stop":
         return stream.stop(event.reason);
     }
   }
 
   return {
-    /** Tabs taken over now. */
+    /** Tabs taken over now, each as its link names it. */
     tabs: () => [...streams.values()].map((stream) => stream.tabId),
     async close() {
       stopped = true;

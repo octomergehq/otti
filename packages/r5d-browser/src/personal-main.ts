@@ -23,7 +23,7 @@ import { z } from "zod";
 import { BrowserProfiler } from "./browser-profiling";
 import { BrowserWakeEvents } from "./browser-wake-events";
 import { BrowserActionDeadlines, BrowserActionTimeout, browserTimeoutResult, assertBrowserActionLive, outsideBrowserActions } from "./browser-action-deadline";
-import { BROWSER_TAKEOVER_CAPABILITY } from "@ricsam/r5d-api/browser-takeover-protocol";
+import { BROWSER_TAKEOVER_CAPABILITY, BROWSER_TAKEOVER_WINDOWS_CAPABILITY } from "@ricsam/r5d-api/browser-takeover-protocol";
 import { startBrowserTakeoverChannel } from "./browser-takeover";
 import { prepareStableChrome, USER_CHROME_DOCK_TIP, type StableChromeSession } from "./chrome-launcher";
 import { LinuxChromeFreshness, sharedMemoryNote } from "./linux-chrome";
@@ -383,6 +383,7 @@ const BROWSER_CAPABILITIES = [
   ...(BRINGS_TABS_TO_FRONT ? [BROWSER_TAB_FRONT_CAPABILITY] : []),
   BROWSER_SESSIONS_CAPABILITY,
   BROWSER_TAKEOVER_CAPABILITY,
+  BROWSER_TAKEOVER_WINDOWS_CAPABILITY,
   BROWSER_DOWNLOADS_CAPABILITY,
   BROWSER_HTTP_AUTH_CAPABILITY,
   BROWSER_FORWARD_STREAM_CAPABILITY,

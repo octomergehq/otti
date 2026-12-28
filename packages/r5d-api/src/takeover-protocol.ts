@@ -84,6 +84,8 @@ export const TakeoverFrameHeader = z
     height: z.number().positive().max(100_000),
     /** The picture is the one frame `same` had, which the viewer keeps: no image follows (`TAKEOVER_KEPT_FRAMES`). */
     same: z.number().int().nonnegative().optional(),
+    /** Which of a tab's windows it shows, for a viewer that shows them (browser-takeover-protocol's `TakeoverWindows`). */
+    window: z.string().regex(/^[A-Za-z0-9-]{1,100}$/).optional(),
   })
   .strict();
 export type TakeoverFrameHeader = z.infer<typeof TakeoverFrameHeader>;
