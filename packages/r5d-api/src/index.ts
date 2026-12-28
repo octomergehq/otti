@@ -2300,6 +2300,8 @@ export type R5dctlWorkspaceSyncSummary = {
   startedAt: string | null;
   completedAt: string | null;
   worktrees: { total: number; succeeded: number; failed: number; unknown: number; skipped: number };
+  /** The snapshot it reached; null where it reached none. Older servers omit it. */
+  snapshot?: number | null;
   failures: Array<{ projectId: string; projectPath: string; branchName: string; status: "failed" | "unknown"; code: string; message: string }>;
   /** Why the sync failed before or beside any worktree, such as a removed worker. */
   error: { code: string; message: string } | null;

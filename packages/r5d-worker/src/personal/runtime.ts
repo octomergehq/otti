@@ -768,6 +768,17 @@ export async function openPersonalWorkerRuntime(options: {
       timer.unref?.();
       historyRetry = { timer, at };
     }
+    /** The steps that wait for their retry, now: a sync a person asked for
+     * takes them along, such as after a limit was raised. Should they fail
+     * again, their retries start over. */
+    function retryHistoryNow() {
+      const due = historyRetrying;
+      if (!due) return;
+      if (historyRetry) clearTimeout(historyRetry.timer);
+      historyRetry = historyRetrying = null;
+      historyRetryMs = HISTORY_RETRY_MS;
+      requestHistory(due);
+    }
     /** The history step of each project checkout whose directory (relative
      * to the workspace root) `wanted` takes, one at a time: a history run's,
      * and a removal's (`prepareRemoval`), which takes them all. A checkout
@@ -1356,14 +1367,17 @@ export async function openPersonalWorkerRuntime(options: {
         // The server's own workspace actions.
         if (command.method === "sync") {
           const { atLeast } = SyncCommand.parse(command);
-          // `{ sequence }`: what the base reached.
-          const { sequence } = await requireWorkspaceSync().sync(atLeast === undefined ? {} : { atLeast });
+          // `{ sequence, published }`: what the base reached, and whether this
+          // worker sent anything to get there.
+          const { sequence, published } = await requireWorkspaceSync().sync(atLeast === undefined ? {} : { atLeast });
           // The conversation moves to another worker and commits there next: the worker it leaves publishes its checkout's
           // commits first, and the one it moves to takes them, instead of when a history run comes to the checkout. A
           // commit made on an earlier one would take what came after that off the branch. What keeps the history
           // from synchronizing (another branch checked out by hand, a merge under way) doesn't hold the move.
           await movedConversationHistory(request.sessionId).catch((error) => log(`the history of the checkout a conversation moves with was not synchronized: ${publicationFailureDetail(error).code}`));
-          return { sequence };
+          // Not on the worker a chat moves to (`atLeast`): that one only takes in what the other published.
+          if (atLeast === undefined) retryHistoryNow();
+          return { sequence, published };
         }
         if (command.method === "prepareBranch") return prepareBranch(identity, PrepareBranchCommand.parse(command));
         if (command.method === "releaseCarry") return { released: requireWorkspaceSync().releaseCarry(ReleaseCarryCommand.parse(command).sourceDirectory) };
@@ -1375,14 +1389,21 @@ export async function openPersonalWorkerRuntime(options: {
         if (command.method === "reset") return authority.reset(identity, command);
         // A remediation's publication is its confirmation (it may carry
         // conflicts and large content); one with an `id` is a backend sync's.
-        if (command.method === "publish")
-          return authority.publish(identity, {
-            allowLargeDiff: request.remediation === true && command.allowLargeDiff === true,
-            allowBlockedConflict: request.remediation === true,
-            ...(typeof command.id === "string" ? { id: command.id } : {}),
-            // A backend sync's checkout after the first: its history alone.
-            ...(typeof command.id === "string" && request.remediation !== true && command.history === true ? { history: true } : {}),
-          });
+        if (command.method === "publish") {
+          const backendSync = typeof command.id === "string" && request.remediation !== true;
+          try {
+            return await authority.publish(identity, {
+              allowLargeDiff: request.remediation === true && command.allowLargeDiff === true,
+              allowBlockedConflict: request.remediation === true,
+              ...(typeof command.id === "string" ? { id: command.id } : {}),
+              // A backend sync's checkout after the first: its history alone.
+              ...(backendSync && command.history === true ? { history: true } : {}),
+            });
+          } finally {
+            // Its first one synchronizes the workspace: also what no chat of the sync uses.
+            if (backendSync && command.history !== true) retryHistoryNow();
+          }
+        }
       }
       if (request.kind === "agent") {
         // Asked before each command an agent starts.

@@ -6157,8 +6157,10 @@ function renderLatestSync(sync: R5dctlWorkspaceWorkerStatus["latestSync"], nowMs
     ...(counts.skipped ? [`${counts.skipped} skipped`] : []),
   ].join(", ");
   const requester = describeRequester(sync.requester);
+  // Without checkouts of its own it synchronized the workspace as a whole, or failed with the reason below.
+  const what = counts.total ? tally : sync.snapshot ? `snapshot ${sync.snapshot}` : sync.error ? null : "no checkouts";
   const lines = [
-    `  Latest sync: ${sync.status}, ${timeSpan(sync.startedAt, sync.completedAt, nowMs)}${requester ? `, requested by ${requester}` : ""}: ${counts.total ? tally : "no checkouts"}${sync.failures.length ? ":" : "."}`,
+    `  Latest sync: ${sync.status}, ${timeSpan(sync.startedAt, sync.completedAt, nowMs)}${requester ? `, requested by ${requester}` : ""}${what ? `: ${what}` : ""}${sync.failures.length || !what ? ":" : "."}`,
   ];
   if (sync.error && !sync.failures.length) lines.push(`    ${sync.error.message}`);
   const byReason = new Map<string, { reason: string; message: string; checkouts: string[] }>();
@@ -6176,7 +6178,7 @@ function renderLatestSync(sync: R5dctlWorkspaceWorkerStatus["latestSync"], nowMs
     lines.push(`    ${group.reason}: ${group.message}`);
     lines.push(...limited(group.checkouts, (checkout) => [`      ${checkout}`], (count) => `      … and ${plural(count, "more checkout")}`));
   }
-  if (sync.status === "failed") lines.push(`    Run \`${cli()} workspace sync\` to check them again.`);
+  if (sync.status === "failed") lines.push(`    Run \`${cli()} workspace sync\` to ${counts.total ? "check them again" : "try again"}.`);
   return lines;
 }
 
@@ -6412,7 +6414,9 @@ export function renderWorkspaceSync(result: R5dctlWorkspaceSyncResult, options: 
   // A reset reaches no snapshot of its own, and its checkouts' diff sizes
   // say nothing of what it deleted: it says what it did and lost.
   if (options.reset) return `Workspace reset ${result.outcome === "failed" ? "failed" : "done"} on ${result.workerLabel}.${accountWorkspaces}${discarded}${error}\n`;
-  return `Workspace sync ${result.outcome} on ${result.workerLabel}; ${version}; ${result.diffSizeBytes} bytes.${accountWorkspaces}${discarded}${error}\n`;
+  // The size is that of the changes in the checkouts it published one by one: none says nothing of the rest.
+  const size = result.diffSizeBytes > 0 ? `; ${result.diffSizeBytes} bytes` : "";
+  return `Workspace sync ${result.outcome} on ${result.workerLabel}; ${version}${size}.${accountWorkspaces}${discarded}${error}\n`;
 }
 
 /** Directories a package manager fills, whose deletion asks for a reinstall. */
