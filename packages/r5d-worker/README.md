@@ -298,6 +298,11 @@ with accents come by their dead keys instead, which the worker reads from macOS 
 Mac's contents a moment later. So while the Simulator is in front, a paste first waits until its `simctl` shows the text on
 them ([`simulator.ts`](src/computer/simulator.ts)).
 
+An iPhone or iPad in the Simulator takes no wheel, which is how someone who has taken the screen over in the web app
+scrolls. Over its screen the worker turns the wheel into a finger ([`finger.ts`](src/computer/finger.ts)). Where that
+screen is, and which window takes what is typed, it works out from the places of the windows, which macOS tells any program
+([`windows.ts`](src/computer/windows.ts)): that needs no permission either.
+
 `OTTI_COMPUTER_PROGRAM` names another program that behaves the same, on any system, to develop without a VM:
 
 - `<program> guest-screen` speaks the window's protocol on its standard input and output: one line of JSON per request

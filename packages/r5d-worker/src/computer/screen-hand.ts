@@ -12,16 +12,18 @@
  * them, which is added here where it is missing. Characters are typed by the
  * computer's own keyboard layout, whatever keyboard the user has (typing.ts).
  */
-import { COMPUTER_MAX_PASTE, type ComputerNotice, type ComputerTakeoverInput } from "@ricsam/r5d-api/computer-takeover-protocol";
+import { COMPUTER_MAX_PASTE, type ComputerArea, type ComputerNotice, type ComputerTakeoverInput } from "@ricsam/r5d-api/computer-takeover-protocol";
 import type { ComputerPoint, ComputerScreen } from "@ricsam/r5d-api/computer";
 import { KEY_CODE, KeyError, MODIFIER_CODES, parseCombination, US_KEYBOARD, type Modifier, type Stroke } from "@ricsam/r5d-api/computer-keys";
 import { TAKEOVER_MODIFIER } from "@ricsam/r5d-api/takeover-protocol";
 import { ComputerConnection, ComputerRefusedError, type ComputerDone, type ComputerWork } from "./connection";
 import { deadKeys, NO_DEAD_KEYS } from "./dead-keys";
+import { Finger, type Place, type Touch } from "./finger";
 import { inputTimeout, strokeEvents, type InputEvent } from "./input";
 import { loginInput, type LoginInput } from "./program";
-import { simulatorInFront, typesAlike } from "./simulator";
+import { SIMULATOR, simulatorInFront, touchScreen, typesAlike, type TouchScreen } from "./simulator";
 import { PasteUnavailableError, pasteText, pastingParts, typedParts, type TypingPart } from "./typing";
+import { WindowList, type ScreenWindow } from "./windows";
 
 /** What a program needs between two things a hand does, in milliseconds: a pointer that arrived somewhere before its
  * button goes down, a button that is down, and one that is up between two clicks. */
@@ -43,6 +45,16 @@ const RECONNECT_MAX_MS = 5_000;
 /** A window that refuses everything is said once in this time. */
 const COMPLAINS_MS = 5_000;
 
+/** What is turned after a pause may be over another window by now. */
+const TURNS_FOLLOW_MS = 500;
+/** How long a finger on a simulated phone stays down when nothing more comes: a person's finger may only stand still, a
+ * wheel's next notch take a while. */
+const FINGER_STAYS_MS = { person: 400, wheel: 250 };
+/** How far beside a phone's screen, in its points, a finger may come down that is meant for its edge. */
+const BESIDE_EDGE = 40;
+/** A window of the Simulator that showed no phone is looked at again after this. */
+const NO_PHONE_MS = 10_000;
+
 /** How long after a click, Tab or Return it is read again what the keyboard types into: at once, and twice more, one
  * after the other, since a dialog that asks for a password takes a moment to come. And how often on its own. */
 const FOCUS_SETTLES_MS = 200;
@@ -52,6 +64,8 @@ const FOCUS_CHECK_MS = 4_000;
 const FOCUS_WAIT_MS = 700;
 /** What was read this short a time ago is still true, also where a wrong guess would spoil a password. */
 const FOCUS_SURE_MS = 1_000;
+/** A window that has no place of its own yet is looked at again after this. */
+const WINDOW_SETTLES_MS = 200;
 /** How long a letter with an accent waits for the layout's dead keys, which are read when the user takes the screen. */
 const DEAD_KEYS_WAIT_MS = 1_000;
 
@@ -94,12 +108,13 @@ const modifiersOf = (mask: number): Modifier[] => [
 ];
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-type Mouse = Extract<ComputerTakeoverInput, { kind: "mouse" }>;
-type Wheel = Extract<ComputerTakeoverInput, { kind: "wheel" }>;
+type Mouse = Extract<ComputerTakeoverInput, { kind: "mouse" }> & { at: number };
+type Wheel = Extract<ComputerTakeoverInput, { kind: "wheel" }> & { at: number };
 type Press = { kind: "press"; code: number; modifiers: number };
 type Shortcut = { kind: "shortcut"; key: string; modifiers: number };
-/** What waits to be done: a press of a key by its code, or something that depends on the computer's keyboard. */
-type Queued = Mouse | Wheel | Press | Shortcut | { kind: "text" | "paste"; text: string } | { kind: "password" };
+/** What waits to be done: a press of a key by its code, or something that depends on the computer's keyboard. What the
+ * pointer does has the time when it came, and `rest` ends the way of a finger that stays where it is. */
+type Queued = Mouse | Wheel | Press | Shortcut | { kind: "text" | "paste"; text: string } | { kind: "password" } | { kind: "rest" };
 /** Whether the very same press waits behind one: of a key that is held down, whose repeats come faster than it is done. */
 const repeats = (press: Press | Shortcut, next: Queued | undefined): boolean =>
   next?.kind === press.kind && next.modifiers === press.modifiers && (next.kind === "press" ? next.code : next.key) === (press.kind === "press" ? press.code : press.key);
@@ -119,6 +134,8 @@ export type ScreenHandOptions = {
   notice(code: ComputerNotice, message?: string): void;
   /** A password field got the focus, or lost it. */
   passwordField(focused: boolean): void;
+  /** Where the window is that takes the typing, when that can be told. */
+  front(area: ComputerArea | null): void;
   /** What is sent now, for others who watch. */
   sends(events: readonly InputEvent[]): void;
   log(line: string): void;
@@ -127,6 +144,7 @@ export type ScreenHandOptions = {
 export class ScreenHand {
   private connection: ComputerConnection | null = null;
   private readonly focus: Focus;
+  private readonly windows: WindowList;
   private queue: Queued[] = [];
   private draining = false;
   /** Settles when all that was queued is done. */
@@ -137,6 +155,11 @@ export class ScreenHand {
   private at: ComputerPoint | null = null;
   private buttons = 0;
   private held: Modifier[] = [];
+  /** Where the page's own pointer was last, and since when. */
+  private place: Place | null = null;
+  /** Where the turns of the wheel go that belong together: to a finger on a simulated phone, or as they are. */
+  private turns: { finger: Finger | null; until: number } | null = null;
+  private rests: ReturnType<typeof setTimeout> | undefined;
   /** When the window will have done what was sent, and what the next event waits for. */
   private clock = 0;
   private arrived = 0;
@@ -145,13 +168,14 @@ export class ScreenHand {
   private complained = 0;
 
   constructor(private readonly options: ScreenHandOptions) {
-    this.focus = new Focus(options);
+    this.windows = new WindowList(options.log);
+    this.focus = new Focus(options, this.windows);
     this.connect();
   }
 
   /** Does what the user did, after what they did before. */
   input(event: ComputerTakeoverInput): void {
-    const last = this.queue.at(-1);
+    const last = this.queue.at(-1), at = Date.now();
     if (event.kind === "key") {
       // A key held down repeats as presses: held on the computer, a slow connection would repeat it far too often.
       if (event.type === "up") return;
@@ -162,10 +186,10 @@ export class ScreenHand {
       return this.input({ kind: "text", text: event.key });
     }
     // Moves and turns of the wheel that wait behind a slow window become one, and so does what is typed meanwhile.
-    if (event.kind === "mouse" && event.type === "move" && last?.kind === "mouse" && last.type === "move") this.queue[this.queue.length - 1] = event;
-    else if (event.kind === "wheel" && last?.kind === "wheel" && last.modifiers === event.modifiers) this.queue[this.queue.length - 1] = { ...event, deltaX: last.deltaX + event.deltaX, deltaY: last.deltaY + event.deltaY };
+    if (event.kind === "mouse" && event.type === "move" && last?.kind === "mouse" && last.type === "move") this.queue[this.queue.length - 1] = { ...event, at };
+    else if (event.kind === "wheel" && last?.kind === "wheel" && last.modifiers === event.modifiers) this.queue[this.queue.length - 1] = { ...event, at, deltaX: last.deltaX + event.deltaX, deltaY: last.deltaY + event.deltaY };
     else if (event.kind === "text" && last?.kind === "text" && last.text.length + event.text.length <= COMPUTER_MAX_PASTE) this.queue[this.queue.length - 1] = { kind: "text", text: last.text + event.text };
-    else return this.add(event.kind === "text" || event.kind === "paste" ? { ...event, text: event.text.replace(/\r\n?/g, "\n") } : event, event.kind === "mouse" && event.type === "up");
+    else return this.add(event.kind === "text" || event.kind === "paste" ? { ...event, text: event.text.replace(/\r\n?/g, "\n") } : { ...event, at }, event.kind === "mouse" && event.type === "up");
   }
   /** Has the window type the account's password. */
   password(): void {
@@ -182,7 +206,9 @@ export class ScreenHand {
   close(): void {
     this.closed = true;
     this.queue = [];
+    clearTimeout(this.rests);
     this.focus.close();
+    this.windows.close();
     this.connection?.end("the user gave the screen back");
   }
 
@@ -205,6 +231,7 @@ export class ScreenHand {
       // The window let go of what was held.
       this.buttons = 0;
       this.held = [];
+      this.turns = null;
       if (pause === RECONNECT_MIN_MS) this.options.log(`computer: the user's input lost the computer's window (${why}); connecting again`);
       await sleep(pause);
       if (!this.closed) this.connect(Date.now() - since > 2 * RECONNECT_MAX_MS ? RECONNECT_MIN_MS : Math.min(RECONNECT_MAX_MS, pause * 2));
@@ -217,9 +244,16 @@ export class ScreenHand {
       while (this.queue.length && !this.closed) {
         const next = this.queue[0]!;
         try {
-          if (next.kind === "mouse" || next.kind === "wheel" || next.kind === "press") await this.send(this.motions());
+          if (next.kind === "wheel") {
+            this.queue.shift();
+            await this.turn(next);
+            continue;
+          }
+          if (this.turns && (await this.endTurns(next))) continue;
+          if (next.kind === "mouse" || next.kind === "press") await this.send(this.motions());
           else {
             this.queue.shift();
+            if (next.kind === "rest") continue;
             if (next.kind === "shortcut") await this.shortcut(next);
             else if (next.kind === "password") await this.typePassword();
             else await this.type(next.kind, next.text);
@@ -244,6 +278,7 @@ export class ScreenHand {
     const held = this.held, at = this.at;
     this.buttons = 0;
     this.held = [];
+    this.turns = null;
     const screen = error.screen;
     void this.connection
       ?.kvm({ input: [...held.map((modifier): InputEvent => ({ type: "key", code: MODIFIER_CODES[modifier], down: false })), ...(at ? [this.pointer(screen ? inside(at, screen) : at)] : [])] }, 5_000)
@@ -257,7 +292,6 @@ export class ScreenHand {
     while (events.length < EVENTS_AT_ONCE) {
       const next = this.queue[0];
       if (next?.kind === "mouse") this.mouse(next, events);
-      else if (next?.kind === "wheel") this.wheel(next, events);
       else if (next?.kind === "press") this.press(next.code, modifiersOf(next.modifiers), events, events.length + PRESS_EVENTS < EVENTS_AT_ONCE && repeats(next, this.queue[1]));
       else break;
       this.queue.shift();
@@ -265,6 +299,7 @@ export class ScreenHand {
     return events;
   }
   private mouse(event: Mouse, events: InputEvent[]): void {
+    this.place = event;
     const screen = this.options.screen();
     if (!screen) return;
     const to = inside(event, screen);
@@ -287,15 +322,71 @@ export class ScreenHand {
     this.released = this.clock;
     if (!this.buttons) this.hold([], events);
   }
-  private wheel(event: Wheel, events: InputEvent[]): void {
-    const screen = this.options.screen();
+  /** A turn of the wheel: what lies under the pointer scrolls, by itself or, on a simulated phone, by a finger. */
+  private async turn(event: Wheel): Promise<void> {
+    const screen = this.options.screen(), from = this.place ?? event;
+    this.place = event;
     if (!screen) return;
+    if (!this.turns || event.at >= this.turns.until) {
+      await this.endTurns();
+      this.turns = { finger: this.buttons || event.modifiers ? null : await this.fingerAt(from, screen), until: 0 };
+    }
+    const { turns } = this, { finger } = turns;
+    // A finger's end when the page says something else.
+    turns.until = finger ? Number.POSITIVE_INFINITY : event.at + TURNS_FOLLOW_MS;
+    if (!finger) return this.wheel(event, screen);
+    clearTimeout(this.rests);
+    // Until something else is to be done, it catches up with the wheel.
+    for (let touches = finger.turn(event, event.at); touches.length; touches = this.queue.length || this.closed ? [] : finger.goOn()) await this.touch(touches, screen);
+    if (finger.touches) this.rests = setTimeout(() => this.add({ kind: "rest" }, false), FINGER_STAYS_MS[finger.touches]);
+  }
+  /** Ends what is turned, before `next` is done: true when that was part of it, and so is done as well. */
+  private async endTurns(next?: Exclude<Queued, Wheel>): Promise<boolean> {
+    const finger = this.turns?.finger, now = next && "at" in next ? next.at : Date.now();
+    const goesOn = finger && (next?.kind === "mouse" ? next.type === "move" && finger.goesOn(next) : next?.kind === "rest" && finger.touches === "person");
+    if (goesOn) this.queue.shift();
+    else this.turns = null;
+    if (goesOn && next?.kind === "mouse") this.place = next;
+    if (finger && !(goesOn && finger.touches === "wheel")) await this.leave(finger, now);
+    return goesOn === true;
+  }
+  private async leave(finger: Finger, now: number): Promise<void> {
+    clearTimeout(this.rests);
+    const screen = this.options.screen();
+    if (screen) await this.touch(finger.leave(now), screen);
+  }
+  /** A finger for the screen of a simulated phone, when that is what lies there. */
+  private async fingerAt(at: Place, screen: ComputerScreen): Promise<Finger | null> {
+    const windows = await this.windows.now(screen), window = windows?.at(at);
+    const device = window && (await this.focus.touchScreens.of(window));
+    if (!device) return null;
+    const area = windows!.area({ ...device, x: window.x + device.x, y: window.y + device.y }), scale = device.scale * windows!.scale, beside = BESIDE_EDGE * scale;
+    return area && at.y >= area.y - beside && at.y < area.y + area.height + beside ? new Finger(area, scale, this.place === at ? null : at) : null;
+  }
+  private async touch(touches: readonly Touch[], screen: ComputerScreen): Promise<void> {
+    const events: InputEvent[] = [];
+    this.clock = Math.max(this.clock, Date.now());
+    for (const { x, y, down, wait } of touches) {
+      const to = inside({ x: Math.round(x), y: Math.round(y) }, screen), buttons = down ? BUTTONS.left : 0;
+      if (this.at?.x !== to.x || this.at.y !== to.y || this.buttons !== buttons) {
+        if (!down && this.buttons) this.released = this.clock;
+        this.buttons = buttons;
+        events.push(this.pointer(to));
+      }
+      this.wait(wait, events);
+    }
+    await this.send(events);
+  }
+  private async wheel(event: Wheel, screen: ComputerScreen): Promise<void> {
+    const events: InputEvent[] = [];
+    this.clock = Math.max(this.clock, Date.now());
     this.move(inside(event, screen), events);
     const modifiers = modifiersOf(event.modifiers);
     if (!this.buttons) this.hold(modifiers, events);
     const distance = (delta: number) => Math.max(-MAX_SCROLL, Math.min(MAX_SCROLL, delta));
     events.push({ type: "scroll", pixelsX: distance(event.deltaX), pixelsY: distance(event.deltaY) });
     if (!this.buttons && modifiers.length) this.hold([], events);
+    await this.send(events);
   }
   /** One press of a key, with the modifiers held around it. `again`: the same press follows in the same request. The
    * modifiers stay down for it, and this one takes no longer than a plain key: the repeats of a key that is held down
@@ -423,11 +514,14 @@ const inside = (point: ComputerPoint, screen: ComputerScreen): ComputerPoint => 
  * after what may have moved the focus and now and then, not for every key.
  */
 class Focus {
+  /** Where the screens of simulated phones are in their windows, looked at before somebody scrolls there. */
+  readonly touchScreens = new TouchScreens();
   private known: LoginInput | null = null;
   private readAt = 0;
   /** Reads one after the other: the last one says what is true now. */
   private reading: Promise<unknown> = Promise.resolve();
   private due: ReturnType<typeof setTimeout> | undefined;
+  private lookDue: ReturnType<typeof setTimeout> | undefined;
   /** The focus may have moved since it was read, and with it the layout of the keys may have changed. */
   private moved = true;
   private layoutMoved = true;
@@ -437,7 +531,10 @@ class Focus {
   private complained = false;
   private closed = false;
 
-  constructor(private readonly options: Pick<ScreenHandOptions, "program" | "passwordField" | "log">) {
+  constructor(
+    private readonly options: Pick<ScreenHandOptions, "program" | "screen" | "passwordField" | "front" | "log">,
+    private readonly windows: WindowList,
+  ) {
     this.schedule(0);
   }
 
@@ -451,6 +548,7 @@ class Focus {
   close(): void {
     this.closed = true;
     clearTimeout(this.due);
+    clearTimeout(this.lookDue);
   }
 
   /** What is typed into now. Right after a click it waits a moment for what the click did, unless only the `layout` of
@@ -474,6 +572,8 @@ class Focus {
   private async ask(): Promise<LoginInput> {
     this.moved = false;
     this.layoutMoved = false;
+    // Typing doesn't wait for it.
+    void this.look();
     const login = await loginInput(this.options.program).catch((error: unknown): LoginInput => {
       if (!this.complained) this.options.log(`computer: the program didn't say what has the focus and which keyboard layout is on (${error instanceof Error ? error.message.slice(0, 300) : String(error)}); typing by a U.S. keyboard's keys`);
       this.complained = true;
@@ -490,10 +590,38 @@ class Focus {
     this.schedule(this.moved ? FOCUS_SETTLES_MS : (this.later.shift() ?? FOCUS_CHECK_MS));
     return login;
   }
+  private async look(): Promise<void> {
+    const screen = this.options.screen(), windows = screen && (await this.windows.now(screen));
+    if (this.closed) return;
+    clearTimeout(this.lookDue);
+    const window = windows?.typedInto();
+    if (window && windows!.unsettled(window)) {
+      this.lookDue = setTimeout(() => void this.look(), WINDOW_SETTLES_MS);
+      this.lookDue.unref?.();
+    } else this.options.front(window ? windows!.area(window) : null);
+    for (const window of windows?.of(SIMULATOR) ?? []) void this.touchScreens.of(window);
+  }
   private schedule(ms: number): void {
     clearTimeout(this.due);
     if (this.closed) return;
     this.due = setTimeout(() => void this.read(), ms);
     this.due.unref?.();
+  }
+}
+
+/** Where the screens of simulated phones are in their windows. It takes a third of a second to find out, so it is kept for
+ * as long as a window has its size, and that there is none for a moment: a device that starts is no device yet. */
+class TouchScreens {
+  private readonly known = new Map<number, { size: string; until: number; screen: Promise<TouchScreen | null> }>();
+
+  of(window: ScreenWindow): Promise<TouchScreen | null> {
+    const size = `${window.width}×${window.height}`, known = this.known.get(window.number);
+    if (known?.size === size && Date.now() < known.until) return known.screen;
+    const entry = { size, until: Number.POSITIVE_INFINITY, screen: touchScreen(window).catch(() => null) };
+    this.known.set(window.number, entry);
+    void entry.screen.then((screen) => {
+      if (!screen) entry.until = Date.now() + NO_PHONE_MS;
+    });
+    return entry.screen;
   }
 }

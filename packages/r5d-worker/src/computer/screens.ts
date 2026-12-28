@@ -150,6 +150,9 @@ export class ComputerScreens {
         passwordField: (passwordField) => {
           if (this.user?.hand === hand) stream.tell({ passwordField });
         },
+        front: (front) => {
+          if (this.user?.hand === hand) stream.tell({ front });
+        },
         sends: (events) => this.show(events, streamId),
         log: this.options.log,
       });
@@ -163,7 +166,7 @@ export class ComputerScreens {
     this.user = null;
     if (!user) return;
     this.finishing = Promise.all([this.finishing, user.hand.finish(LAST_KEYS_MS)]);
-    this.streams.get(user.streamId)?.tell({ passwordField: false });
+    this.streams.get(user.streamId)?.tell({ passwordField: false, front: null });
   }
 
   /** Shows the pointer's way to everyone who watches but `except`, in the time it takes: the pictures don't show it. */
