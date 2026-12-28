@@ -20,8 +20,9 @@ original names (`@ricsam/r5d-*`), by which installed clients update themselves.
 
 ## Building
 
-You need [Bun](https://bun.sh) 1.3 or newer and Node.js 18 or newer. The repository has no lockfile: `bun install`
-resolves every version, and `bunfig.toml` has it take only versions published at least 3 days ago.
+You need [Bun](https://bun.sh) 1.3 or newer and Node.js 18 or newer. Each package names the third-party packages its
+sources import at the versions its release carries. The repository has no lockfile: `bun install` resolves what those
+need, and `bunfig.toml` has it take only versions published at least 3 days ago.
 
 ```sh
 bun install
@@ -31,8 +32,8 @@ bun run build
 
 `bun run build` builds each working package's `dist/` as its release builds it: every module of `src/` compiled file
 by file, ES modules and CommonJS (ES modules only for the worker and the browser, which run on Bun), its type
-declarations, and the worker's bundled copy of the CLI. `bun scripts/build.ts r5dctl` builds one package and what it
-needs.
+declarations, and the worker's bundled copy of the CLI. Third-party packages stay imports in it; a release carries them
+in its packages. `bun scripts/build.ts r5dctl` builds one package and what it needs.
 
 A build without a version is a development build. The worker and the browser report the version `development`, which
 keeps their automatic updates off, so a server's release doesn't replace what you built. The CLI and the macOS VM
@@ -59,6 +60,10 @@ Octomerge builds each release from this source and publishes its packages to its
 `https://npm.octomerge.dev`, which the install commands name (`--registry https://npm.octomerge.dev`). Running clients
 update themselves to the release their server names, unless they were started with automatic updates off. A tag
 `v<version>` marks the commit a published release was built from.
+
+A published package holds all the third-party code it runs, at the versions its release was built and tested with, so
+installing or updating a client takes no other package from a registry. Its `THIRD-PARTY-LICENSES.txt` names them with
+their licenses.
 
 ## Contributing
 

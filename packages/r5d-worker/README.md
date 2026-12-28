@@ -28,8 +28,7 @@ machine never pick up another server's CLI or credentials.
 
 ## Install, sign in and start
 
-Install the worker and otti with Bun from Octomerge's npm registry, npm.octomerge.dev, which also passes their
-dependencies through from npmjs.com, then sign in and start it:
+Install the worker and otti with Bun from Octomerge's npm registry, npm.octomerge.dev, then sign in and start it:
 
 ```sh
 bun install --global --backend=copyfile --exact @octomerge/otti-worker @octomerge/otti --registry https://npm.octomerge.dev
@@ -47,6 +46,8 @@ otti-worker start --label my-worker
   Homebrew or npm doesn't: add it to `PATH` if `otti-worker` isn't found.
 - The package's bin is a Node launcher: npm starts it with Node, and it runs `dist/mjs/main.mjs`, the worker's entry,
   with Bun (from `PATH`, else `~/.bun/bin`), or says how to install Bun and exits with 127.
+- The packages hold all the third-party code they run, at the versions the release was built and tested with:
+  `THIRD-PARTY-LICENSES.txt` in each names it.
 
 The guides at [docs.octomerge.dev](https://docs.octomerge.dev/get-started/add-worker) walk through connecting a worker,
 [running it as a service](https://docs.octomerge.dev/get-started/worker-service), [connecting a
@@ -250,7 +251,8 @@ log. `OTTI_LOG_TIMESTAMPS=on` stamps every line, `off` none ([`src/log-timestamp
 
 Workers update themselves by default. Authenticated polls check the server's exact release once a minute; npm installs
 verified packages into private version directories, from the npm registry the server names (npm.octomerge.dev for
-Octomerge; a server that names none leaves the worker on registry.npmjs.org, which gets no new releases).
+Octomerge; a server that names none leaves the worker on registry.npmjs.org, which gets no new releases). The packages
+hold everything they need, and npm installs them offline, so an update takes nobody else's package.
 
 An update needs about 200 MB free on the worker's disk; with less, or while the disk is full, it waits.
 

@@ -89,14 +89,17 @@ if [ -n "$linked" ]; then
   exit 1
 fi
 # node-pty's binaries for both architectures, and no build of its own, which
-# node-pty would load before them.
+# node-pty would load before them. The worker's package carries node-pty; a
+# release from before it did has it beside its packages.
+pty="$modules/@ricsam/r5d-worker/node_modules/node-pty"
+[ -d "$pty" ] || pty="$modules/node-pty"
 for platform in linux-x64 linux-arm64; do
-  if ! ls "$modules/node-pty/prebuilds/$platform/"*.node >/dev/null 2>&1; then
+  if ! ls "$pty/prebuilds/$platform/"*.node >/dev/null 2>&1; then
     echo "node-pty has no prebuilt binary for $platform" >&2
     exit 1
   fi
 done
-if [ -e "$modules/node-pty/build" ]; then
+if [ -e "$pty/build" ]; then
   echo "node-pty was built on the build platform; its binary would replace the prebuilt ones" >&2
   exit 1
 fi

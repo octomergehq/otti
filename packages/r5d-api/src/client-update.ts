@@ -589,6 +589,16 @@ async function installWorkerTerminals(directory: string, run: InstallRunner, sig
   if (currentPtyHost && (await preflight(currentPtyHost)) === null)
     throw new Error(`The new release's terminals do not work on this machine (${failure}), and the running worker's do`);
 }
+/** Whether npm has to take other packages than the release's own from a registry
+ * to install one of them. A release carries the third-party packages it needs
+ * in its own tarballs (`bundleDependencies`, and code built into its files), so
+ * the digests below cover all of it. One from before that names them by
+ * version ranges: npm takes the newest that fit, as a switch back to it does. */
+function needsOtherPackages(manifest: { dependencies?: object; optionalDependencies?: object; bundleDependencies?: unknown; bundledDependencies?: unknown }): boolean {
+  const carried: unknown = manifest.bundleDependencies ?? manifest.bundledDependencies;
+  return Object.keys({ ...manifest.dependencies, ...manifest.optionalDependencies })
+    .some((name) => !name.startsWith("@ricsam/") && !(Array.isArray(carried) && carried.includes(name)));
+}
 /** Fetch every first-party tarball from the registry and verify the
  * environment's digest before npm can execute any code. Never overwrite
  * global or running packages. A worker passes its own PTY helper
@@ -631,6 +641,7 @@ export async function installClientRelease(
     });
   try {
     const archives: string[] = [];
+    let others = false;
     for (const name of packageNames(store.kind)) {
       const expected = release.packages[name];
       if (!expected) throw new Error("Release lacks a required package digest");
@@ -678,12 +689,15 @@ export async function installClientRelease(
       const archive = path.join(temporary, `${name.split("/").at(-1)}.tgz`);
       fs.writeFileSync(archive, bytes, { mode: 0o600, flag: "wx" });
       archives.push(archive);
+      others ||= needsOtherPackages(manifest);
     }
     writeJson(path.join(temporary, "package.json"), { private: true });
-    // The releases' dependencies come from the same registry when the server
-    // names one: it serves them too (npm.octomerge.dev passes them through from npmjs.com).
+    // The verified tarballs are all it takes: offline, npm can install nothing
+    // else. An earlier release's dependencies come from the same registry when
+    // the server names one: it serves them too (npm.octomerge.dev passes them
+    // through from npmjs.com).
     await run(
-      ["npm", "install", "--ignore-scripts", "--omit=dev", "--no-audit", "--no-fund", "--package-lock=false", ...(registry.named ? ["--registry", registry.url] : []), ...archives],
+      ["npm", "install", "--ignore-scripts", "--omit=dev", "--no-audit", "--no-fund", "--package-lock=false", ...(!others ? ["--offline"] : registry.named ? ["--registry", registry.url] : []), ...archives],
       temporary,
       signal,
     );
@@ -715,10 +729,10 @@ export async function installClientRelease(
   }
 }
 
-/** What an install takes while it runs: the packages and their dependencies
- * (about 120 MB for a worker), npm's cache of them, and some room for whatever
- * else writes there. With less it would fill the disk for a moment, every time
- * it is tried, and fail. */
+/** What an install takes while it runs, with some room for whatever else writes
+ * there: about 30 MB, or for a release from before its packages carried their
+ * dependencies 120 MB and npm's cache of them. With less it would fill the disk
+ * for a moment, every time it is tried, and fail. */
 const UPDATE_ROOM_BYTES = 200 * 1024 ** 2;
 /** The room left on the disk of `directory`; null when it can't be told. */
 function freeBytes(directory: string): number | null {

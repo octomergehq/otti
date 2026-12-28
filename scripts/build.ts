@@ -4,7 +4,8 @@
  * module under `src/` compiled file by file (ES modules, and CommonJS too but
  * for the worker and the browser, which run on Bun), its type declarations,
  * and each package's extras: the worker's bundled copy of the CLI and its PTY
- * host, and the bins' shebangs.
+ * host, and the bins' shebangs. Third-party packages stay imports, resolved
+ * from this workspace; a release carries them in its packages.
  *
  *   bun scripts/build.ts [--version <semver>] [<package>...]
  *

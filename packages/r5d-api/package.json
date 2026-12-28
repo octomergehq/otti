@@ -304,8 +304,8 @@
     "typecheck": "tsc --noEmit --project tsconfig.json"
   },
   "dependencies": {
-    "zod": "^4.1.13",
-    "@sentry/node": "^10.75.0",
-    "qrcode": "^1.5.4"
+    "@sentry/node": "10.75.0",
+    "qrcode": "1.5.4",
+    "zod": "4.6.7"
   }
 }

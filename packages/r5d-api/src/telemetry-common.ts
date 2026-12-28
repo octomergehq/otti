@@ -2,7 +2,6 @@ import { z } from "zod";
 import { CLI_DIAGNOSTIC_TAGS } from "./telemetry-cli";
 import { HTTP_DIAGNOSTIC_TAGS } from "./telemetry-http";
 import { personalTelemetryFields } from "./telemetry-personal";
-import type { ErrorEvent, Exception } from "@sentry/node";
 import { TELEMETRY_CATEGORIES, TELEMETRY_COMPONENTS, TELEMETRY_ERROR_CODES, TELEMETRY_ERROR_TYPES, TELEMETRY_EVENTS, telemetryErrorCategory, telemetryFingerprint, telemetrySqlState, telemetryToken } from "./telemetry-classification";
 
 /** What a browser or CLI learns from its server's anonymous `GET /api/observability/config`: the Sentry DSN
@@ -22,8 +21,28 @@ export function sentryReportingAllowed(environment: string | undefined): boolean
   return environment !== "stage" && environment !== "review";
 }
 
+/** The parts of a Sentry error event that are read and written here, as Sentry's SDKs type them, so that each SDK takes
+ * `sanitizeTelemetryEvent` as its `beforeSend`. They are declared here because a project that installs this package
+ * has none of the SDKs' types. */
+export type TelemetryException = {
+  type?: string;
+  value?: string;
+  stacktrace?: { frames?: { filename?: string; lineno?: number; colno?: number; in_app?: boolean }[] };
+  mechanism?: { type: string; handled?: boolean };
+};
+export type TelemetryErrorEvent = {
+  event_id?: string;
+  timestamp?: number;
+  platform?: string;
+  environment?: string;
+  release?: string;
+  level?: "fatal" | "error" | "warning" | "log" | "info" | "debug";
+  exception?: { values?: TelemetryException[] };
+  tags?: Record<string, unknown>;
+};
+
 /** SDK automatic capture must not transmit requests, console data, argv, local variables or user content. */
-export function sanitizeTelemetryEvent(event: Partial<ErrorEvent>, hint?: { originalException?: unknown }) {
+export function sanitizeTelemetryEvent(event: TelemetryErrorEvent, hint?: { originalException?: unknown }) {
   const input = event.tags ?? {};
   const component = telemetryToken(input.component, TELEMETRY_COMPONENTS, "unknown_component");
   const eventName = telemetryToken(input.event, TELEMETRY_EVENTS, input.event === undefined ? "sdk_exception" : "unknown_event");
@@ -33,13 +52,14 @@ export function sanitizeTelemetryEvent(event: Partial<ErrorEvent>, hint?: { orig
   const category = declaredCategory === "runtime" ? "" : declaredCategory;
   const original = hint?.originalException;
   const originalCode = original && typeof original === "object" ? (original as { code?: unknown }).code : undefined;
-  const values = (event.exception?.values ?? []).slice(-4).map((value): Exception => ({
+  const values = (event.exception?.values ?? []).slice(-4).map((value): TelemetryException => ({
     type: telemetryToken(value.type, TELEMETRY_ERROR_TYPES, "Error"),
     value: category || telemetryErrorCategory(value.value, value.type, originalCode, domain),
     stacktrace: { frames: (value.stacktrace?.frames ?? []).slice(-30).flatMap((frame) => {
       const filename = String(frame.filename ?? "").split(/[?#]/)[0]!;
-      // r5d's own files: a checkout's, or a published package's.
-      const match = /(?:^|\/)((?:packages\/r5d[\w-]*\/(?:src|dist)|@ricsam\/r5d[\w-]*\/dist|server|shared|src)\/[\w./-]+\.[cm]?[jt]sx?)$/.exec(filename);
+      // r5d's own files: a checkout's, or a published package's, but not the third-party code that one carries
+      // (`dist/<format>/vendor`).
+      const match = /(?:^|\/)((?:packages\/r5d[\w-]*\/(?:src|dist)|@ricsam\/r5d[\w-]*\/dist(?!\/[cm]js\/vendor\/)|server|shared|src)\/[\w./-]+\.[cm]?[jt]sx?)$/.exec(filename);
       const asset = /\/([\w-]+-[a-zA-Z0-9]+\.js)$/.exec(filename);
       const safe = match?.[1] ?? asset?.[1];
       return safe ? [{ filename: safe, lineno: frame.lineno, colno: frame.colno, in_app: true }] : [];
