@@ -2195,6 +2195,9 @@ export type R5dctlWorkerRemoval = {
   /** How it is removed: by the worker itself, by its sign-in (a connected one whose release doesn't take it), or
    * forgotten offline. Absent from servers that predate it. */
   path?: "worker" | "sign-in" | "offline";
+  /** It went offline before it answered, and the removal went on without it: its files stay on it. Absent from
+   * servers that predate it. */
+  wentOffline?: boolean;
   deleteFiles: boolean;
   force: boolean;
   signIn: "only" | "whole" | "keep";
