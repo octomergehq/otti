@@ -207,6 +207,9 @@ import { executeProjectInstructionsCommand, parseProjectInstructionsCommand, PRO
 import { executeQueueCommand, parseQueueCommand, parseQueueDuration, parseQueuePlacement, QUEUE_HELP_ENTRIES, QUEUE_HELP_NOTES, renderQueueJobAdded, type QueueCommand } from "./queue";
 import type { ApprovalReference, R5dctlQueuePlacement } from "@ricsam/r5d-api";
 import { waitForApproval } from "./approval";
+import { executeFolderCommand, FOLDER_HELP_ENTRIES, FOLDER_HELP_TEXT, parseFolderCommand, RECENT_SESSIONS_DEFAULT, RECENT_SESSIONS_MAX, type FolderCommand } from "./folder";
+import { commandHelp } from "./help-text";
+import { executeProjectIconCommand, parseProjectIconCommand, PROJECT_ICON_HELP_ENTRIES, PROJECT_ICON_HELP_TEXT, projectIconWords, type ProjectIconCommand } from "./project-icon";
 import { LIFETIME_HELP, LIFETIME_USAGE, LIFETIME_VALUE_FLAGS, lifetimeFlag, NO_LIFETIME_FLAG, storedLifetimeProblem } from "./lifetime-flags";
 import { lifetimeFields, lifetimeText, type EnvLifetimeRule, type EnvLifetimeState } from "@ricsam/r5d-api/env-lifetime";
 import { importProgressWords } from "@ricsam/r5d-api/import-progress";
@@ -231,6 +234,7 @@ type CommandExecutionPlan =
   | { kind: "account"; command: AccountCommand }
   | { kind: "git-identity"; projectRef: string; command: GitIdentityCommand }
   | { kind: "project-instructions"; projectRef: string; command: ProjectInstructionsCommand }
+  | { kind: "project-icon"; projectRef: string; command: ProjectIconCommand }
   | {
       kind: "plugin";
       pluginArgs: string[];
@@ -257,6 +261,7 @@ type CommandExecutionPlan =
     }
   | { kind: "schedules"; command: ScheduleCommand }
   | { kind: "queue"; command: QueueCommand }
+  | { kind: "folder"; command: FolderCommand }
   | { kind: "share"; command: R5dctlShareCommand }
   | { kind: "teams"; command: R5dctlTeamsCommand }
   | { kind: "work-items"; command: R5dctlWorkItemsCommand }
@@ -274,7 +279,7 @@ type CommandExecutionPlan =
       text: string;
     };
 
-type R5dctlHelpSection = "auth" | "account" | "workspace" | "projects" | "branches" | "envs" | "sessions" | "sharing" | "processes" | "shell";
+type R5dctlHelpSection = "auth" | "account" | "workspace" | "projects" | "branches" | "envs" | "sessions" | "folders" | "sharing" | "processes" | "shell";
 type R5dctlExtraHelpEntry = {
   section: R5dctlHelpSection;
   usage: string;
@@ -641,6 +646,7 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
   },
   ...PROJECT_GIT_IDENTITY_HELP_ENTRIES.map((entry) => ({ ...entry, section: "projects" as const })),
   ...PROJECT_INSTRUCTIONS_HELP_ENTRIES.map((entry) => ({ ...entry, section: "projects" as const })),
+  ...PROJECT_ICON_HELP_ENTRIES.map((entry) => ({ ...entry, section: "projects" as const })),
   { section: "projects", usage: "delete project <slug|id> [--wait|--no-wait]", description: `Delete a project with its branches, checkouts and chats (their artifacts folders on your workers and remotes included), in the request: the command answers once it is deleted, or with the reason it was refused. While a conversation of the project runs: ${WAIT_FLAGS_HELP}` },
   {
     section: "projects",
@@ -796,8 +802,9 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
   },
   {
     section: "sessions",
-    usage: "sessions recent [--worker <label>] [--limit <n>]",
-    description: "List the most recently active sessions (project and workspace chats), optionally filtered by worker, with worker and run state.",
+    usage: "[-p <project>] sessions recent [--worker <label>] [--since <time>] [--until <time>] [--no-subagents] [--no-folder] [--limit <n>]",
+    description:
+      "List your most recently active sessions, project and workspace chats, with worker, run state, last activity and the folder of your sidebar each is in (r5dctl folder --help); -p and --worker narrow the list to a project's and a worker's. --no-subagents lists each chat once, by its main session, as active as the latest of its sub-agents. --no-folder does too, and lists only the chats that are in no folder (a chat whose project is in a folder is in none itself). --since and --until take an ISO time or a duration back from now (12h, 7d, 2w). --limit is 1 to 1000: 40 without it, 1000 with --since.",
   },
   {
     section: "sessions",
@@ -913,6 +920,7 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
     description: "Remove future unclaimed runs; a run already claimed may still complete, and sessions it launched are not stopped.",
   },
   ...QUEUE_HELP_ENTRIES.map((entry) => ({ ...entry, section: "sessions" as const })),
+  ...FOLDER_HELP_ENTRIES.map((entry) => ({ ...entry, section: "folders" as const })),
   {
     section: "sessions",
     usage: "session status <session-id>",
@@ -1123,6 +1131,7 @@ const HELP_SECTION_ORDER: readonly R5dctlHelpSection[] = [
   "branches",
   "envs",
   "sessions",
+  "folders",
   "sharing",
   "processes",
   "shell",
@@ -1135,6 +1144,7 @@ const HELP_SECTION_TITLES: Record<R5dctlHelpSection, string> = {
   branches: "Branches",
   envs: "Environment variables",
   sessions: "Sessions",
+  folders: "Folders of your sidebar",
   sharing: "Sharing with teams",
   processes: "Processes and transfers",
   shell: "Shell",
@@ -1170,6 +1180,8 @@ const GROUP_HELP_TEXTS: ReadonlyMap<string, string> = new Map([
   ["session", SESSION_RUN_HELP_TEXT],
   ["session work-items", WORK_ITEMS_HELP_TEXT],
   ["share", SHARE_HELP_TEXT],
+  ["folder", FOLDER_HELP_TEXT],
+  ["icon", PROJECT_ICON_HELP_TEXT],
   ["queue", [
     "Usage:",
     ...QUEUE_HELP_ENTRIES.flatMap((entry) => [`  r5dctl ${entry.usage}`, `    ${entry.description}`]),
@@ -1197,6 +1209,9 @@ const GROUP_HELP_TEXTS: ReadonlyMap<string, string> = new Map([
     "",
   ].join("\n")],
 ]);
+
+/** The commands whose own help is laid out for a terminal of 80 columns, by their usage. */
+const COMMAND_HELP_TEXTS: ReadonlyMap<string, string> = new Map([...FOLDER_HELP_ENTRIES, ...PROJECT_ICON_HELP_ENTRIES].map((entry) => [entry.usage, commandHelp(entry)]));
 
 /** A command group that is no command itself, such as `workspace`, `get` or
  * `auth api-key`: commands extend its path and none ends there. */
@@ -1230,7 +1245,7 @@ export function getHelpText(path: readonly string[]): string {
   }
   const [first] = commands;
   if (!first) throw unknownCommandError(path);
-  if (commands.length === 1) return `Usage:\n  r5dctl ${first.entry.usage}\n\n${first.entry.description}\n`;
+  if (commands.length === 1) return COMMAND_HELP_TEXTS.get(first.entry.usage) ?? `Usage:\n  r5dctl ${first.entry.usage}\n\n${first.entry.description}\n`;
   return `${["Usage:", ...commands.flatMap(({ entry }) => [`  r5dctl ${entry.usage}`, `    ${entry.description}`])].join("\n")}\n`;
 }
 
@@ -1252,7 +1267,11 @@ function unknownCommandError(path: readonly string[]): CliValidationError {
       ].join("\n"),
     );
   }
-  return new CliValidationError(`Unknown command: ${path[0] ?? ""}\nRun \`r5dctl --help\` for every command.`);
+  // No group has that name: the commands `r5dctl --help` lists under a heading that does, as for `project` or `branch`.
+  const word = path[0] ?? "";
+  const section = HELP_SECTION_ORDER.find((name) => name === word || name === `${word}s` || name === `${word}es`);
+  const listed = HELP_COMMANDS.filter(({ entry }) => entry.section === section);
+  return new CliValidationError([`Unknown command: ${word}`, ...(listed.length ? ["Usage:", ...listed.map(({ entry }) => `  r5dctl ${entry.usage}`)] : []), "Run `r5dctl --help` for every command."].join("\n"));
 }
 
 /** Refuses a command whose first words `r5dctl --help` doesn't list, before anything runs. */
@@ -2106,7 +2125,7 @@ async function renameProjectThroughPlatform(
 
 /** An older server strips unknown routes and answers with this generic 404; a route's own not-found carries a specific message. */
 export function isUnsupportedServerRoute(error: unknown): error is R5dctlApiError {
-  return error instanceof R5dctlApiError && error.status === 404 && extractApiErrorMessage(error) === "Not Found";
+  return error instanceof R5dctlApiError && error.status === 404 && extractApiErrorMessage(error).toLowerCase() === "not found";
 }
 
 async function requireServerRouteSupport<T>(command: string, request: () => Promise<T>): Promise<T> {
@@ -4578,6 +4597,11 @@ export function parseGlobalArgs(argv: string[]): { options: GlobalOptions; rest:
       rest.push(arg);
       continue;
     }
+    // `folder add <folder> --project <project>`: a project that goes in, any number of times, not the one a command works in.
+    if (rest[0] === "folder" && (arg === "--project" || arg === "-p")) {
+      rest.push("--project", requireValue(argv[++i], "Missing value for --project"));
+      continue;
+    }
     if (!arg) {
       continue;
     }
@@ -4595,7 +4619,7 @@ export function parseGlobalArgs(argv: string[]): { options: GlobalOptions; rest:
     }
 
     if (arg === "--") {
-      if (rest[0] === "account") rest.push(arg);
+      if (rest[0] === "account" || rest[0] === "folder") rest.push(arg);
       rest.push(...argv.slice(i + 1));
       break;
     }
@@ -5278,17 +5302,46 @@ function parseWorkspaceWorkerArgs(args: string[], options: { allowConfirm?: bool
   return { ...(worker ? { worker } : {}), ...(confirmed ? { confirmed: true } : {}) };
 }
 
-function parseRecentSessionArgs(args: string[]): { limit?: number; worker?: string } {
-  const parsed = parseCommandOperands(args, new Set(["--limit", "--worker"]), new Map(), "sessions recent");
+type RecentSessionsInput = NonNullable<Parameters<R5dctlClient["sessions"]["recent"]>[0]> & { limit: number };
+
+/** The operands of `sessions recent`; `--project` is the global -p. */
+function parseRecentSessionArgs(args: string[]): RecentSessionsInput {
+  const parsed = parseCommandOperands(args, new Set(["--limit", "--worker", "--since", "--until", "--project"]), new Map([["--no-subagents", "--no-subagents"], ["--no-folder", "--no-folder"]]), "sessions recent");
   if (parsed.positionals.length) throw new CliValidationError(`Unknown sessions recent argument: ${parsed.positionals[0]}`);
+  const [worker, since, until, project] = ["--worker", "--since", "--until", "--project"].map((flag) => parsed.values.get(flag));
   const rawLimit = parsed.values.get("--limit");
-  let limit: number | undefined;
-  if (rawLimit !== undefined) {
-    limit = Number(rawLimit);
-    if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new CliValidationError("--limit must be an integer between 1 and 200");
-  }
-  const worker = parsed.values.get("--worker");
-  return { ...(limit !== undefined ? { limit } : {}), ...(worker ? { worker } : {}) };
+  // A time bounds the list already: everything since then, as far as one answer goes.
+  const limit = rawLimit === undefined ? (since ? RECENT_SESSIONS_MAX : RECENT_SESSIONS_DEFAULT) : Number(rawLimit);
+  if (!Number.isInteger(limit) || limit < 1 || limit > RECENT_SESSIONS_MAX) throw new CliValidationError(`--limit must be an integer between 1 and ${RECENT_SESSIONS_MAX}`);
+  return {
+    limit,
+    ...(worker ? { worker } : {}),
+    ...(project ? { project } : {}),
+    ...(since ? { since } : {}),
+    ...(until ? { until } : {}),
+    ...(parsed.booleans.has("--no-subagents") ? { subagents: false } : {}),
+    ...(parsed.booleans.has("--no-folder") ? { folder: "none" as const } : {}),
+  };
+}
+
+/** `sessions recent`, and whether there are more than it lists: it asks for one more, unless that is past what a server
+ * answers (1,000, and 200 before that), where `more` is null: there can be. A server that doesn't know a filter answers as
+ * if it weren't there, so its answer is refused. */
+async function recentSessions(client: R5dctlClient, input: RecentSessionsInput): Promise<{ sessions: R5dctlSessionDescription[]; more: boolean | null }> {
+  const probed = input.limit !== RECENT_SESSIONS_MAX && input.limit !== 200;
+  const unsupported = () => new Error("This server's `sessions recent` takes no -p, --since, --until, --no-subagents or --no-folder yet, and lists 200 sessions at most. Update the server.");
+  const sessions = await client.sessions.recent({ ...input, limit: input.limit + (probed ? 1 : 0) }).catch((error: unknown) => {
+    throw input.limit > 200 && error instanceof R5dctlApiError && error.status === 400 && /\blimit\b/.test(extractApiErrorMessage(error)) ? unsupported() : error;
+  });
+  if ((input.project || input.since || input.until || input.folder || input.subagents === false) && sessions.some((session) => session.folder === undefined)) throw unsupported();
+  return { sessions: sessions.slice(0, input.limit), more: sessions.length < input.limit ? false : probed ? sessions.length > input.limit : null };
+}
+
+/** Says, on stderr, that a list leaves out what is older. */
+function recentSessionsNote({ sessions, more }: { sessions: readonly R5dctlSessionDescription[]; more: boolean | null }, limit: number): string {
+  const last = sessions.at(-1);
+  if (!last || more === false) return "";
+  return `There ${more ? "are" : "can be"} more than these ${limit}: ${limit < RECENT_SESSIONS_MAX ? `--limit <n>, up to ${RECENT_SESSIONS_MAX}, or --since <time> lists them` : `--until ${last.lastActivityAt ?? last.updatedAt} lists the earlier ones`}.\n`;
 }
 
 function writeDataOutput(json: boolean, data: unknown, humanText: string): void {
@@ -5396,7 +5449,8 @@ export function renderApiKeyLine(key: R5dctlApiKey): string {
 }
 
 function renderProjectDescription(project: Awaited<ReturnType<R5dctlClient["projects"]["describe"]>>): string {
-  return [`Project: ${project.slug}`, `Repository: ${project.name}`, `ID: ${project.id}`, ...projectGitLines(project), ...projectArchiveLines(project)].join("\n") + "\n";
+  const icon = project.icon === undefined ? [] : [`Icon: ${projectIconWords(project.icon)}`];
+  return [`Project: ${project.slug}`, `Repository: ${project.name}`, `ID: ${project.id}`, ...icon, ...projectGitLines(project), ...projectArchiveLines(project)].join("\n") + "\n";
 }
 
 /** The project's own Git identity and co-author credit, as a server with Git identities describes them. */
@@ -5763,7 +5817,9 @@ function sessionListCell(value: string, tsv: boolean): string {
 }
 
 export function renderSessionList(sessions: R5dctlSessionListEntry[], options: Partial<SessionListOptions> = {}): string {
-  const headers = ["ID", "PROJECT", "BRANCH", "STATUS", "UPDATED_AT", "CHILDREN", "NAME"];
+  // `get sessions` says each chat's folder; the subagents `sessions children` lists are in their chat's.
+  const folders = sessions.some((session) => session.folder !== undefined);
+  const headers = ["ID", "PROJECT", "BRANCH", "STATUS", "UPDATED_AT", "CHILDREN", "NAME", ...(folders ? ["FOLDER"] : [])];
   const rows = sessions.map((session) => [
     session.id,
     // A teammate's session is in their project: @<owner>/<project>, or @<owner>/(workspace) for their account
@@ -5776,6 +5832,7 @@ export function renderSessionList(sessions: R5dctlSessionListEntry[], options: P
     new Date(session.updatedAt).toISOString(),
     String(session.childCount),
     session.name ?? "(unnamed)",
+    ...(folders ? [session.folder?.path ?? "-"] : []),
   ].map((cell) => sessionListCell(cell, options.tsv ?? false)));
   const records = options.noHeaders ? rows : [headers, ...rows];
   if (!records.length) return "";
@@ -5784,14 +5841,22 @@ export function renderSessionList(sessions: R5dctlSessionListEntry[], options: P
   return records.map((row) => row.map((cell, index) => index === headers.length - 1 ? cell : cell.padEnd(widths[index]!)).join("  ")).join("\n") + "\n";
 }
 
-function renderRecentSessionList(sessions: R5dctlSessionDescription[]): string {
-  if (sessions.length === 0) return "No recent sessions.\n";
+/** What a list without any says: which ones there are none of. */
+function noRecentSessions({ folder, subagents, project, worker, since, until }: RecentSessionsInput): string {
+  const what = folder ? "chats without a folder" : subagents === false ? "chats" : "recent sessions";
+  const from = !since ? "" : /^\d/.test(since) && /[mhdw]$/.test(since) ? ` in the last ${since}` : ` since ${since}`;
+  return `No ${what}${project ? ` in ${project}` : ""}${worker ? ` on ${worker}` : ""}${from}${until ? ` before ${until}` : ""}.\n`;
+}
+
+function renderRecentSessionList(sessions: R5dctlSessionDescription[], input: RecentSessionsInput): string {
+  if (sessions.length === 0) return noRecentSessions(input);
   return `${sessions
     .map((session) => {
       const target = session.projectId ? `${session.projectPath}/${session.branchName}` : "workspace";
       const worker = session.workerLabel ?? "-";
       const state = session.runState ?? "-";
-      return `${session.id}  ${target}  ${worker}  ${state}  ${session.name ?? "(unnamed)"}`;
+      const active = `${(session.lastActivityAt ?? session.updatedAt).slice(0, 16).replace("T", " ")} UTC`;
+      return `${session.id}  ${target}  ${worker}  ${state}  ${active}  ${session.name ?? "(unnamed)"}${session.folder ? `  (in ${session.folder.path})` : ""}`;
     })
     .join("\n")}\n`;
 }
@@ -6684,7 +6749,8 @@ function renderSessionDescription(session: Awaited<ReturnType<R5dctlClient["sess
   // `describe` adds the model, effort and provider the session's current input runs on.
   const model = session.model === undefined ? [] : [`Model: ${session.model ?? "none (no model provider is set up)"}`,
     ...(session.effort ? [`Effort: ${session.effort}`] : []), ...chosenOptionLines(session), ...(session.provider ? [`Provider: ${session.provider}`] : [])];
-  return [`Session: ${session.id}`, `Project: ${session.projectPath}`, `Branch: ${session.branchName}`, ...model].join("\n") + "\n";
+  const folder = session.folder ? [`Folder: ${session.folder.path}`] : [];
+  return [`Session: ${session.id}`, `Project: ${session.projectPath}`, `Branch: ${session.branchName}`, ...folder, ...model].join("\n") + "\n";
 }
 
 export function formatProcessAge(startedAt: string, nowMs = Date.now()): string {
@@ -9227,8 +9293,10 @@ async function executeR5dctlCommand(client: R5dctlClient, json: boolean, args: s
   }
 
   if (first === "sessions" && second === "recent") {
-    const sessions = await client.sessions.recent(parseRecentSessionArgs(args.slice(2)));
-    write(sessions, renderRecentSessionList(sessions));
+    const input = parseRecentSessionArgs(args.slice(2));
+    const listed = await recentSessions(client, input);
+    write(listed.sessions, renderRecentSessionList(listed.sessions, input));
+    process.stderr.write(recentSessionsNote(listed, input.limit));
     return;
   }
 
@@ -9874,6 +9942,11 @@ export function resolveCommandExecution(options: GlobalOptions, rest: string[]):
     if (options.project && parsed.ref !== options.project) throw new CliValidationError("Use either a positional project or -p, not different projects");
     return { kind: "plugin", pluginArgs: [...normalizedRest.slice(0, prefixLength), ...listArgs] };
   }
+  if (command === "sessions" && commandArgs[0] === "recent") {
+    const recentArgs = [...commandArgs.slice(1), ...(options.project ? ["--project", options.project] : [])];
+    parseRecentSessionArgs(recentArgs);
+    return { kind: "plugin", pluginArgs: ["sessions", "recent", ...recentArgs] };
+  }
   if (command === "sessions" && commandArgs[0] === "children") {
     // Deliberately do not forward current project, branch or acting-session context.
     parseSessionListArgs(commandArgs.slice(1), false);
@@ -10308,6 +10381,16 @@ export function resolveCommandExecution(options: GlobalOptions, rest: string[]):
     return { kind: "git-identity", projectRef: options.project, command: parseGitIdentityCommand("project", action, commandArgs.slice(1)) };
   }
 
+  if (command === "icon") {
+    const subcommand = commandArgs[0];
+    if (!subcommand && !options.project) return { kind: "cli-help", text: getHelpText(["icon"]) };
+    // `icon --color teal` leaves out the word: it can only mean set.
+    const action = subcommand?.startsWith("-") ? "set" : (subcommand ?? "get");
+    if (!["get", "set", "reset"].includes(action)) throw unknownCommandError(["icon", action]);
+    if (!options.project) throw new CliValidationError("--project/-p is required for `icon`; a folder's is `folder icon`");
+    return { kind: "project-icon", projectRef: options.project, command: parseProjectIconCommand(action, commandArgs.slice(subcommand === action ? 1 : 0)) };
+  }
+
   if (command === "remote") {
     const subcommand = commandArgs[0];
     if (!subcommand && !options.project) {
@@ -10647,6 +10730,9 @@ export function resolveCommandExecution(options: GlobalOptions, rest: string[]):
   // Work queues: account-wide; -s names the session a queue add job wakes.
   if (command === "queue") return { kind: "queue", command: parseQueueCommand(commandArgs, options) };
 
+  // The sidebar's folders are the user's: no project, branch or session of the context applies.
+  if (command === "folder") return { kind: "folder", command: parseFolderCommand(commandArgs, options) };
+
   if (command === "answer-questions") {
     const sessionId = options.session;
     if (!sessionId) {
@@ -10706,7 +10792,7 @@ function commandCategory(command: string | undefined): CliInvocationDiagnostic["
     case "account": case "projects": case "sessions": case "workspace":
     case "auth": case "transfer": case "ps": case "get": case "set": case "describe":
     case "create": case "update": case "rename": case "remote": case "delete": case "conversation": case "shell":
-    case "checkout": case "session": case "schedule": case "queue": case "share": case "teams": case "archive": case "unarchive": case "files": case "search": return command;
+    case "checkout": case "session": case "schedule": case "queue": case "folder": case "icon": case "share": case "teams": case "archive": case "unarchive": case "files": case "search": return command;
     case "git-identity": return "git_identity";
     case "instructions": return "instructions";
     case "answer-questions": return "answer_questions";
@@ -10800,6 +10886,21 @@ async function runCommand(argv: string[], diagnostic: CliInvocationDiagnostic, c
   if (execution.kind === "queue") {
     // A message on stdin or in a file is read as session prompt reads one.
     const result = await executeQueueCommand(client, execution.command, { readMessage: readMessageText });
+    writeDataOutput(options.json, result.data, result.human);
+    return 0;
+  }
+
+  if (execution.kind === "folder") {
+    const result = await executeFolderCommand(client, execution.command, { sessionId: (reference) => conversationSessionId(reference, connection.origin) }).catch((error: unknown) => {
+      throw isUnsupportedServerRoute(error) ? new Error("This server does not support `folder` yet. Update the server.", { cause: error }) : error;
+    });
+    writeDataOutput(options.json, result.data, result.human);
+    if (result.problem) process.stderr.write(`${named(result.problem)}\n`);
+    return result.problem ? 1 : 0;
+  }
+
+  if (execution.kind === "project-icon") {
+    const result = await executeProjectIconCommand(client, execution.command, execution.projectRef);
     writeDataOutput(options.json, result.data, result.human);
     return 0;
   }

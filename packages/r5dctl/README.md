@@ -157,7 +157,7 @@ Global options go before the command (`otti -p my-project get branches`).
 | `--token <token>` | A device or agent credential for this command. |
 | `--api-key <key>` | An API key for this command. |
 | `--json` | Machine-readable output: the API's answer as JSON, and one JSON event per line when following. |
-| `-p, --project <slug\|id>` | The project, by its slug (its name in your account, as `get projects` lists it) or its ID. |
+| `-p, --project <slug\|id>` | The project, by its slug (its name in your account, as `get projects` lists it) or its ID. After `folder add` and `folder remove`, `--project` names a project that goes in a folder or out. |
 | `-b, --branch <branch>` | The project branch. |
 | `-s, --session <sessionId>` | The session (conversation) a command acts on. |
 | `-v, --version` | Print the version. |
@@ -238,7 +238,8 @@ otti workspace status --help # one command
 ```
 
 A help request reads no configuration and sends nothing. A command a group doesn't have, such as `otti workspace foo`,
-is refused (exit 1) with the group's commands.
+is refused (exit 1) with the group's commands, and `otti project` or `otti branch`, which are none, with the commands on
+projects or branches.
 
 ## Command reference
 
@@ -426,6 +427,9 @@ otti -p <project> git-identity reset
 otti -p <project> instructions [get]
 otti -p <project> instructions set (--file <path>|--stdin)
 otti -p <project> instructions delete
+otti -p <project> icon [get]
+otti -p <project> icon set [--color <color>|--no-color] [--text <letters>|--emoji <emoji>|--no-text]
+otti -p <project> icon reset
 ```
 
 - **`get projects`** lists live projects, the archived ones alone (`--archived`), or both (`--all`).
@@ -473,10 +477,15 @@ otti -p <project> instructions delete
   file, and succeeds when there is none. As with `account instructions`, `set` and `delete` change only the version
   they read: a version saved in between is kept, and the command fails with nothing changed. No worker needs to be
   online, and edits reach the project's conversations at their next model request.
+- **`icon`** shows the icon that stands for the project in your sidebar, and **`icon set`** chooses it: its color (`teal`,
+  `violet`, `orange`, `blue`, `pink`, `gray`, `green`, `purple`, `light-blue` or `red`), and one or two letters (`--text`)
+  or one emoji (`--emoji`). What no flag names stays; `--no-color` and `--no-text` make either automatic again, and
+  **`icon reset`** both. An emoji has no color behind it until you choose one. Only you see the icon.
 
 ```bash
 otti -p my-project instructions get > private-AGENTS.md
 otti -p my-project instructions set --file private-AGENTS.md
+otti -p my-project icon set --color teal --text MP
 ```
 
 ### Branches
@@ -598,7 +607,7 @@ otti get sessions <project> [--branch <branch>] [--mine] [--tsv] [--no-headers]
 otti get sessions [<project>] --archived [--tsv] [--no-headers]
 otti projects sessions list <project> [--branch <branch>] [--mine] [--tsv] [--no-headers]
 otti sessions children <session-id> [--tsv] [--no-headers]
-otti sessions recent [--worker <label>] [--limit <n>]
+otti [-p <project>] sessions recent [--worker <label>] [--since <time>] [--until <time>] [--no-subagents] [--no-folder] [--limit <n>]
 otti -p <project> create session -b <branch> [--name <name>]
 otti describe session <session-id>
 otti -s <session-id> update session --name <name>
@@ -615,11 +624,16 @@ otti unarchive session <session-id> [--team <team>]
 - **`get sessions --archived`** lists the sessions archived for you, newest archive first, with why.
 - **`sessions children`** lists one generation of children across projects, branches and workers, ignoring `-p`, `-b`
   and `-s`; repeat with a child's ID to go deeper. A missing or inaccessible parent fails with
-  `Conversation not found` (404). For a session a teammate shares with you, or one published to the web, it lists
-  the children you can read, and a line on stderr says whose it is.
-- **`sessions recent`** lists the most recently active sessions, project and workspace chats, with their worker and run
-  state (`--limit` 1 to 200).
-- **`describe session`** shows a session's details, including the model, its options and the provider it runs on now.
+  `Chat not found` (404). For a session a teammate shares with you, or one published to the web, it lists the children you
+  can read, and a line on stderr says whose it is.
+- **`sessions recent`** lists your most recently active sessions, project and workspace chats, with their worker, run
+  state, last activity and [folder](#folders), those of one project with `-p` and of one worker with `--worker`.
+  `--since` and `--until` take an ISO time or a duration back from now (`12h`, `7d`, `2w`). `--no-subagents` lists each
+  chat once, by its main session, as active as the latest of its subagents; `--no-folder` does too, and lists only the
+  chats that are in no folder. `--limit` is 1 to 1000: 40 when left out, and 1000 with `--since`; a line on stderr says
+  when there are more. `--json` also gives each one's `folder` (`id`, `name` and `path`, or null) and `parentSessionId`.
+- **`describe session`** shows a session's details, including the folder its chat is in, and the model, its options and the
+  provider it runs on now.
 - **`delete session`** deletes a session for good: its messages, tool results, images and files, and its artifacts
   folder (`$OTTI_ROOT/artifacts/<session-id>`) on your workers and remotes (one that is offline deletes it when it next
   connects). Its subagents and its branch stay. To keep its files, archive it instead.
@@ -632,15 +646,69 @@ otti unarchive session <session-id> [--team <team>]
 
 The lists never wake or resume agents. They print the stable columns `ID PROJECT BRANCH STATUS UPDATED_AT CHILDREN NAME`,
 ordered by the session's own `updatedAt` (ISO 8601 UTC), newest first, then by ID. `CHILDREN` counts direct, visible
-children. Workspace chats show `(workspace)` as their project and `-` as their branch; unnamed sessions show
-`(unnamed)`, an empty name `""`. The default table escapes spaces inside fields as `\x20`, so fields split on
-whitespace; `--tsv` keeps spaces within tab-separated fields. Both escape backslashes, tabs, CR, LF and other control
-characters, print one line per record and no colors, borders or truncation. `--no-headers` drops the header, and an
-empty list prints a notice on stderr. `--json` gives lossless values (`[]` for an empty list).
+children. `get sessions <project>` adds `FOLDER`, the path of the [folder](#folders) the chat is in, or `-`. Workspace
+chats show `(workspace)` as their project and `-` as their branch; unnamed sessions show `(unnamed)`, an empty name `""`.
+The default table escapes spaces inside fields as `\x20`, so fields split on whitespace; `--tsv` keeps spaces within
+tab-separated fields. Both escape backslashes, tabs, CR, LF and other control characters, print one line per record and no
+colors, borders or truncation. `--no-headers` drops the header, and an empty list prints a notice on stderr. `--json` gives
+lossless values (`[]` for an empty list).
 
 ```bash
 otti get sessions my-project --no-headers | awk '$6 > 0 { print $1 }'
 otti sessions children PARENT_SESSION_ID --tsv --no-headers | awk -F '\t' '$6 > 0 { print $1, $7 }'
+```
+
+### Folders
+
+```text
+otti folder list [<folder>] [--chats]
+otti folder create <name> [<session-id>...] [--in <folder>|--in-project <project>] [--color <color>] [--emoji <emoji>]
+otti folder rename <folder> <name>
+otti folder icon <folder> [--color <color>|--no-color] [--emoji <emoji>|--no-emoji]
+otti folder move <folder> (--in <folder>|--in-project <project>|--top) [--before <folder>]
+otti folder delete <folder>
+otti folder add <folder> [<session-id>...] [--project <project>]...
+otti folder remove [<session-id>...] [--project <project>]...
+```
+
+Folders keep the chats of your sidebar, whatever their projects. A chat is in one folder or in none, and goes there with
+its subagents. A folder can hold projects and other folders too, four levels deep at most. The folders in a project
+(`--in-project`) take that project's chats alone. Only you see your folders; agents with your sign-in can sort your chats
+into them for you.
+
+`<folder>` is a folder's ID, its name, or its path: `'Launch week/Press'`, or `storefront/Webhooks` for a folder in the
+project `storefront`. A name that several folders have is refused with their IDs, and a folder whose name holds a `/` can
+always be named by its ID. A chat is named by its session's ID, by the first 8 characters or more of it where only one of
+your latest 1,000 chats has them, or by its link.
+
+- **`folder list`** shows the folders as a tree: each with its color or emoji, how many chats it holds, those in its
+  folders and projects among them, and its ID; the projects in them; and how many of your chats are in no folder.
+  `--chats` lists the chats in the folders too, with project, last activity and name. With `<folder>` it shows that one and
+  what is in it. `--json` gives `folders` (each with `path`, `icon`, `parentId`, `projectId`, `chatCount`, the chats in it
+  itself, and with `--chats` those `chats`), `projects` and `chatsInNoFolder`.
+- **`folder create`** creates a folder and prints its ID: at the top level, in a folder (`--in`) or in a project
+  (`--in-project`). The chats named after the name go into it at once. A name that a folder there has already is refused.
+  `--color` takes the colors of a [project's icon](#projects); `--emoji` one emoji, which stands in the folder's place.
+- **`folder icon`** changes a folder's color or emoji, and **`folder rename`** its name. A folder without a color has that
+  of the folder it is in, else gray.
+- **`folder move`** moves a folder with everything in it into another folder, into a project or to the top level (`--top`):
+  last there, or before the folder `--before` names. `--before` alone moves it to where that folder is.
+- **`folder delete`** deletes a folder and nothing in it: what it held moves to the folder around it. From a folder at the
+  top level, the chats go back to their projects, and its folders and projects to the top level. It prints what the folder
+  held.
+- **`folder add`** puts chats and projects in a folder, and **`folder remove`** takes them out of theirs. A project is named
+  by its slug or ID, a team's project by its repository (`github.com/acme/api`). Each says which folder a chat came from,
+  so that you can put it back. IDs that are no chat of yours, or shared with you, are listed on stderr, and the
+  command exits 1 after it moved the others.
+
+To sort the chats active in the last 7 days:
+
+```bash
+otti folder list
+otti sessions recent --no-folder --since 7d
+otti folder create 'Launch week' SESSION_ID SESSION_ID --color orange
+otti folder add Webhooks SESSION_ID SESSION_ID
+otti folder list --chats
 ```
 
 ### Conversations

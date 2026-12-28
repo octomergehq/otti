@@ -157,6 +157,65 @@ export type R5dctlQueueJobAddInput = {
     | ({ kind: "start"; project: string; worker: string; worktree: string; model?: string; provider?: string; parentSessionId?: string; prompt: string } & ModelRunOptions);
 };
 
+/** A folder's icon, as its owner chose it: a color of `ICON_COLORS`, and an emoji in the folder's place. What is absent is
+ * automatic. */
+export type R5dctlFolderIcon = { color?: string; emoji?: string };
+
+/** A folder of the user's sidebar, for chats, projects and folders. */
+export type R5dctlFolder = {
+  id: string;
+  name: string;
+  /** Null: all of it is automatic. */
+  icon: R5dctlFolderIcon | null;
+  /** The folder it is in; null at the top level, or for one directly in its project. */
+  parentId: string | null;
+  /** The project it is in, also through other folders; null outside one. A project's folders hold its chats alone. */
+  projectId: string | null;
+};
+
+/** The folders, each parent's in their order, and the projects that are in one: a project by its ID, a team project by
+ * `repo:<repository key>`. */
+export type R5dctlFolders = { folders: R5dctlFolder[]; projects: Array<{ projectId: string; folderId: string }> };
+
+/** Where a folder goes: into a folder, into a project (by its ID or slug), or to the top level. */
+export type R5dctlFolderParent = { folderId: string } | { projectId: string } | null;
+
+/** What a change moved: each chat by its main session, with the folder it was in (null: none), without those that were
+ * there already. `missing`: the chats it named that are gone, or that the user can't see. */
+export type R5dctlFolderMoved = { moved: Array<{ id: string; from: string | null }>; missing: string[] };
+
+/** The folder a chat is in: its path is the names of the folders around it and its own (`Launch week/Press`), after the
+ * project's slug where it is in one (`storefront/Webhooks`). */
+export type R5dctlChatFolder = { id: string; name: string; path: string };
+
+/** A chat in a folder, by its main session, with the latest activity of any of its sessions. A teammate's has its
+ * `owner`, and their project's slug as `projectPath`. `projectPath` is null for a chat without a project. */
+export type R5dctlFolderChat = {
+  id: string;
+  name: string | null;
+  projectId: string | null;
+  projectPath: string | null;
+  branchName: string | null;
+  lastActivityAt: string;
+  owner?: { handle: string };
+};
+
+/** What the folders hold, as the sidebar lists it: without archived chats and projects. `chatCount` counts the chats in a folder or a project itself, not those
+ * of its folders and projects. */
+export type R5dctlFolderContents = {
+  /** Each folder before those in it. `chats`, with `chats: true`: the latest first. */
+  folders: Array<R5dctlFolder & { path: string; projectPath: string | null; chatCount: number; chats?: R5dctlFolderChat[] }>;
+  /** The projects that are in a folder or have folders. `projectPath`: a project's slug, a team project as `teamProjectName`
+   * has it. */
+  projects: Array<{ projectId: string; projectPath: string; folderId: string | null; chatCount: number }>;
+  /** The user's own chats that are in no folder, those of a project in a folder too; absent with `within`. */
+  chatsInNoFolder?: number;
+};
+
+/** A project's icon, as its owner chose it: a color of `ICON_COLORS`, and one or two letters or an emoji. What is absent
+ * is automatic. */
+export type R5dctlProjectIcon = { color?: string; text?: string };
+
 export type R5dctlProject = {
   id: string;
   /** The project's name within the account: what `-p` and `@<slug>/<branch>` references use. */
@@ -169,6 +228,8 @@ export type R5dctlProject = {
   gitIdentity?: R5dctlGitIdentity | null;
   /** Whether the project's commits credit the installation's co-author; null: as the account chose. */
   gitCoAuthorEnabled?: boolean | null;
+  /** Its icon; null: all of it is automatic. A server from before project icons sends none. */
+  icon?: R5dctlProjectIcon | null;
   createdAt: string;
   updatedAt: string;
 };
@@ -865,6 +926,8 @@ export type R5dctlSessionListEntry = {
   owner?: { id: string; name: string; handle: string; avatarUrl: string | null };
   shared?: { team: { slug: string; name: string }; path: string };
   published?: { path: string };
+  /** `projects.sessions.list`: the folder of your sidebar the chat is in; null for none. */
+  folder?: R5dctlChatFolder | null;
 };
 
 /** A conversation its owner archived: its main session, when, and who archived it (the
@@ -1056,8 +1119,13 @@ export type R5dctlSessionDescription = {
   workerLabel?: string | null;
   /** `recent`: the session's current execution status. */
   runState?: R5dctlSessionRunState;
-  /** `recent`: the latest of session update, run activity, and input timestamps. */
+  /** `recent`: the latest of session update, run activity, and input timestamps; without sub-agents, the latest activity
+   * of any of the chat's sessions. */
   lastActivityAt?: string;
+  /** `describe` and `recent`: the session that started this one; null for a chat's main session. */
+  parentSessionId?: string | null;
+  /** `describe` and `recent`: the folder of your sidebar its chat is in; null for none. */
+  folder?: R5dctlChatFolder | null;
   /** `describe` only: the model, effort and provider the session's current input runs on, or its scope's default; its
    * speed and Daybreak only when they aren't the default (Standard, off). */
   model?: string | null;
@@ -2652,6 +2720,8 @@ export type R5dctlProjectUpdateInput = {
   gitIdentity?: R5dctlGitIdentity | null;
   /** The project's co-author credit; null goes back to the account's choice. */
   gitCoAuthorEnabled?: boolean | null;
+  /** Its icon, all of it: what is left out is automatic, and null makes all of it so. */
+  icon?: R5dctlProjectIcon | null;
 };
 
 export type { EnvLifetimeFields, EnvLifetimeState } from "./env-lifetime";
@@ -4325,6 +4395,27 @@ export class R5dctlClient {
       this.request<{ id: string; status: "removed" }>({ method: "DELETE", path: `/api/otti/schedules/${encodeURIComponent(scheduleId)}` }),
   };
 
+  /** The folders of the user's sidebar, which nobody else sees. */
+  readonly folders = {
+    list: () => this.request<R5dctlFolders>({ method: "GET", path: "/api/otti/folders" }),
+    /** The folders with what they hold; `within` a folder, only what is in it, itself included. */
+    contents: (input: { within?: string; chats?: boolean } = {}) =>
+      this.request<R5dctlFolderContents>({ method: "GET", path: "/api/otti/folders/contents", query: { within: input.within, chats: input.chats ? "true" : undefined } }),
+    /** A new folder, last where it goes or before one of the folders there, with what goes in it at once. The same request
+     * again, with the same `id`, finds the same folder. */
+    create: (input: { id?: string; name: string; icon?: R5dctlFolderIcon | null; parent?: R5dctlFolderParent; before?: string | null; chats?: string[]; projects?: string[] }) =>
+      this.request<{ folderId: string } & R5dctlFolderMoved & R5dctlFolders>({ method: "POST", path: "/api/otti/folders", body: input }),
+    /** `icon` is all of it: what is left out is automatic. `before`: the folder it comes before there; null: last. */
+    update: (folderId: string, input: { name?: string; icon?: R5dctlFolderIcon | null; parent?: R5dctlFolderParent; before?: string | null }) =>
+      this.request<R5dctlFolders>({ method: "PATCH", path: `/api/otti/folders/${encodeURIComponent(folderId)}`, body: input }),
+    /** Deletes a folder and nothing in it: that moves to the folder around it, else to where it is without one. */
+    delete: (folderId: string) => this.request<R5dctlFolders>({ method: "DELETE", path: `/api/otti/folders/${encodeURIComponent(folderId)}` }),
+    /** Puts chats, by any of their sessions, and projects in a folder, or with null takes them out of theirs: at most
+     * `FOLDER_PLACES_MAX` of each. */
+    place: (folderId: string | null, input: { chats?: string[]; projects?: string[] }) =>
+      this.request<R5dctlFolderMoved & R5dctlFolders>({ method: "PUT", path: "/api/otti/folders/places", body: { folderId, ...input } }),
+  };
+
   /** Work queues: each job wakes or starts a session when it's its turn; marking a job done hands the queue on. */
   readonly queues = {
     list: (filters: { queue?: string; finished?: number } = {}) =>
@@ -4439,13 +4530,21 @@ export class R5dctlClient {
         path: `/api/otti/sessions/${encodeURIComponent(sessionId)}/children`,
       }),
 
-    recent: (input: { limit?: number; worker?: string } = {}) =>
+    /** Your sessions, the latest active first. `subagents: false` lists each chat once, by its main session and the latest
+     * activity of any of its sessions; `folder: "none"` those chats that are in no folder. `since` and `until` take an ISO
+     * time or a duration back from now (`12h`, `7d`, `2w`). */
+    recent: (input: { limit?: number; worker?: string; project?: string; since?: string; until?: string; subagents?: boolean; folder?: "none" } = {}) =>
       this.request<R5dctlSessionDescription[]>({
         method: "GET",
         path: "/api/otti/sessions/recent",
         query: {
           limit: input.limit?.toString(),
-          ...(input.worker ? { worker: input.worker } : {}),
+          worker: input.worker || undefined,
+          project: input.project,
+          since: input.since,
+          until: input.until,
+          subagents: input.subagents === false ? "false" : undefined,
+          folder: input.folder,
         },
       }),
 
@@ -5116,3 +5215,4 @@ export * from "./message-kind";
 export * from "./context-compaction";
 export * from "./session-links";
 export * from "./approvals";
+export * from "./folders";

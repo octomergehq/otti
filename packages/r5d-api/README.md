@@ -158,7 +158,7 @@ the approved credential in the configuration file), `clientAuthStatus`, `clientL
   `agentFiles.readAccountInstructions()` and `agentFiles.readProjectInstructions(projectRef)` (the account's AGENTS.md,
   or a project's private one, with its `sha256`).
 - `projects`: `list()`, `create({ slug, remote })`, `describe(projectRef)`,
-  `update(projectRef, { gitIdentity?, gitCoAuthorEnabled? })`, `rename(projectRef, { slug, wait? })`,
+  `update(projectRef, { gitIdentity?, gitCoAuthorEnabled?, icon? })`, `rename(projectRef, { slug, wait? })`,
   `delete(projectRef, { wait? })`, `archive(projectRef, { wait? })`, `unarchive(projectRef, { onlyPrimary?, branches? })`,
   `instructions.get(projectRef)`, `instructions.set(projectRef, content)`, `instructions.delete(projectRef)` (the
   project's private AGENTS.md, [below](#account-instructions-and-environment)).
@@ -182,7 +182,8 @@ the approved credential in the configuration file), `clientAuthStatus`, `clientL
 - `projects.sessions`: `list(projectRef, { branch?, mine? })`, `create(projectRef, { branchName, name? })`,
   `start(projectRef, input)` ([below](#branches-and-new-worktrees)).
 - `sessions`: `describe(sessionId)`, `status(sessionId)`, `update(sessionId, { name })`, `delete(sessionId)`,
-  `children(sessionId)`, `recent({ limit?, worker? })`, `prompt(sessionId, input)`, `answerQuestions(sessionId, input)`,
+  `children(sessionId)`, `recent({ limit?, worker?, project?, since?, until?, subagents?, folder? })`,
+  `prompt(sessionId, input)`, `answerQuestions(sessionId, input)`,
   `answerEnvRequest(sessionId, input)`, `dismissRequest(sessionId, input)`, `requests(sessionId)`,
   `drafts(sessionId)`, `saveDraft(sessionId, input)`, `discardDraft(sessionId, draftId)` ([below](#drafts)),
   `resume(sessionId, { requestId, confirm: true, group? })`, `stop(sessionId, { subagents?, parent?, reason? })`,
@@ -214,6 +215,9 @@ the approved credential in the configuration file), `clientAuthStatus`, `clientL
 - `claims`: `acquire({ topic, sessionId?, scope?, ttlSeconds?, note?, notify? })`,
   `renew({ topic, generation, sessionId?, scope?, ttlSeconds? })`, `release({ topic, generation, sessionId?, scope? })`,
   `list({ sessionId?, topic?, scope? })`; and `checkouts.path({ sessionId?, projectId, branchName })`.
+- `folders`: `list()`, `contents({ within?, chats? })`, `create({ name, icon?, parent?, before?, chats?, projects?, id? })`,
+  `update(folderId, { name?, icon?, parent?, before? })`, `delete(folderId)`,
+  `place(folderId | null, { chats?, projects? })` ([below](#folders)).
 - `schedules`: `create(projectRef, { requestId, worker, worktree, prompt, timing, model?, effort?, speed?, daybreak?, provider?, parentSessionId? })`,
   `list({ project?, worker? })`, `remove(scheduleId)`.
 - `models.list({ project?, branch? })`, `skills.list({ session?, project?, branch? })`,
@@ -226,6 +230,8 @@ the approved credential in the configuration file), `clientAuthStatus`, `clientL
   `octomergeChoiceRefusal(error)`, `DEFINITE_SERVER_REFUSAL_CODES`, `describeRequester(requester)`, `sessionLinkTarget(value)`,
   `sameServerOrigin(left, right)`, `verifyTeamWebhookSignature(body, signatureHeader, secret)`,
   `signTeamWebhookPayload(body, secret)`, `branchNameProblem(name)` (why a branch name is refused, or null),
+  `folderPaths(folders, projectSlug)` (each folder's path), `teamProjectName(key)`, `teamProjectKey(name)`,
+  `FOLDER_PLACES_MAX`, `ICON_COLORS`, `ICON_COLOR_NAMES`,
   `MESSAGE_SENDER_MAX_LENGTH`, `COMPACTION_REFUSAL_CODES`, `AGENT_MESSAGE_KINDS`, the model efforts below, the drafts'
   limits `OCTOMERGE_SESSION_DRAFT_MAX_CHARS` and `OCTOMERGE_SESSION_DRAFTS_MAX`, and the stop
   and continue choices' `OCTOMERGE_SUBAGENT_CHOICES`, `OCTOMERGE_PARENT_CHOICES`, `OCTOMERGE_GROUP_CHOICES`,
@@ -414,6 +420,27 @@ resume continues it from the fresh context. `sessions.resume(...)` resumes a sto
 it; its `resume.status` is `queued`, `applied` or `blocked`, and with `group: "all"`, `group` says what each session
 stopped together with it did. A session that went back to waiting or to idle there is `applied` at once, without a
 run, and `resume.restored` (`waiting` or `idle`) says so: its status's generation is still the one its Stop ended.
+
+### Folders
+
+The folders of the user's sidebar, for chats of any project, projects and other folders; nobody else sees them. A chat is
+in one folder or in none, by its main session, with its subagents. A project's folders hold that project's chats alone.
+What may not go somewhere is refused with 409 `folder_not_allowed` or `folder_of_another_project`, and nothing changes.
+
+`folders.list()` answers the `folders`, each parent's in their order, and the `projects` that are in one, a team project as
+`repo:<repository key>`. `folders.contents()` answers what the sidebar shows of them, without archived projects, and adds
+each folder's `path` and `chatCount`, and with `chats: true` its `chats`, the user's own and those teammates share, the
+latest active first. `folders.place(folderId, …)` moves chats, named by any
+of their sessions, and projects into a folder, and `folders.place(null, …)` out of theirs, at most `FOLDER_PLACES_MAX` of
+each. It answers `moved` (each chat's main session with the folder it came `from`, null for none; not those already there)
+and `missing` (chats that are gone, or not the user's to see). A `parent` is `{ folderId }`, `{ projectId }` (an ID or a
+slug) or null, the top level; an `icon` is `{ color?, emoji? }` with a color of `ICON_COLORS`, all of it: what is left
+out is automatic. `create` with the same `id` again finds the same folder.
+
+`sessions.recent({ subagents: false })` lists each chat once, by its main session, as active as the latest of its
+subagents, and `sessions.recent({ folder: "none", since: "7d" })` this week's chats that are in no folder.
+`sessions.recent(…)`, `sessions.describe(…)` and `projects.sessions.list(…)` say each one's `folder` (`id`, `name` and
+`path`; null for none).
 
 ### Drafts
 

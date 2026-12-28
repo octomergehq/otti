@@ -138,6 +138,11 @@
       "import": "./dist/mjs/env-lifetime.mjs",
       "require": "./dist/cjs/env-lifetime.cjs"
     },
+    "./folders": {
+      "types": "./dist/types/folders.d.ts",
+      "import": "./dist/mjs/folders.mjs",
+      "require": "./dist/cjs/folders.cjs"
+    },
     "./forward-stream-protocol": {
       "types": "./dist/types/forward-stream-protocol.d.ts",
       "import": "./dist/mjs/forward-stream-protocol.mjs",

@@ -11,6 +11,7 @@ import { CliValidationError } from "@ricsam/r5d-api/telemetry-node";
 import { clientCommandName } from "@ricsam/r5d-api/client-launch";
 import { AGENT_MESSAGE_KINDS, isAgentMessageKind, type AgentMessageKind } from "@ricsam/r5d-api/message-kind";
 import type { R5dctlClient, R5dctlQueue, R5dctlQueueActor, R5dctlQueueJob, R5dctlQueuePlacement } from "@ricsam/r5d-api";
+import { parseOperands } from "./operands";
 
 /** A message's text as the command line gives it: its words, `-` for stdin, or a file. */
 export type QueueMessageSource = { kind: "text"; text: string } | { kind: "stdin" } | { kind: "file"; path: string };
@@ -154,44 +155,10 @@ export function parseQueuePlacement(values: ReadonlyMap<string, string>, boolean
   return undefined;
 }
 
-type Parsed = { positionals: string[]; values: Map<string, string>; booleans: Set<string> };
-/** The operands of a queue command: value flags (`--flag value` or `--flag=value`), boolean flags and positionals;
- * `-` alone is an operand (stdin), and `--` ends the flags. */
-function parseOperands(args: readonly string[], valueFlags: readonly string[], booleanFlags: readonly string[], command: string): Parsed {
-  const parsed: Parsed = { positionals: [], values: new Map(), booleans: new Set() };
-  let flags = true;
-  for (let index = 0; index < args.length; index++) {
-    const arg = args[index]!;
-    if (flags && arg === "--") {
-      flags = false;
-      continue;
-    }
-    if (flags && booleanFlags.includes(arg)) {
-      if (parsed.booleans.has(arg)) throw new CliValidationError(`${arg} may only be given once`);
-      parsed.booleans.add(arg);
-      continue;
-    }
-    const inline = flags ? valueFlags.find((flag) => arg.startsWith(`${flag}=`)) : undefined;
-    if (flags && (inline || valueFlags.includes(arg))) {
-      const flag = inline ?? arg;
-      if (parsed.values.has(flag)) throw new CliValidationError(`${flag} may only be given once`);
-      const value = inline ? arg.slice(flag.length + 1) : args[++index];
-      if (value === undefined || (!inline && value.startsWith("--") && value !== "-")) throw new CliValidationError(`Missing value for ${flag}`);
-      parsed.values.set(flag, value);
-      continue;
-    }
-    if (flags && arg.startsWith("-") && arg !== "-") throw new CliValidationError(`Unknown ${command} flag: ${arg}`);
-    parsed.positionals.push(arg);
-  }
-  return parsed;
-}
 function oneLine(value: string | undefined, flag: string, max: number): string {
   const text = (value ?? "").trim();
   if (!text || /[\u0000-\u001f\u007f]/.test(text) || text.length > max) throw new CliValidationError(`${flag} takes one line of text, at most ${max} characters`);
   return text;
-}
-function noOperands(parsed: Parsed, command: string) {
-  if (parsed.positionals.length) throw new CliValidationError(`Unexpected ${command} argument: ${parsed.positionals[0]}`);
 }
 
 /**

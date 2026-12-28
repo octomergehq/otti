@@ -210,8 +210,8 @@ export const CREDENTIAL_CLIENT_LABELS: Record<CredentialClient, string> = {
  * approving sees it preselected and may change it. r5d-worker asks for Full
  * access, or with `remote` for Remote, and with `secrets` too for Remote with
  * secrets. The apps ask for otti as the CLI does: they read the list, the
- * change feed and the chats, mark sessions read, tag and delete them, and
- * write in and start chats. Otti Connect needs Agent
+ * change feed and the chats, mark chats seen, delete them, and write in
+ * and start chats. Otti Connect needs Agent
  * host; it sends no scopes itself, and the server records this as its
  * request, so approving its sign-in as it stands never grants more. Otti
  * Desktop asks for Full access; one that sends no scopes is recorded as
