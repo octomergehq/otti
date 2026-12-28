@@ -151,7 +151,7 @@ A machine set up by an earlier release keeps its state under earlier names: the 
 sign-in `~/.config/r5d/r5dctl/config.json` and the browser's state in `~/.r5d/personal-browser`. The same command moves
 them all to the current ones (`~/.local/share/otti`, `~/.config/otti/config.json`, `~/.local/share/otti-browser`):
 install the CLIs again, stop every client of the machine (its workers, remotes and browsers, the Chrome each browser
-opened, which Ctrl+C on a browser leaves open, otti and Otti Desktop), run `otti-worker move --to ~/.local/share/otti`,
+opened, which Ctrl+C on a browser leaves open, otti and the desktop app), run `otti-worker move --to ~/.local/share/otti`,
 and start them again. It refuses, changing nothing, and names everything in the way at once: a client that runs (each
 Chrome with its PID), a launcher installed on the machine from a release that doesn't know the current paths (with
 what to install), a worker's state whose release would refuse the moved state, and a browser's whose release would
@@ -191,7 +191,7 @@ The screen may turn off. Closing a laptop's lid, or choosing Sleep, still puts t
 
 It is on by default. Its switch, **Keep awake while agents work**, is in the worker's settings (Settings → Workers), and
 `--no-keep-awake` and `otti account workers set <label> --keep-awake off` turn it off too. It is one setting of the
-computer, saved in `~/.local/share/otti-computer/settings.json`, which its browser and Otti Connect share.
+computer, saved in `~/.local/share/otti-computer/settings.json`, which its browser and Octomerge Connect share.
 
 The worker asks the system for it: `caffeinate` on macOS; a power request on Windows, also for a worker in WSL; the
 desktop session on Linux with GNOME, KDE Plasma, Xfce, Cinnamon, MATE or Budgie. `pmset -g assertions` on macOS and

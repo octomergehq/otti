@@ -1,4 +1,4 @@
-/** The steps `setup` reports, in order. Otti Desktop shows one row per step. */
+/** The steps `setup` reports, in order. The desktop app shows one row per step. */
 export const SETUP_STEPS = [
   "check",
   "download",
@@ -41,7 +41,7 @@ type Output = { write: (value: string | Uint8Array) => unknown };
  *   a step starts, progresses (`fraction` from 0 to 1 when it is known), ends (`done`), isn't needed (`skipped`) or
  *   fails (`failed`, then an `error` event).
  * - `{"event":"sign-in","userCode":"…","verificationUri":"…","verificationUriComplete":"…","expiresAt":"…"}`: the
- *   worker's sign-in waits for approval of this code (Otti Desktop approves it; else open the URL).
+ *   worker's sign-in waits for approval of this code (the desktop app approves it; else open the URL).
  * - `{"event":"output","step":"tools","line":"…"}`: a line a command in the VM printed.
  * - `{"event":"warning","message":"…"}`, `{"event":"result","ok":true,…}`, `{"event":"error","ok":false,"step":…}`. An error a
  *   program may act on has a `code`: `vm_not_made_by_setup` for a VM that setup didn't make (it needs --adopt).

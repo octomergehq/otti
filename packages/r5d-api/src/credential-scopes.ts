@@ -17,7 +17,7 @@ import { OTTI_COMMANDS, type CommandNames } from "./command-names";
  *   secret files, the project's environment, the git hosts' credentials and
  *   keys, the git identity) but never the agent credential (`OTTI_TOKEN`), so
  *   nothing there acts on the account. Implies `remote`.
- * - `agents`: Agent host, a computer Otti Connect (the client
+ * - `agents`: Agent host, a computer Octomerge Connect (the client
  *   `otti-connect`) connects to run the agents signed in
  *   there for the account's chats, and nothing else: it reaches no product
  *   API, connects no worker or remote, receives no secrets and approves
@@ -96,7 +96,7 @@ export function isContractScope(value: unknown): value is ContractScope {
 
 /**
  * The scopes offered only where they were asked for or are held: Agent host,
- * which only Otti Connect's sign-in asks for. The approval page of such a
+ * which only Octomerge Connect's sign-in asks for. The approval page of such a
  * sign-in preselects it, and Change access offers it to a sign-in that has
  * it. Create API key, enrollment tokens, `--access` and every other client's
  * approval don't offer it, and spelling Full access out
@@ -129,38 +129,38 @@ export function credentialScopesWithin(next: readonly string[], current: readonl
 
 /** How a scope reads in the approval page, Settings and `auth status`. The
  * product API's scopes keep their IDs (`r5dctl:read`, `r5dctl:write`) and
- * read as the CLI's command, otti. */
+ * read as what they open. */
 export const CREDENTIAL_SCOPE_LABELS: Record<CredentialScope, string> = {
   browser: "Browser",
   remote: "Remote",
   "remote:secrets": "Remote with secrets",
   agents: "Agent host",
-  "r5dctl:read": "otti (read only)",
-  "r5dctl:write": "otti",
+  "r5dctl:read": "Chats and projects (read only)",
+  "r5dctl:write": "Chats and projects",
   full: "Full access",
 };
 
 /** What each choice allows, as the approval page explains it. */
 export const CREDENTIAL_SCOPE_DESCRIPTIONS: Record<CredentialScope, string> = {
-  browser: "Connect otti-browser, so agents can use this machine's Chrome. Nothing else.",
-  remote: "Connect this machine as a remote (otti-worker start --remote): agents run commands and file tools here, and no secret of yours is sent to it.",
+  browser: "Connect this machine's Chrome, so agents can use it. Nothing else.",
+  remote: "Connect this machine as a remote: agents run commands and file tools here, and no secret of yours is sent to it.",
   "remote:secrets":
-    "Connect this machine as a remote (otti-worker start --remote) whose commands get your secrets: your environment variables and secret files, your projects' variables and git access. Never your account: otti doesn't work there.",
-  agents: "Connect this computer as an agent host with Otti Connect: it runs the agents signed in there for your chats. It can't read your secrets or reach your workers.",
-  "r5dctl:read": "Read your projects, conversations and settings with otti or a script. No changes.",
-  "r5dctl:write": "Use otti or a script to read and change anything the product API offers, including starting agents on any of your workers.",
+    "Connect this machine as a remote whose commands get your secrets: your environment variables and secret files, your projects' variables and git access. They can't use your account.",
+  agents: "Connect this computer as an agent host with Octomerge Connect: it runs the agents signed in there for your chats. It can't read your secrets or reach your workers.",
+  "r5dctl:read": "Read your chats, projects and settings, from the command line or a script. No changes.",
+  "r5dctl:write": "Read and change your chats, projects and settings, from the command line or a script, including starting agents on any of your workers.",
   full: "Everything your account can do: all of the above, connecting a worker with a workspace and managing sign-ins and API keys. New ones wait for your approval.",
 };
 
-/** The scopes as a sentence fragment, such as "Browser, otti (read only)". */
+/** The scopes as a sentence fragment, such as "Browser, Chats and projects (read only)". */
 export function describeCredentialScopes(scopes: readonly string[]): string {
   const normalized = normalizeCredentialScopes(scopes);
   return normalized.length ? normalized.map(scope => CREDENTIAL_SCOPE_LABELS[scope]).join(", ") : "nothing";
 }
 
 /** The r5d clients that sign in with the device sign-in, by the IDs they send: the CLIs' `auth login`, the
- * phone apps, which sign in the same way from a browser sheet, Otti Connect (`otti-connect`), which connects a
- * person's computer as an agent host, and Otti Desktop (`otti-desktop`), the desktop app, which runs its
+ * phone apps, which sign in the same way from a browser sheet, Octomerge Connect (`otti-connect`), which connects a
+ * person's computer as an agent host, and the desktop app (`otti-desktop`), which runs its
  * computer's worker and browser and shows the chats. */
 export const CREDENTIAL_CLIENTS = ["r5dctl", "r5d-worker", "r5d-browser", "r5d-ios", "r5d-android", "otti-connect", "otti-desktop"] as const;
 export type CredentialClient = (typeof CREDENTIAL_CLIENTS)[number];
@@ -174,13 +174,13 @@ export type AppClient = (typeof APP_CLIENTS)[number];
 export function isAppClient(client: string | null | undefined): client is AppClient {
   return (APP_CLIENTS as readonly string[]).includes(client ?? "");
 }
-/** Otti Connect, which asks to connect its computer as an agent host (Agent host): the approval page says so, and
+/** Octomerge Connect, which asks to connect its computer as an agent host (Agent host): the approval page says so, and
  * what it can't do. It keeps a sign-in of its own, apart from the CLIs' on that computer. */
 export const AGENT_HOST_CLIENT = "otti-connect" satisfies CredentialClient;
 export function isAgentHostClient(client: string | null | undefined): client is typeof AGENT_HOST_CLIENT {
   return client === AGENT_HOST_CLIENT;
 }
-/** Otti Desktop, the desktop app: it asks for Full access, since it runs its computer's worker and browser and
+/** The desktop app: it asks for Full access, since it runs its computer's worker and browser and
  * reads and writes the chats, and it saves its sign-in to the machine's shared configuration, which otti,
  * otti-worker and otti-browser there use too. It opens the approval page itself: no page's `auth` command
  * signs it in, and it is not a phone app. */
@@ -188,22 +188,23 @@ export const DESKTOP_CLIENT = "otti-desktop" satisfies CredentialClient;
 export function isDesktopClient(client: string | null | undefined): client is typeof DESKTOP_CLIENT {
   return client === DESKTOP_CLIENT;
 }
-/** The clients a page's `auth` command signs in: the CLIs, never an app, Otti Connect or Otti Desktop. */
+/** The clients a page's `auth` command signs in: the CLIs, never a phone app, Octomerge Connect or the desktop app. */
 export const PAIRABLE_CLIENTS = ["r5dctl", "r5d-worker", "r5d-browser"] as const satisfies readonly CredentialClient[];
 export type PairableClient = (typeof PAIRABLE_CLIENTS)[number];
 export const pairableClientSchema = z.enum(PAIRABLE_CLIENTS);
-/** How a client reads in the approval page and Settings: a CLI's command
- * (`OTTI_COMMANDS`), an app's phone, Otti Connect and Otti Desktop by
- * their names. The web app puts the product's name before an app's
- * ("<product> for iPhone"), never before Otti Desktop's. */
+/** What a client is called where people read about it (the approval page,
+ * approvals, Settings): what it is rather than its command, a phone app's
+ * phone, and Octomerge Connect by its name. A build of the desktop app may have
+ * a name of its own. The web app puts the product's name before a phone app's
+ * ("<product> for iPhone"). */
 export const CREDENTIAL_CLIENT_LABELS: Record<CredentialClient, string> = {
-  r5dctl: OTTI_COMMANDS.cli,
-  "r5d-worker": OTTI_COMMANDS.worker,
-  "r5d-browser": OTTI_COMMANDS.browser,
+  r5dctl: "Command-line tool",
+  "r5d-worker": "Worker",
+  "r5d-browser": "Browser",
   "r5d-ios": "iPhone",
   "r5d-android": "Android",
-  "otti-connect": "Otti Connect",
-  "otti-desktop": "Otti Desktop",
+  "otti-connect": "Octomerge Connect",
+  "otti-desktop": "Desktop app",
 };
 
 /** What `auth login` asks for by default: what the client needs. The person
@@ -211,10 +212,10 @@ export const CREDENTIAL_CLIENT_LABELS: Record<CredentialClient, string> = {
  * access, or with `remote` for Remote, and with `secrets` too for Remote with
  * secrets. The apps ask for otti as the CLI does: they read the list, the
  * change feed and the chats, mark chats seen, delete them, and write in
- * and start chats. Otti Connect needs Agent
+ * and start chats. Octomerge Connect needs Agent
  * host; it sends no scopes itself, and the server records this as its
- * request, so approving its sign-in as it stands never grants more. Otti
- * Desktop asks for Full access; one that sends no scopes is recorded as
+ * request, so approving its sign-in as it stands never grants more. The
+ * desktop app asks for Full access; one that sends no scopes is recorded as
  * asking for it too. */
 export function clientRequestedScopes(client: CredentialClient, options: { remote?: boolean; secrets?: boolean; readOnly?: boolean } = {}): CredentialScope[] {
   if (client === "r5d-browser") return ["browser"];
@@ -226,7 +227,7 @@ export function clientRequestedScopes(client: CredentialClient, options: { remot
 
 /** `--access` values: the scope names, and `otti` (or `otti:write`) for
  * `r5dctl:write` and `otti:read` for `r5dctl:read`; `r5dctl`, the name for
- * `r5dctl:write` before them, is taken too. Not Agent host: only Otti Connect
+ * `r5dctl:write` before them, is taken too. Not Agent host: only Octomerge Connect
  * asks for it. */
 const ACCESS_ALIASES: Readonly<Record<string, CredentialScope>> = { otti: "r5dctl:write", ...CREDENTIAL_SCOPE_RENAMES, r5dctl: "r5dctl:write" };
 const ACCESS_NAMES = ["browser", "remote", "remote:secrets", "otti", "otti:read", "full"];
@@ -235,7 +236,7 @@ export function parseCredentialScopeArgument(value: string): CredentialScope[] {
   for (const raw of value.split(",").map(part => part.trim().toLowerCase()).filter(Boolean)) {
     const scope = Object.hasOwn(ACCESS_ALIASES, raw) ? ACCESS_ALIASES[raw]! : raw;
     if (isOnRequestScope(scope))
-      throw new Error(`Access ${JSON.stringify(raw)} (${CREDENTIAL_SCOPE_LABELS[scope]}) is Otti Connect's: it asks for it when it connects a computer as an agent host. Use ${ACCESS_NAMES.join(", ")}`);
+      throw new Error(`Access ${JSON.stringify(raw)} (${CREDENTIAL_SCOPE_LABELS[scope]}) is Octomerge Connect's: it asks for it when it connects a computer as an agent host. Use ${ACCESS_NAMES.join(", ")}`);
     if (!isCredentialScope(scope)) throw new Error(`Unknown access ${JSON.stringify(raw)}: use ${ACCESS_NAMES.join(", ")}`);
     scopes.push(scope);
   }
@@ -245,7 +246,7 @@ export function parseCredentialScopeArgument(value: string): CredentialScope[] {
 
 /** What a refused client should do: which client's `auth login` (with which
  * options) adds the missing scope, and what to choose on the approval page.
- * Agent host comes only with Otti Connect's own sign-in. */
+ * Agent host comes only with Octomerge Connect's own sign-in. */
 export const CREDENTIAL_SCOPE_REMEDIES: Record<
   CredentialScope,
   { client: keyof Omit<CommandNames, "macosVm">; options: string; choose: string } | { client: typeof AGENT_HOST_CLIENT; choose: string }
@@ -268,7 +269,7 @@ export const CREDENTIAL_SCOPE_REMEDIES: Record<
 export function missingCredentialScopeMessage(input: { what: string; need: CredentialScope; scopes: readonly string[]; credentialType?: "device" | "api_key"; names?: CommandNames }): string {
   const alternative = input.need === "full" ? "" : " (or Full access)";
   const remedy = CREDENTIAL_SCOPE_REMEDIES[input.need];
-  // No key or `auth login` gets Agent host: Otti Connect's own sign-in asks for it.
+  // No key or `auth login` gets Agent host: Octomerge Connect's own sign-in asks for it.
   if (remedy.client === AGENT_HOST_CLIENT)
     return `This ${input.credentialType === "api_key" ? "API key" : "machine's sign-in"} can't ${input.what}: it allows ${describeCredentialScopes(input.scopes)}. Connect the computer with ${CREDENTIAL_CLIENT_LABELS[AGENT_HOST_CLIENT]}: its own sign-in asks for ${remedy.choose}.`;
   if (input.credentialType === "api_key")

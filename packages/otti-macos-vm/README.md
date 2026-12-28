@@ -18,6 +18,6 @@ This package holds the `otti-macos-vm` command. It runs `@ricsam/r5d-macos-vm`, 
 
 MIT License; see [LICENSE](LICENSE). The license grants no rights to the Octomerge and Otti names or logos, which are trademarks.
 
-The Otti macOS VM app runs Apple's macOS under Apple's license terms. It includes no Apple software: macOS is
+The macOS VM app runs Apple's macOS under Apple's license terms. It includes no Apple software: macOS is
 installed from Apple's own restore images. Apple and macOS are trademarks of Apple Inc., which isn't affiliated
 with Octomerge.

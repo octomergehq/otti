@@ -79,10 +79,10 @@ An account credential allows what the person approving its sign-in, or the creat
 
 | Scope | Allows |
 | - | - |
-| `browser` | Connecting otti-browser. |
+| `browser` | Connecting a browser (`otti-browser start`). |
 | `remote` | Connecting a remote (`otti-worker start --remote`). A remote whose sign-in allows no more gets none of your secrets. |
 | `remote:secrets` | A remote whose commands get your secrets, but never the agent credential. Implies `remote`. |
-| `agents` | Connecting a computer as an agent host with Otti Connect, and nothing else. |
+| `agents` | Connecting a computer as an agent host with Octomerge Connect, and nothing else. |
 | `r5dctl:read` | The API's reads, for otti and scripts. |
 | `r5dctl:write` | The API's changes too, such as starting agents on any worker. Implies `r5dctl:read`. |
 | `full` | Everything the account can do: all of the above, connecting a worker with a workspace and managing sign-ins and API keys. New ones wait for the owner's approval. |
@@ -249,7 +249,7 @@ providers offer the same model ID. The efforts are `MODEL_EFFORTS` (`none`, `min
 `MODEL_EFFORT_LABELS`, also from `@octomerge/api/model-efforts`. `sessions.describe(...)` returns the `model`, `effort`
 and `provider` the session runs on now, with its `speed` and `daybreak` when they aren't the default.
 
-Codex, through Otti Connect, offers two more options for the models that OpenAI offers them for on the signed-in
+Codex, through Octomerge Connect, offers two more options for the models that OpenAI offers them for on the signed-in
 ChatGPT account:
 
 - `speed: "fast"`, its Fast mode, for a model whose `speeds` list it: faster answers at twice the price. Every model

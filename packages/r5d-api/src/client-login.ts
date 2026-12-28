@@ -847,7 +847,7 @@ export async function loginClient(input: ClientLoginInput): Promise<ClientLoginR
   const write = (data: unknown, human: string) => stdout.write(input.json ? `${JSON.stringify(data, null, 2)}\n` : withCommandNames(human, installedCommandNames(currentClientLaunch(input.client))));
   const base = { requestedScopes: requested, savedConfigPath: input.configPath, baseUrl: input.origin };
   const allowsRequested = (scopes: readonly CredentialScope[]) => requested.every((scope) => credentialAllows(scopes, scope));
-  // What the default asks for serves: this client's start (r5dctl's label names it already).
+  // What the default asks for serves: this client's start (r5dctl starts nothing).
   const serves = input.flags.access || input.client === "r5dctl" ? "" : ` (what ${input.client} start${input.flags.remote ? " --remote" : ""} needs${input.flags.secrets ? ", with your secrets" : ""})`;
 
   // This machine's sign-in may already allow what this client asks for, or get it added in place.

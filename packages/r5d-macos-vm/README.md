@@ -1,6 +1,6 @@
 # @ricsam/r5d-macos-vm
 
-`otti-macos-vm` creates and runs macOS virtual machines on an Apple silicon Mac and sets each one up as a worker for Octomerge (https://octomerge.dev) or another server. The npm package holds the CLI and the guest setup scripts, but no Apple software and no prebuilt VM image. The CLI downloads a signed and notarized native runner, the Otti macOS VM app (`OttiMacOSVM.app`), from `downloads.octomerge.dev`, and the runner downloads the current compatible macOS restore image directly from Apple and installs it locally. Versions released before Octomerge moved from r5d.dev to octomerge.dev download the runner from `downloads.r5d.dev`, which serves the same files.
+`otti-macos-vm` creates and runs macOS virtual machines on an Apple silicon Mac and sets each one up as a worker for Octomerge (https://octomerge.dev) or another server. The npm package holds the CLI and the guest setup scripts, but no Apple software and no prebuilt VM image. The CLI downloads a signed and notarized native runner, the macOS VM app (`OttiMacOSVM.app`), from `downloads.octomerge.dev`, and the runner downloads the current compatible macOS restore image directly from Apple and installs it locally. Versions released before Octomerge moved from r5d.dev to octomerge.dev download the runner from `downloads.r5d.dev`, which serves the same files.
 
 This is the working package behind `otti-macos-vm`. People install its front door, `@octomerge/otti-macos-vm`, whose `otti-macos-vm` command runs this package at exactly the same version. This package's own command, `r5d-macos-vm`, does the same; installs from before the front door use it, and both manage the same VMs.
 
@@ -58,7 +58,7 @@ otti-macos-vm setup
    Remote Login stays on afterwards, reachable only from this Mac (the VM is on its own NAT network), so the VM can be shut down, updated and repaired without its screen. Should macOS ask its first-login questions all the same, setup answers them with the [KVM](#the-kvm-a-vms-screen-keyboard-and-pointer) and its text recognition.
 7. **Install the tools** over SSH: Apple's Command Line Tools and Homebrew, then `gh`, Node.js, Bun and the CLIs (`otti`, `otti-worker`, `otti-browser`), from the server's registry.
 8. **Check the privacy permissions.** Setup opens `check-privacy.command` in Terminal in the VM, which reports what Terminal may do. If macOS didn't keep a permission that setup wrote into the disk, setup switches it on in System Settings → Privacy & Security with the [KVM](#the-kvm-a-vms-screen-keyboard-and-pointer), as a person would: it adds Terminal to the permission's list, answers the questions macOS asks, types the account's password, then quits Terminal and checks again. A permission still missing after that is a warning, so you can switch it on yourself.
-9. **Sign the worker in.** The VM's sign-in shows a code: approve it with Full access in a browser, as for `auth login`. Otti Desktop approves the sign-in of a VM it set up by itself.
+9. **Sign the worker in.** The VM's sign-in shows a code: approve it with Full access in a browser, as for `auth login`. The desktop app approves the sign-in of a VM it set up by itself.
 10. **Start the worker** in a Terminal window in the VM, which opens again at each login, as after `Install Octomerge.command`.
 
 `setup` sets up only a VM it creates, or one it started on earlier: it refuses a VM of that name made with `create`, which may have its own account. Give setup another name, or pass `--adopt` to set up that VM anyway; setup then adds the account to it, turns on its automatic login and discards its saved state.
@@ -295,6 +295,6 @@ Use of macOS virtual machines is subject to Apple's software license terms. This
 
 MIT License; see [LICENSE](LICENSE). The license grants no rights to the Octomerge and Otti names or logos, which are trademarks.
 
-The Otti macOS VM app runs Apple's macOS under Apple's license terms. It includes no Apple software: macOS is
+The macOS VM app runs Apple's macOS under Apple's license terms. It includes no Apple software: macOS is
 installed from Apple's own restore images. Apple and macOS are trademarks of Apple Inc., which isn't affiliated
 with Octomerge.

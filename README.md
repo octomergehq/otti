@@ -1,4 +1,4 @@
-# Otti
+# Octomerge's clients
 
 The open-source clients of [Octomerge](https://octomerge.dev): the commands that connect your computers, your browser
 and your scripts to an Octomerge server, where agents work.
@@ -72,7 +72,7 @@ from there, with the same author dates. Issues are welcome. A pull request is we
 change into the main repository, and it arrives here with the next mirrored commit, so the pull request itself is
 closed rather than merged.
 
-[Otti Connect](https://github.com/octomergehq/otti-connect), which connects the coding agents installed on a
+[Octomerge Connect](https://github.com/octomergehq/otti-connect), which connects the coding agents installed on a
 computer, has its own repository.
 
 ## License
@@ -80,6 +80,6 @@ computer, has its own repository.
 MIT License: see [LICENSE](LICENSE). The license grants no rights to the Octomerge and Otti names or logos, which
 are trademarks: a fork that you distribute needs names of its own.
 
-The Otti macOS VM app (`native/R5DMacOSVM`, `packages/r5d-macos-vm`) runs Apple's macOS under Apple's license terms.
+The macOS VM app (`native/R5DMacOSVM`, `packages/r5d-macos-vm`) runs Apple's macOS under Apple's license terms.
 It includes no Apple software: macOS is installed from Apple's own restore images. Apple and macOS are trademarks of
 Apple Inc., which isn't affiliated with Octomerge.

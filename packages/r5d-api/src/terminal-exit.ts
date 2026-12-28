@@ -4,7 +4,7 @@ function terminalExitReason(reason: unknown): string | null {
   switch (reason) {
     case null:
     case undefined: return null;
-    case "unattached": return "It was hung up after 10 minutes with no Shell tab or r5dctl shell attached.";
+    case "unattached": return "It was hung up after 10 minutes with no Shell tab or command line attached.";
     case "requested": return "It was stopped by request.";
     case "checkout_deleted": return "It was hung up because its branch was deleted.";
     case "checkout_moved": return "It was hung up because its checkout moved to another directory.";

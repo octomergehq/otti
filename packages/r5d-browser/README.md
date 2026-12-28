@@ -129,7 +129,7 @@ Half a minute after that the computer may sleep again, and at once when the clie
 off. Closing a laptop's lid, or choosing Sleep, still puts the computer to sleep.
 
 It is on by default. Its switch, **Keep awake while agents work**, is in the browser's settings (Settings → Browser). It
-is one setting of the computer, saved in `~/.local/share/otti-computer/settings.json`, which its worker and Otti Connect
+is one setting of the computer, saved in `~/.local/share/otti-computer/settings.json`, which its worker and Octomerge Connect
 share. A server or a container doesn't go to sleep by itself: there the client does nothing.
 
 ### State

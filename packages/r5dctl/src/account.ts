@@ -328,7 +328,7 @@ export function getAccountHelp(args: string[]): string {
     ] : args[0] === "workers" ? [
       "A worker's description is shown to agents choosing a worker and in every worker list. r5d-worker start --description sets it too; a later start with a different --description replaces an edit made here.",
       "Agent commands of every conversation on a worker share its command slots (terminals have their own); a command that finds them all in use is refused before it starts. The worker applies a new number at its next poll.",
-      "While agents work on a computer, its worker, browser and Otti Connect keep it from going to sleep by itself, on battery too; its screen may turn off, and closing a laptop's lid still puts most laptops to sleep. --keep-awake off turns that off for all of them: it is one setting of the computer, which has to be connected. A server or a container doesn't go to sleep by itself, so there is nothing to set there.",
+      "While agents work on a computer, its worker, browser and Octomerge Connect keep it from going to sleep by itself, on battery too; its screen may turn off, and closing a laptop's lid still puts most laptops to sleep. --keep-awake off turns that off for all of them: it is one setting of the computer, which has to be connected. A server or a container doesn't go to sleep by itself, so there is nothing to set there.",
       "Shutdown and remove wait for the end: a connected worker publishes and stops within seconds, and deleting a large workspace takes longer. Ctrl+C stops waiting, not the shutdown or removal, which Settings → Workers shows. A worker they stop exits with code 78 and doesn't start again by itself, and a systemd unit set up as documented leaves it stopped; a service that restarts it whatever its exit code (launchd, a container's restart policy) starts it again, and it connects if its sign-in still allows it. Signing otti itself out is said as a warning.",
     ] : args[0] === "git-identity" ? [
       ...GIT_IDENTITY_HELP_NOTES,
@@ -1200,7 +1200,7 @@ function renderAccountStatus(status: R5dctlAccountStatus): string {
     lines.push(`  ✓ Models: ${modelLabel}${hostsSuffix}`);
   } else {
     lines.push(`  ○ Models: not configured — ${status.urls.models}`);
-    lines.push(`    Otti Connect: ${status.models.connectCommand}`);
+    lines.push(`    Octomerge Connect: ${status.models.connectCommand}`);
   }
 
   // Workers

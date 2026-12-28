@@ -13,7 +13,6 @@
  * needs ("only this machine", `scopesWithout`) or revokes it ("the whole
  * machine"); `machineSignOutPlan` says which and what changes.
  */
-import { OTTI_COMMANDS } from "./command-names";
 import { allowedCredentialScopes, CREDENTIAL_SCOPES, credentialAllows, normalizeCredentialScopes, remoteAccessOf, type CredentialScope, type RemoteAccess } from "./credential-scopes";
 
 /** A browser, worker or remote registered with a sign-in, and whether it is connected now. */
@@ -48,7 +47,7 @@ const keptNeed = (scopes: readonly string[], use: Pick<MachineUse, "kind">, gran
     ? "remote:secrets"
     : MACHINE_NEEDS[use.kind];
 
-/** What otti, scripts and the API use of a sign-in, and an agent host's Agent host (Otti Connect is no client a
+/** What otti, scripts and the API use of a sign-in, and an agent host's Agent host (Octomerge Connect is no client a
  * sign-in lists in `usedBy`): kept when only a machine's client leaves it. */
 const CLI_SCOPES: readonly CredentialScope[] = ["r5dctl:read", "r5dctl:write", "agents"];
 
@@ -88,12 +87,12 @@ export const ottiUses = (signIn: Pick<SignInAccess, "type" | "scopes" | "workerL
  * the wider one says it all: the CLI's reads go with its changes, a remote's
  * secrets with the remote. */
 export const LOSS_TEXT: Record<CredentialScope, string> = {
-  browser: `It can no longer connect ${OTTI_COMMANDS.browser}.`,
+  browser: "It can no longer connect a browser.",
   remote: "It can no longer connect a remote.",
   "remote:secrets": "Its remotes' commands no longer get your secrets: no environment variables, secret files or git access.",
-  agents: "It can no longer connect an agent host with Otti Connect.",
-  "r5dctl:read": `${OTTI_COMMANDS.cli} and scripts can no longer use it.`,
-  "r5dctl:write": `${OTTI_COMMANDS.cli} and scripts can only read with it: no more changes, such as starting agents.`,
+  agents: "It can no longer connect an agent host with Octomerge Connect.",
+  "r5dctl:read": "It can no longer open your chats, projects and settings.",
+  "r5dctl:write": "It can only read your chats, projects and settings: no more changes, such as starting agents.",
   full: "It can no longer connect a worker with a workspace, approve sign-ins or manage devices and API keys.",
 };
 

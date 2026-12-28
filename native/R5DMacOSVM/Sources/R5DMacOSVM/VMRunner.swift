@@ -199,7 +199,7 @@ final class VMRunner: NSObject, NSApplicationDelegate, NSWindowDelegate, @precon
             backing: .buffered,
             defer: false
         )
-        window.title = "Otti macOS VM — \(name)"
+        window.title = "Octomerge macOS VM — \(name)"
         window.delegate = self
         window.center()
         let rootView = NSView(frame: frame)

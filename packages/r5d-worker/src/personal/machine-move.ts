@@ -796,12 +796,12 @@ export function processesIn(directory: string, processes: MachineProcess[]): str
 /** The commands of the clients, as their launchers and processes name them. */
 const CLIENT_COMMANDS = new Set(["otti-worker", "r5d-worker", "otti-browser", "r5d-browser", "otti", "r5dctl"]);
 /** A client's own files: its packages, front doors and the worker's bundled CLI. */
-const CLIENT_FILES = /[\\/](?:@ricsam[\\/](?:r5d-worker|r5d-browser|r5dctl)|@octomerge[\\/](?:otti-worker|otti-browser|otti))[\\/]|[\\/]internal-r5dctl\.cjs(?:\s|$)|[\\/]Otti Desktop\.app[\\/]|[\\/]otti-desktop(?:\s|$)/;
+const CLIENT_FILES = /[\\/](?:@ricsam[\\/](?:r5d-worker|r5d-browser|r5dctl)|@octomerge[\\/](?:otti-worker|otti-browser|otti))[\\/]|[\\/]internal-r5dctl\.cjs(?:\s|$)|[\\/](?:Octomerge|Otti Desktop)\.app[\\/]|[\\/]otti-desktop(?:\s|$)/;
 /** What runs a client's command file: its first line names Node, or Bun runs it. */
 const SCRIPT_RUNNER = /^(?:node|nodejs|bun)(?:[0-9.]*)?$/;
 
 /** Whether a process is a client of the machine: otti, a worker, a browser
- * (their launchers, life vests, keepers and terminal helpers), Otti Desktop.
+ * (their launchers, life vests, keepers and terminal helpers), the desktop app.
  * A client's command counts as the program itself, or as the script Node or
  * Bun runs, never as any other argument (an editor's file named `otti`). */
 export function isClientProcess(entry: MachineProcess): boolean {

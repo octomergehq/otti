@@ -79,7 +79,7 @@ export const MOVE_EXIT = { done: 0, refused: 1, usage: 2, unfinished: 3 } as con
 
 export const MOVE_USAGE =
   "Usage: r5d-worker move --to <dir> [--root <dir>] [--dry-run]\n\n" +
-  "Moves what this machine keeps under the clients' earlier names to their current ones: the worker root, the sign-in and the browser's state. Stop every client of the machine first: its workers and remotes, its browsers and the Chrome they opened (a browser's Ctrl+C leaves its Chrome open: quit that Chrome too, or start the browser with --close-browser-on-exit, which closes it), otti, and Otti Desktop.\n" +
+  "Moves what this machine keeps under the clients' earlier names to their current ones: the worker root, the sign-in and the browser's state. Stop every client of the machine first: its workers and remotes, its browsers and the Chrome they opened (a browser's Ctrl+C leaves its Chrome open: quit that Chrome too, or start the browser with --close-browser-on-exit, which closes it), otti, and the desktop app.\n" +
   "- The worker root, the state of stopped workers with everything beside it, goes to <dir>, and a link stays at the old path. The root is --root, else OTTI_WORKER_ROOT, else the default root that holds this machine's worker state; where both default roots hold some, --to the current one (~/.local/share/otti) moves the other into it. " +
   "<dir> must not exist, or be an empty directory of yours, or a worker root of yours to merge into (each entry and state directory moves into it, refused where one of the same name is there, with a link at each old name, which a start with --root <the old root> follows), on the same file system and mount: where you may not create it, such as /var/lib/otti, have it made empty and yours first (sudo install -d -o <you> -m 700 /var/lib/otti). The root may not be a mount point, nor, moving its entries, one of them. " +
   "Each installation's directories take the name new state uses, with a link at each old name, and the worker's records of its paths are repaired and checked.\n" +
@@ -1355,7 +1355,7 @@ export async function runWorkerMove(args: string[], context: { version: string; 
     if (signIn) {
       const clients = runningClients(processes);
       if (clients.length)
-        refusals.push(`Clients of this machine still run, and the sign-in they read moves:\n  ${clients.join("\n  ")}\nStop every client of the machine (its workers, remotes and browsers, otti, Otti Desktop), then run the move again.`);
+        refusals.push(`Clients of this machine still run, and the sign-in they read moves:\n  ${clients.join("\n  ")}\nStop every client of the machine (its workers, remotes and browsers, otti, the desktop app), then run the move again.`);
     }
     // A browser's Ctrl+C leaves its Chrome running, which keeps its profile open.
     const busyBrowsers = (browsers?.states ?? []).map((state) => ({ state, busy: browserStateBusy(state.directory, processes) })).filter((entry) => entry.busy.reasons.length);

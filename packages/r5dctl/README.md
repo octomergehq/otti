@@ -69,14 +69,14 @@ A credential allows what the person approving the sign-in chose, and only that:
 | Browser | `otti-browser start`, so agents can use this machine's Chrome | `otti-browser auth login` |
 | Remote | `otti-worker start --remote`; a remote with Remote alone receives none of your secrets | `otti-worker auth login --remote` |
 | Remote with secrets | the same, and the remote's commands get your secrets, never the agent credential: `otti` doesn't work there | `otti-worker auth login --remote --secrets` |
-| otti (read only) | otti's and the API's reads | `otti auth login --read-only` |
-| otti | otti's and the API's reads and changes, such as starting agents on any of your workers | `otti auth login` |
+| Chats and projects (read only) | reading your chats, projects and settings, with `otti` or the API | `otti auth login --read-only` |
+| Chats and projects | the same, and changing them, such as starting agents on any of your workers | `otti auth login` |
 | Full access | everything: a worker with a workspace, managing sign-ins and API keys (new ones wait for your approval) | `otti-worker auth login` |
 
 Each client asks for what it needs, and the approval page shows it preselected; the person approving may change it.
 `--access <list>` asks for something else, comma-separated or repeated: `browser`, `remote`, `remote:secrets`, `otti`
 (also `r5dctl`), `otti:read` (also `r5dctl:read`) or `full`, for example `otti auth login --access otti,browser`. It
-replaces `--read-only`. Agent host access belongs to Otti Connect's own sign-in: `--access` refuses it.
+replaces `--read-only`. Agent host access belongs to Octomerge Connect's own sign-in: `--access` refuses it.
 
 A machine keeps one credential per server. When the saved credential for a server already allows what a sign-in there
 asks for, `auth login` says so and stops. When it allows less, the sign-in sends it along, and approving adds the access
@@ -1117,7 +1117,7 @@ otti [-s <session-id> | -p <project>] get mcp-servers
   otherwise it is refused with the matches, so `--provider` is needed only when two providers offer the same ID. Agents
   look models up the same way, and their `start_subagent` tool takes the same `model`, options and `provider`.
 - `--speed fast` and `--daybreak on` are for models that list `fast` and `daybreak` under OPTIONS: Codex models, through
-  Otti Connect, as far as OpenAI offers them to the ChatGPT account signed in there. Fast is Codex's Fast mode: faster
+  Octomerge Connect, as far as OpenAI offers them to the ChatGPT account signed in there. Fast is Codex's Fast mode: faster
   answers at twice the price. Daybreak refuses less in authorized security work, for accounts OpenAI approved. A session
   runs at `standard` speed without Daybreak unless you name them, or its prompts did; `--speed standard` and `--daybreak
   off` turn them off. Naming one for a model that doesn't offer it is refused.
