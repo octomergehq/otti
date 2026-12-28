@@ -321,7 +321,8 @@ export async function openPersonalWorkerRuntime(options: {
         const project = host.current.projectGit?.[repositoryId];
         return project ? project.coAuthor : host.current.gitCoAuthor;
       },
-      resolveWorkbench: async (identity) => (identity.userId === grant.userId ? (manifests.get(routes.get(identity.sessionId) ?? "") ?? null) : null),
+      // A step of the worker's own names its checkout; a request's is the one its conversation uses now.
+      resolveWorkbench: async (identity) => (identity.userId === grant.userId ? (manifests.get(identity.workbenchId ?? routes.get(identity.sessionId) ?? "") ?? null) : null),
       storage: async (identity) => scopedClient({ sessionId: identity.sessionId }),
       // A checkout this worker keeps for no conversation (every checkout)
       // reaches storage through the history scope wherever the server keeps
@@ -333,11 +334,7 @@ export async function openPersonalWorkerRuntime(options: {
         (await inventoryKnown()) === "supported" ? scopedClient({ scope: "history", workbench: workbenchId }) : null
       ),
       gitProxy: () => (gitChannel ? gitProxy : null),
-      checkoutHints: (workbenchId) => {
-        const row = manifests.get(workbenchId), hint = checkoutHints.get(workbenchId);
-        const heads = row ? inventoryHeads?.[row.repositoryId] : undefined;
-        return hint || heads ? { ...(heads ? { heads } : {}), sourceBranch: hint?.sourceBranch ?? null } : undefined;
-      },
+      checkoutHints: (workbenchId) => checkoutHints.get(workbenchId),
       workspaceSync: () => workspaceSync,
       workspaceSyncFailure: () => (activationFailure ? { code: activationFailure.code, ...(activationFailure.detail ? { detail: activationFailure.detail } : {}) } : null),
       log,
@@ -701,7 +698,7 @@ export async function openPersonalWorkerRuntime(options: {
           if (!manifests.has(workbench.id)) await approve(workbench);
           const row = manifests.get(workbench.id);
           if (!row || row.rootProfile !== "project") continue;
-          const result = await authority.installCheckout({ userId: grant.userId, sessionId: row.sessionId }, { heads: repositoryHeads, sourceBranch: entry.sourceBranch });
+          const result = await authority.installCheckout({ userId: grant.userId, sessionId: row.sessionId, workbenchId: workbench.id }, { sourceBranch: entry.sourceBranch });
           installRetries.delete(workbench.id);
           if (result.installed) {
             installed++;
@@ -810,7 +807,9 @@ export async function openPersonalWorkerRuntime(options: {
         const repositoryHeads = heads?.[manifest.repositoryId];
         try {
           const mode = restore.held ? "hold" : restore.pending?.has(workbenchId) ? "republish" : undefined;
-          const result = await authority.mirror({ userId: grant.userId, sessionId }, repositoryHeads, mode ? { restore: mode } : undefined);
+          // By its checkout, never by the conversation that used it last: once that one moved to another branch, this
+          // step would synchronize that branch's checkout, and note its head as this branch's.
+          const result = await authority.mirror({ userId: grant.userId, sessionId, workbenchId }, repositoryHeads, { rewrites: true, ...(mode ? { restore: mode } : {}) });
           if (restore.pending?.delete(workbenchId)) restoreChecked = true;
           if (repositoryHeads && result.head && !result.unchanged) repositoryHeads[manifest.branch] = result.head;
           results.push({ workbenchId, root, ...result });
@@ -820,12 +819,37 @@ export async function openPersonalWorkerRuntime(options: {
             log(`stopped publishing ${describe(workbenchId)}: its branch was deleted (${BRANCH_REPLACED_CODE})`);
             continue;
           }
+          // Something moved past the heads this run goes by: the step's next try reads them again.
+          if (error instanceof WorkspaceError && error.code === "mirror_head_changed" && inventory) inventory.revision = null;
           const { detail } = publicationFailureDetail(error);
           results.push({ workbenchId, root, error: error instanceof WorkspaceError ? error.code : "mirror_failed", ...(detail ? { detail } : {}), ...(error instanceof WorkspaceError ? { message: error.message } : {}) });
           failed.add(root);
         }
       }
       return { results, failed, heads, restoreChecked };
+    }
+    /** The history step of the checkout a conversation moves with, at once,
+     * as a run does it: its commits are published, and what the branch became
+     * elsewhere is taken, amended, rebased or reset too. The heads are read
+     * for it, with what the server says of a restore: its news of a moved
+     * branch may still be on its way here. */
+    async function movedConversationHistory(sessionId: string) {
+      const own = manifests.get(routes.get(sessionId) ?? "");
+      // Mirrors don't move under a remediation, as a history run's don't.
+      if (!own || own.rootProfile !== "project" || pausedFor()) return;
+      const directory = workspaceRelative(own.cwd);
+      for (let attempt = 1; ; attempt++) {
+        // A read under way may have begun before the branch moved.
+        await inventoryRead;
+        if (inventory) inventory.revision = null;
+        const { results, restoreChecked } = await checkoutHistorySteps((root) => root === directory);
+        if (restoreChecked) await saveHistoryRestore().catch((error) => log(`the history steps' restore record was not saved: ${error instanceof Error ? error.message : String(error)}`));
+        const refused = results.find((result) => result.error);
+        // The branch moved while the heads were read: once more.
+        if (refused?.error === "mirror_head_changed" && attempt === 1) continue;
+        if (refused) log(`the history of the checkout a conversation moves with was not synchronized: ${refused.error}${refused.detail ? ` (${refused.detail})` : ""}`);
+        return;
+      }
     }
     async function runHistory() {
       while (historyRequest && !closing) {
@@ -1094,7 +1118,7 @@ export async function openPersonalWorkerRuntime(options: {
       try {
         const heads = await currentHeads();
         const repositoryHeads = heads?.[row.repositoryId];
-        const mirrored = await authority.mirror(row === own ? identity : { userId: grant.userId, sessionId: row.sessionId }, repositoryHeads);
+        const mirrored = await authority.mirror(row === own ? identity : { userId: grant.userId, sessionId: row.sessionId, workbenchId: row.id }, repositoryHeads);
         if (!mirrored.head) throw new WorkspaceError("not_initialized", `The checkout at ${command.sourceDirectory} has no history on this worker yet`, true);
         if (repositoryHeads && !mirrored.unchanged) repositoryHeads[row.branch] = mirrored.head;
         if (!command.carry) return { head: mirrored.head };
@@ -1334,6 +1358,11 @@ export async function openPersonalWorkerRuntime(options: {
           const { atLeast } = SyncCommand.parse(command);
           // `{ sequence }`: what the base reached.
           const { sequence } = await requireWorkspaceSync().sync(atLeast === undefined ? {} : { atLeast });
+          // The conversation moves to another worker and commits there next: the worker it leaves publishes its checkout's
+          // commits first, and the one it moves to takes them, instead of when a history run comes to the checkout. A
+          // commit made on an earlier one would take what came after that off the branch. What keeps the history
+          // from synchronizing (another branch checked out by hand, a merge under way) doesn't hold the move.
+          await movedConversationHistory(request.sessionId).catch((error) => log(`the history of the checkout a conversation moves with was not synchronized: ${publicationFailureDetail(error).code}`));
           return { sequence };
         }
         if (command.method === "prepareBranch") return prepareBranch(identity, PrepareBranchCommand.parse(command));
@@ -1440,7 +1469,7 @@ export async function openPersonalWorkerRuntime(options: {
         if (input.signal?.aborted) break;
         const manifest = manifests.get(workbenchId);
         if (!manifest || manifest.rootProfile !== "project" || (!input.all && !unfinished.has(workbenchId))) continue;
-        const identity = { userId: grant.userId, sessionId };
+        const identity = { userId: grant.userId, sessionId, workbenchId };
         try {
           if (unfinished.has(workbenchId)) {
             const finished = await authority.finishUnfinishedReset(identity);
@@ -1525,7 +1554,7 @@ export async function openPersonalWorkerRuntime(options: {
         for (const manifest of [...manifests.values()]) {
           let metadata: Awaited<ReturnType<typeof authority.currentWorkbench>>;
           try {
-            metadata = await authority.currentWorkbench({userId:grant.userId,sessionId:manifest.sessionId});
+            metadata = await authority.currentWorkbench({userId:grant.userId,sessionId:manifest.sessionId,workbenchId:manifest.id});
           } catch (error) {
             // A row dropped meanwhile is simply no longer reported.
             if (manifests.get(manifest.id) !== manifest) continue;

@@ -399,6 +399,38 @@ export async function deepenToMergeBase(repo: string, branch: string, source: st
   }
 }
 
+/** Makes Git able to tell whether `commit` builds on `head`, both held here:
+ * `commit` is the head of `branch` on storage, and the fetch that brought it
+ * may have stopped at a depth short of `head`, which it is far ahead of. A
+ * common ancestor doesn't settle it: a merge of another branch brings one
+ * while the branch's own line is still cut above `head`. So the branch is
+ * deepened for as long as the history is cut at a commit that `commit`
+ * reaches and `head` doesn't; one amended or rebased on commits held here
+ * costs no fetch. Bounded as above: answers whether it is settled, and if
+ * not, the next call goes on from the depth this one reached. That ends at
+ * the time `head` was made, however long the history: what builds on it isn't
+ * older (with a day's leeway for clocks that differ). */
+export async function connectHistory(repo: string, branch: string, head: string, commit: string): Promise<boolean> {
+  let cuts: number[] = [];
+  for (const by of [0, ...MERGE_BASE_DEEPENING]) {
+    if (by) await fetch(repo, [`--deepen=${by}`], [`+refs/heads/${branch}:${trackingRef(branch)}`]);
+    if ((await gitResult(repo, ["merge-base", "--is-ancestor", head, commit])).code === 0) return true;
+    cuts = await cutTimes(repo, head, commit);
+    if (!cuts.length) return true;
+  }
+  const made = Number.parseInt((await git(repo, ["rev-list", "--timestamp", "--no-walk", head])).toString("utf8"), 10);
+  return cuts.every((time) => time < made - 24 * 3600);
+}
+/** When the commits were made at which this copy's history is cut, of those
+ * that `commit` reaches and `head` doesn't, in seconds. */
+async function cutTimes(repo: string, head: string, commit: string): Promise<number[]> {
+  const boundary = new Set(await shallowBoundary(repo));
+  if (!boundary.size) return [];
+  // Such a commit has no parents here, as a root has none.
+  const ends = (await git(repo, ["rev-list", "--timestamp", "--max-parents=0", `${head}..${commit}`])).toString("utf8").split("\n").map((line) => line.split(" "));
+  return ends.filter(([, oid]) => oid && boundary.has(oid)).map(([time]) => Number(time));
+}
+
 /** Objects reachable from `target`'s tree (and not from `base`'s) that the
  * repository lacks. Never fetches. */
 async function missingObjects(repo: string, target: string, base?: string) {

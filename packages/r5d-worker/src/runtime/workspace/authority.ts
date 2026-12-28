@@ -46,6 +46,7 @@ import { isKeptAsideEntry, KEPT_AFTER_RESTORE_DIRECTORY } from "./sync/format";
 import {
   completeTree,
   configureHistoryRemote,
+  connectHistory,
   deepenToMergeBase,
   fetchBranchHead,
   fetchCommit,
@@ -415,12 +416,13 @@ async function isAncestor(repo: string, ancestor: string, descendant: string): P
   throw new WorkspaceError("mirror_ancestry_unknown", `Git could not compare commits ${ancestor.slice(0, 12)} and ${descendant.slice(0, 12)}; retry synchronization`, true);
 }
 /** Whether the history step `from` -> `to` (an index-only `read-tree -i -m`,
- * then the ref update) ran in the checkout at `cwd`: its HEAD contains `to`
- * (the ref update completed), or its index holds `to`'s version of a path
- * the step changes and `from`'s of none (read-tree ran; a path changed since
- * is the user's). A step that never ran leaves `from`'s versions. */
-async function historyStepRan(cwd: string, from: string, to: string): Promise<boolean> {
-  if ((await gitResult(cwd, ["merge-base", "--is-ancestor", to, "HEAD"])).code === 0) return true;
+ * then the ref update) ran in the checkout at `cwd`, whose HEAD is `head`: it
+ * left `from` and contains `to` (the ref update completed), or its index
+ * holds `to`'s version of a path the step changes and `from`'s of none
+ * (read-tree ran; a path changed since is the user's). A step that never ran
+ * leaves `from`'s versions. */
+async function historyStepRan(cwd: string, head: string, from: string, to: string): Promise<boolean> {
+  if (head !== from && (await gitResult(cwd, ["merge-base", "--is-ancestor", to, head])).code === 0) return true;
   // `:<mode> <mode> <id> <id> <status>`, then the path, NUL-separated.
   const fields = (await git(cwd, ["diff-tree", "-r", "-z", "--no-renames", from, to], undefined, undefined, undefined, { timeoutMs: 120_000 })).toString("utf8").split("\0");
   const absent = /^0+$/;
@@ -461,10 +463,9 @@ export interface WorkspaceAuthorityOptions {
   /** The absolute path of the worker's Git proxy (`core.gitProxy` of the
    * `otti` remote), or null while its local Git channel is not listening. */
   gitProxy?: () => string | null;
-  /** What the latest checkout inventory says of a checkout: its
-   * repository's heads on storage and the branch it was created from, for an
-   * installation a request starts. */
-  checkoutHints?: (workbenchId: string) => { heads?: Readonly<Record<string, string>>; sourceBranch?: string | null } | undefined;
+  /** What the latest checkout inventory says of a checkout: the branch it
+   * was created from, for an installation a request starts. */
+  checkoutHints?: (workbenchId: string) => { sourceBranch?: string | null } | undefined;
   /** The worker's log, for what background work did or could not do: the
    * deletion of the checkouts whose branch was deleted. Nothing is
    * logged without it. */
@@ -851,7 +852,7 @@ export class WorkspaceAuthority {
   private readonly registrations = new Map<string, Promise<Bench>>();
   private async bench(identity: WorkspaceIdentity,visited:ReadonlySet<string>=new Set(), readOnly = false): Promise<Bench> {
     if(visited.has(identity.sessionId)||visited.size>=16)throw new WorkspaceError("wrong_binding","Shared workspace cycle or depth exceeded");
-    const fixed = this.config.workbenches.find(b => b.userId === identity.userId && b.sessionId === identity.sessionId);
+    const fixed = this.config.workbenches.find(b => b.userId === identity.userId && (identity.workbenchId === undefined ? b.sessionId === identity.sessionId : b.id === identity.workbenchId));
     const approved = fixed ?? await this.options.resolveWorkbench?.(identity);
     if (!approved) throw new WorkspaceError("forbidden", "No approved workbench for authenticated user/session");
     const config = ApprovedWorkbench.parse(approved);
@@ -3381,17 +3382,29 @@ export class WorkspaceAuthority {
   /** Synchronize project history independently of working files. A changed
    * local HEAD wins, including rewrites; an unchanged HEAD follows the mirror.
    * `heads` are the branch heads storage held for the checkout's repository
-   * this cycle (one read for the whole worker, none when nothing
-   * moved); without them the branch's head is read on its own. `restore`:
-   * a restore of the server's database may have taken the branch
-   * back since this checkout recorded its head. With `republish`, a server's
-   * head that is an ancestor of the unchanged local one is the restore's: the
-   * local head is published again rather than the older one adopted; one
-   * that moved on from it is adopted; one that diverged from it is neither,
-   * and the step is refused (`history_diverged_after_restore`) until the
-   * checkout's head moves (a commit publishes it) or meets the server's. With
-   * `hold` (the restore is not known this time), an ancestor waits. */
-  private async mirrorInnerIdle(b: Bench, identity: WorkspaceIdentity, heads?: Readonly<Record<string, string>>, restore?: "republish" | "hold"): Promise<{ head: string | null; unchanged: boolean }> {
+   * when the caller read them (one read for the whole worker, none when
+   * nothing moved). They only tell where nothing moved: by the time this step
+   * runs, this checkout or another worker may have published since, so what
+   * does move is decided on the branch's head as storage holds it now, read
+   * in the checkout's queue. It can't be older than what this checkout last
+   * published or adopted.
+   *
+   * A head that builds on the unchanged local one is taken at any time. One
+   * that doesn't (the branch was amended, rebased or reset elsewhere, or a
+   * restore of the server's database took it back) leaves out commits this
+   * checkout has: only a history run, or a conversation's move, takes it
+   * (`rewrites`), and only while it still is the one its `heads` name, which
+   * came with what the server says of a restore; any other caller leaves it to
+   * the next run. `restore`: a restore of the server's database may have taken
+   * the branch back since this checkout recorded its head. With `republish`, a
+   * server's head that is an ancestor of the unchanged local one is the
+   * restore's: the local head is published again rather than the older one
+   * adopted; one that moved on from it is adopted; one that diverged from it
+   * is neither, and the step is refused (`history_diverged_after_restore`)
+   * until the checkout's head moves (a commit publishes it) or meets the
+   * server's. With `hold` (the restore is not known this time), one that
+   * doesn't build on the local head waits. */
+  private async mirrorInnerIdle(b: Bench, identity: WorkspaceIdentity, heads?: Readonly<Record<string, string>>, options: { rewrites?: boolean; restore?: "republish" | "hold" } = {}): Promise<{ head: string | null; unchanged: boolean }> {
     if (!b.state.initialized || !this.linkedWorkbench(b) || b.state.blocked?.code === "archived" || b.state.blocked?.code === RESET_UNFINISHED_CODE) return { head: b.state.head, unchanged: true };
     const head = await this.innerHead(b);
     if (!head) return { head, unchanged: true };
@@ -3399,7 +3412,7 @@ export class WorkspaceAuthority {
     const symbolic = await gitResult(b.config.cwd, ["symbolic-ref", "--quiet", "HEAD"]);
     if (symbolic.code !== 0 || symbolic.stdout.toString().trim() !== branchRef)
       throw new WorkspaceError("mirror_branch_changed", "Switch back to the platform branch to synchronize its history", true);
-    const adopt = async (from: string, to: string) => {
+    const adopt = async (from: string, to: string, why: string) => {
       for (const marker of WORKBENCH_OPERATION_MARKERS) {
         const location = (await git(b.config.cwd, ["rev-parse", "--git-path", marker])).toString().trim();
         if (await fs.lstat(path.resolve(b.config.cwd, location)).then(() => true, (error) => {
@@ -3420,7 +3433,9 @@ export class WorkspaceAuthority {
       const index = await gitResult(b.config.cwd, ["read-tree", "-i", "-m", from, to]);
       if (index.code !== 0)
         throw new WorkspaceError("mirror_index_conflict", "Remote history overlaps the local index; commit or unstage local staged changes and retry synchronization", true);
-      await git(b.config.cwd, ["update-ref", branchRef, to, from]);
+      // The reflog says why the branch moved under whoever works in the checkout, and so does the log.
+      await git(b.config.cwd, ["update-ref", "-m", `worker: ${why}`, branchRef, to, from]);
+      this.options.log?.(`the branch of ${JSON.stringify(this.workspaceRelative(b) ?? b.config.branch)} moved from ${from.slice(0, 12)} to ${to.slice(0, 12)}: ${why}`);
       await this.historyHook(b, "done", from, to);
       b.state.head = to;
       b.state.mirroredHead = to;
@@ -3430,58 +3445,89 @@ export class WorkspaceAuthority {
     };
     if (b.state.mirrorAdoption) {
       const { from, to } = b.state.mirrorAdoption;
-      if (head === from) return adopt(from, to);
+      const ran = await historyStepRan(b.config.cwd, head, from, to);
+      // The index is at `to` already, and only the branch is left to follow
+      // it (a crash between read-tree and the ref update).
+      if (ran && head === from) return adopt(from, to, "finishes a move to the server's head that a restart interrupted");
       // The ref update completed before a restart, or the user made another
       // commit since. `to` is the last adopted baseline only where the step
       // ran: the branch holds `to`, or the index holds its versions of what
       // the step changed (a crash between read-tree and the ref update). A
-      // crash before read-tree left the step undone, and `from` stays the
-      // baseline. The engine carries out what reached
+      // step that did not get that far (a crash before read-tree, a merge or
+      // staged changes in its way) is undone: `from` stays the baseline, and
+      // what the server holds now is decided on below, since `to` may have
+      // been replaced there meanwhile. The engine carries out what reached
       // the index (its start recorded).
-      const ran = await historyStepRan(b.config.cwd, from, to);
       await this.historyHook(b, "done", from, to);
       b.state.mirroredHead = ran ? to : from;
       b.state.head = head;
       delete b.state.mirrorAdoption;
       await this.save(b);
     }
+    const known = heads && Object.hasOwn(heads, b.config.branch) ? heads[b.config.branch]! : null;
     // Nothing moved on either side: no request at all.
-    if (heads && head === b.state.mirroredHead && heads[b.config.branch] === head) return { head, unchanged: true };
+    if (head === b.state.mirroredHead && known === head) return { head, unchanged: true };
     const history = await this.history(b, identity);
-    // A branch the heads do not name (they were read before it was created)
-    // is read on its own. The history scope never provisions: a project's
-    // repository exists before any of its branches does.
-    const remote = heads && Object.hasOwn(heads, b.config.branch) ? heads[b.config.branch]! : await this.remoteHead(history.storage, b.config.repositoryId, b.config.branch, !history.scoped);
-    if (head === b.state.mirroredHead) {
-      if (!remote || remote === head) return { head, unchanged: true };
-      // The commits and directory listings it lacks, never the whole project.
-      if (history.gitProtocol) await fetchBranchHead(b.repo, b.config.branch, remote);
-      else if (!(await this.hasCommit(b.repo, remote))) await this.unbundleInto(b, await history.storage.downloadBundle(b.config.repositoryId));
+    // The history scope never provisions: a project's repository exists
+    // before any of its branches does.
+    const remote = await this.remoteHead(history.storage, b.config.repositoryId, b.config.branch, !history.scoped);
+    const fetchRemote = async (commit: string) => {
+      // The commits and directory listings it lacks, never the whole project,
+      // but down to the local head: what follows compares the two. Answers
+      // whether it got that far.
+      let comparable = true;
+      if (history.gitProtocol) {
+        await fetchBranchHead(b.repo, b.config.branch, commit);
+        comparable = await connectHistory(b.repo, b.config.branch, head, commit);
+      } else if (!(await this.hasCommit(b.repo, commit))) await this.unbundleInto(b, await history.storage.downloadBundle(b.config.repositoryId));
       // Downloading may take time: never replace a commit made meanwhile.
       if ((await this.innerHead(b)) !== head)
         throw new WorkspaceError("mirror_head_changed", "Checkout changed while fetching history; retry synchronization", true);
+      return comparable;
+    };
+    const take = async (commit: string, why: string) => {
+      // The file versions the new head changed: from the synced files where
+      // they hold them, else from storage. The index-only merge and the
+      // checkout's `git diff` then need nothing from the network.
+      if (history.gitProtocol) await completeTree(b.repo, b.config.cwd, commit, head);
+      b.state.mirrorAdoption = { from: head, to: commit };
+      await this.save(b);
+      const adopted = await adopt(head, commit, why);
+      if (history.gitProtocol) await maintainPacks(b.repo).catch(() => undefined);
+      return adopted;
+    };
+    const mirrored = b.state.mirroredHead;
+    if (head === mirrored) {
+      if (!remote || remote === head) return { head, unchanged: true };
+      const comparable = await fetchRemote(remote);
+      if (await isAncestor(b.repo, head, remote)) return take(remote, "the server has newer commits of this branch");
+      if (!options.rewrites) return { head, unchanged: true };
+      if (options.restore === "hold")
+        throw new WorkspaceError(HISTORY_RESTORE_UNKNOWN_CODE, `The server's head of ${b.config.branch} leaves out commits this checkout has, and whether a restore of the server's database took it back is not known yet: tried again once the checkout inventory is read`, true);
+      if (heads && known !== remote)
+        throw new WorkspaceError("mirror_head_changed", `The server's head of ${b.config.branch} changed while the checkouts' history was synchronized; retry synchronization`, true);
+      if (options.restore !== "republish")
+        return take(remote, comparable ? "the branch was rewritten elsewhere, without some of the commits it had here" : "the server's head is far ahead, or the branch was rewritten elsewhere");
       // A server's head behind this checkout's after a restore of the
       // server's database is the restore's: published again below.
-      let republish = false;
-      if (restore) {
-        republish = await isAncestor(b.repo, remote, head);
-        if (republish && restore === "hold")
-          throw new WorkspaceError(HISTORY_RESTORE_UNKNOWN_CODE, `The server's head of ${b.config.branch} is behind this checkout's, and whether a restore of the server's database took it back is not known yet: tried again once the checkout inventory is read`, true);
-        if (!republish && restore === "republish" && !(await isAncestor(b.repo, head, remote)))
-          throw new WorkspaceError(HISTORY_DIVERGED_AFTER_RESTORE_CODE, `The server's database was restored, and the server's head of ${b.config.branch} (${remote.slice(0, 12)}) diverged from this checkout's (${head.slice(0, 12)}) since: this checkout keeps its commits and takes neither side; merge the server's branch (or reset to it) and commit to publish`, true);
-      }
-      if (!republish) {
-        // The file versions the new head changed: from the synced files where
-        // they hold them, else from storage. The index-only merge and the
-        // checkout's `git diff` then need nothing from the network.
-        if (history.gitProtocol) await completeTree(b.repo, b.config.cwd, remote, head);
-        b.state.mirrorAdoption = { from: head, to: remote };
-        await this.save(b);
-        const adopted = await adopt(head, remote);
-        if (history.gitProtocol) await maintainPacks(b.repo).catch(() => undefined);
-        return adopted;
-      }
+      if (!(await isAncestor(b.repo, remote, head)))
+        throw new WorkspaceError(HISTORY_DIVERGED_AFTER_RESTORE_CODE, `The server's database was restored, and the server's head of ${b.config.branch} (${remote.slice(0, 12)}) diverged from this checkout's (${head.slice(0, 12)}) since: this checkout keeps its commits and takes neither side; merge the server's branch (or reset to it) and commit to publish`, true);
       this.options.log?.(`the server's head of ${b.config.branch} (${remote.slice(0, 12)}) is behind this checkout's (${head.slice(0, 12)}) after a restore of the server's database: this checkout publishes its head again`);
+    } else if (remote && remote !== head && mirrored && remote !== mirrored) {
+      // Both sides moved since the last step. A server's head that holds this
+      // checkout's new commits already has others on top of them: this
+      // checkout published them and never learned it (the answer was lost, the
+      // worker or its machine stopped), and someone went on from there.
+      // Publishing them again would take those later commits off the branch.
+      // Going back to a commit this checkout had before is its user's own
+      // rewind, which is published like any other change.
+      const comparable = await fetchRemote(remote);
+      const rewound = !(await this.hasCommit(b.repo, mirrored)) || (await isAncestor(b.repo, head, mirrored));
+      if (!rewound && (await isAncestor(b.repo, head, remote))) return take(remote, "the server has newer commits of this branch");
+      // So far ahead that it can't be told yet: nothing is published over it
+      // meanwhile, and the next try fetches further back.
+      if (!rewound && !comparable)
+        throw new WorkspaceError("mirror_ancestry_unknown", `The server's head of ${b.config.branch} (${remote.slice(0, 12)}) is too far ahead to tell yet whether it has this checkout's commits (${head.slice(0, 12)}); retry synchronization, which fetches more of its history`, true);
     }
     if (remote !== head) {
       const ref = `refs/r5d/mirror/${b.config.branch}`;
@@ -3529,24 +3575,24 @@ export class WorkspaceAuthority {
   /** Synchronizes one project checkout's history now (its history step). A
    * checkout whose reset stopped half way is finished here first (the
    * history steps of every checkout, after a changed inventory revision, a
-   * start or a reconnection, try it again). `heads`: see mirrorInnerIdle. */
-  async mirror(identity: WorkspaceIdentity, heads?: Readonly<Record<string, string>>, options?: { restore?: "republish" | "hold" }) {
+   * start or a reconnection, try it again). `heads` and `options`: see
+   * mirrorInnerIdle. */
+  async mirror(identity: WorkspaceIdentity, heads?: Readonly<Record<string, string>>, options?: { rewrites?: boolean; restore?: "republish" | "hold" }) {
     const b = await this.bench(identity);
     if (!this.linkedWorkbench(b)) return { head: b.state.head, unchanged: true };
     if (b.state.blocked?.code === RESET_UNFINISHED_CODE) {
       await this.finishReset(b, identity);
       return { head: b.state.head, unchanged: false };
     }
-    return this.serial(b, () => this.mirrorInnerIdle(b, identity, heads, options?.restore));
+    return this.serial(b, () => this.mirrorInnerIdle(b, identity, heads, options));
   }
   /** Installs the checkout `identity` names unless it is installed:
    * every live branch gets a checkout on every worker that holds a workspace,
    * in the background, around the files the engine delivered for it from the
    * snapshot. A checkout the snapshot does not list (yet) is never
-   * installed: its Git data would be published as ordinary files. `heads`
-   * are storage's for the repository, `sourceBranch` the branch whose merge
-   * base a shallow checkout keeps. */
-  async installCheckout(identity: WorkspaceIdentity, install: { heads?: Readonly<Record<string, string>>; sourceBranch?: string | null } = {}) {
+   * installed: its Git data would be published as ordinary files.
+   * `sourceBranch` is the branch whose merge base a shallow checkout keeps. */
+  async installCheckout(identity: WorkspaceIdentity, install: { sourceBranch?: string | null } = {}) {
     const b = await this.bench(identity);
     if (!this.linkedWorkbench(b) || b.state.blocked?.code === "archived") return { installed: false, head: b.state.head };
     if (b.state.blocked?.code === RESET_UNFINISHED_CODE) {
@@ -3609,7 +3655,7 @@ export class WorkspaceAuthority {
    * installation that stopped part way (the worker stopped, a step failed)
    * keeps its block and is carried out again here, around the same files
    * (`installationInterrupted`). */
-  private async hydrateLinkedIdle(b: Bench, identity: WorkspaceIdentity, install: { heads?: Readonly<Record<string, string>>; sourceBranch?: string | null; restored?: boolean } = this.options.checkoutHints?.(b.config.id) ?? {}, preparation = false): Promise<{ head: string }> {
+  private async hydrateLinkedIdle(b: Bench, identity: WorkspaceIdentity, install: { sourceBranch?: string | null; restored?: boolean } = this.options.checkoutHints?.(b.config.id) ?? {}, preparation = false): Promise<{ head: string }> {
     await this.assertAvailable(b, installationInterrupted(b.config, b.state));
     if (b.state.initialized) return { head: b.state.head ?? "" };
     if (install.restored) await this.assertListed(b, this.engine());
@@ -3619,7 +3665,7 @@ export class WorkspaceAuthority {
     // storage or the server refused, a history download) changed nothing.
     const { history, source } = await (async () => {
       const history = await this.history(b, identity);
-      return { history, source: await this.linkedInstallSource(b, history, install.heads) };
+      return { history, source: await this.linkedInstallSource(b, history) };
     })().catch((error: unknown) => {
       throw preparation ? refusedBeforeAdmission(error) : error;
     });
@@ -3668,10 +3714,11 @@ export class WorkspaceAuthority {
   private async refreshIndex(b: Bench) {
     await gitResult(b.config.cwd, ["update-index", "-q", "--ignore-missing", "--refresh"], undefined, { timeoutMs: 120_000 }).catch(() => undefined);
   }
-  /** What a linked checkout is installed at: the branch's mirrored head, with
-   * its history fetched, peeled to the branch's own history. */
-  private async linkedInstallSource(b: Bench, history: History, heads?: Readonly<Record<string, string>>): Promise<{ visible: string; mirror: string | null }> {
-    const mirror = heads && Object.hasOwn(heads, b.config.branch) ? heads[b.config.branch]! : await this.remoteHead(history.storage, b.config.repositoryId, b.config.branch);
+  /** What a linked checkout is installed at: the branch's mirrored head as
+   * storage holds it now (whoever works in the checkout next commits on it),
+   * with its history fetched, peeled to the branch's own history. */
+  private async linkedInstallSource(b: Bench, history: History): Promise<{ visible: string; mirror: string | null }> {
+    const mirror = await this.remoteHead(history.storage, b.config.repositoryId, b.config.branch);
     if (mirror) {
       // Shallow for a branch new to a shallow repository, else only what the
       // repository lacks; never a whole-project download.
@@ -3726,7 +3773,13 @@ export class WorkspaceAuthority {
     }
     await fs.mkdir(b.config.cwd, { recursive: true, mode: 0o700 });
     await noSymlinkAncestors(b.config.cwd);
-    await git(b.repo, ["update-ref", `refs/heads/${b.config.branch}`, visible]);
+    // A branch of this name that someone made in the project's repository
+    // before (`git branch`, `git worktree add -b`) moves to the server's head;
+    // its reflog and the log say so.
+    const branchRef = `refs/heads/${b.config.branch}`, earlier = await gitResult(b.repo, ["rev-parse", "--verify", "--quiet", branchRef]);
+    await git(b.repo, ["update-ref", "-m", "worker: the branch's checkout is set up here, at the server's head", branchRef, visible]);
+    const before = earlier.code === 0 ? earlier.stdout.toString("utf8").trim() : visible;
+    if (before !== visible) this.options.log?.(`the branch of ${JSON.stringify(this.workspaceRelative(b) ?? b.config.branch)} moved from ${before.slice(0, 12)} to ${visible.slice(0, 12)}: its checkout is set up here, at the server's head`);
     // The sync engine learns of the checkout (its index, tracked paths and
     // Git directories) once the queue that installs it drains.
     this.syncCheckoutsChanged = true;

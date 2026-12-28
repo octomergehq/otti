@@ -120,6 +120,36 @@ Project history is separate: each checkout mirrors its branch through the
   worker, itself included, read its inventory again and look at every
   checkout's history: a few Git processes per checkout, no storage request
   for a checkout whose head did not move.
+  - **By checkout.** A run goes over the checkouts by their own IDs
+    (`WorkspaceIdentity.workbenchId`), never through the conversation that used
+    each last: that one may have moved to another branch since.
+  - **What a step goes by** (`mirrorInnerIdle`). A run reads the heads once and
+    may take minutes to come to a checkout, which publishes by other ways
+    meanwhile (a commit or Pull in the app, `sync`). So the run's heads only
+    say where nothing moved; for anything else the step reads the branch's
+    head as storage holds it now, in the checkout's queue, where it is never
+    older than what this checkout last published or adopted.
+  - **What moves the branch.** A head that builds on the unmoved local one
+    is adopted by any step. One that leaves out commits the checkout has
+    (the branch was amended, rebased or reset elsewhere) is adopted only by
+    a run, or by the `sync` of a conversation's move, while the server still
+    holds the head read for it. Where both sides moved and the server's head
+    holds the local commits already, with others on top, it is adopted too:
+    this worker published them and never learned it (a lost answer, a crash,
+    a laptop put to sleep), and publishing them again would take the later
+    ones off the branch. A shallow copy may not reach back to the local
+    commits: the branch is deepened until it can be told (`connectHistory`),
+    and past about 1,600 commits the step publishes nothing
+    (`mirror_ancestry_unknown`) and its next try goes on from there, unless
+    all that is left is older than the local commits. Everything else that
+    moved here is published, the user's own rewinds included.
+  - **It says so.** The branch's reflog gets the reason (`worker: the server
+    has newer commits of this branch`, or `worker: the branch was rewritten
+    elsewhere, without some of the commits it had here`), and the log a line
+    with both commits.
+  - An adoption that could not finish (a merge under way, staged changes in
+    its way, a restart) is finished only where the index moved already;
+    otherwise the next step decides again on what the server holds by then.
 - **Installation** of a checkout the snapshot lists happens around the files
   the engine wrote: never a checkout of the branch head's files
   (`installLinkedWorktree`), but with the empty directory of each submodule
@@ -994,6 +1024,12 @@ refuses before anything changed, retryable: `workspace_sync_starting`.
   (three cycles at most, then `workspace_behind`). A stopped worker refuses
   definitely (a large-content stop waiting for its recheck is waited for
   first, Settling), and a worker paused for an incident refuses `remediation_paused`.
+  After the cycle comes the history step of the conversation's own checkout,
+  as a run does it, on heads read for it (`movedConversationHistory`): the
+  conversation moves to another worker, which must have its branch as it left
+  it, amended or reset too, before it commits there. A step that cannot run
+  (another branch checked out by hand) is logged and doesn't refuse the
+  `sync`.
 - `publish` (a conversation's, or the server's workspace sync with its
   receipt id) runs the same cycle and answers `unchanged: false` only when a
   cycle it waited for published, a pending publication whose earlier answer
@@ -1177,8 +1213,10 @@ root}`, the restored head.
   diverged from it is neither (`history_diverged_after_restore`, tried
   again) until this checkout's head moves (a commit publishes it, as any
   local commit does) or meets the server's. While the inventory cannot be
-  read, the heads come without their restore, and a server's head behind an
-  unmoved local one waits (`history_restore_unknown`).
+  read, the heads come without their restore, and a server's head that leaves
+  out commits of an unmoved local one waits (`history_restore_unknown`). A
+  step that read no inventory (a publish the server asks for) knows of no
+  restore and leaves such a head to the next run.
 - **Older workers.** A worker whose release predates `base_restored` cannot
   parse the refusal when a restore happens: its cycles fail and are tried
   again, so it publishes and applies nothing and keeps its files, until it

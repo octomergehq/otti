@@ -53,7 +53,9 @@ export type ExecutorRoute = {
   client: Pick<HostExecutorClient, "start" | "poll" | "write" | "cancel"> & Partial<Pick<HostExecutorClient, "resize" | "subscribe" | "input" | "release" | "discard">>;
   workerFence: OwnershipFence;
 };
-export type WorkspaceIdentity = { userId: string; sessionId: string };
+/** Who a request is for. Its checkout is the one its conversation uses now, unless `workbenchId` names one: the
+ * worker's own steps go over checkouts, and a conversation that used one last may have moved to another branch. */
+export type WorkspaceIdentity = { userId: string; sessionId: string; workbenchId?: string };
 export class WorkspaceError extends Error {
   constructor(
     readonly code: string,

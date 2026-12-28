@@ -12,6 +12,9 @@ export const TRANSIENT_PUBLICATION_CODES: ReadonlySet<string> = new Set([
   "not_initialized",
   "apply_refused",
   "mirror_advanced",
+  // The checkout, or the server's head of its branch, moved while its history
+  // was synchronized: the next step sees both as they are.
+  "mirror_head_changed",
   "authority_closed",
   "busy",
   // The relay or the storage behind it did not answer this cycle: nothing was
