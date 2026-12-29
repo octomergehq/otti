@@ -506,6 +506,10 @@ export function clientCapabilityNames(...sources: Array<Readonly<Record<string, 
  * no server refuses a request for them. */
 export const R5DCTL_VERSION_HEADER = "x-r5dctl-version";
 export const R5DCTL_SOURCE_REVISION_HEADER = "x-r5dctl-source-revision";
+/** What `r5d-worker auth --enroll` says of the user account it runs as: whether somebody is signed in there, in one of its
+ * usual configuration files (`saved` or `none`). A team's worker may be nobody's own. */
+export const MACHINE_SIGN_IN_HEADER = "x-r5d-machine-sign-in";
+export type MachineSignIn = "none" | "saved";
 export function r5dctlIdentityHeaders(version: string, command?: string): Record<string, string> {
   const { sourceRevision } = packageReleaseParts(version);
   return { [R5DCTL_VERSION_HEADER]: version, ...(sourceRevision ? { [R5DCTL_SOURCE_REVISION_HEADER]: sourceRevision } : {}), ...(command ? { [CLI_COMMAND_HEADER]: command } : {}) };

@@ -15,7 +15,9 @@ import {
   clientLoginCommand,
   defaultClientConfigPath,
   describeCredentialSource,
+  earlierClientConfigPath,
   missingClientCredentialMessage,
+  newClientConfigPath,
   resolveClientConnection,
   withClientSignIn,
   withoutClientSignIn,
@@ -38,6 +40,7 @@ import {
   type CredentialScope,
   type WorkerEnrollmentAccess,
 } from "./credential-scopes";
+import { MACHINE_SIGN_IN_HEADER, type MachineSignIn } from "./client-identity";
 import { clientCommand, currentClientLaunch } from "./client-launch";
 import { FRONT_DOOR_OF, installedCommandNames, withCommandNames } from "./command-names";
 import { createPrivateJson } from "./private-access";
@@ -1486,6 +1489,28 @@ function enrolledMachineLoginRefusal(input: ClientLoginInput, enrollment: { work
   ].join("\n");
 }
 
+/** Whether somebody is signed in for this user account: one of its usual configuration files holds a sign-in for any server
+ * that isn't an enrollment's, whichever file `--config` names. The server takes a team's enrollment token only where nobody
+ * is, since everyone in the team can use what is saved there. A file this account can't read holds nothing for its
+ * commands either. */
+async function machineSignIn(input: Pick<ClientLoginInput, "origin" | "headers">, fetchImpl: typeof fetch): Promise<MachineSignIn> {
+  for (const file of [newClientConfigPath(), earlierClientConfigPath()]) {
+    let config: ClientConfigValues;
+    try {
+      config = readClientConfigFile(file);
+    } catch {
+      continue;
+    }
+    for (const origin of clientConfigServers(config)) {
+      if (origin !== input.origin) return "saved";
+      const signIn = clientConfigSignIn(config, file, origin), token = signIn?.apiKey ?? signIn?.token;
+      const status = token ? await savedSignInStatus(input, fetchImpl, token) : null;
+      if (status && !status.workerLabel) return "saved";
+    }
+  }
+  return "none";
+}
+
 /** What the server answers an enrollment token it took. */
 type EnrollAnswer = { status: "enrolled" | "current"; token?: string; credentialId: string; scopes: CredentialScope[]; workerLabel: string; access: WorkerEnrollmentAccess };
 
@@ -1524,9 +1549,10 @@ async function enrollClient(input: ClientLoginInput, token: string): Promise<Cli
     answered = await requestJson(fetchImpl, `${input.origin}/api/auth/device/enroll`, {
       method: "POST",
       body: { token, deviceName },
-      headers: { ...(input.headers ?? {}), ...(before && saved ? { authorization: `Bearer ${saved}` } : {}) },
+      headers: { ...(input.headers ?? {}), [MACHINE_SIGN_IN_HEADER]: await machineSignIn(input, fetchImpl), ...(before && saved ? { authorization: `Bearer ${saved}` } : {}) },
     });
   } catch (error) {
+    if (error instanceof ClientLoginError) throw error;
     throw new ClientLoginError(`Cannot reach ${input.origin} to enroll this machine: ${error instanceof Error ? error.message : String(error)}`, "unavailable");
   }
   const payload = answered.payload;
