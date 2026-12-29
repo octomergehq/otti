@@ -67,6 +67,18 @@ export async function noSymlinkAncestors(file: string) {
     if ((await fs.lstat(current)).isSymbolicLink()) throw new WorkspaceError("unsafe_path", "Symlink path component rejected");
   }
 }
+/** The same for many paths, answered instead of thrown: whether `directory`
+ * is reached without a symlink. `looked` holds what was found, so that a
+ * directory above several of them is looked at once. */
+export function reachedPlainly(directory: string, looked: Map<string, Promise<boolean>>): Promise<boolean> {
+  let known = looked.get(directory);
+  if (!known) {
+    const above = path.dirname(directory);
+    known = above === directory ? Promise.resolve(true) : Promise.all([reachedPlainly(above, looked), fs.lstat(directory)]).then(([plain, stat]) => plain && !stat.isSymbolicLink());
+    looked.set(directory, known);
+  }
+  return known;
+}
 /** `rm -rf target`: everything beneath it that this user may delete is
  * deleted, and a symlink is removed, never followed. Directories this user
  * owns but may not list or write (a read-only module cache) are made
@@ -721,7 +733,7 @@ export async function withGitScratch<T>(repo: string, work: (scratch: GitScratch
 /** `work` for every item, `size` at a time. Each turn waits for the file
  * system's threads, which the sync engine keeps busy while it writes a
  * checkout: thousands of turns, one after the other, would add up. */
-async function inBatches<T, R>(items: readonly T[], work: (item: T) => R | Promise<R>, size = 256): Promise<R[]> {
+export async function inBatches<T, R>(items: readonly T[], work: (item: T) => R | Promise<R>, size = 256): Promise<R[]> {
   const results: R[] = [];
   for (let index = 0; index < items.length; index += size) results.push(...(await Promise.all(items.slice(index, index + size).map((item) => work(item)))));
   return results;

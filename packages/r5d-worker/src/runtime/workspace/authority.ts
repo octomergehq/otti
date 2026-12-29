@@ -71,10 +71,12 @@ import {
   git,
   gitResult,
   gitTransportResult,
+  inBatches,
   materializeTree,
   noSymlinkAncestors,
   PLATFORM_COMMIT_EMAILS,
   privateRoot,
+  reachedPlainly,
   readHostRegular,
   readRegular,
   removeTree,
@@ -117,6 +119,8 @@ const KEPT_REFS = "refs/r5d/kept/";
 /** Metadata is cached in memory (it is small and read everywhere); run
  * records are only ever read from and written to the workspace database. */
 type Bench = { config: ReturnType<typeof ApprovedWorkbench.parse>; state: WorkspaceState; directory: string; repo: string };
+/** How long a checkout's `.git` must have been as it is before its content counts as known (`knownGitDirectory`). */
+const POINTER_SETTLED_MS = 2000;
 /** How a poll, input or stop finds the checkout of its run: the one the
  * conversation's request is approved for (`workbench`), or the one whose
  * record names the run (`record`: a request for a run on a
@@ -2767,17 +2771,37 @@ export class WorkspaceAuthority {
 
   /** The project checkouts installed beneath the workspace root, with the
    * Git directories that hold their index and `info/exclude` (for the
-   * walk's tracked paths and submodules). */
+   * walk's tracked paths and submodules). Every cycle asks for them, so for
+   * every changed file: reading each pointer again took 0.25 s of processor
+   * time for 546 checkouts, 17 calls each, most for the same directories. */
   async syncCheckouts(userId: string): Promise<SyncCheckout[]> {
-    const result: SyncCheckout[] = [];
+    const installed: Array<{ b: Bench; root: string }> = [];
     for (const b of this.benches.values()) {
       if (b.config.userId !== userId || !this.linkedWorkbench(b) || !b.state.initialized || b.state.blocked?.code === "archived" || b.state.blocked?.code === RESET_UNFINISHED_CODE) continue;
       const root = this.workspaceRelative(b);
-      if (!root) continue;
-      const gitDir = await this.linkedGitDirectory(b).catch(() => null);
-      result.push({ root, workbenchId: b.config.id, gitDir, commonDir: gitDir ? b.repo : null });
+      if (root) installed.push({ b, root });
     }
+    const looked = new Map<string, Promise<boolean>>();
+    const result = await inBatches(installed, async ({ b, root }): Promise<SyncCheckout> => {
+      const gitDir = await this.knownGitDirectory(b, looked).catch(() => null);
+      return { root, workbenchId: b.config.id, gitDir, commonDir: gitDir ? b.repo : null };
+    }, 64);
     return result.sort((left, right) => (left.root < right.root ? -1 : 1));
+  }
+  /** Where the checkouts' `.git` pointed when they were read last, and which
+   * file that was. */
+  private readonly pointers = new WeakMap<Bench, { cwd: string; repo: string; file: string; gitDirectory: string }>();
+  /** `linkedGitDirectory`, read again only where `.git` is another file than
+   * the one read last, or changed. The directories above it are looked at
+   * every time, once for all that share `looked`. */
+  private async knownGitDirectory(b: Bench, looked: Map<string, Promise<boolean>>): Promise<string | null> {
+    const { cwd } = b.config, { repo } = b, stat = await fs.lstat(path.join(cwd, ".git"), { bigint: true }).catch(() => null);
+    const file = stat && [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":"), known = this.pointers.get(b);
+    if (known && known.file === file && known.cwd === cwd && known.repo === repo && (await reachedPlainly(cwd, looked).catch(() => false))) return known.gitDirectory;
+    const gitDirectory = await this.linkedGitDirectory(b);
+    // A change so soon after another one can leave the same times.
+    if (file && gitDirectory && Date.now() - Number(stat.ctimeMs) > POINTER_SETTLED_MS) this.pointers.set(b, { cwd, repo, file, gitDirectory });
+    return gitDirectory;
   }
   /** Removes the checkout directory `directory` (workspace-relative) whose
    * branch the snapshot no longer lists, as a server deletion did:
