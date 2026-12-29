@@ -87,16 +87,22 @@ and can narrow it; adding access is a sign-in on the machine that holds it.
 ### API keys
 
 ```bash
-otti auth api-key create --name ci --save
+otti auth api-key create --name ci --output ci-key
 otti auth api-key create --name dashboard --access otti:read
+otti auth api-key create --name laptop --save
 otti auth api-key list
 otti auth api-key revoke <key-id>
 ```
 
 An API key allows otti (reads and changes) unless `--access` names what it allows instead; nothing adds access to a key
 later. Creating one takes a sign-in with Full access, which an agent shell's credential has, and
-[the owner's approval](#the-owners-approval); Settings → CLI & API creates them too. `--save` saves the key in the configuration file, in place of the credential saved there for that
-server. `auth api-key list` shows each key with what it allows and the browsers, workers and remotes that use it.
+[the owner's approval](#the-owners-approval); Settings → CLI & API creates them too.
+
+The key is shown once. `--output <file>` writes it, and nothing else, to a new file that only your user can read, and
+prints none of it. An agent uses that to pass a key on: in a chat, a key that a command prints reads `[redacted]`.
+`--save` saves the key in the configuration file, in place of the credential saved there for that server.
+
+`auth api-key list` shows each key with what it allows and the browsers, workers and remotes that use it.
 
 ### The owner's approval
 
@@ -258,7 +264,7 @@ its own code, and following a conversation ends.
 otti auth login [--access <list>] [--read-only] [--pair <token>] [--no-open] [--no-qr] [--device-name <name>]
 otti auth status
 otti auth logout
-otti auth api-key create --name <name> [--access <list>] [--save]
+otti auth api-key create --name <name> [--access <list>] [--output <file>|--save]
 otti auth api-key list
 otti auth api-key revoke <key-id>
 ```

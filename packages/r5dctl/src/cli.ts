@@ -610,9 +610,9 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
   },
   {
     section: "auth",
-    usage: "auth api-key create --name <name> [--access <list>] [--save]",
+    usage: "auth api-key create --name <name> [--access <list>] [--output <file>|--save]",
     description:
-      "Create an API key for automation or local scripts. It allows r5dctl (read and write) unless --access names what it allows instead (browser, remote, remote:secrets, r5dctl, otti:read, full; comma-separated or repeated). Creating one takes a sign-in with Full access, which an agent shell's credential has, and the approval of the account's owner: the command says where they give it and waits, but in an agent's shell it ends there, and the agent hears of their decision and runs it again. --save saves it to the --config file in place of the credential saved there.",
+      "Create an API key for automation or local scripts. It allows r5dctl (read and write) unless --access names what it allows instead (browser, remote, remote:secrets, r5dctl, otti:read, full; comma-separated or repeated). Creating one takes a sign-in with Full access, which an agent shell's credential has, and the approval of the account's owner: the command says where they give it and waits, but in an agent's shell it ends there, and the agent hears of their decision and runs it again. The key is printed once. --output writes it, and nothing else, to a new file that only your user can read, and prints none of it: an agent does that, since a chat doesn't keep a printed key. --save saves it to the --config file in place of the credential saved there.",
   },
   { section: "auth", usage: "auth api-key list", description: "List API keys for the current account, with what each allows and the browsers, workers and remotes using it." },
   { section: "auth", usage: "auth api-key revoke <key-id>", description: "Revoke an API key." },
@@ -5401,17 +5401,17 @@ export async function handleAuthLogin(options: GlobalOptions, commandArgs: strin
   });
 }
 
-/** `auth api-key create --name <name> [--access <list>] [--save]`: what the
+/** `auth api-key create --name <name> [--access <list>] [--output <file>|--save]`: what the
  * key allows is r5dctl (read and write) unless `--access` names it. */
-export function parseApiKeyCreateArgs(args: readonly string[]): { name: string; scopes?: CredentialScope[]; save: boolean } {
-  let name: string | undefined, scopes: CredentialScope[] | undefined, save = false;
+export function parseApiKeyCreateArgs(args: readonly string[]): { name: string; scopes?: CredentialScope[]; save: boolean; output?: string } {
+  let name: string | undefined, scopes: CredentialScope[] | undefined, output: string | undefined, save = false;
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
     if (arg === "--save") {
       save = true;
       continue;
     }
-    const match = /^(--name|-n|--access)(?:=(.*))?$/.exec(arg);
+    const match = /^(--name|-n|--access|--output)(?:=(.*))?$/.exec(arg);
     if (!match) throw new CliValidationError(`Unknown auth api-key create argument: ${arg}`);
     const value = match[2] ?? args[++index];
     if (!value || (match[2] === undefined && value.startsWith("-"))) throw new CliValidationError(`Missing value for ${match[1]}`);
@@ -5423,12 +5423,21 @@ export function parseApiKeyCreateArgs(args: readonly string[]): { name: string; 
       }
       continue;
     }
+    if (match[1] === "--output") {
+      if (output !== undefined) throw new CliValidationError("Use --output only once");
+      output = value;
+      continue;
+    }
     if (name !== undefined) throw new CliValidationError("Use --name only once");
     name = value;
   }
   if (!name) throw new CliValidationError("Missing --name for API key creation");
-  return { name, ...(scopes ? { scopes } : {}), save };
+  if (save && output !== undefined) throw new CliValidationError("Use --output or --save, not both");
+  return { name, ...(scopes ? { scopes } : {}), save, ...(output === undefined ? {} : { output }) };
 }
+
+/** Writes a new file that only this user can read, never in place of another one. */
+const writeNewPrivateFile = (file: string, text: string) => fs.writeFileSync(file, text, { flag: "wx", mode: 0o600 });
 
 async function handleAuthApiKeyCreate(
   client: R5dctlClient,
@@ -5437,31 +5446,59 @@ async function handleAuthApiKeyCreate(
   commandArgs: string[],
 ): Promise<void> {
   const input = parseApiKeyCreateArgs(commandArgs);
-  // A key is shown once: a --config file that can't be saved fails before the key exists.
+  // A key is shown once: a file that can't be written fails before the key exists.
   if (input.save) assertClientConfigWritable(connection.configPath, "No API key was created: create it with a --config file you can write, or without --save.");
+  const output = input.output === undefined ? undefined : path.resolve(input.output);
+  if (output !== undefined) {
+    try {
+      writeNewPrivateFile(output, "");
+      fs.rmSync(output);
+    } catch (error) {
+      const { code, message } = error as NodeJS.ErrnoException;
+      throw new CliValidationError(`No API key was created: ${code === "EEXIST" ? `${output} exists already. Name a new file` : `${output} can't be written: ${message}`}.`);
+    }
+  }
   const created = await client.auth.apiKeys.create({ name: input.name, ...(input.scopes ? { scopes: input.scopes } : {}) });
+  const { apiKey, ...described } = created;
   let saved: Awaited<ReturnType<typeof saveIssuedCredential>> | undefined;
+  // One that still can't be written or saved is revoked again: nothing would hold it.
+  const revoke = clientLoginCommand(connection.origin, connection.configExplicit ? { configPath: connection.configPath } : {}).replace(" auth login", ` auth api-key revoke ${created.id}`);
+  const leftBehind = `It could not be revoked either, and nothing holds it: revoke it with \`${revoke}\`, or under Settings → CLI & API → API keys.`;
+
+  if (output !== undefined) {
+    try {
+      writeNewPrivateFile(output, apiKey);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") fs.rmSync(output, { force: true });
+      const revoked = await client.auth.apiKeys.revoke(created.id).then(() => true, () => false);
+      throw new Error(`Created the API key ${created.name} (${created.id}), but it can't be written to ${output}: ${(error as Error).message}. ${revoked ? "The key was revoked again, so nothing is left behind." : leftBehind}`);
+    }
+  }
 
   if (input.save) {
-    // One that still can't be saved is revoked again: nothing would hold it.
-    const revoke = clientLoginCommand(connection.origin, connection.configExplicit ? { configPath: connection.configPath } : {}).replace(" auth login", ` auth api-key revoke ${created.id}`);
     saved = await saveIssuedCredential({
       configPath: connection.configPath,
       origin: connection.origin,
-      credential: { apiKey: created.apiKey },
+      credential: { apiKey },
       headers: r5dctlIdentityHeaders(getR5dctlVersion(), clientCommandName("r5dctl")),
       unsaved: (detail, revoked) =>
         `Created the API key ${created.name} (${created.id}), but it can't be saved to ${connection.configPath}: ${detail}. ${
           revoked
             ? "The key was revoked again, so nothing is left behind: create it with a --config file you can write, or without --save."
-            : `It could not be revoked either, and nothing holds it: revoke it with \`${revoke}\`, or under Settings → CLI & API → API keys.`
+            : leftBehind
         }`,
     });
   }
 
   if (options.json) {
-    const payload = input.save ? { ...created, saved: true, savedConfigPath: connection.configPath } : created;
+    const payload = output !== undefined ? { ...described, output } : input.save ? { ...created, saved: true, savedConfigPath: connection.configPath } : created;
     writeDataOutput(true, payload, "");
+    return;
+  }
+
+  const heading = `API key created: ${created.id}, allowing ${describeCredentialScopes(created.scopes ?? [])}\n`;
+  if (output !== undefined) {
+    process.stdout.write(`${heading}Wrote the key to ${output}\n`);
     return;
   }
 
@@ -5469,7 +5506,7 @@ async function handleAuthApiKeyCreate(
   const saveMessage = saved
     ? `Saved API key to ${connection.configPath}${saved.isDefault ? "" : ` for ${connection.origin}, beside the sign-in for ${saved.defaultOrigin}, which stays this machine's default server`}\n`
     : "";
-  process.stdout.write(`API key created: ${created.id}, allowing ${describeCredentialScopes(created.scopes ?? [])}\n${created.apiKey}\n${saveMessage}`);
+  process.stdout.write(`${heading}${apiKey}\n${saveMessage}`);
 }
 
 /** One line per API key: what it allows and the browsers, workers and

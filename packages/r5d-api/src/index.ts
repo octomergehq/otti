@@ -3365,7 +3365,7 @@ export type R5dctlConversationFile = {
 export type R5dctlConversationFilesPage = { files: R5dctlConversationFile[]; nextCursor: string | null };
 /** Why a recorded file can't be read: the content routes' `code`, with `error`, the sentence a reader sees. */
 export type R5dctlConversationFileUnavailable =
-  | "not_recorded" | "not_shared" | "withdrawn" | "folder" | "unreadable" | "deleted" | "changed" | "owner_offline" | "not_synchronized";
+  | "not_recorded" | "not_shared" | "withdrawn" | "folder" | "unreadable" | "deleted" | "changed" | "owner_offline" | "not_synchronized" | "holds_key";
 /** A recorded file: by its record, or by the link that names it, its path and a node of the message that shows it (without one, the newest record of the path). */
 export type R5dctlConversationFileTarget = { id: string } | { path: string; nodeId?: string };
 /**
