@@ -1752,23 +1752,28 @@ export async function openPersonalWorkerRuntime(options: {
         },
       },
       /** Full-idle gate, for an update target that cannot adopt the keeper:
-       * live processes, TCP streams, remediation and workspace work all hold
-       * it. A true answer freezes internal work until close. */
+       * live processes, TCP streams and workspace work all hold it (a
+       * remediation doesn't: `prepareForHandover`). A true answer freezes
+       * internal work until close. */
       async prepareForUpdate() {
-        if (closing || pausedFor() || workspaceSync?.busy() || historyRun || !tcp.idle || !(await keeper.idle()) || !await authority.readyForUpdate()) return false;
+        if (closing || workspaceSync?.busy() || historyRun || !tcp.idle || !(await keeper.idle()) || !await authority.readyForUpdate()) return false;
         if (closing || workspaceSync?.busy() || historyRun || !tcp.idle || !(await keeper.idle())) return false;
         closing = true;
         workspaceSync?.halt();
         return true;
       },
-      /** Handover gate: only a workspace cycle or history run, a remediation
-       * pause or a workspace mutation holds it. Live shells and PTYs, terminal observers
+      /** Handover gate: only a workspace cycle or history run or a workspace
+       * mutation holds it. Live shells and PTYs, terminal observers
        * and TCP streams do not: `close({ handover: true })` leaves the runs to
-       * the keeper and the next worker process adopts them. A true answer
+       * the keeper and the next worker process adopts them. Nor does a
+       * remediation: the stop it resolves and its incident are in the
+       * engine's state, so the next process is stopped for it too, and its
+       * agent goes on there. Held by it, the update would wait for that
+       * agent, which waits for the update. A true answer
        * freezes internal work until close. */
       async prepareForHandover() {
-        if (closing || pausedFor() || workspaceSync?.busy() || historyRun || !(await authority.readyForHandover())) return false;
-        if (closing || pausedFor() || workspaceSync?.busy() || historyRun) return false;
+        if (closing || workspaceSync?.busy() || historyRun || !(await authority.readyForHandover())) return false;
+        if (closing || workspaceSync?.busy() || historyRun) return false;
         closing = true;
         workspaceSync?.halt();
         return true;

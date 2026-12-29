@@ -1418,6 +1418,7 @@ export class WorkspaceSync {
     const stop = this.state.stop();
     if (stop && !confirm) {
       await this.refreshStop(stop);
+      if (this.state.stop()) await this.lookOnce();
       throw new SyncStoppedError(this.state.stop() ?? stop);
     }
     const now = performance.now();
@@ -1475,6 +1476,42 @@ export class WorkspaceSync {
       throw error;
     }
   }
+  /** While the worker is stopped, no cycle takes the full scan that its start
+   * asks for (or events that were lost, or the root's `.gitignore`), so each
+   * recheck would scan the whole workspace, and the confirmation too: minutes
+   * for a large one. So it is made here, once. What it finds waits like the
+   * paths that the watcher marks from then on, and rechecks and the
+   * confirmation read only those. Without a working watcher nothing would
+   * mark what changes next, so they scan. */
+  private async lookOnce() {
+    if ((this.watcher?.state().mode ?? "none") === "none" || performance.now() < this.lookAgainAt) return;
+    const asked = this.dirty.takeScan("");
+    if (!asked && !this.fullScan) return;
+    this.fullScan = false;
+    try {
+      const { changes, problems, unsettled } = await buildOurs({
+        caseInsensitive: this.options.caseInsensitive,
+        store: this.objects, workspaceRoot: this.options.workspaceRoot, previous: this.state.meta("oursRoot") ?? (this.state.base() ?? EMPTY_BASE).root,
+        stat: (file) => this.state.stat(file), source: this.disk(), paths: [], scans: [""],
+        excluded: (file) => this.isMasked(file) || this.isLocalKept(file) || shadowedBy(this.caseShadowed, file), keepEmpty: (directory) => !!this.current?.checkouts[directory],
+      });
+      const now = performance.now();
+      for (const file of [...changes.map((change) => change.path), ...problems.map((problem) => problem.path), ...unsettled]) this.dirty.mark(file, "scan", now);
+      // Ignore rules that can't be read stop the worker only while the
+      // directory they are for is scanned. For the root's own that is
+      // everything: not in each cycle.
+      const unread = problems.filter(({ path: file }) => file === ".gitignore" || file.endsWith("/.gitignore")).map(({ path: file }) => parentOf(file));
+      for (const directory of unread) this.dirty.markScan(directory, now);
+      if (unread.includes("")) this.lookAgainAt = now + RETRY_MAX_MS;
+    } catch (error) {
+      // Rechecks and the confirmation scan until it succeeds.
+      this.fullScan = true;
+      this.lookAgainAt = performance.now() + RETRY_MAX_MS;
+      this.log(`the stopped workspace could not be scanned, tried again later: ${loggedReason(error instanceof Error ? error.message : String(error))}`);
+    }
+  }
+  /** After a failure, or while the root's `.gitignore` can't be read, `lookOnce` waits until then. */
+  private lookAgainAt = 0;
   /** A local object the state names is gone or damaged (a power loss before
    * it reached the disk): it is fetched again from storage, while a snapshot
    * storage keeps still holds it. Failing that, what names it drops what it

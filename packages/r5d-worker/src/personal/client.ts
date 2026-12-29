@@ -164,7 +164,7 @@ export type WorkerRemoval = { removalId: string; deleteFiles: boolean; shutdown:
  * before leaving them, unacknowledged, to its successor. */
 const SWITCH_SETTLE_MS = 5000;
 /** A drain that cannot switch within this long (a workspace operation that
- * does not settle, a remediation pause) is given up, and tried again after
+ * does not settle) is given up, and tried again after
  * DRAIN_RETRY_MS: the web runtime stops honoring a drain this old, so the
  * worker must not keep holding back the work it admits again. */
 const DRAIN_MAX_MS = 9 * 60_000;

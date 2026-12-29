@@ -148,6 +148,13 @@ export class DirtyPaths {
     this.immediateSince = Math.min(this.immediateSince ?? now, now);
   }
 
+  /** Withdraws the request for a stat scan of `directory`: whether there was one. */
+  takeScan(directory: string): boolean {
+    const asked = this.scans.delete(directory);
+    if (!this.scans.size && !this.immediate.size) this.immediateSince = null;
+    return asked;
+  }
+
   /** Removes and returns what is ripe at `now`. */
   take(now: number): DirtyTake {
     now = this.tick(now);

@@ -1061,6 +1061,13 @@ iMac, whose clones hold no content of their own. 844,590 files (31 GiB) in
   remedy. Like every capacity refusal it is taken as definite, also where
   storage answers it without `rejectedBeforeAdmission`: nothing was
   admitted.
+- A start asks for a full scan, and so do lost events and a change of the
+  root's `.gitignore`. While the worker is stopped no cycle takes it, so with
+  a working watcher it is made once, by the next cycle that finds the stop
+  (`lookOnce`): what it finds waits with the paths the watcher marks, for the
+  confirmation to take. Else every recheck after a restart, such as an
+  update's, would scan the whole workspace: 20 seconds to minutes for a
+  million files, where the server waits a minute for its answer.
 - `recheck` (`recheck_workspace`) runs the rules read-only and copies each
   conflict's base and theirs into
   `artifacts/<session>/conflicts/<path>.base` and `.theirs`, which are never
