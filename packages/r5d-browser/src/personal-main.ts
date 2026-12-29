@@ -965,7 +965,7 @@ export async function startPersonalBrowser(
           process.stdout.write(
             `${BROWSER_LOG} Not responding yet, so listed as not responding until they answer: ${unresponsiveTabs.map((tab) => `"${tab.title || "Untitled"}" (${tab.url || "no address"})`).join(", ")}.\n`,
           );
-        if (launch?.userChromeNotRunning) process.stdout.write(`${BROWSER_LOG} ${USER_CHROME_DOCK_TIP}\n`);
+        if (launch?.userChromeNotRunning) log(USER_CHROME_DOCK_TIP);
         // A container's /dev/shm of 64 MiB (Linux): Chrome then uses /tmp instead.
         const sharedMemory = sharedMemoryNote();
         if (sharedMemory) log(sharedMemory);

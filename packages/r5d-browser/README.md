@@ -140,8 +140,9 @@ left open is reconnected to at the start.
 
 The windows' look is a Chrome theme that the client keeps in its state directory and loads into the profile over the
 DevTools protocol. The client gives it to a profile once, when Chrome next starts with it, and only while that profile
-has Chrome's own look. A theme you choose in Chrome stays, and so does Chrome's own when you go back to it. Where a
-company's policy blocks Chrome extensions, the windows have the color without the octopus.
+has Chrome's own look. In a profile you used before, Chrome then says once that it installed the theme, with **Undo**. A
+theme you choose in Chrome stays, and so does Chrome's own when you go back to it, with Undo or in Chrome's settings.
+Where a company's policy blocks Chrome extensions, the windows have the color without the octopus.
 
 ### Staying awake
 

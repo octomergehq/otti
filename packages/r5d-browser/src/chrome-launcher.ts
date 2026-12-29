@@ -889,9 +889,9 @@ export function turnOffPasswordLeakWarnings(profilePath: string): void {
 
 /** Gives the profile its look before Chrome opens it (window-theme.ts). Best
  * effort, as what follows: a profile it cannot write keeps the look it has. */
-function givesLook(profilePath: string, theme: WindowTheme): boolean {
+function givesLook(profilePath: string, theme: WindowTheme, colorFirst: boolean): boolean {
   try {
-    return prepareWindowTheme(profilePath, theme);
+    return prepareWindowTheme(profilePath, theme, { colorFirst });
   } catch {
     return false;
   }
@@ -2235,7 +2235,8 @@ async function launchPreparedChrome(
     // No Chrome has this profile open now, and the run lock keeps it so.
     const { theme } = options;
     const newProfile = !fs.existsSync(path.join(profilePath, "Local State"));
-    const themed = !!theme && givesLook(profilePath, theme);
+    // Only a used profile's windows are there before the theme.
+    const themed = !!theme && givesLook(profilePath, theme, newProfile || !!options.background);
     // Chrome tells of a new theme in a bar in the window in front. A new
     // profile has no window to reopen, so its first one opens after the theme.
     const windowAfterTheme = themed && newProfile && !options.background;
