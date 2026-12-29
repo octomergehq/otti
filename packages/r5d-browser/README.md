@@ -440,6 +440,11 @@ check of the client's own. Results name the page a tab shows by its address up t
 what follows (`https://www.youtube.com/watch?…`); `run_js` with `return location.href` reads the whole one. Waiting and
 matching go by the whole address, and so does the list of tabs that the account's own settings show.
 
+An address Chrome can't open answers `browser_navigation_failed` with Chrome's own word for it, such as
+`net::ERR_NAME_NOT_RESOLVED`, and a script of `run_js` that throws answers `browser_script_failed` with what it threw and
+the line it came from. Those words are in the result only: they can hold page data, so the client neither prints nor
+reports them.
+
 Chrome shows a PDF in its PDF viewer, whose frame sits in a shadow root that outlines can't
 enter: `read_page` reads each viewer into the outline of the closest frame it read, under `- document "PDF viewer":`,
 with refs of the viewer's frame, and waits up to 3 seconds for a viewer still loading. A read that shows a viewer has a

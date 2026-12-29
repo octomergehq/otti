@@ -56,6 +56,9 @@ const MAX_DOWNLOAD_CHUNK_BYTES = ARTIFACT_TRANSFER_FAST_CHUNK_BYTES;
 const MAX_RUN_JS_RESULT_BYTES = 1024 * 1024;
 const MAX_RUN_JS_ARTIFACT_BYTES = 4 * 1024 * 1024;
 const MAX_RUN_JS_ARTIFACT_COUNT = 32;
+const MAX_RUN_JS_ERROR_CHARS = 2_000;
+/** Longest wait for Chrome's error page after a navigation failed. */
+const ERROR_PAGE_WAIT_MS = 1_000;
 const REF_ACTION_TIMEOUT_MS = 5_000;
 const NAVIGATION_TIMEOUT_MS = 20_000;
 const READ_PAGE_TIMEOUT_MS = 10_000;
@@ -154,6 +157,9 @@ export const NAVIGATING_TAB_RECOVERY = `${NAVIGATION_WAITS} ${WAIT_FOR_NAVIGATIO
 /** Whether the main frame's navigation that a JavaScript dialog held was
  * cancelled, or still waits for its response, once the dialog was answered. */
 type HeldNavigation = { cancelled?: true; pendingNavigation?: NavigationWait };
+/** How a navigation of open_tab or navigate ended, unless its page came:
+ * `failed` says why Chrome could not open it. */
+type NavigationEnd = { pendingNavigation?: NavigationWait; download?: true; failed?: string };
 
 const duration = (ms: number) => {
   const seconds = Math.round(ms / 100) / 10;
@@ -271,6 +277,16 @@ function stripCallLog(message: string): string {
     .filter((line) => !/^\s+at\s/.test(line))
     .join("\n")
     .trim();
+}
+
+/** Why Chrome could not open a page, in its own word for it, such as
+ * `net::ERR_NAME_NOT_RESOLVED`: never Playwright's message, which holds the
+ * whole address. Undefined for any other failure. */
+function unopened(error: unknown): string | undefined {
+  if (!(error instanceof Error) || playwrightTimeout(error)) return undefined;
+  const code = /net::ERR_[A-Z0-9_]+/.exec(error.message)?.[0];
+  if (code === "net::ERR_CACHE_MISS") return `${code} (the page was the answer to a form, which Chrome does not send again by itself)`;
+  return code ?? (/Cannot navigate to invalid URL/.test(error.message) ? "it is not a valid address" : undefined);
 }
 
 function isDestroyedContext(message: string): boolean {
@@ -1216,8 +1232,9 @@ export class BrowserRuntime {
   /** Navigates as page.goto does, waiting for the document. A navigation the
    * server has not answered by NAVIGATION_TIMEOUT_MS goes on and is returned,
    * and an address that is a download says so: the tab keeps its
-   * document, and the download goes on. */
-  private async gotoSettled(page: Page, url: string): Promise<{ pendingNavigation?: NavigationWait; download?: true }> {
+   * document, and the download goes on. One that Chrome could not open says
+   * why. */
+  private async gotoSettled(page: Page, url: string): Promise<NavigationEnd> {
     const started = Date.now(),
       document = this.events.get(page)?.document ?? 0;
     try {
@@ -1232,12 +1249,16 @@ export class BrowserRuntime {
       // A sign-in Chrome answers itself: a proxy's, another scheme's, or one
       // in a tab r5d does not answer for. Chrome shows its prompt over a blank page.
       if (/ERR_INVALID_AUTH_CREDENTIALS/.test(message))
-        throw new Error(
-          `${stripCallLog(message)}: the server, or a proxy, asked for a sign-in that Chrome answers itself, so Chrome shows its own sign-in prompt over a blank page, which only a person at the Mac can answer. Link the tab so that the user signs in there.`,
-        );
+        return {
+          failed: `${unopened(error)}: the server, or a proxy, asked for a sign-in that Chrome answers itself, so Chrome shows its own sign-in prompt over a blank page, which only a person at that computer can answer. Link the tab so that the user signs in there`,
+        };
       // Chromium reports ERR_ABORTED when the site immediately replaces the tracked
       // navigation (client-side redirect). The tab itself is fine — settle on the new navigation.
-      if (!/ERR_ABORTED|interrupted by another navigation/i.test(message)) throw new Error(stripCallLog(message));
+      if (!/ERR_ABORTED|interrupted by another navigation/i.test(message)) {
+        const failed = await this.unopenedPage(page, error);
+        if (failed) return { failed };
+        throw new Error(stripCallLog(message));
+      }
       // A Chrome replaced on disk aborts every navigation that needs a new
       // renderer: no other navigation took its place.
       if (/ERR_ABORTED/i.test(message) && this.chromeRestart?.()) throw new Error(stripCallLog(message));
@@ -1260,6 +1281,15 @@ export class BrowserRuntime {
       { polling: 50, timeout: Math.max(1, deadline - Date.now()) },
     );
     return response;
+  }
+
+  /** Why Chrome could not open the page a navigation went to (`unopened`), once
+   * the tab shows Chrome's error page, which comes a moment after the error:
+   * the result then names the tab as it is. */
+  private async unopenedPage(page: Page, error: unknown): Promise<string | undefined> {
+    const failed = unopened(error);
+    if (failed?.startsWith("net::")) await page.waitForURL(/^chrome-error:/, { timeout: ERROR_PAGE_WAIT_MS, waitUntil: "commit" }).catch(() => undefined);
+    return failed;
   }
 
   /** A navigation that a JavaScript dialog held past its own wait: a
@@ -1299,9 +1329,18 @@ export class BrowserRuntime {
       : value === expected;
   }
 
-  /** What navigate and open_tab report beside the tab when the navigation
-   * still waits for its response, or was a download. */
-  private navigationOutcome(outcome: { pendingNavigation?: NavigationWait; download?: true }): Record<string, unknown> {
+  /** What navigate, open_tab and history report beside the tab when the
+   * navigation still waits for its response, was a download, or failed. */
+  private navigationOutcome(outcome: NavigationEnd): Record<string, unknown> {
+    if (outcome.failed)
+      return {
+        status: "Error",
+        code: "browser_navigation_failed",
+        error: `Chrome could not open the page: ${outcome.failed}.`,
+        outcomeVerified: false,
+        retrySafe: false,
+        recovery: "Nothing of the page was loaded; the tab stays open. Check the address, or try again later if the site may be away for a moment.",
+      };
     if (outcome.pendingNavigation)
       return {
         pendingNavigation: pendingNavigation(outcome.pendingNavigation),
@@ -2548,17 +2587,21 @@ export class BrowserRuntime {
         const started = Date.now(),
           document = this.events.get(page)?.document ?? 0;
         let response: Awaited<ReturnType<Page["reload"]>> = null,
-          held: HeldNavigation | undefined;
+          held: HeldNavigation | undefined,
+          failed: string | undefined;
         try {
           response = await (input.direction === "back" || input.direction === "forward"
             ? this.traverseHistory(page, input.direction)
             : page.reload({ timeout: NAVIGATION_TIMEOUT_MS, waitUntil: "domcontentloaded" }));
         } catch (error) {
-          if (!playwrightTimeout(error)) throw error;
-          // The page is loaded again, so a slow server holds it as it holds navigate.
-          const wait = this.events.get(page)?.navigationState().wait;
-          held = wait ? { pendingNavigation: wait } : await this.navigationAfterDialogs(page, started, document);
-          if (!held) throw error;
+          failed = await this.unopenedPage(page, error);
+          if (!failed) {
+            if (!playwrightTimeout(error)) throw error;
+            // The page is loaded again, so a slow server holds it as it holds navigate.
+            const wait = this.events.get(page)?.navigationState().wait;
+            held = wait ? { pendingNavigation: wait } : await this.navigationAfterDialogs(page, started, document);
+            if (!held) throw error;
+          }
         }
         return {
           tab: await this.tabInfo(page),
@@ -2569,8 +2612,8 @@ export class BrowserRuntime {
             urlChanged: before !== page.url(),
             responseStatus: response?.status() ?? null,
           },
-          ...this.navigationOutcome({ pendingNavigation: held?.pendingNavigation }),
           outcomeVerified: false,
+          ...this.navigationOutcome({ pendingNavigation: held?.pendingNavigation, failed }),
         };
       }
       case "clipboard":
@@ -3043,10 +3086,21 @@ export class BrowserRuntime {
       }
       case "run_js": {
         if (typeof input.code !== "string") throw new Error("run_js requires code.");
+        // The words of what a script threw are for the agent alone: they can hold page data, so nothing reports or logs them.
+        const failed = (error: string, code = "browser_script_failed") => ({
+          status: "Error",
+          code,
+          error,
+          tabId,
+          untrusted: true,
+          outcomeVerified: false,
+          retrySafe: false,
+          recovery: "What the script did before it failed stands. Check the page before you run it again.",
+        });
         let evaluated: { result?: unknown; artifacts: { filename: string; content: string }[]; failure?: string };
         try {
           evaluated = (await page.evaluate(
-            async ({ code, maxBytes, maxCount }) => {
+            async ({ code, maxBytes, maxCount, maxErrorChars }) => {
               const artifacts: { filename: string; content: string }[] = [];
               let totalBytes = 0;
               // Passed into the wrapper below as an argument rather than assigned to window, so
@@ -3072,33 +3126,48 @@ export class BrowserRuntime {
                 artifacts.push({ filename, content });
                 return filename;
               };
-              const invoke = new Function("ottiCreateArtifact", `"use strict"; return (async () => {\n${code}\n})()`);
               try {
+                const invoke = new Function("ottiCreateArtifact", `"use strict"; return (async () => {\n${code}\n})()`);
                 return { result: await invoke(ottiCreateArtifact), artifacts };
               } catch (error) {
-                // Keep whatever was captured before the throw; the caller reports it as a failure.
-                if (artifacts.length === 0) throw error;
-                return { artifacts, failure: error instanceof Error ? error.message : String(error) };
+                // Whatever was captured before the throw is kept.
+                let text: string, line: number | undefined;
+                try {
+                  const thrown = error as { name?: unknown; message?: unknown; stack?: unknown };
+                  text = typeof thrown?.message === "string" ? `${typeof thrown.name === "string" ? thrown.name : "Error"}: ${thrown.message}` : (JSON.stringify(error) ?? String(error));
+                  // Three lines of the wrapper stand before the script's first. A script that cannot be read has no line of its own in the stack.
+                  const at = thrown?.name === "SyntaxError" ? null : /\(eval at [^\n]*, <anonymous>:(\d+):\d+\)/.exec(typeof thrown?.stack === "string" ? thrown.stack : "");
+                  if (at && Number(at[1]) > 3 && Number(at[1]) - 3 <= code.split("\n").length) line = Number(at[1]) - 3;
+                } catch {
+                  text = "something that cannot be shown";
+                }
+                return { artifacts, failure: `${text.slice(0, maxErrorChars)}${text.length > maxErrorChars ? "…" : ""}${line ? ` (line ${line} of the script)` : ""}` };
               }
             },
-            { code: input.code, maxBytes: MAX_RUN_JS_ARTIFACT_BYTES, maxCount: MAX_RUN_JS_ARTIFACT_COUNT },
+            { code: input.code, maxBytes: MAX_RUN_JS_ARTIFACT_BYTES, maxCount: MAX_RUN_JS_ARTIFACT_COUNT, maxErrorChars: MAX_RUN_JS_ERROR_CHARS },
           )) as { result?: unknown; artifacts: { filename: string; content: string }[]; failure?: string };
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           if (isDestroyedContext(message)) {
-            throw new Error(
+            return failed(
               "The page navigated or reloaded while the script was running, destroying its JavaScript context. " +
                 "The script was NOT retried because it may have side effects — if part of it ran (clicks, submits), " +
                 "verify the page state with browser_read_page before repeating anything. Wait out navigations with " +
                 "browser_wait_for, or restructure the script so navigation-triggering actions come last.",
+              "browser_navigation_interrupted",
             );
           }
           throw new Error(stripCallLog(message));
         }
-        const serialized = JSON.stringify(evaluated.result);
-        if (serialized && Buffer.byteLength(serialized) > MAX_RUN_JS_RESULT_BYTES) {
-          throw new Error("Browser JavaScript result exceeded the 1 MiB limit.");
+        if (evaluated.failure !== undefined && !evaluated.artifacts.length) return failed(`The script threw ${evaluated.failure}`);
+        let serialized: string | undefined;
+        try {
+          serialized = JSON.stringify(evaluated.result);
+        } catch {
+          return failed("The script ran, but its result cannot be turned into JSON, for example because it refers to itself or holds a BigInt. Return plain values.");
         }
+        if (serialized && Buffer.byteLength(serialized) > MAX_RUN_JS_RESULT_BYTES)
+          return failed("The script ran, but its result exceeded the 1 MiB limit. Return less, or save text with ottiCreateArtifact(filename, content).");
         return {
           tabId,
           result: evaluated.result,
