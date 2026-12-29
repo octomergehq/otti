@@ -1191,13 +1191,16 @@ export type R5dctlConversationRenderOptions = {
   format?: "human" | "raw";
   includeTools?: boolean;
   includeSystem?: boolean;
+  /** Which items come with the text, in `conversation` and `thread`: all (the default), which are many in a long
+   * conversation, those of its end, or none. A server that predates the option sends all. */
+  items?: "all" | "end" | "none";
 };
 
 export type R5dctlConversationResponse = {
   session: R5dctlSessionDescription;
-  /** Every item of every branch of the conversation, with its complete body. */
+  /** The conversation, with every item of every branch and its complete body (`items`: with those asked for). */
   conversation: unknown;
-  /** The active branch: its nodes from the first to the head. */
+  /** The active branch: its nodes from the first to the head (`items`: those asked for). */
   thread: unknown[];
   /** The transcript of the active branch as the agent's model sees it,
    * rendered with the requested options: its latest model request, then what
@@ -4681,6 +4684,7 @@ export class R5dctlClient {
           format: input.format,
           tools: input.includeTools === undefined ? undefined : input.includeTools ? "include" : "exclude",
           system: input.includeSystem === undefined ? undefined : input.includeSystem ? "include" : "exclude",
+          items: input.items,
         },
       }),
 
@@ -5062,6 +5066,7 @@ export class R5dctlClient {
             format: input.format,
             tools: input.includeTools === undefined ? undefined : input.includeTools ? "include" : "exclude",
             system: input.includeSystem === undefined ? undefined : input.includeSystem ? "include" : "exclude",
+            items: input.items,
           },
         }),
 
@@ -5173,6 +5178,7 @@ export class R5dctlClient {
             format: input.format,
             tools: input.includeTools === undefined ? undefined : input.includeTools ? "include" : "exclude",
             system: input.includeSystem === undefined ? undefined : input.includeSystem ? "include" : "exclude",
+            items: input.items,
           },
         }),
 

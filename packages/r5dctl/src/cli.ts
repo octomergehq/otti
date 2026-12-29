@@ -293,7 +293,7 @@ type R5dctlExtraHelpEntry = {
   description: string;
 };
 type R5dctlHelpEntry = R5dctlExtraHelpEntry;
-type ConversationRenderOptions = Required<R5dctlConversationRenderOptions> & { follow: boolean; last: boolean };
+type ConversationRenderOptions = Required<Omit<R5dctlConversationRenderOptions, "items">> & { follow: boolean; last: boolean };
 
 const R5DCTL_PROMPT_DELIVERIES: ReadonlySet<R5dctlPromptDelivery> = new Set(["queue", "steer", "force"]);
 /** A prompt to a running session wants to be heard within the current turn. */
@@ -8252,6 +8252,12 @@ function nodeType(node: unknown): string | undefined {
   return typeof type === "string" ? type : undefined;
 }
 
+/** When a node was made, in milliseconds; NaN when it doesn't say. */
+function nodeTime(node: unknown): number {
+  const timestamp = recordValue(node)?.timestamp;
+  return typeof timestamp === "number" ? timestamp : typeof timestamp === "string" ? Date.parse(timestamp) : NaN;
+}
+
 function assistantNodeText(node: unknown): string | undefined {
   const record = recordValue(node);
   return record?.type === "assistant_message" && typeof record.content === "string" ? record.content : undefined;
@@ -8351,14 +8357,21 @@ export async function followR5dctlSession(client: R5dctlFollowClient, sessionId:
     });
   };
   const seenNodeIds = new Set<string>();
+  // When the conversation's last message was made as following it began: an older one that shows up later, because the
+  // conversation went back to it, is no news.
+  let followedFrom = -Infinity;
+  const isSeen = (node: unknown) => {
+    const id = nodeId(node);
+    return id !== undefined && (seenNodeIds.has(id) || nodeTime(node) <= followedFrom);
+  };
   let latestRevision = 0;
   let streamedAssistantText = "";
   let reconnects = 0;
 
   const emitJson = (value: unknown) => writeOut(`${JSON.stringify(value)}\n`);
   const renderNode = (node: unknown) => {
+    if (isSeen(node)) return;
     const id = nodeId(node);
-    if (id && seenNodeIds.has(id)) return;
     if (id) seenNodeIds.add(id);
 
     const text = assistantNodeText(node);
@@ -8388,12 +8401,10 @@ export async function followR5dctlSession(client: R5dctlFollowClient, sessionId:
     const read =
       initial && options.initialConversation
         ? options.initialConversation
-        : await client.sessions.conversation(sessionId, options.renderOptions);
+        : // What it has not seen yet is at the conversation's end.
+          await client.sessions.conversation(sessionId, { ...options.renderOptions, items: "end" });
     const nodes = Array.isArray(read.thread) ? read.thread : [];
-    const newNodes = nodes.filter((node) => {
-      const id = nodeId(node);
-      return !id || !seenNodeIds.has(id);
-    });
+    const newNodes = nodes.filter((node) => !isSeen(node));
     if (initial && options.printInitialTranscript) {
       if (options.json)
         emitJson({ type: "conversation", revision: conversationRevision(read), data: jsonConversationData(read, options.includeTools) });
@@ -8418,6 +8429,7 @@ export async function followR5dctlSession(client: R5dctlFollowClient, sessionId:
     } else {
       for (const node of newNodes) renderNode(node);
     }
+    if (initial) for (const node of nodes) if (nodeTime(node) > followedFrom) followedFrom = nodeTime(node);
     latestRevision = Math.max(latestRevision, conversationRevision(read));
     return read;
   };
@@ -8431,8 +8443,7 @@ export async function followR5dctlSession(client: R5dctlFollowClient, sessionId:
         if (event.type === "response") {
           const data = recordValue(event.data);
           const revision = data?.conversationRevision;
-          const id = nodeId(data?.node);
-          if ((typeof revision === "number" && revision <= latestRevision) || (id !== undefined && seenNodeIds.has(id))) continue;
+          if ((typeof revision === "number" && revision <= latestRevision) || isSeen(data?.node)) continue;
         }
         if (options.json) {
           const outputEvent = jsonFollowEvent(event, options.includeTools);
@@ -8499,10 +8510,7 @@ export async function followR5dctlSession(client: R5dctlFollowClient, sessionId:
         if (event.type === "session" && options.json) {
           const session = recordValue(event.data);
           const conversation = session?.conversation;
-          const newNodes = activeConversationNodes(conversation).filter((node) => {
-            const id = nodeId(node);
-            return !id || !seenNodeIds.has(id);
-          });
+          const newNodes = activeConversationNodes(conversation).filter((node) => !isSeen(node));
           const filteredNodes = options.includeTools ? newNodes : newNodes.filter((node) => nodeType(node) !== "tool_result");
           if (filteredNodes.length > 0) {
             emitJson({
@@ -9937,7 +9945,9 @@ async function executeR5dctlCommand(client: R5dctlClient, json: boolean, args: s
       if (!json) process.stderr.write(renderConversationLastMessageNote(result.read));
       return;
     }
-    const { follow: _follow, last: _last, ...apiRenderOptions } = renderOptions;
+    const { follow: _follow, last: _last, ...rendered } = renderOptions;
+    // The text alone, unless the items are printed too: a long conversation has many.
+    const apiRenderOptions = { ...rendered, items: json ? ("all" as const) : ("none" as const) };
     const result = await readOwnOrSharedConversation(client, sessionId,
       () => client.sessions.conversation(sessionId, apiRenderOptions),
       (team) => client.teams.sessions.conversation(team, sessionId, apiRenderOptions),
@@ -11083,7 +11093,8 @@ async function runCommand(argv: string[], diagnostic: CliInvocationDiagnostic, c
   if (execution.kind === "conversation-follow") {
     const sessionId = conversationSessionId(execution.sessionId, connection.origin);
     diagnostic.failure_phase = "follow";
-    const { follow: _follow, last: _last, ...renderOptions } = execution.renderOptions;
+    const { follow: _follow, last: _last, ...rendered } = execution.renderOptions;
+    const renderOptions = { ...rendered, items: options.json ? ("all" as const) : ("end" as const) };
     // A teammate's session is followed on its team's routes, a published conversation on its public ones.
     const initial = await readOwnOrSharedConversation(client, sessionId,
       () => client.sessions.conversation(sessionId, renderOptions),

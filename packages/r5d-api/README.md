@@ -189,7 +189,7 @@ the approved credential in the configuration file), `clientAuthStatus`, `clientL
   `resume(sessionId, { requestId, confirm: true, group? })`, `stop(sessionId, { subagents?, parent?, reason? })`,
   `compact(sessionId, { requestId, instructions? })`, `detach(sessionId)`, `setWorker(sessionId, { worker, wait? })`,
   `archive(sessionId, { confirm?, team? })`, `unarchive(sessionId, { team? })`, `archived({ project? })`.
-- Conversations: `sessions.conversation(sessionId, { format?, includeTools?, includeSystem? })`,
+- Conversations: `sessions.conversation(sessionId, { format?, includeTools?, includeSystem?, items? })`,
   `sessions.conversationOverview(sessionId, { view?, tail? })`, `sessions.lastConversationMessage(sessionId)`,
   `sessions.inspectConversationNode(sessionId, nodeId)`,
   `sessions.inspectConversationWork(sessionId, workId, { detail?, calls?, polls? })`, `sessions.events(sessionId, { signal? })`,
