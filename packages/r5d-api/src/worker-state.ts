@@ -234,6 +234,10 @@ export const WorkerPublicationState = z
     checkouts: z.array(PublicationProblem.extend({ workbenchId: Id }).strict()).max(WORKER_PUBLICATION_MAX_CHECKOUTS),
     /** Refused checkouts beyond the bound. */
     omitted: z.number().int().nonnegative(),
+    /** While a worker still compares its checkouts' files with what it knew
+     * before its start: since when, how many it holds, and how many it is
+     * through with. The others neither send nor take in changes yet. */
+    firstLook: z.object({ startedAt: timestamp, checkouts: z.number().int().nonnegative(), looked: z.number().int().nonnegative() }).strict().optional(),
   })
   .strict();
 export type WorkerPublicationState = z.infer<typeof WorkerPublicationState>;

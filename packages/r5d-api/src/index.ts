@@ -2216,6 +2216,9 @@ export type R5dctlWorkerSummary = {
    * `reasonText` the reason in words and `message` the state in words. Null while it takes work and for a worker
    * that doesn't report it; absent from servers that predate it. */
   notTakingWork?: WorkerNotTakingWorkStatus | null;
+  /** Connected, and not synchronizing everything yet after its start; null once it does, and for a remote; absent from
+   * servers that predate it. */
+  notSyncingYet?: WorkerNotSyncingYet | null;
   lastSeenAt: string | null;
   runningWorkerVersion: string | null;
   targetWorkerVersion: string;
@@ -2271,6 +2274,18 @@ export type WorkerNotTakingWorkStatus = {
   reasonText: string;
   /** The state in one sentence, with the time in UTC. */
   message: string;
+};
+
+/** A connected worker that doesn't synchronize everything yet after its start, as `account workers list` and `workspace
+ * status` report it: it compares all its files with what it knew before, and a branch it isn't through with neither
+ * sends nor takes in changes. */
+export type WorkerNotSyncingYet = {
+  /** When its process started; null when unknown. */
+  since: string | null;
+  /** It makes its first copy of the workspace instead: commands on it wait for that. */
+  firstCopy: boolean;
+  /** How far it is; null for a worker that doesn't say: then no branch synchronizes yet. */
+  branches: { checked: number; total: number } | null;
 };
 
 /** A client of a sign-in, by kind and label. */
@@ -2368,6 +2383,9 @@ export type R5dctlWorkspaceWorkerStatus = {
   /** Connected but taking no work: since when and why, as the workers list reports it; null while it takes work,
    * absent from servers that predate it. */
   notTakingWork?: WorkerNotTakingWorkStatus | null;
+  /** Connected, and not synchronizing everything yet after its start, as the workers list reports it; null once it does,
+   * absent from servers that predate it. */
+  notSyncingYet?: WorkerNotSyncingYet | null;
   /** A remote holds no workspace. */
   remote: boolean;
   observedAt: string | null;

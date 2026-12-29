@@ -6084,6 +6084,18 @@ function limited<T>(items: T[], render: (item: T) => string[], more: (count: num
   return [...items.slice(0, WORKSPACE_STATUS_LIST_LIMIT).flatMap(render), ...(items.length > WORKSPACE_STATUS_LIST_LIMIT ? [more(items.length - WORKSPACE_STATUS_LIST_LIMIT)] : [])];
 }
 
+/** What a worker does after its start until it synchronizes everything; an
+ * older server sends nothing. */
+function renderWorkerNotSyncingYet(worker: R5dctlWorkspaceWorkerStatus, nowMs: number): string[] {
+  const state = worker.notSyncingYet;
+  if (!state || worker.connection === "disconnected") return [];
+  const start = state.since ? `its start at ${utcTime(state.since)} (${describeAge(state.since, nowMs)})` : "its start";
+  if (state.firstCopy) return [`  Not syncing yet: it has been copying the workspace since ${start}, and commands on it wait until the copy is complete.`];
+  const comparing = `since ${start} it compares all its files with what it knew before`;
+  if (!state.branches) return [`  Not syncing yet: ${comparing}. Changes made on it go out, and others' come in, once it is through. A busy computer with many branches can need ten minutes.`];
+  return [`  Not syncing everything yet: ${comparing}, and is through with ${state.branches.checked} of ${plural(state.branches.total, "checkout")}. The others neither send nor take in changes before their turn.`];
+}
+
 /** The worker's workspace cycles and checkout history steps, which keep
  * every checkout published; they run when something changes. */
 function renderWorkerPublication(worker: R5dctlWorkspaceWorkerStatus, nowMs: number): string[] {
@@ -6092,12 +6104,12 @@ function renderWorkerPublication(worker: R5dctlWorkspaceWorkerStatus, nowMs: num
   const named = "workspace cycle";
   if (publication.state === "unsupported")
     return ["  Publication: this r5d-worker release does not report its workspace cycles; it updates itself, or install the version Settings shows."];
-  if (publication.state === "awaiting") return [`  Publication: no ${named} has completed since the worker started.`];
+  if (publication.state === "awaiting") return worker.notSyncingYet ? [] : [`  Publication: no ${named} has completed since the worker started.`];
   const lines: string[] = [];
   const problems = publication.checkouts.length + publication.omitted + (publication.workspace ? 1 : 0);
   if (!problems) {
     if (publication.checkedAt)
-      lines.push(`  Publication: the ${named} publishes every checkout (last cycle ${describeAge(publication.checkedAt, nowMs)}).`);
+      lines.push(`  Publication: the ${named} publishes every checkout${worker.notSyncingYet ? " it is through with" : ""} (last cycle ${describeAge(publication.checkedAt, nowMs)}).`);
     return lines;
   }
   const since = (problem: { since: string }) => `since ${utcTime(problem.since)} (${describeAge(problem.since, nowMs)})`;
@@ -6259,7 +6271,8 @@ function renderWorkerHeadline(worker: R5dctlWorkspaceWorkerStatus): string {
   const inventory = worker.stale && worker.observedAt ? ` (as of ${utcTime(worker.observedAt)})` : "";
   // An older server leaves a failed sync out of needsAction; the clause still counts.
   const sync = failedSyncClause(worker.latestSync);
-  return `Worker ${worker.workerLabel}: ${connection}; ${checkouts}${inventory}${sync ? `; ${sync}` : ""}; ${worker.needsAction || sync ? "needs attention (below)." : "nothing needs action."}`;
+  const starting = worker.notSyncingYet ? `; not syncing ${worker.notSyncingYet.branches ? "everything " : ""}yet (below)` : "";
+  return `Worker ${worker.workerLabel}: ${connection}; ${checkouts}${inventory}${starting}${sync ? `; ${sync}` : ""}; ${worker.needsAction || sync ? "needs attention (below)." : "nothing needs action."}`;
 }
 
 /** What the account's synchronized workspace holds against its limits (an
@@ -6375,6 +6388,7 @@ export function renderWorkspaceStatus(status: R5dctlWorkspaceStatus, nowMs = Dat
         .filter((incident) => incident.originWorkerLabel === worker.workerLabel)
         .map((incident) => `  Synchronization on this worker is paused until remediation ${incident.id} is done; your other workers are unaffected.`),
       ...worker.blockedWorkbenches.flatMap((blocked) => renderBlockedCheckout(worker, blocked)),
+      ...renderWorkerNotSyncingYet(worker, nowMs),
       ...renderWorkerPublication(worker, nowMs),
       ...renderWorkerSnapshots(worker, nowMs),
       ...(worker.pendingCheckouts.length
