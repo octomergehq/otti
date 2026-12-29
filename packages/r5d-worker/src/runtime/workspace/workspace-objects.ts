@@ -19,7 +19,7 @@
  * trees, so workspace trees are never handed to Git commands.
  */
 import { createHash } from "node:crypto";
-import { deflateSync, inflateSync } from "node:zlib";
+import { constants, deflateSync, inflateSync } from "node:zlib";
 
 export type ObjectKind = "blob" | "tree";
 export const OBJECT_KINDS: readonly ObjectKind[] = ["blob", "tree"];
@@ -404,6 +404,12 @@ export function verifyObject(id: string, stored: Uint8Array, kind?: ObjectKind, 
   if (kind && object.kind !== kind) invalid(`The object is a ${object.kind}, not a ${kind}`);
   if (objectId(object.kind, object.data) !== id) invalid("The object's content does not match its id");
   return object.kind === "tree" ? { ...object, entries: decodeTree(object.data) } : object;
+}
+
+/** The length of an object's content, as its header says, from the start of
+ * its stored form. */
+export function storedObjectLength(stored: Uint8Array): number {
+  return parseObjectHeader(inflateSync(toBuffer(stored).subarray(0, 512), { finishFlush: constants.Z_SYNC_FLUSH })).length;
 }
 
 /** Where an object lives below an `objects/` directory: `<id[0..2]>/<id[2..]>`. */

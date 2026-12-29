@@ -29,7 +29,8 @@ Project history is separate: each checkout mirrors its branch through the
 - **Stat cache**: path → size, mtime, ctime, inode, mode, id, verified. It
   plays the role of Git's index: for every path not dirty, the disk holds
   what the cache records, and that is ours. An entry recorded within 2 s of
-  its file's change is unverified and hashed again the next time.
+  its file's change is unverified and hashed again the next time (for files
+  of a folder made whole, the worker waits instead: Folders made whole).
 - **No opinion**: a path this worker does not synchronize, or leaves to
   other workers. Ours keeps what it held there, the apply step never writes
   or deletes it, and a publication carries the snapshot's version: no
@@ -63,6 +64,9 @@ Project history is separate: each checkout mirrors its branch through the
 | `format.ts` | The object format and its path and file rules, re-exported from the module the worker shares with the workspace store (`../workspace-objects.ts`) |
 | `objects.ts` | `LocalObjectStore`: `<authority root>/workspace-sync/objects/`, the stored form storage uses, verified on read |
 | `durable.ts` | Makes written files durable before the state naming them commits (fsync, `syncfs`, `F_FULLFSYNC`) |
+| `folders.ts` | Folders the disk does not hold yet, made whole aside and renamed into place; the background flush of what they hold |
+| `inherited.ts` | What a directory passes on to whatever is made in it: its group and access control entries |
+| `folder-thread.ts` | A thread of `folders.ts`: makes directories, files and links, clones folders, flushes |
 | `tree.ts` | Tree reads, path lookups, the edit builder (a tree + changes → new trees), diff walks |
 | `ignore.ts` | Git's ignore rules, ported from Git 2.43's `dir.c` and `wildmatch.c`, on bytes |
 | `ignore-changes.ts` | The files a `.gitignore` change newly excludes under the synchronized rules (below) |
@@ -905,7 +909,10 @@ that this worker's disk no longer holds where the base holds it.
 6. Apply the result: atomic writes (a temporary file in
    `workspace-sync/staging/`, renamed into place; beside the target, named
    `.r5d-sync-<hex>` and never synchronized, on another file system), never
-   through a symbolic link, never where this worker does not synchronize. A
+   through a symbolic link, never where this worker does not synchronize.
+   Folders the disk does not hold at all come whole
+   ([below](#folders-made-whole-foldersts)). A result that did not fit on
+   the disk is not tried again until there is more room (`noRoom`). A
    path left alone (its disk no longer holds ours, an ancestor is not a real
    directory, or it is out of scope) keeps its older base and ours, and is
    published as the snapshot holds it.
@@ -952,6 +959,71 @@ that this worker's disk no longer holds where the base holds it.
    its snapshot, the disk tree, a pending publication, recorded conflicts,
    and the objects the local store already holds of the snapshot the last
    cycle read (one that failed midway, so its fetch is never thrown away).
+
+## Folders made whole (`folders.ts`)
+
+A worker's first copy, a new branch's checkout and a reset write folders the
+disk does not hold. Written like any other change, each file costs a look at
+every directory above it, a temporary file, two looks at its place, a rename
+and another look, for a content that is inflated again for every branch that
+holds it: about 1.2 ms a file, 17 minutes for 843,000 files in 470 branches.
+
+- **What comes whole:** the apply step's walk notes each folder that is not
+  there and is a checkout, or holds none (`folders` in `apply.ts`), once
+  they hold 64 files together. It asks nothing about the disk beneath it. A
+  checkout that is an empty directory counts as not there: registering a
+  branch makes its directory, often before its files come. The folder takes
+  its place and its mode.
+- **Aside:** `makeFolders` makes them in a directory of its own in
+  `workspace-sync/staging/`. Nobody else writes there, so nothing is looked
+  at twice and nothing can be overwritten.
+- **Each content once:** the work goes by content, not by folder. A thread
+  reads an object from the local store, inflates and verifies it, writes its
+  first file and makes the others from it: as clones where the file system
+  makes them (APFS, btrfs, XFS: they take no space of their own), else
+  written from memory (Linux), or copied by the system (Windows, whose virus
+  scanner reads what a program writes and knows a copy already). A content of
+  16 MiB or more, or 1 MiB in its stored form, is streamed by the event loop,
+  and the others are copied from that file.
+- **Four threads** (`folder-thread.ts`) with synchronous calls; more were
+  slower on every system. The event loop hands out 400 files at a time.
+- **macOS clones whole folders:** a folder that is mostly what another one of
+  the run is (a project's branches, `likenesses`) is cloned from it with one
+  `clonefile`, then what differs is removed or made. That is three times as
+  fast as cloning file by file. (Bun's `cpSync` does the same, but rewrites
+  the targets of symbolic links.)
+- **Into place:** one rename each, where still nothing is. Before the first,
+  the state has the folders' names and the stat entries of their files, and
+  they and the contents they name are durable (`recordFolders`): whatever a
+  power failure leaves of a folder is then known to be the worker's own. A
+  folder that something keeps from its place is written file by file like any
+  other change, and the log says why: something in its place, a file that
+  could not be made, another file system than the staging directory's, or a
+  directory above it that passes on another group or other access control
+  entries, which a rename would not (`inherited.ts`). A full disk ends the
+  apply; a content the local store lost or holds damaged is fetched again and
+  the next cycle makes everything.
+- **No second reading:** a stat entry is verified when any later change gives
+  its file later timestamps. The worker waits 50 ms between the last write
+  and the first rename for that (2 s in a first copy on a file system that
+  keeps whole seconds), so that the next look compares stat data only. Where
+  the file system's clock is ahead of the worker's (a network share), it
+  doesn't wait, and the files are read once more.
+- **The next look:** the watcher reports such a folder, or the directory made
+  for several, and none of the files; what changed there before it watched
+  shows only in a scan. A cycle looks at such folders until it has seen 20,000
+  files (`inParts`), about a second, and the next cycle goes on, so that no
+  other change waits for a first copy's 843,000.
+
+Measured with a repository's own source files, 1,797 a branch (67 MB), 2 % of
+them different in each branch: 20,000 to 40,000 files a second on a busy
+8-core Linux server (ext4), 31,000 on an Intel iMac (APFS), 4,000 on a
+Windows PC (NTFS, Microsoft Defender), where the way for single files writes
+850, 840 and 435. A whole worker's first copy of 120,654 files, from its start
+and with the download: 41 s instead of 201 on that server, 21 s instead of
+205 on the iMac. The disk has it later: 43 s on the server, at once on the
+iMac, whose clones hold no content of their own. 844,590 files (31 GiB) in
+470 branches took the iMac 84 s without the download, and 1.3 GB of its disk.
 
 ## Stops and remediation
 
@@ -1230,6 +1302,19 @@ root}`, the restored head.
 
 ## First copy
 
+The objects come first (four reads at once, `store-client.ts`), then the
+folders ([made whole](#folders-made-whole-foldersts)), then the files that are
+in none of them. The state has an entry for each file before it is in its
+place, written some thousand at a time (`putManyStats`): hundreds of thousands
+in one transaction would hold the event loop up for seconds. The copy is
+complete with the transaction that records its base (`hydrated`): `whenReady`
+ends there, while the disk still takes what was written (Durability) and the
+next cycles look at the folders again. Nothing runs in the workspace before.
+
+One that was cut short goes on (`resumeFirstCopy`): the files that the state
+has and that are in their place are its base, so what another worker changed
+meanwhile is an update to them, and no conflict.
+
 A worker with no base starts from the empty tree at sequence 0
 (`initialize`), whether its account has snapshots yet or not: its first
 cycle fetches every object of the current snapshot and writes the files. A
@@ -1318,14 +1403,69 @@ read.
 
 ## Durability
 
-`state.sqlite` is WAL with `synchronous = FULL`. What a state transaction
+`state.sqlite` is WAL with `synchronous = FULL`. A cycle's transaction is
+fsynced off the event loop instead (`SyncState.commit`): on a disk that still
+writes a first copy, an fsync takes seconds. What a state transaction
 names is durable before it commits (`durable.ts`): local objects
 (`LocalObjectStore.flush`), and the workspace files an apply wrote, which
 the stat cache records (else a power loss could leave a file empty or old
-that the cache calls new, and publish it as this worker's change). Up to 16
-files are fsynced with their directories, more by one `syncfs` of the file
-system (`sync -f`). On macOS, where fsync leaves the data in the drive's
-cache, every file and directory is fsynced, then one `F_FULLFSYNC` (through
+that the cache calls new, and publish it as this worker's change).
+
+**What a disk may take long for is named instead.** A disk can need minutes
+for a first copy, and a `syncfs` waits for everything else that was written
+too. So the state names folders made whole (`unflushed`) with the boot of the
+system (`hostBootId`) and a stamp, the worker goes on, and `flushWorkspace`
+waits for the disk in the background: one `syncfs` on Linux, one
+`sync_volume_np` on macOS, in a process or a thread of its own. Then their
+names go. The name `""` stands for everything: a first copy, a large apply
+while the disk still takes one, and what an apply wrote before it failed.
+Until the names are gone:
+
+- A file flush that would use `syncfs` fsyncs file by file.
+- **Gone stays gone:** a path the state forgets (deleted here or elsewhere, a
+  checkout moved, what a reset deleted) is gone for good first
+  (`makeGoneDurable` fsyncs its directory). Back after a power failure, it
+  would count as new here, for everyone.
+- No local object is collected: the disk may go back to an older version.
+
+A start that finds names looks at every file the state has in those folders
+(`lookAfterStart`), before the first cycle and before the workspace counts as
+there, and never through a link that somebody put in a folder's place.
+
+- **After another boot** (a power failure, a crash of the system) files can be
+  missing, empty or half written, and would count as changed or deleted here,
+  for everyone. Every file is read (`afterPowerFailure`):
+  - One that is missing, or holds a part of its content (with zeros where the
+    disk had nothing yet) or another version the local store has, is written
+    again as the state has it, from the local store.
+  - One that changed since stays, like any change. Its ctime says so: no
+    program can set it, and what a disk kept of a file is never newer than
+    what the worker saw.
+  - One that holds anything else, although its ctime is no later, stays too,
+    but without a base, so that it is a conflict: nobody can tell a damaged
+    file from the work of somebody whose clock was behind for a while, or who
+    moved an older folder there.
+- **In the same boot** the system still has every write, and goes on. A file
+  that looks as recorded is as recorded, and a missing one was deleted
+  meanwhile. Not if the disk was pulled out: then the same is done as after
+  another boot. Two signs tell: a damaged file, or a missing stamp. The stamp
+  is a small file beside the state (`workspace-sync/unflushed`), written after
+  the folders came into place and never flushed, so a disk that went back to a
+  state before that as a whole (APFS and Btrfs do) lacks it.
+
+The system can stop again meanwhile. So before the first file is written
+again, the state says that whatever is in those places is the worker's own
+(`STILL_TO_WRITE`); else the empty files of a second power failure would be
+newer than the state, and pass for somebody's.
+
+Tried with a VM killed right after a first copy, and killed again while the
+worker wrote the files again: thousands of files were empty each time, all
+came back, and nothing was published.
+
+**Everything else is durable before the state names it.** Up to 16 files are
+fsynced with their directories, more by one `syncfs` of the file system
+(`sync -f`). On macOS, where fsync leaves the data in the drive's cache,
+every file and directory is fsynced, then one `F_FULLFSYNC` (through
 `bun:ffi`) per file system flushes the drive once for the whole batch
 (through the first file seen on it, or its nearest directory still there
 when that file is gone meanwhile).

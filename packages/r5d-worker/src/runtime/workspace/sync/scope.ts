@@ -160,6 +160,8 @@ export type DirectoryState = {
  * and lstat data, or null when the directory has none. */
 export type IgnoreHint = { name: string; stat: BigIntStats | null } | null;
 
+/** How many directories' states `Inclusion` keeps. */
+const STATES_KEPT = 1024;
 type IgnoreSlot = { key: string | null; file: IgnoreFile | null; problem?: string };
 const NO_IGNORE: IgnoreSlot = Object.freeze({ key: null, file: null });
 const statKey = (st: BigIntStats) => `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
@@ -230,6 +232,12 @@ export class Inclusion {
   private holders = new Set<string>();
   private readonly ignores = new Map<string, IgnoreSlot>();
   private readonly ignoreLoads = new Map<string, Promise<IgnoreSlot>>();
+  /** What decides the entries of the directories asked about last (at most
+   * STATES_KEPT, the latest last), so that a directory's files are decided
+   * without a walk from the root for each. Whatever a state comes from
+   * empties it when it changes (`forgetStates`). */
+  private readonly states = new Map<string, DirectoryState | Exclusion>();
+  private statesForgotten = 0;
 
   constructor(options: InclusionOptions) {
     if (!nodePath.isAbsolute(options.root)) throw new Error("The workspace root must be an absolute path");
@@ -262,6 +270,13 @@ export class Inclusion {
     for (const key of next.keys()) for (let path = key; path && !holders.has(path); path = parentOf(path)) holders.add(path);
     this.checkouts = next;
     this.holders = holders;
+    this.forgetStates();
+  }
+
+  /** An ignore file, `info/exclude`, an index or the checkouts changed. */
+  private forgetStates() {
+    this.states.clear();
+    this.statesForgotten++;
   }
 
   checkoutRoots(): string[] {
@@ -325,6 +340,7 @@ export class Inclusion {
   /** The `.gitignore` in `directory` changed (or the directory is gone);
    * with `recursive`, every directory beneath it too. */
   invalidateDirectory(directory: string, recursive = false) {
+    this.forgetStates();
     this.ignores.delete(directory);
     this.ignoreLoads.delete(directory);
     if (!recursive) return;
@@ -338,6 +354,7 @@ export class Inclusion {
   invalidateCheckout(root: string) {
     const checkout = this.checkouts.get(this.fold(root));
     if (checkout) checkout.dirty = true;
+    this.forgetStates();
   }
 
   // ----- One path ----------------------------------------------------------
@@ -345,10 +362,10 @@ export class Inclusion {
   /** Whether `path` is synchronized, and why not. `isDirectory` is what the
    * path is on disk (directory-only patterns match directories only). The
    * directories above `path` are taken to be real directories; the walk is
-   * what checks the disk. */
-  async explain(path: string, isDirectory: boolean): Promise<Explanation> {
+   * what checks the disk. `absent`: the disk does not hold its directory. */
+  async explain(path: string, isDirectory: boolean, absent = false): Promise<Explanation> {
     if (!path) return { decision: "included", checkout: null, scope: "", tracked: false };
-    const parent = await this.directory(parentOf(path));
+    const parent = await this.directory(parentOf(path), { absent });
     return this.finish(path, isDirectory, parent);
   }
 
@@ -369,8 +386,8 @@ export class Inclusion {
     return { decision: decided.decision, checkout, scope, tracked: decided.tracked, ...(decided.reason ? { reason: decided.reason } : {}) };
   }
 
-  async decide(path: string, isDirectory: boolean): Promise<Decision> {
-    return (await this.explain(path, isDirectory)).decision;
+  async decide(path: string, isDirectory: boolean, absent = false): Promise<Decision> {
+    return (await this.explain(path, isDirectory, absent)).decision;
   }
 
   /** What excludes `path` (for a tracked-only directory, the ignore rule that
@@ -434,15 +451,38 @@ export class Inclusion {
 
   /** The state of the directory at `path`, or what excludes it. `fresh`
    * checks each `.gitignore` above it and each checkout index on the way
-   * against the disk instead of the caches. */
-  async directory(path: string, options: { fresh?: boolean } = {}): Promise<DirectoryState | Exclusion> {
-    let state = await this.rootDirectory({ fresh: options.fresh });
-    if (!path) return state;
-    for (const name of path.split("/")) {
-      const child = this.child(state, name);
-      const decided = this.classify(state, child, true);
-      if (decided.decision === "excluded") return decided.reason!;
-      state = await this.enter(state, child, decided, { fresh: options.fresh });
+   * against the disk instead of the caches. `absent`: the disk does not hold
+   * the directory, so it has no `.gitignore`. */
+  async directory(path: string, options: { fresh?: boolean; absent?: boolean } = {}): Promise<DirectoryState | Exclusion> {
+    if (options.fresh || !path) {
+      let state = await this.rootDirectory({ fresh: options.fresh });
+      if (!path) return state;
+      for (const name of path.split("/")) {
+        const child = this.child(state, name);
+        const decided = this.classify(state, child, true);
+        if (decided.decision === "excluded") return decided.reason!;
+        state = await this.enter(state, child, decided, { fresh: options.fresh });
+      }
+      return state;
+    }
+    const known = this.states.get(path);
+    if (known) {
+      this.states.delete(path);
+      this.states.set(path, known);
+      return known;
+    }
+    const forgotten = this.statesForgotten;
+    const parent = await this.directory(parentOf(path));
+    let state = parent;
+    if ("files" in parent) {
+      const child = this.child(parent, path.slice(path.lastIndexOf("/") + 1));
+      const decided = this.classify(parent, child, true);
+      state = decided.decision === "excluded" ? decided.reason! : await this.enter(parent, child, decided, options.absent ? { ignore: null } : {});
+    }
+    // Not when something it may come from changed meanwhile.
+    if (forgotten === this.statesForgotten) {
+      this.states.set(path, state);
+      if (this.states.size > STATES_KEPT) this.states.delete(this.states.keys().next().value!);
     }
     return state;
   }
@@ -598,7 +638,9 @@ export class Inclusion {
 
   private remember(directory: string, slot: IgnoreSlot): IgnoreSlot {
     this.ignoreLoads.delete(directory);
+    const before = this.ignores.get(directory);
     this.ignores.set(directory, slot);
+    if (before && before !== slot) this.forgetStates();
     return slot;
   }
 
@@ -627,7 +669,7 @@ export class Inclusion {
   async loadCheckout(checkout: CheckoutState): Promise<void> {
     // An invalidation while this runs marks the checkout dirty again.
     checkout.dirty = false;
-    const { gitDir, commonDir } = checkout.spec;
+    const { gitDir, commonDir } = checkout.spec, exclude = checkout.exclude;
     if (commonDir) {
       const file = nodePath.join(commonDir, "info", "exclude");
       const st = await fs.stat(file, { bigint: true }).catch((error: NodeJS.ErrnoException) => error);
@@ -635,6 +677,7 @@ export class Inclusion {
       else if (!st.isFile()) checkout.exclude = NO_IGNORE;
       else if (checkout.exclude.key !== statKey(st)) checkout.exclude = await readIgnoreFile(file, checkout.root, file, true);
     } else checkout.exclude = NO_IGNORE;
+    if (checkout.exclude !== exclude) this.forgetStates();
     if (!gitDir) {
       checkout.status = { state: "none" };
       checkout.tracked = new Set();
@@ -670,6 +713,8 @@ export class Inclusion {
       if (!(await sameStat(index, key))) {
         if (attempt < 3) continue;
         checkout.dirty = true;
+        // Read again at the next use, which a state kept from now on would spare.
+        this.forgetStates();
         return keepLastRead(checkout, "the index kept changing while it was read");
       }
       if (listing.code !== 0) {
@@ -682,6 +727,7 @@ export class Inclusion {
       checkout.submodules = parsed.submodules;
       checkout.indexKey = key;
       checkout.status = { state: "loaded", paths: parsed.tracked.size, submodules: parsed.submodules.size };
+      this.forgetStates();
       return;
     }
   }

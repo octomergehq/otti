@@ -386,24 +386,38 @@ export function processStartTicks(pid: number): number | undefined {
   }
 }
 
-let epoch: string | null | undefined;
-/** What processes started now share with this process until the host
- * restarts: the boot (Linux `boot_id`, macOS `kern.bootsessionuuid`, Windows'
- * boot counter) and, on Linux, the PID namespace (another container sees none
- * of them). Null where it cannot be read (on Windows, before
+let boot: string | null | undefined;
+/** This boot of the system (Linux `boot_id`, macOS `kern.bootsessionuuid`,
+ * Windows' boot counter): another one after a restart, a crash or a power
+ * failure. Null where it cannot be read (on Windows, before
  * `loadWindowsNative`). */
-export function hostProcessEpoch(): string | null {
-  if (epoch !== undefined) return epoch;
+export function hostBootId(): string | null {
+  if (boot !== undefined) return boot;
   try {
-    if (process.platform === "linux")
-      epoch = `${readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()}|${readlinkSync("/proc/self/ns/pid")}`;
+    if (process.platform === "linux") boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() || null;
     else if (process.platform === "darwin")
-      epoch = execFileSync("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"], { encoding: "utf8", timeout: 5000 }).trim() || null;
+      boot = execFileSync("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"], { encoding: "utf8", timeout: 5000 }).trim() || null;
     else if (process.platform === "win32") {
       if (!windowsNativeLoaded()) return null;
-      const boot = windowsBootId();
-      epoch = boot ? `windows-boot-${boot}` : null;
-    } else epoch = null;
+      const counter = windowsBootId();
+      boot = counter ? `windows-boot-${counter}` : null;
+    } else boot = null;
+  } catch {
+    boot = null;
+  }
+  return boot;
+}
+
+let epoch: string | null | undefined;
+/** What processes started now share with this process until the host
+ * restarts: the boot (`hostBootId`) and, on Linux, the PID namespace (another
+ * container sees none of them). Null where it cannot be read. */
+export function hostProcessEpoch(): string | null {
+  if (epoch !== undefined) return epoch;
+  const id = hostBootId();
+  if (id === null && process.platform === "win32") return null;
+  try {
+    epoch = id && process.platform === "linux" ? `${id}|${readlinkSync("/proc/self/ns/pid")}` : id;
   } catch {
     epoch = null;
   }

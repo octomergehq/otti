@@ -1,10 +1,11 @@
 import fs from "node:fs/promises";
-import { statSync, type BigIntStats } from "node:fs";
+import { constants, statSync, writeFileSync, type BigIntStats } from "node:fs";
 import path from "node:path";
 import { AsyncResource } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import type { PublicationEvidence, PublicationRefusal, PublicationRefusalPath, WorkspacePublicationReport } from "@ricsam/r5d-api/runtime-protocol";
 import { CHECKOUT_KEPT_AFTER_RESTORE_CODE, keptAsideText, restoreKeptText } from "@ricsam/r5d-api/worker-state";
+import { hostBootId } from "../../../process-tree";
 import { WorkspaceError } from "../contracts";
 import { gitTransportResult } from "../files";
 import { gitBelowMinimum } from "../git-version";
@@ -14,18 +15,20 @@ import { EMPTY_TREE_ID, isAdoptingDirectory, isObjectId, objectId, platformEntry
 import { hasConflictMarkers, mergeTrees, type MergeConflict, type MergeResult } from "./merge";
 import { DirectoryEntriesError, LocalObjectStore, MissingObjectError, STREAM_BYTES } from "./objects";
 import { buildOurs, type DiskSource, type OursResult } from "./ours";
-import { applyResult, hashFile, type ApplyResult } from "./apply";
-import { makeDurable } from "./durable";
+import { applyResult, hashFile, type ApplyInput, type ApplyResult } from "./apply";
+import { FSYNC_BATCH, makeDurable } from "./durable";
+import { DISK_FULL } from "./folder-thread";
+import { flushWorkspace } from "./folders";
 import { burstMoves, DepartureLedger, pairingOrder, pairMoves, type BurstFile, type Departure, type RememberedDeparture } from "./moves";
 import { scopeChanges, type ScopeChanges, type Tracking } from "./removals";
 import { blobsAt, changedBetween, checkoutFromIndex, downloadLfsContent, holdsLfsPointer, indexBlobsOf, indexVersionComparer, lfsFiltered, lfsFilteredByFiles, lfsFilteredStdin, lfsPointerSize, lfsSetup, listIndex, modifiedOf, NAMES_LFS_FILTER, POINTER_BYTES, recordOf, rememberPointer, RESTORE_LIMITS, sameAsRecord, sameRecord, sameStatOf, UNLISTED_RECORDS, type PointerCache, type ProvidedRecord } from "./oversized";
-import { SyncState, SYNC_STATE_DATABASE, EMPTY_BASE, type BaseRow, type ConflictRow, type StatRow, type StopKind, type StopRow, type SyncStateTransaction } from "./state";
+import { SyncState, SYNC_STATE_DATABASE, EMPTY_BASE, STILL_TO_WRITE, type BaseRow, type ConflictRow, type StatRow, type StopKind, type StopRow, type SyncStateTransaction, type UnflushedRow } from "./state";
 import { refusalReason, type LargeStoredObject, type StoredObject, type WorkspaceSnapshot, type WorkspaceStore } from "./store-client";
 import { collectObjects, diffTrees, editTree, entryAt, isDirectoryMode, listFiles, newObjects, parentOf, sameEntry, within, type PathEntry } from "./tree";
 import type { Inclusion } from "./scope";
 import { walkIncluded, type WalkItem } from "./walk";
 import { WorkspaceWatcher, type WatchEvent, type WatchLimit } from "./watcher";
-import { DirtyPaths } from "./dirty";
+import { DirtyPaths, type DirtyTake } from "./dirty";
 import { caseGroups, caseRenames, caseShadows, foldName, shadowedBy, type CaseGroup, type CaseShadows } from "./case-collisions";
 
 /** Publications one cycle attempts while the snapshot moves underneath. */
@@ -88,6 +91,19 @@ function watchLimitAdvice(limit: WatchLimit): string {
 /** How long after the engine's own write to a path the watcher's events for
  * it are told apart from changes (they come within milliseconds). */
 const ECHO_MS = 10_000;
+/** One cycle looks again at folders made whole until it has seen this many
+ * files: about a second's work, which other changes wait for. */
+const LOOK_AGAIN_FILES = 20_000;
+/** How long what did not fit on the disk is not written again without more room. */
+const NO_ROOM_MS = 10 * 60_000;
+/** Beside the state: what an earlier process left in its staging directory. */
+const DISCARDED = "discarded-";
+/** Beside the state: the stamp of the folders it names as unflushed (`UnflushedRow`). */
+const STAMP = "unflushed";
+/** The first wait before the disk is asked again to confirm folders made
+ * whole, doubling up to the second. */
+const FLUSH_RETRY_MS = 30_000;
+const FLUSH_RETRY_MAX_MS = 10 * 60_000;
 /** At most this long, the worker publishes nothing while a carry's uploads
  * wait for the server's `workspace.createDirectory` (a publication consumes
  * them): a failure-detection deadline, fixed by the
@@ -478,6 +494,7 @@ export class WorkspaceSync {
     // database file written all the time, already known, must not hold every
     // new file of its checkout back for good.
     this.dirty = new DirtyPaths({ quietMs: QUIET_MS, scopeOf: (file) => this.scopeOf(file), classify: (file) => this.classify(file), scopeEvents: "new" });
+    this.lookFirst = !!state.unflushed();
   }
   static async open(options: WorkspaceSyncOptions) {
     await fs.mkdir(options.stateDirectory, { recursive: true, mode: 0o700 });
@@ -487,9 +504,16 @@ export class WorkspaceSync {
     // temporary files (on the workspace's file system), the copies of what
     // checkout writes that a comparison made (`compareWithCheckout`), and
     // the scratch repositories that judge attributes (`lfsFilteredByFiles`).
-    for (const scratch of ["merge", "staging", "compare", "attributes"]) {
-      await fs.rm(path.join(options.stateDirectory, scratch), { recursive: true, force: true });
-      await fs.mkdir(path.join(options.stateDirectory, scratch), { recursive: true, mode: 0o700 });
+    // The apply step's can hold most of a first copy, so it is deleted
+    // beside the start.
+    const scratch = (name: string) => path.join(options.stateDirectory, name);
+    await fs.rename(scratch("staging"), scratch(`${DISCARDED}${randomUUID()}`)).catch(() => undefined);
+    void fs.readdir(options.stateDirectory).then(async (names) => {
+      for (const name of names) if (name.startsWith(DISCARDED)) await fs.rm(scratch(name), { recursive: true, force: true });
+    }).catch(() => undefined);
+    for (const name of ["merge", "staging", "compare", "attributes"]) {
+      await fs.rm(scratch(name), { recursive: true, force: true });
+      await fs.mkdir(scratch(name), { recursive: true, mode: 0o700 });
     }
     return new WorkspaceSync(options, state, objects);
   }
@@ -848,8 +872,7 @@ export class WorkspaceSync {
     const stat = known !== undefined ? known : await fs.lstat(path.join(this.options.workspaceRoot, file), { bigint: true }).catch(() => null);
     if (entry.holds === "absent") return !stat;
     if (entry.holds === "directory") return !!stat?.isDirectory();
-    const row = entry.holds;
-    return !!stat && !stat.isDirectory() && Number(stat.size) === row.size && String(stat.mtimeNs) === row.mtime && String(stat.ctimeNs) === row.ctime && String(stat.ino) === row.ino;
+    return !!stat && !stat.isDirectory() && asRecorded(stat, entry.holds);
   }
   private isCheckoutRoot(directory: string) {
     return !!this.current?.checkouts[directory] || this.installed.some((checkout) => checkout.root === directory);
@@ -879,6 +902,56 @@ export class WorkspaceSync {
   private keptAsideParents(): string[] {
     if (this.watcher?.state().mode !== "directories") return [];
     return [...new Set(this.restoreKept().flatMap((entry) => (entry.aside ? [path.join(this.options.workspaceRoot, ...parentOf(entry.directory).split("/"))] : [])))];
+  }
+  /** Folders made whole (`folders.ts`) that no cycle has looked at since,
+   * with how many files each holds. The watcher reports them, or the directory
+   * that was made for them, once it watches everything in it; what changed
+   * there before shows only in a scan. */
+  private readonly madeWhole = new Map<string, number>();
+  /** Notes one, right before it is moved into its place: nothing in it was
+   * decided by its own rules yet, and the watcher asks once it is there.
+   * Again right after: a flush meanwhile did not see the move. */
+  private readonly ownFolder = ({ path: folder, files, rules }: { path: string; files: number; rules: string[] }, placed: boolean) => {
+    this.unflushed.set(folder, ++this.madeFolders);
+    if (placed) return;
+    this.madeWhole.set(folder, files);
+    for (const file of rules) {
+      this.options.inclusion.invalidateDirectory(parentOf(file));
+      const root = this.options.inclusion.checkoutOf(file);
+      if (root) this.lfsAttributes.delete(root);
+    }
+  };
+  /** What a cycle looks at now of what is due: only some of the folders made
+   * whole, up to LOOK_AGAIN_FILES files. The next cycles look at the others,
+   * so that no change elsewhere waits until all of a first copy was looked at.
+   * A directory that holds such folders is taken apart for that: into what it
+   * has on the disk, and what the disk tree says it has. */
+  private async inParts({ paths, scans }: DirtyTake): Promise<DirtyTake> {
+    if (!this.madeWhole.size) return { paths, scans };
+    const above = new Set<string>(), root = this.state.meta("oursRoot");
+    for (const folder of this.madeWhole.keys()) for (let directory = parentOf(folder); directory; directory = parentOf(directory)) above.add(directory);
+    let files = 0;
+    const some = async (due: readonly string[]): Promise<string[]> => {
+      const now: string[] = [];
+      for (const file of due) {
+        const held = this.madeWhole.get(file);
+        // Ripe at once, for the next cycle.
+        if (held !== undefined && files && files + held > LOOK_AGAIN_FILES) this.dirty.mark(file, "tool", performance.now());
+        else if (held !== undefined || !above.has(file)) {
+          files += held ?? 0;
+          this.madeWhole.delete(file);
+          now.push(file);
+        } else {
+          const entry = root ? await entryAt(this.objects, root, file) : null, names = new Set<string>();
+          for (const name of await fs.readdir(path.join(this.options.workspaceRoot, file)).catch(() => [])) names.add(process.platform === "darwin" ? name.normalize("NFC") : name);
+          if (entry && isDirectoryMode(entry.mode)) for (const { name } of await this.objects.tree(entry.id)) names.add(name);
+          now.push(...(await some([...names].map((name) => `${file}/${name}`))));
+        }
+      }
+      return now;
+    };
+    const whole = (scan: string) => !this.madeWhole.has(scan) && !above.has(scan);
+    return { paths: await some([...paths, ...scans.filter((scan) => !whole(scan))]), scans: scans.filter(whole) };
   }
   /** Classifies a dirty path for settling: known paths settle on their own
    * quiet, new unexplained content on its scope's. A path the engine itself
@@ -913,21 +986,93 @@ export class WorkspaceSync {
   private settleEchoes() {
     for (const [file, entry] of this.echo) if (entry.holds === "pending") this.echo.delete(file);
   }
+  /** What did not fit on the disk (`""`: the cycles' result; else a reset's
+   * directory), the room there was, and until when it is not tried again
+   * without more. */
+  private readonly noRoom = new Map<string, { room: number; until: number; error: unknown }>();
+  /** Applies a result (`applyResult`). What did not fit on the disk is not
+   * written again, for minutes maybe, only to be deleted again: it doesn't
+   * fit until there is more room. */
+  private async apply(input: Pick<ApplyInput, "ours" | "result" | "stat" | "directories" | "keep" | "excluded" | "force" | "firstCopy">, what = ""): Promise<ApplyResult> {
+    const { workspaceRoot, stateDirectory } = this.options, before = this.noRoom.get(what);
+    const room = await fs.statfs(workspaceRoot).then((disk) => disk.bavail * disk.bsize, () => Infinity);
+    if (before && room <= before.room && performance.now() < before.until) throw before.error;
+    this.noRoom.delete(what);
+    try {
+      return await applyResult({
+        ...input, store: this.objects, workspaceRoot, staging: path.join(stateDirectory, "staging"), record: this.recordFolders,
+        onWrite: this.ownWrite, onWritten: this.ownWritten, onFolder: this.ownFolder,
+        halted: () => this.closed, log: (line) => this.log(line),
+      });
+    } catch (error) {
+      if (DISK_FULL.has((error as NodeJS.ErrnoException | null)?.code ?? "")) this.noRoom.set(what, { room, until: performance.now() + NO_ROOM_MS, error });
+      this.nameAll();
+      throw error;
+    } finally {
+      this.settleEchoes();
+    }
+  }
+  /** After an apply that failed: the next cycle finds what it wrote and
+   * records it, and nobody waited until the disk had it. */
+  private nameAll() {
+    this.unflushed.set("", ++this.madeFolders);
+  }
+  /** Folders made whole, before any of them is moved into its place: the state
+   * names them, and has their files. As ever, what it names is durable first. */
+  private readonly recordFolders = async (folders: Iterable<{ path: string; rows: StatRow[] }>) => {
+    const names: string[] = [];
+    await this.objects.flush();
+    await this.state.putManyStats((function* () {
+      for (const { path: folder, rows } of folders) {
+        names.push(folder);
+        yield rows;
+      }
+    })());
+    for (const folder of names) this.unflushed.set(folder, ++this.madeFolders);
+    await this.state.commit((tx) => this.saveUnflushed(tx));
+  };
   /** Makes what the apply step wrote durable before the stat cache records
    * it (`durable.ts`): a power loss must not leave a file empty or old that
    * the cache says is new, which would publish it as this worker's change.
-   * Links are made durable with their directories. */
+   * Links are made durable with their directories. Folders made whole are
+   * not waited for: `unflushed` names them. Nor are many files while the disk
+   * still takes a first copy, which can last minutes: all are looked at after
+   * a power failure until it has them, too. */
   private async makeAppliedDurable(touched: ApplyResult["touched"]) {
     if (!touched.length) return;
+    if (this.unflushed.has("") && touched.length > FSYNC_BATCH) return this.nameAll();
     const absolute = (file: string) => path.join(this.options.workspaceRoot, file);
     await makeDurable({
       root: this.options.workspaceRoot,
       files: touched.filter((entry) => entry.stat && entry.stat.mode !== "120000").map((entry) => absolute(entry.path)),
       directories: touched.map((entry) => absolute(parentOf(entry.path))),
+    }).catch((error: unknown) => {
+      this.nameAll();
+      throw error;
     });
   }
+  /** While the disk still takes folders made whole, it may learn late that a
+   * path is gone, too. The state forgets one only once it is gone for good:
+   * back after a power failure, it would count as new here. */
+  private async makeGoneDurable(gone: readonly string[]) {
+    if (!gone.length) return;
+    const absolute = (file: string) => path.join(this.options.workspaceRoot, file), nearest = new Map<string, string>([["", ""]]);
+    /** The directory itself, or the one above it that is still there and may be read. */
+    const there = async (directory: string): Promise<string> => {
+      const known = nearest.get(directory);
+      if (known !== undefined) return known;
+      const usable = await fs.lstat(absolute(directory)).then(async (stat) => stat.isDirectory() && (await fs.access(absolute(directory), constants.R_OK), true)).catch(() => false);
+      const found = usable ? directory : await there(parentOf(directory));
+      nearest.set(directory, found);
+      return found;
+    };
+    const directories = new Set<string>();
+    for (const file of gone) directories.add(absolute(await there(parentOf(file))));
+    await makeDurable({ root: this.options.workspaceRoot, files: [], directories: [...directories] });
+  }
   /** `.gitignore` files the apply step wrote or removed change the scope:
-   * also without a watcher, their directories are decided and scanned again. */
+   * also without a watcher, their directories are decided and scanned again.
+   * Those of folders made whole: `ownFolder`. */
   private followIgnoreFiles(touched: ApplyResult["touched"]) {
     for (const { path: file, directory } of touched) {
       if (directory) continue;
@@ -1016,16 +1161,11 @@ export class WorkspaceSync {
       if (confirmation) this.confirmation = null;
       let result: { error?: string; detail?: string } = {};
       let cycle: CycleResult;
-      const firstCopy = !this.state.hydrated();
       try {
         const outcome = await this.exclusive(() => this.cycle(request, confirmation?.confirm));
         cycle = { outcome };
         confirmation?.resolve({ sequence: outcome.sequence, published: outcome.published, ...(outcome.publishedChanges ? { publishedChanges: outcome.publishedChanges } : {}) });
         this.lastCycle = { at: new Date().toISOString(), outcome: outcome.published ? "published" : "synchronized" };
-        if (firstCopy && this.state.hydrated()) {
-          const files = this.state.statCount();
-          this.log(`workspace snapshots: this worker's first copy of the workspace is complete (snapshot ${outcome.sequence}, ${files.toLocaleString("en-US")} file${files === 1 ? "" : "s"})`);
-        }
         // Said once it is over, so that a deferral is never the log's last word on a worker that synchronizes.
         if (this.lastError) this.log(`workspace synchronization works again (snapshot ${outcome.sequence}), ${spanText(Date.now() - this.failingSince)} after it was deferred: ${this.lastError.code}`);
         this.lastError = null;
@@ -1278,12 +1418,14 @@ export class WorkspaceSync {
         all = true;
         this.takeAllRequests.delete(asked);
       }
-    const taken = all ? this.dirty.takeAll(now) : this.dirty.take(now);
+    const due = all ? this.dirty.takeAll(now) : this.dirty.take(now);
     // The subtrees the watcher leaves unwatched past its limit, when their
     // scan is due (a full scan covers them too).
     const unwatched = this.unwatchedScan && !this.fullScan ? (this.watcher?.unwatchedRoots() ?? []) : [];
     this.unwatchedScan = false;
-    const scans = [...taken.scans, ...(this.fullScan ? [""] : unwatched)];
+    const everything = all || this.fullScan || due.scans.includes("");
+    const scans = [...due.scans, ...(everything ? this.madeWhole.keys() : []), ...(this.fullScan ? [""] : unwatched)];
+    if (everything) this.madeWhole.clear();
     const fullScan = scans.includes("");
     this.fullScan = false;
     // The scan that stands in for watching, measured for the time of the
@@ -1292,9 +1434,14 @@ export class WorkspaceSync {
     // A full scan reads attributes again too where no watcher works: no
     // `.gitattributes` event says they changed.
     if (fullScan && (this.watcher?.state().mode ?? "none") === "none") this.lfsAttributes.clear();
-    let paths = taken.paths;
+    let paths = due.paths;
     const report: ConfirmationReport = {};
     try {
+      if (!everything) {
+        const some = await this.inParts(due);
+        paths = some.paths;
+        scans.splice(0, due.scans.length, ...some.scans);
+      }
       for (let attempt = 1; ; attempt++) {
         const outcome = await this.attempt({ paths, scans, confirm, attempt, ...(confirm ? { report } : {}), ...(measure && attempt === 1 ? { measure } : {}) });
         if (outcome !== "retry")
@@ -1454,6 +1601,11 @@ export class WorkspaceSync {
     const theirs = S.root ?? EMPTY_TREE_ID;
     this.useLfsTrees([theirs]);
     await this.fetchSnapshot(S, base);
+    if (!this.state.hydrated() && S.root && !this.contentsHere) this.log(`workspace snapshots: the first copy's contents are here, ${spanText(performance.now() - this.firstCopyAt)} after it started`);
+    this.contentsHere = true;
+    // What arrived has to be durable before the state names it, and that
+    // must not wait for the files written meanwhile (`commit`).
+    void this.objects.flush().catch(() => undefined);
     await this.releaseCarries(S);
     const structure = await this.reconcile(S, base);
     // Names that differ only in case, on a case-insensitive file system.
@@ -1590,25 +1742,34 @@ export class WorkspaceSync {
       this.applyLfsUnknown.clear();
       throw error;
     });
-    const applied = await applyResult({
-      store: this.objects,
-      workspaceRoot: this.options.workspaceRoot,
+    // A first copy can be the whole workspace: its rows are written as they
+    // come, and the worker goes on before the disk holds everything.
+    const firstCopy = !this.state.hydrated() && merge.ours !== merge.root;
+    if (firstCopy) {
+      this.copying = this.resume = true;
+      this.nameAll();
+      await this.state.commit((tx) => {
+        this.saveUnflushed(tx);
+        tx.setMeta("copying", JSON.stringify(structure.delivered));
+      });
+      this.state.diskBusy(true);
+    }
+    const applied = await this.apply({
       ours: merge.ours,
       result: merge.root,
       stat: (file) => (ours.stats.has(file) ? ours.stats.get(file)! : this.state.stat(file)),
       directories: Object.keys(S.checkouts).filter((directory) => !this.isMasked(directory)),
       // A submodule's directory stays when emptied, as `git checkout` makes it.
       keep: (directory) => !directory || keepEmpty(directory) || this.options.inclusion.isSubmoduleLoaded(directory),
-      excluded: (file, isDirectory) => this.outOfScope(file, isDirectory),
+      excluded: (file, isDirectory, absent) => this.outOfScope(file, isDirectory, { absent }),
       force: new Set(scope.remove.keys()),
-      staging: path.join(this.options.stateDirectory, "staging"),
-      onWrite: this.ownWrite,
-      onWritten: this.ownWritten,
+      firstCopy,
     }).finally(() => {
-      this.settleEchoes();
       this.applyLfsUnknown.clear();
+      this.copying = false;
     });
-    await this.makeAppliedDurable(applied.touched);
+    // A first copy isn't waited for either.
+    if (!firstCopy) await this.makeAppliedDurable(applied.touched);
     // A held name of a case group deleted (a file, or a directory the apply
     // emptied and removed): the next cycle writes the next name (never in
     // the same cycle).
@@ -1785,12 +1946,14 @@ export class WorkspaceSync {
    * path (it never receives real content there), a Git LFS pointer at an
    * lfs path (`keptLfsPointer`), and a local file the index stopped listing
    * (`localKept`). `restoring`: the frozen directory a reset writes again,
-   * whose own mask does not keep its writes out. */
-  private async outOfScope(file: string, isDirectory: boolean, restoring?: string) {
-    if (this.isMasked(file, restoring) || this.isLocalKept(file) || shadowedBy(this.caseShadowed, file) || (await this.options.inclusion.decide(file, isDirectory)) === "excluded") return true;
-    if (await this.spelledOtherwise(file)) return true;
+   * whose own mask does not keep its writes out. `absent`: the disk does not
+   * hold the directory it would be in, so nothing on disk is asked. */
+  private async outOfScope(file: string, isDirectory: boolean, { absent = false, restoring }: { absent?: boolean; restoring?: string } = {}) {
+    if (this.isMasked(file, restoring) || this.isLocalKept(file) || shadowedBy(this.caseShadowed, file) || (await this.options.inclusion.decide(file, isDirectory, absent)) === "excluded") return true;
+    if (!absent && (await this.spelledOtherwise(file))) return true;
     if (isDirectory) return false;
     if (!lfsSetup() && (await this.lfsMentioned(file)) && (await this.isLfsPath(file))) return true;
+    if (absent) return false;
     const absolute = path.join(this.options.workspaceRoot, file);
     const stat = await fs.lstat(absolute).catch(() => null);
     if (!stat?.isFile()) return false;
@@ -3190,6 +3353,10 @@ export class WorkspaceSync {
   /** A cycle's save, in one transaction: the base, the disk tree, the stat
    * cache, the checkouts held, and the conflicts and stop a cycle recorded. */
   private async save(input: SaveInput) {
+    const firstCopy = !!input.hydrated && !this.state.hydrated();
+    // A checkout moved before the disk holds it is another folder to look at.
+    for (const { from, to } of input.structure.moved) if ([...this.unflushed.keys()].some((folder) => within(from, folder) || within(folder, from))) this.unflushed.set(to, ++this.madeFolders);
+    if (this.unflushed.size) await this.makeGoneDurable([...[...input.stats].flatMap(([file, row]) => (row ? [] : [file])), ...input.structure.removed, ...input.structure.moved.flatMap(({ from, to }) => [from, to])]);
     await this.commit((tx) => {
       if (input.base) tx.setBase(input.base);
       tx.setMeta("oursRoot", input.ours);
@@ -3214,16 +3381,233 @@ export class WorkspaceSync {
         tx.setMeta("stopCaseCollisions", null);
       }
       if (input.stop) tx.setStop(input.stop);
-      if (input.hydrated) tx.setMeta("hydrated", "true");
+      if (input.hydrated) {
+        tx.setMeta("hydrated", "true");
+        tx.setMeta("copying", null);
+      }
       for (const [key, value] of Object.entries(input.meta ?? {})) tx.setMeta(key, value);
     });
+    if (firstCopy) {
+      const files = this.state.statCount();
+      this.log(`workspace snapshots: this worker's first copy of the workspace is complete (snapshot ${this.state.base()?.sequence ?? 0}, ${files.toLocaleString("en-US")} file${files === 1 ? "" : "s"}), ${spanText(performance.now() - this.firstCopyAt)} after it started`);
+      this.copiedAt = performance.now();
+    }
     if (input.base || input.resolved) this.options.onStateChange?.();
+    this.answerWaiting();
   }
   /** One state transaction, after every object written so far is durable:
-   * the state never names an object a power loss could take. */
+   * the state never names an object a power loss could take. Folders it
+   * names that the disk may not hold for good yet are named with it. */
   private async commit<T>(fn: (tx: SyncStateTransaction) => T): Promise<T> {
     await this.objects.flush();
-    return this.state.transaction(fn);
+    const result = await this.state.commit((tx) => {
+      this.saveUnflushed(tx);
+      return fn(tx);
+    });
+    this.flushFolders();
+    return result;
+  }
+
+  // ---- Folders made whole, until the disk holds them for good -----------------
+
+  /** The folders made whole (`folders.ts`) that the disk may not hold for
+   * good yet, each with the number of its making (one made again is another
+   * one); `""`: everything, such as a first copy. The worker goes on
+   * meanwhile: the disk of a large first copy needs minutes. Named in the
+   * state with the boot of the system, because after a power failure their
+   * files can be missing, empty or half written (`checkUnflushed`). */
+  private readonly unflushed = new Map<string, number>();
+  private madeFolders = 0;
+  private flushing: Promise<void> | null = null;
+  private flushTimer: ReturnType<typeof setTimeout> | null = null;
+  private flushRetryMs = FLUSH_RETRY_MS;
+  private saveUnflushed(tx: SyncStateTransaction) {
+    // What an earlier process left stays named until all of it was looked at.
+    if (this.lookFirst) return;
+    if (!this.unflushed.size) return void tx.setUnflushed(null);
+    if (this.stamp?.at !== this.madeFolders) {
+      this.stamp = { at: this.madeFolders, text: randomUUID() };
+      try {
+        writeFileSync(path.join(this.options.stateDirectory, STAMP), this.stamp.text, { mode: 0o600 });
+      } catch {
+        // Then the next start looks at all of them.
+      }
+    }
+    tx.setUnflushed({ boot: hostBootId(), stamp: this.stamp.text, folders: this.unflushed.has("") ? [""] : [...this.unflushed.keys()].sort() });
+  }
+  /** What the file beside the state holds, and which of the folders were made before it. */
+  private stamp: { at: number; text: string } | null = null;
+  /** A first copy is being written: none of it is flushed before all is there. */
+  private copying = false;
+  /** Waits until the disk holds those folders, beside everything else, and
+   * forgets them. */
+  private flushFolders() {
+    if (this.flushing || this.flushTimer || this.closed || this.copying || !this.unflushed.size) return;
+    const flushed = new Map(this.unflushed), root = this.options.workspaceRoot, { state } = this;
+    state.diskBusy(true);
+    this.flushing = flushWorkspace({
+      root, objects: this.objects.directory, halted: () => this.closed,
+      files: function* () {
+        for (const folder of flushed.keys()) for (const rows of state.statPages(folder)) yield rows.map((row) => path.join(root, row.path));
+      },
+    }).then(
+      async () => {
+        if (this.closed) return;
+        for (const [folder, number] of flushed) if (this.unflushed.get(folder) === number) this.unflushed.delete(folder);
+        if (this.copiedAt !== null && !this.unflushed.has("")) {
+          this.log(`workspace snapshots: the disk holds the first copy for good, ${spanText(performance.now() - this.copiedAt)} later`);
+          this.copiedAt = null;
+        }
+        state.diskBusy(this.unflushed.size > 0);
+        await state.commit((tx) => this.saveUnflushed(tx));
+        this.flushRetryMs = FLUSH_RETRY_MS;
+      },
+      (error: unknown) => {
+        if (this.closed) return;
+        state.diskBusy(false);
+        this.log(`the disk does not confirm that it holds the files written last; asked again in ${Math.round(this.flushRetryMs / 1000)} s: ${error instanceof Error ? error.message : String(error)}`);
+        this.flushTimer = setTimeout(() => {
+          this.flushTimer = null;
+          this.flushFolders();
+        }, this.flushRetryMs);
+        this.flushTimer.unref?.();
+        this.flushRetryMs = Math.min(this.flushRetryMs * 2, FLUSH_RETRY_MAX_MS);
+      },
+    ).catch((error: unknown) => this.log(`the state of the files written last was not saved: ${error instanceof Error ? error.message : String(error)}`))
+      .finally(() => {
+        this.flushing = null;
+        this.flushFolders();
+      });
+  }
+  /** After a start: folders the disk had not confirmed when the worker ended
+   * are looked at before anything else, and before the workspace counts as
+   * there (`isComplete`). If the system stopped, a file that is missing, empty
+   * or half written would count as changed here, for everyone. It gets back
+   * what the state says it holds. */
+  private async checkUnflushed() {
+    if (!this.lookFirst) return this.flushFolders();
+    const left = this.state.unflushed()!;
+    try {
+      this.afterStart ??= await this.lookAfterStart(left);
+      await this.writeLost(this.afterStart);
+    } catch (error) {
+      // Fetched again, or forgotten where storage has it no more: the next cycle goes on.
+      if (error instanceof MissingObjectError) await this.repairMissing(error.id);
+      throw error;
+    }
+    // A system that ran on still writes them.
+    if (this.afterStart.ranOn) for (const folder of left.folders) this.unflushed.set(folder, ++this.madeFolders);
+    this.afterStart = null;
+    this.lookFirst = false;
+    await this.commit(() => undefined);
+    this.options.onStateChange?.();
+    this.answerWaiting();
+  }
+  /** An earlier process ended before the disk had confirmed what the state
+   * names, and that was not looked at yet. */
+  private lookFirst: boolean;
+  /** What became of the files (`lookAfterStart`), until all is written again. */
+  private afterStart: { ranOn: boolean; lost: string[]; unknown: string[] } | null = null;
+  /** When the first copy started, and when it was complete, until the disk has it. */
+  private firstCopyAt = performance.now();
+  private copiedAt: number | null = null;
+  private contentsHere = false;
+  /** Whether the workspace's files are on this worker. */
+  private isComplete() {
+    return this.state.hydrated() && !this.lookFirst;
+  }
+  private answerWaiting() {
+    if (this.isComplete()) for (const resolve of this.awaitingFiles.splice(0)) resolve();
+  }
+  /** Callers waiting for the workspace's files (`whenReady`): they are there
+   * while the first copy's cycle, and the next ones' look at them, still run. */
+  private readonly awaitingFiles: Array<() => void> = [];
+  /** Looks at every file the state has in `folders`. What the disk lost
+   * (`lost`) is written again: what is left of it goes, and from then on the
+   * state says that whatever is in its place is the worker's own
+   * (`STILL_TO_WRITE`), because the system can stop again before the disk has
+   * it back. `unknown`: files nobody can tell from somebody's.
+   *
+   * In the same boot the system still has every write (`ranOn`), so a file
+   * that looks as recorded is as recorded, and a missing one was deleted. Not
+   * if the disk was pulled out meanwhile: then some files are damaged, or the
+   * whole disk went back to a state before the stamp was written. */
+  private async lookAfterStart({ boot, stamp, folders }: UnflushedRow): Promise<{ ranOn: boolean; lost: string[]; unknown: string[] }> {
+    const { workspaceRoot: root, stateDirectory } = this.options, { state } = this, missing: string[] = [], damaged: string[] = [], unknown: string[] = [];
+    const ranOn = boot !== null && boot === hostBootId() && (await fs.readFile(path.join(stateDirectory, STAMP), "utf8").catch(() => null)) === stamp;
+    if (!ranOn) this.log("the disk may lack files that were written last before the worker ended; looking at each of them");
+    // A reset not finished writes its directory again anyway.
+    const frozen = this.options.host.frozen();
+    const directories = new Map<string, Promise<"there" | "missing" | "changed">>([["", Promise.resolve("there")]]);
+    /** Whether a directory is still one. Through a link that somebody put in
+     * its place, nothing is looked at, much less deleted. */
+    const above = (directory: string): Promise<"there" | "missing" | "changed"> => {
+      let known = directories.get(directory);
+      if (!known) {
+        known = above(parentOf(directory)).then((parent) => parent !== "there" ? parent
+          : fs.lstat(path.join(root, directory)).then((stat) => (stat.isDirectory() ? "there" : "changed"), (error: NodeJS.ErrnoException) => (error.code === "ENOENT" ? "missing" : unlessUnreadable(error, "changed"))));
+        directories.set(directory, known);
+      }
+      return known;
+    };
+    let files = 0;
+    for (const folder of folders)
+      for (const rows of state.statPages(folder)) {
+        const waiting = rows.filter((row) => !frozen.some((directory) => within(row.path, directory)));
+        files += waiting.length;
+        await Promise.all(Array.from({ length: 16 }, async () => {
+          for (let row = waiting.pop(); row; row = waiting.pop()) {
+            if (this.closed) throw new WorkspaceError("authority_closed", "The workspace synchronization is stopping", true);
+            const place = await above(parentOf(row.path)), file = path.join(root, row.path);
+            let found = place === "there" ? await afterPowerFailure(file, row, this.objects, ranOn).catch((error: unknown) => unlessUnreadable(error, "changed" as const)) : place;
+            if (found === "damaged") found = await fs.rm(file, { force: true }).then(() => "damaged" as const, (error: unknown) => unlessUnreadable(error, "unknown" as const));
+            if (found === "missing") missing.push(row.path);
+            else if (found === "damaged") damaged.push(row.path);
+            else if (found === "unknown") unknown.push(row.path);
+          }
+        }));
+      }
+    // Somebody deleted what is missing, and changed the rest.
+    if (ranOn && !damaged.length) return { ranOn, lost: [], unknown: [] };
+    const lost = [...damaged, ...missing];
+    this.log(`${files} file${files === 1 ? "" : "s"} looked at, ${lost.length} of them to write again${unknown.length ? `; ${unknown.length} kept as ${unknown.length === 1 ? "it is" : "they are"}, such as ${JSON.stringify(unknown[0])}: nobody can tell what is in ${unknown.length === 1 ? "it" : "them"} from somebody's work` : ""}`);
+    await state.putManyStats((function* () {
+      for (let at = 0; at < lost.length; at += 1000) yield lost.slice(at, at + 1000).map((file) => ({ ...state.stat(file)!, ctime: STILL_TO_WRITE, verified: false }));
+    })());
+    await state.commit(() => undefined);
+    // The directories left empty go too: they come back whole.
+    const emptied = new Set<string>();
+    for (const file of lost) for (let directory = parentOf(file); directory && !emptied.has(directory); directory = parentOf(directory)) emptied.add(directory);
+    for (const directory of [...emptied].sort((left, right) => right.length - left.length)) await fs.rmdir(path.join(root, directory)).catch(() => undefined);
+    return { ranOn, lost, unknown };
+  }
+  /** Writes the lost files again as the disk tree has them. What it has not (a
+   * first copy that did not get to its end) comes with the next cycle. */
+  private async writeLost({ lost, unknown }: { lost: readonly string[]; unknown: readonly string[] }) {
+    if (!lost.length && !unknown.length) return;
+    const base = this.state.base() ?? EMPTY_BASE, ours = this.state.meta("oursRoot") ?? base.root;
+    const checkouts = new Set(this.state.checkouts().map((row) => row.directory));
+    const keep = (directory: string) => checkouts.has(directory);
+    const without = await editTree(this.objects, ours, lost.map((file) => [file, null]), keep);
+    const applied = await this.apply({
+      ours: without, result: ours,
+      stat: (file) => this.state.stat(file),
+      directories: [...checkouts], keep: (directory) => !directory || keep(directory),
+      excluded: (file, isDirectory, absent) => this.outOfScope(file, isDirectory, { absent }),
+    });
+    await this.makeAppliedDurable(applied.touched);
+    // What was not written has no base: it arrives like a new file. What holds
+    // something unknown has none either, so it differs from the server's as in
+    // a first copy, and somebody decides (a conflict).
+    const none = await editTree(this.objects, without, unknown.map((file) => [file, null]), keep), absent = [...applied.skipped.map((skip) => skip.path), ...unknown];
+    const [newBase, newOurs] = [await this.overridden(base.root, none, absent), await this.overridden(ours, none, absent)];
+    await this.commit((tx) => {
+      tx.setBase({ ...base, root: newBase });
+      tx.setMeta("oursRoot", newOurs);
+      for (const file of absent) tx.deleteStat(file);
+      for (const [file, row] of applied.stats) if (row) tx.putStat(row); else tx.deleteStat(file);
+    });
+    for (const file of unknown) this.dirty.mark(file, "scan", performance.now());
   }
 
   // ---- The first cycle: hydration --------------------------------------------
@@ -3232,22 +3616,56 @@ export class WorkspaceSync {
    * fetches every object of the snapshot and writes the files (a first copy:
    * a file the disk already holds that differs stops as `first_copy`). */
   private async initialize() {
-    if (this.state.base()) return;
+    await this.checkUnflushed();
+    const base = this.state.base();
+    if (base) {
+      if (!this.state.hydrated() && this.resume) await this.resumeFirstCopy(base);
+      return;
+    }
     this.fullScan = true;
     await this.commit((tx) => {
       tx.setBase({ sequence: 0, root: EMPTY_TREE_ID, snapshotRoot: null });
       tx.setMeta("oursRoot", EMPTY_TREE_ID);
     });
+    this.firstCopyAt = performance.now();
     this.log("workspace snapshots: this worker's first copy of the workspace starts");
+  }
+  /** An earlier attempt at the first copy may have left files, in this process or before. */
+  private resume = true;
+  /** Goes on from there: the files the state has that are in their place are
+   * the base now, and the checkouts they are in are held. So what happened
+   * elsewhere meanwhile is an update to them, as for any worker. The entries
+   * of files that never came go. */
+  private async resumeFirstCopy(base: BaseRow) {
+    const came: Array<[string, PathEntry]> = [], absent: string[] = [], held = new Set<string>();
+    const begun = new Map((JSON.parse(this.state.meta("copying") ?? "[]") as CheckoutStructure["delivered"]).map((checkout) => [checkout.directory, checkout]));
+    for (const rows of this.state.statPages(""))
+      await Promise.all(rows.map(async ({ path: file, mode, id }) => {
+        if (!(await fs.lstat(path.join(this.options.workspaceRoot, file)).then((stat) => !stat.isDirectory(), () => false))) return void absent.push(file);
+        came.push([file, { mode, id }]);
+        for (let directory = parentOf(file); directory; directory = parentOf(directory)) if (begun.has(directory)) held.add(directory);
+      }));
+    if (came.length || absent.length) {
+      const root = await editTree(this.objects, EMPTY_TREE_ID, came);
+      await this.commit((tx) => {
+        tx.setBase({ ...base, root });
+        tx.setMeta("oursRoot", root);
+        for (const directory of held) tx.putCheckout(begun.get(directory)!);
+        for (const file of absent) tx.deleteStat(file);
+      });
+    }
+    this.resume = false;
   }
 
   // ---- Collecting local objects ------------------------------------------------
 
   /** Deletes the local objects nothing retains: the base, its snapshot, the
    * disk tree, a pending publication and recorded conflicts. Runs between
-   * cycles once enough was written since the last time (and at start). */
+   * cycles once enough was written since the last time (and at start), but
+   * not before a first copy is complete, whose contents would be fetched
+   * again, nor while the disk may still go back to older versions of files. */
   private async collectIfDue() {
-    if (this.written < COLLECT_AFTER_OBJECTS || !this.state.base()) return;
+    if (this.written < COLLECT_AFTER_OBJECTS || !this.state.hydrated() || this.unflushed.size || this.lookFirst) return;
     const keep = new Set<string>();
     const base = this.state.base();
     try {
@@ -3338,9 +3756,9 @@ export class WorkspaceSync {
       await this.deliveryLfsPaths(restored, [directory], true);
       this.useLfsTrees([restored]);
       await this.updateCaseShadows(restored, emptied);
-      const applied = await applyResult({
-        store: this.objects,
-        workspaceRoot: this.options.workspaceRoot,
+      // The entries of what the reset deleted; those of what it writes come next.
+      await this.state.commit((tx) => tx.deleteStatsUnder(directory));
+      const applied = await this.apply({
         ours: emptied,
         result: restored,
         stat: (file) => (within(file, directory) ? null : this.state.stat(file)),
@@ -3349,12 +3767,11 @@ export class WorkspaceSync {
         // The directory is frozen for the reset (`freeze`): its own mask
         // never keeps the reset's writes out (else nothing would be written
         // and the next cycle would bring the files, after the reinstall).
-        excluded: (file, isDirectory) => this.outOfScope(file, isDirectory, directory),
-        staging: path.join(this.options.stateDirectory, "staging"),
-        onWrite: this.ownWrite,
-        onWritten: this.ownWritten,
-      }).finally(() => this.settleEchoes());
+        excluded: (file, isDirectory, absent) => this.outOfScope(file, isDirectory, { absent, restoring: directory }),
+      }, directory);
       await this.makeAppliedDurable(applied.touched);
+      // Nor may what the reset deleted come back.
+      await this.makeGoneDurable([directory]);
       this.followIgnoreFiles(applied.touched);
       const skipped = applied.skipped.map((skip) => skip.path);
       // What this worker doesn't synchronize or could not write (a folder it
@@ -3368,7 +3785,6 @@ export class WorkspaceSync {
       await this.commit((tx) => {
         tx.setBase({ ...base, root: baseRoot });
         tx.setMeta("oursRoot", ours);
-        tx.deleteStatsUnder(directory);
         for (const [file, row] of applied.stats) if (row) tx.putStat(row); else tx.deleteStat(file);
         tx.deleteConflictsUnder(directory);
         if (stop?.scopes.includes(directory)) {
@@ -3514,8 +3930,9 @@ export class WorkspaceSync {
    * builds the checkout's tree from these.
    */
   knownBlob(file: string, st: BigIntStats, format: "sha1" | "sha256"): string | null {
+    if (this.lookFirst) return null;
     const row = format === "sha1" ? this.state.stat(file) : null;
-    if (row?.verified && st.isFile() && row.size === Number(st.size) && row.mtime === String(st.mtimeNs) && row.ctime === String(st.ctimeNs) && row.ino === String(st.ino)) return row.id;
+    if (row?.verified && st.isFile() && asRecorded(st, row)) return row.id;
     const root = this.options.inclusion.checkoutOf(file);
     const gitDir = root ? this.installed.find((checkout) => checkout.root === root)?.gitDir : null;
     if (!root || !gitDir) return null;
@@ -5372,13 +5789,13 @@ export class WorkspaceSync {
    * it with that cycle's reason. */
   async whenReady(): Promise<void> {
     for (let attempt = 0; ; attempt++) {
-      if (this.state.hydrated() || this.state.stop()) return;
+      if (!this.lookFirst && (this.state.hydrated() || this.state.stop())) return;
       if (this.closed) throw new WorkspaceError("authority_closed", "The workspace synchronization is stopping", true);
       if (attempt > 0) {
         const error = this.lastError;
         throw new WorkspaceError(error?.code ?? "not_initialized", `The workspace has not been copied to this worker yet${error ? `: ${error.message}` : ""}`, true);
       }
-      await this.nextCycle();
+      await Promise.race([this.nextCycle(), new Promise<void>((resolve) => this.awaitingFiles.push(resolve))]);
     }
   }
   /** Whether the engine integrated the snapshot's files of a checkout
@@ -5417,7 +5834,7 @@ export class WorkspaceSync {
       : [])).slice(0, 50);
     return {
       baseSequence: base?.sequence ?? 0,
-      hydrated: this.state.hydrated(),
+      hydrated: this.isComplete(),
       stopped: stop?.kind ?? null,
       // What stopped it, for `r5dctl workspace status`.
       stop: stop ? { code: stop.code.slice(0, 100), message: stop.message.slice(0, 600), since: stop.since, incidentId: stop.incidentId } : null,
@@ -5505,7 +5922,7 @@ export class WorkspaceSync {
       baseSequence: base?.sequence ?? 0,
       // The newest snapshot this worker knows of: read, announced or its own.
       currentSequence: Math.max(this.current?.sequence ?? 0, this.observed?.sequence ?? 0, base?.sequence ?? 0),
-      hydrated: this.state.hydrated(),
+      hydrated: this.isComplete(),
       dirty: pending,
       stop: stop ? { kind: stop.kind, code: stop.code, message: stop.message, since: stop.since, incidentId: stop.incidentId, paths: stop.paths, evidence: stop.evidence } : null,
       conflicts: this.state.conflicts().slice(0, 50).map((conflict) => ({ path: conflict.path, kind: conflict.kind })),
@@ -5560,12 +5977,12 @@ export class WorkspaceSync {
     // The store client's own waits for a busy storage end too: a cycle
     // running finishes with the refusal instead of waiting up to 14 s.
     this.options.store.halt?.();
-    for (const timer of [this.timer, this.scanTimer, this.burstTimer, this.carryTimer, this.reportTimer, this.recheckTimer, this.seedTimer, this.keptRetryTimer, this.tailTimer, this.adoptTimer, this.watcherTimer, ...this.oversizedTimers.values(), ...this.attributeRechecks.values(), ...[...this.lfsRetries.values()].map((retry) => retry.timer)]) if (timer) clearTimeout(timer);
+    for (const timer of [this.timer, this.scanTimer, this.burstTimer, this.carryTimer, this.reportTimer, this.recheckTimer, this.seedTimer, this.keptRetryTimer, this.tailTimer, this.adoptTimer, this.watcherTimer, this.flushTimer, ...this.oversizedTimers.values(), ...this.attributeRechecks.values(), ...[...this.lfsRetries.values()].map((retry) => retry.timer)]) if (timer) clearTimeout(timer);
     this.oversizedTimers.clear();
     this.attributeRechecks.clear();
     // Kept (not due now): a run finishing meanwhile saves them as they are.
     for (const retry of this.lfsRetries.values()) retry.timer = null;
-    this.timer = this.scanTimer = this.burstTimer = this.carryTimer = this.reportTimer = this.recheckTimer = this.seedTimer = this.keptRetryTimer = this.tailTimer = this.adoptTimer = this.watcherTimer = null;
+    this.timer = this.scanTimer = this.burstTimer = this.carryTimer = this.reportTimer = this.recheckTimer = this.seedTimer = this.keptRetryTimer = this.tailTimer = this.adoptTimer = this.watcherTimer = this.flushTimer = null;
   }
   /** Stops: no further cycle, the watcher closed, the work in progress
    * finished, the state database closed. Repeatable. */
@@ -5603,6 +6020,39 @@ async function* countWalk(walk: AsyncIterable<WalkItem>, root: string, measure: 
     }
     yield item;
   }
+}
+/** Whether a file's stat data is what `row` says. */
+const asRecorded = (stat: BigIntStats, row: StatRow) => Number(stat.size) === row.size && String(stat.mtimeNs) === row.mtime && String(stat.ctimeNs) === row.ctime && String(stat.ino) === row.ino;
+/** What a power failure left of a file the disk may not have held yet: what
+ * `row` says, nothing, what the worker's own writes leave (`damaged`), or
+ * what somebody wrote since (`changed`). Its ctime tells the last two apart:
+ * no program can set it, and what the disk kept of a file is never newer than
+ * what the worker saw. (A later one with the recorded mtime tells of a change
+ * of its mode only.) It can be wrong: the clock was behind for a while, or
+ * somebody moved an older folder there. So only a part of the content counts
+ * as damaged, with zeros where the disk had nothing yet, another version that
+ * `store` has, such as the one before, or another mode; anything else is
+ * `unknown`. `ranOn`: `lookAfterStart`. */
+async function afterPowerFailure(file: string, row: StatRow, store: LocalObjectStore, ranOn: boolean): Promise<"intact" | "missing" | "damaged" | "changed" | "unknown"> {
+  const stat = await fs.lstat(file, { bigint: true }).catch((error: NodeJS.ErrnoException) => (error.code === "ENOENT" ? null : Promise.reject(error)));
+  if (!stat) return "missing";
+  if (ranOn && asRecorded(stat, row)) return "intact";
+  const later = stat.ctimeNs > BigInt(row.ctime), mode = stat.isSymbolicLink() ? "120000" : stat.mode & 0o100n ? "100755" : "100644";
+  if ((!stat.isFile() && !stat.isSymbolicLink()) || (later && String(stat.mtimeNs) !== row.mtime)) return "changed";
+  // Its content is right; its mode is too, unless it is that of a version before.
+  const right = later || mode === row.mode ? "intact" : "damaged";
+  if (stat.isFile() && stat.size === BigInt(row.size) && (await hashFile(file, row.size)) === row.id) return right;
+  if (!stat.size) return "damaged";
+  if (stat.size > BigInt(WORKSPACE_LIMITS.fileBytes)) return "unknown";
+  const held = stat.isSymbolicLink() ? await fs.readlink(file, { encoding: "buffer" }) : await fs.readFile(file), id = objectId("blob", held);
+  if (id === row.id) return right;
+  const whole = await store.blob(row.id).catch((error: unknown) => (error instanceof MissingObjectError ? null : Promise.reject(error)));
+  return (whole && held.length <= whole.length && held.every((byte, at) => byte === 0 || byte === whole[at])) || (await store.verify(id).then(() => true, () => false)) ? "damaged" : "unknown";
+}
+/** `value` for something this user may not read, or the disk can't; any other error goes on. */
+function unlessUnreadable<T>(error: unknown, value: T): T {
+  if (["EACCES", "EPERM", "EIO"].includes((error as NodeJS.ErrnoException | null)?.code ?? "")) return value;
+  throw error;
 }
 /** Bytes as a person reads them: "4.1 GiB", "512 KiB". */
 function formatBytes(bytes: number): string {

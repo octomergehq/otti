@@ -28,8 +28,12 @@ export class DirectoryEntriesError extends WorkspaceError {
   }
 }
 
-/** Parsed trees kept in memory, most recently used last. */
-const TREE_CACHE_ENTRIES = 8192;
+/** How many entries the parsed trees kept in memory hold together (about
+ * 150 bytes each). Enough for every tree of a workspace with hundreds of
+ * branches: a first copy walks all of them several times. */
+const TREE_CACHE_ENTRIES = 400_000;
+/** How long walks of trees in memory go on without giving the event loop a turn. */
+const TURN_MS = 20;
 /** Ids known to be stored intact, an optimization that is dropped past this size. */
 const KNOWN_IDS_LIMIT = 500_000;
 const TEMPORARY = /^\.tmp-[0-9a-f]{16}$/;
@@ -66,7 +70,11 @@ export type BlobWriter = { write(chunk: Buffer): Promise<void> };
  * never as wrong content, and writing the object again replaces it.
  */
 export class LocalObjectStore {
+  /** Parsed trees, most recently used last, and their entries together. */
   private readonly trees = new Map<string, TreeEntry[]>();
+  private treeEntries = 0;
+  /** When the event loop last had its turn in a walk of trees. */
+  private turnAt = 0;
   /** Ids this process wrote or read intact. */
   private readonly known = new Set<string>();
   /** Files written since the last flush. */
@@ -120,9 +128,15 @@ export class LocalObjectStore {
     if (object.kind !== "blob") throw new WorkspaceError("invalid_state", `Object ${id} is a ${object.kind}, not a blob`);
     return object.data;
   }
-  /** A tree's entries, in Git's order. The result is shared: never mutate it. */
+  /** A tree's entries, in Git's order. The result is shared: never mutate
+   * it. A walk of trees in memory waits for nothing and would hold the event
+   * loop up for seconds in a large workspace, so it gets a turn here now and then. */
   async tree(id: string): Promise<readonly TreeEntry[]> {
     if (id === EMPTY_TREE_ID) return [];
+    if (performance.now() - this.turnAt > TURN_MS) {
+      await new Promise((resolve) => setImmediate(resolve));
+      this.turnAt = performance.now();
+    }
     const cached = this.trees.get(id);
     if (cached) {
       this.trees.delete(id);
@@ -136,8 +150,17 @@ export class LocalObjectStore {
     return entries;
   }
   private remember(id: string, entries: TreeEntry[]) {
+    this.forgetTree(id);
     this.trees.set(id, entries);
-    if (this.trees.size > TREE_CACHE_ENTRIES) this.trees.delete(this.trees.keys().next().value!);
+    // One more for the tree itself: many hold a single entry.
+    this.treeEntries += entries.length + 1;
+    while (this.treeEntries > TREE_CACHE_ENTRIES && this.trees.size > 1) this.forgetTree(this.trees.keys().next().value!);
+  }
+  private forgetTree(id: string) {
+    const known = this.trees.get(id);
+    if (!known) return;
+    this.trees.delete(id);
+    this.treeEntries -= known.length + 1;
   }
   private remembered(id: string) {
     if (this.known.size >= KNOWN_IDS_LIMIT) this.known.clear();
@@ -184,9 +207,13 @@ export class LocalObjectStore {
   private async write(id: string, stored: Buffer) {
     if (id === EMPTY_TREE_ID) return;
     const target = this.file(id);
-    await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
     const temporary = path.join(path.dirname(target), `.tmp-${randomBytes(8).toString("hex")}`);
-    await fs.writeFile(temporary, stored, { mode: 0o600, flag: "wx" });
+    const write = () => fs.writeFile(temporary, stored, { mode: 0o600, flag: "wx" });
+    await write().catch(async (error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
+      await write();
+    });
     await fs.rename(temporary, target);
     this.remembered(id);
     this.unsynced.add(target);
@@ -206,7 +233,7 @@ export class LocalObjectStore {
     const target = this.file(id);
     await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
     await fs.rename(temporary, target);
-    this.trees.delete(id);
+    this.forgetTree(id);
     this.remembered(id);
     this.unsynced.add(target);
   }
@@ -408,20 +435,27 @@ export class LocalObjectStore {
     };
   }
   /** Makes every object written since the last flush durable (files and
-   * their directories, `durable.ts`), before the state that names them commits. */
+   * their directories, `durable.ts`), before the state that names them
+   * commits. One flush at a time: a second waits for the first, whose
+   * objects may be its own. */
   async flush(): Promise<void> {
+    while (this.flushing) await this.flushing.catch(() => undefined);
     if (!this.unsynced.size) return;
     const files = [...this.unsynced];
     this.unsynced.clear();
+    this.flushing = makeDurable({ root: this.directory, files, directories: [this.directory] });
     try {
-      await makeDurable({ root: this.directory, files, directories: [this.directory] });
+      await this.flushing;
     } catch (error) {
       for (const file of files) this.unsynced.add(file);
       throw error;
+    } finally {
+      this.flushing = null;
     }
   }
+  private flushing: Promise<void> | null = null;
   private async discard(id: string) {
-    this.trees.delete(id);
+    this.forgetTree(id);
     this.known.delete(id);
     await fs.rm(this.file(id), { force: true });
   }
@@ -430,7 +464,7 @@ export class LocalObjectStore {
     let deleted = 0;
     for (const id of ids) {
       if (id === EMPTY_TREE_ID) continue;
-      this.trees.delete(id);
+      this.forgetTree(id);
       this.known.delete(id);
       await fs.rm(this.file(id), { force: true }).then(() => { deleted++; });
     }

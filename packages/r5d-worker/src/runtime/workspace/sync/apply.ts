@@ -2,9 +2,10 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { objectHasher } from "../workspace-objects";
-import { objectId, type FileMode } from "./format";
+import { isFree, placeFolders, type FolderFile } from "./folders";
+import { EMPTY_TREE_ID, objectId, type FileMode } from "./format";
 import { STREAM_BYTES, type LocalObjectStore } from "./objects";
-import type { StatRow } from "./state";
+import { STILL_TO_WRITE, type StatRow } from "./state";
 import { isDirectoryMode, joinPath, parentOf, sameEntry, type FileEntry } from "./tree";
 
 const RACY_NS = 2_000_000_000n;
@@ -25,16 +26,36 @@ export type ApplyInput = {
   keep: (directory: string) => boolean;
   /** Paths this worker does not synchronize (its own scope: ignore rules,
    * `info/exclude`, an index not read yet, masked directories): never
-   * written, never deleted. A directory that answers true is passed over whole. */
-  excluded?: (path: string, isDirectory: boolean) => Promise<boolean>;
+   * written, never deleted. A directory that answers true is passed over
+   * whole. `absent`: the disk holds nothing there (its directory is missing). */
+  excluded?: (path: string, isDirectory: boolean, absent: boolean) => Promise<boolean>;
   /** Paths changed although `excluded` says this worker does not
    * synchronize them (a gitfile another worker's snapshot gave it, which is
    * deleted); a directory above one is entered for it alone. */
   force?: ReadonlySet<string>;
   /** A private directory on the workspace's file system for temporary
-   * files, renamed into place from there. Elsewhere (another file system)
-   * a temporary file goes beside its target, named `APPLY_TEMPORARY`. */
+   * files, and for folders made whole, renamed into place from there.
+   * Elsewhere (another file system) a temporary file goes beside its target,
+   * named `APPLY_TEMPORARY`, and every file is written on its own. */
   staging?: string;
+  /** Takes folders made whole and the stat rows of their files before any of
+   * them is moved into place, and makes both durable: whatever a power failure
+   * leaves of them is then known to be the worker's own. `stats` leaves those
+   * rows out. Without it (or `staging`), every file is written on its own. */
+  record?: (folders: Iterable<{ path: string; rows: StatRow[] }>) => Promise<void>;
+  /** A first copy: `record` takes a row for each other new file too
+   * (`STILL_TO_WRITE`, as folder `""`), before it is written; `stats` replaces
+   * it. */
+  firstCopy?: boolean;
+  /** Called right before a folder made whole is moved into its place, and
+   * right after (`placed`): the watcher reports it, and none of its files.
+   * `rules`: those of them that decide what is synchronized (`.gitignore`,
+   * `.gitattributes`). */
+  onFolder?: (folder: { path: string; files: number; rules: string[] }, placed: boolean) => void;
+  /** Whether the worker is stopping: folders under way are then given up,
+   * and the files left of a first copy. */
+  halted?: () => boolean;
+  log?: (line: string) => void;
   /** Called before each change to the disk (a file or link placed or
    * removed, a directory made or removed), with its path: the watcher's
    * events for it are the engine's own. */
@@ -58,6 +79,9 @@ export type ApplyResult = {
   /** Paths written or removed, and directories made or removed: for the
    * watcher's echo of the engine's own writes, and for making them durable. */
   touched: Array<{ path: string; stat: StatRow | null; directory?: "made" | "removed" }>;
+  /** Folders made whole and moved into place: none of their files is in
+   * `touched`. */
+  folders: string[];
 };
 
 /**
@@ -69,21 +93,31 @@ export type ApplyResult = {
  * the path, so a hard-linked file is replaced without changing its other
  * links; a link is made the same way. Removed paths are deleted and
  * directories left empty are removed, except those `keep` names.
+ *
+ * Folders the disk does not hold at all are made whole in the staging
+ * directory and renamed into place (`folders.ts`).
  */
 export async function applyResult(input: ApplyInput): Promise<ApplyResult> {
   const now = input.now ?? wallNs;
   const deletions: Array<{ path: string; from: FileEntry }> = [];
   const writes: Array<{ path: string; from: FileEntry | null; to: FileEntry }> = [];
   const skipped: ApplySkip[] = [];
+  /** The folders the disk does not hold, each with what goes into it: a
+   * checkout, or a folder that holds none. */
+  const folders = new Map<string, FolderFile[]>();
+  const roots = new Set(input.directories), holders = new Set<string>();
+  for (const root of roots) for (let above = parentOf(root); above && !holders.has(above); above = parentOf(above)) holders.add(above);
   const excluded = input.excluded ?? (async () => false);
   const force = input.force ?? new Set<string>();
   const forcedBeneath = (directory: string) => {
     for (const file of force) if (file.startsWith(`${directory}/`)) return true;
     return false;
   };
+  const absolute = (file: string) => path.join(input.workspaceRoot, file);
   // The changes, a directory this worker does not synchronize passed over
-  // whole (or entered only for the forced paths beneath it).
-  const walk = async (left: string | null, right: string | null, directory: string, forcedOnly = false): Promise<void> => {
+  // whole (or entered only for the forced paths beneath it). `absent`: the
+  // disk does not hold `directory`; `folder`: the one of `folders` it is in.
+  const walk = async (left: string | null, right: string | null, directory: string, forcedOnly = false, absent = false, folder: FolderFile[] | null = null): Promise<void> => {
     if (left === right) return;
     const a = new Map((left ? await input.store.tree(left) : []).map((entry) => [entry.name, entry]));
     const b = new Map((right ? await input.store.tree(right) : []).map((entry) => [entry.name, entry]));
@@ -94,20 +128,25 @@ export async function applyResult(input: ApplyInput): Promise<ApplyResult> {
       const lTree = l && isDirectoryMode(l.mode) ? l.id : null, rTree = r && isDirectoryMode(r.mode) ? r.id : null;
       const lLeaf = l && !isDirectoryMode(l.mode) ? ({ mode: l.mode, id: l.id } as FileEntry) : null;
       const rLeaf = r && !isDirectoryMode(r.mode) ? ({ mode: r.mode, id: r.id } as FileEntry) : null;
-      if (!force.has(file) && (forcedOnly || (await excluded(file, !!(lTree || rTree))))) {
-        if ((lTree || rTree) && forcedBeneath(file)) await walk(lTree, rTree, file, true);
+      if (!force.has(file) && (forcedOnly || (await excluded(file, !!(lTree || rTree), absent)))) {
+        if ((lTree || rTree) && forcedBeneath(file)) await walk(lTree, rTree, file, true, absent, folder);
         else skipped.push({ path: file, reason: "excluded" });
         continue;
       }
-      if (rLeaf) writes.push({ path: file, from: lLeaf, to: rLeaf });
+      if (rLeaf && folder && !lLeaf) folder.push({ path: file, to: rLeaf });
+      else if (rLeaf) writes.push({ path: file, from: lLeaf, to: rLeaf });
       else if (lLeaf) deletions.push({ path: file, from: lLeaf });
-      if (lTree || rTree) await walk(lTree, rTree, file, forcedOnly);
+      if (!lTree && !rTree) continue;
+      // An empty checkout is an empty tree in ours.
+      const gone = absent || ((!l || lTree === EMPTY_TREE_ID) && (await isFree(absolute(file), roots.has(file))));
+      let into = folder;
+      if (gone && !into && (roots.has(file) || !holders.has(file))) folders.set(file, (into = []));
+      await walk(lTree, rTree, file, forcedOnly, gone, into);
     }
   };
   await walk(input.ours, input.result, "");
   const stats = new Map<string, StatRow | null>();
   const touched: ApplyResult["touched"] = [];
-  const absolute = (file: string) => path.join(input.workspaceRoot, file);
   /** Whether `directory` and its ancestors are real directories; with
    * `create`, missing ones are made (through real directories only). */
   const directory = async (directory: string, create: boolean): Promise<boolean> => {
@@ -218,7 +257,38 @@ export async function applyResult(input: ApplyInput): Promise<ApplyResult> {
   }
 
   let written = 0;
+  // Folders the disk does not hold come whole; what keeps one from that
+  // leaves its files to be written like any other.
+  const { record: recordFolders, firstCopy = false } = input;
+  const whole = input.staging && recordFolders && folders.size
+    ? await placeFolders({
+        store: input.store, workspaceRoot: input.workspaceRoot, staging: input.staging, folders, roots, now, firstCopy,
+        makeDirectory: (needed) => directory(needed, true),
+        record: recordFolders, halted: input.halted, log: input.log,
+        onFolder: (folder, placed) => {
+          input.onFolder?.(folder, placed);
+          if (placed) input.onWritten?.(folder.path, "directory");
+          else input.onWrite?.(folder.path);
+        },
+      })
+    : { placed: [], left: [...folders.values()].flat() };
+  for (const folder of whole.placed) written += folders.get(folder)!.length;
+  for (const { path: file, to } of whole.left) {
+    writes.push({ path: file, from: null, to });
+    // Recorded with its folder, maybe, which did not get its place.
+    stats.set(file, null);
+  }
+  if (firstCopy && recordFolders) {
+    const rows: StatRow[] = [];
+    for (const { path: file, from, to } of writes)
+      if (!from && (await isFree(absolute(file), false))) {
+        rows.push({ path: file, size: 0, mtime: "0", ctime: STILL_TO_WRITE, ino: "0", mode: to.mode, id: to.id, verified: false });
+        stats.set(file, null);
+      }
+    await recordFolders([{ path: "", rows }]);
+  }
   for (const { path: file, from, to } of writes.sort((left, right) => byPath(left.path, right.path))) {
+    if (firstCopy && input.halted?.()) throw new Error("The worker is stopping");
     if (!(await directory(parentOf(file), true))) {
       skipped.push({ path: file, reason: "blocked" });
       continue;
@@ -253,8 +323,8 @@ export async function applyResult(input: ApplyInput): Promise<ApplyResult> {
     await record(file, to);
     written++;
   }
-  for (const root of input.directories) if (!(await excluded(root, true))) await directory(root, true);
-  return { stats, skipped, written, removed, touched };
+  for (const root of input.directories) if (!(await excluded(root, true, false))) await directory(root, true);
+  return { stats, skipped, written, removed, touched, folders: whole.placed };
 }
 
 const modeBits = (mode: FileMode) => (mode === "100755" ? 0o777 : 0o666);

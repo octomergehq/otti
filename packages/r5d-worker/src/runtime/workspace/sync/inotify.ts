@@ -136,7 +136,8 @@ function loadLibc(): Promise<Libc | string> {
   return loaded;
 }
 
-function libcNames(): string[] {
+/** The names of Linux's C libraries: glibc's, then musl's. */
+export function libcNames(): string[] {
   const arch = process.arch === "x64" ? "x86_64" : "aarch64";
   return ["libc.so.6", `libc.musl-${arch}.so.1`];
 }

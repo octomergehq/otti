@@ -63,7 +63,7 @@ export async function syncPath(file: string): Promise<number | null> {
  * of its file system; elsewhere, or where it fails, an fsync. A file gone
  * since it was fsynced is flushed through its directory, and that through
  * its parent, so the device's flush is never skipped. */
-async function flushDrive(file: string) {
+export async function flushDrive(file: string) {
   let handle;
   for (let target = file; ; ) {
     try {
@@ -87,6 +87,17 @@ async function flushDrive(file: string) {
 /** `sync -f` (syncfs through coreutils): every file written before it on
  * that file system becomes durable. False where it is unavailable. */
 let syncfsAvailable = process.platform === "linux";
+/** How many whole file systems are being flushed for the background
+ * (`flushWorkspace`): another `syncfs` would wait for all they wait for. */
+let flushingInBackground = 0;
+export async function inBackground(flush: () => Promise<boolean>): Promise<boolean> {
+  flushingInBackground++;
+  try {
+    return await flush();
+  } finally {
+    flushingInBackground--;
+  }
+}
 export function syncFilesystem(directory: string): Promise<boolean> {
   if (!syncfsAvailable) return Promise.resolve(false);
   return new Promise<boolean>((resolve) => {
@@ -111,7 +122,7 @@ async function inParallel<T>(items: readonly T[], limit: number, task: (item: T)
  */
 export async function makeDurable(input: { root: string; files: readonly string[]; directories: readonly string[] }) {
   if (!input.files.length && !input.directories.length) return;
-  if (input.files.length > FSYNC_BATCH && (await syncFilesystem(input.root))) return;
+  if (input.files.length > FSYNC_BATCH && !flushingInBackground && (await syncFilesystem(input.root))) return;
   const flushes = new Map<number, string>();
   await inParallel([...input.files, ...new Set([...input.directories, ...input.files.map((file) => path.dirname(file))])], 32, async (file) => {
     const device = await syncPath(file);

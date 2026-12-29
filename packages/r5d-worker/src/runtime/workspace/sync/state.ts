@@ -4,6 +4,7 @@ import path from "node:path";
 import { z } from "zod";
 import { PublicationEvidence } from "@ricsam/r5d-api/runtime-protocol";
 import { WorkspaceError } from "../contracts";
+import { syncPath } from "./durable";
 import { EMPTY_TREE_ID, OBJECT_ID, type FileMode, type TreeMode } from "./format";
 
 /** `state.sqlite` beside the local object store (`<authority root>/workspace-sync/`). */
@@ -26,8 +27,9 @@ CREATE TABLE pending (id INTEGER PRIMARY KEY CHECK (id = 1), expected INTEGER NO
 
 /** What the stat cache records of a file or link on disk: its stat data and
  * blob. `verified` is false for an entry recorded within 2 s of the file's
- * mtime: a write in the same timestamp tick could leave the same stat data,
- * so the file is hashed again the next time it is looked at. */
+ * mtime (sooner for the files of a folder made whole, `folders.ts`): a write
+ * in the same timestamp tick could leave the same stat data, so the file is
+ * hashed again the next time it is looked at. */
 export type StatRow = { path: string; size: number; mtime: string; ctime: string; ino: string; mode: FileMode; id: string; verified: boolean };
 export type ConflictKind = string;
 export type ConflictEntry = { mode: TreeMode; id: string } | null;
@@ -46,14 +48,30 @@ export type PendingRow = { expected: number; root: string; createdAt: string };
  * `snapshotRoot` is the root storage stores for `sequence` (null for none,
  * as for an imported or empty base), the `have` of `workspace.missing`. */
 export type BaseRow = { sequence: number; root: string; snapshotRoot: string | null };
+/** The ctime of an entry whose file is still to be written, in a first copy or
+ * again after a power failure: later than any, so whatever a power failure
+ * leaves there is the worker's own, never somebody's change. */
+export const STILL_TO_WRITE = String(2n ** 63n - 1n);
+/** Folders whose files the disk may not hold for good yet (`""`: everything),
+ * and the boot of the system they were written in (`hostBootId`): after
+ * another boot, any of them can be missing, empty or half written. `stamp`:
+ * what the file beside the state held that was written after they were moved
+ * into place (`WorkspaceSync.lookAfterStart`). */
+export type UnflushedRow = { boot: string | null; stamp: string; folders: string[] };
 
 const Entry = z.object({ mode: z.enum(["100644", "100755", "120000", "40000"]), id: z.string().regex(OBJECT_ID) }).strict().nullable();
+const Unflushed = z.object({ boot: z.string().nullable(), stamp: z.string(), folders: z.array(z.string()) });
 const json = <T>(schema: z.ZodType<T>, value: string | null): T => schema.parse(value === null ? null : JSON.parse(value));
 
-/** The engine's durable state. One connection, WAL, `synchronous = FULL`;
- * every write is one immediate transaction. */
+/** The engine's durable state. One connection, WAL; every write is an
+ * immediate transaction, and SQLite waits for the disk with each
+ * (`synchronous = FULL`), except in `putManyStats` and `commit`. */
 export class SyncState {
-  private constructor(private readonly db: Database) {}
+  /** The write-ahead log, where the file system lets SQLite keep one. */
+  private readonly log: string | null;
+  private constructor(private readonly db: Database, file: string) {
+    this.log = (db.query("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode === "wal" ? `${file}-wal` : null;
+  }
   static open(file: string, binding: { userId: string; installationId: string }) {
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     const exists = fs.existsSync(file);
@@ -71,7 +89,7 @@ export class SyncState {
           insert.run("installationId", binding.installationId);
           db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
         }).immediate();
-      const state = new SyncState(db);
+      const state = new SyncState(db, file);
       if (state.meta("userId") !== binding.userId || state.meta("installationId") !== binding.installationId)
         throw new WorkspaceError("wrong_binding", "The workspace sync state belongs to another account or installation");
       return state;
@@ -110,6 +128,19 @@ export class SyncState {
       : (this.db.query("SELECT * FROM stat ORDER BY path").all() as RawStat[]);
     return rows.map(statRow);
   }
+  /** The entries beneath `directory` (`""`: all), some at a time, in path
+   * order: for hundreds of thousands. A row changed or removed meanwhile is
+   * met as it is then. */
+  *statPages(directory: string, size = 1000): Generator<StatRow[]> {
+    for (let after = directory ? `${directory}/` : ""; ; ) {
+      const rows = directory
+        ? (this.db.query("SELECT * FROM stat WHERE path > ? AND path < ? ORDER BY path LIMIT ?").all(after, `${directory}0`, size) as RawStat[])
+        : (this.db.query("SELECT * FROM stat WHERE path > ? ORDER BY path LIMIT ?").all(after, size) as RawStat[]);
+      if (rows.length) yield rows.map(statRow);
+      if (rows.length < size) return;
+      after = rows.at(-1)!.path;
+    }
+  }
   statCount(): number {
     return (this.db.query("SELECT count(*) AS count FROM stat").get() as { count: number }).count;
   }
@@ -131,9 +162,47 @@ export class SyncState {
     return (this.db.query("SELECT directory, branch_id, project_id FROM checkouts ORDER BY directory").all() as Array<{ directory: string; branch_id: string; project_id: string }>)
       .map((row) => ({ directory: row.directory, branchId: row.branch_id, projectId: row.project_id }));
   }
+  unflushed(): UnflushedRow | null {
+    const value = this.meta("unflushed");
+    return value === null ? null : Unflushed.parse(JSON.parse(value));
+  }
+  /** Writes stat rows a part at a time, so that hundreds of thousands never
+   * hold the event loop up at once. Durable with the next `commit`. */
+  async putManyStats(parts: Iterable<readonly StatRow[]>): Promise<void> {
+    for (const rows of parts)
+      for (let at = 0; at < rows.length; at += 2000) {
+        this.unwaited(() => this.transaction((tx) => {
+          for (const row of rows.slice(at, at + 2000)) tx.putStat(row);
+        }));
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+  }
+  private unwaited<T>(fn: () => T): T {
+    if (this.log === null) return fn();
+    this.db.exec("PRAGMA synchronous = NORMAL");
+    try {
+      return fn();
+    } finally {
+      this.db.exec("PRAGMA synchronous = FULL");
+    }
+  }
+  /** While the disk is busy with files (`busy`), the write-ahead log is not
+   * moved into the database: SQLite would wait for the disk there, and the
+   * event loop with it. */
+  diskBusy(busy: boolean) {
+    if (this.log !== null) this.db.exec(`PRAGMA wal_autocheckpoint = ${busy ? 0 : 1000}`);
+  }
   pending(): PendingRow | null {
     const row = this.db.query("SELECT expected, root, created_at FROM pending WHERE id = 1").get() as { expected: number; root: string; created_at: string } | null;
     return row ? { expected: row.expected, root: row.root, createdAt: row.created_at } : null;
+  }
+  /** As `transaction`, and durable once the answer is there: only the caller
+   * waits for the disk, not the event loop. For seconds, on a slow disk that
+   * still has a first copy to write. */
+  async commit<T>(fn: (tx: SyncStateTransaction) => T): Promise<T> {
+    const result = this.unwaited(() => this.transaction(fn));
+    if (this.log !== null) await syncPath(this.log);
+    return result;
   }
   /** One immediate transaction; `fn` is synchronous and commits entirely or not at all. */
   transaction<T>(fn: (tx: SyncStateTransaction) => T): T {
@@ -183,6 +252,9 @@ export class SyncStateTransaction {
   renameStats(from: string, to: string) {
     this.deleteStatsUnder(to);
     this.db.query("UPDATE stat SET path = ? || substr(path, ?) WHERE path = ? OR (path >= ? AND path < ?)").run(to, from.length + 1, from, `${from}/`, `${from}0`);
+  }
+  setUnflushed(row: UnflushedRow | null) {
+    this.setMeta("unflushed", row ? JSON.stringify(row) : null);
   }
   setConflicts(rows: readonly ConflictRow[]) {
     this.db.query("DELETE FROM conflicts").run();

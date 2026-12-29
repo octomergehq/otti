@@ -36,7 +36,8 @@ export interface WorkspaceStore {
   /** One page of the objects reachable from `want` but not from `have`. */
   missing(want: string, have: string | null, after?: string): Promise<{ objects: MissingObject[]; next: string | null }>;
   /** Reads objects (whole, or a large one in ranges) and hands each to
-   * `each`; with `large`, a large one's ranges go to its sink instead. */
+   * `each`, up to PARALLEL_READS at once and in any order; with `large`, a
+   * large one's ranges go to its sink instead. */
   objects(wanted: readonly MissingObject[], each: (object: StoredObject) => Promise<void>, large?: (object: { id: string; kind: ObjectKind; size: number }) => Promise<StoredSink>): Promise<void>;
   /** Stores objects as this worker's uploads, in requests of at most 1 MiB
    * and 500 objects; a larger object in slices. */
@@ -56,6 +57,11 @@ export const refusalReason = (error: unknown): StorageRefusalReason | undefined 
  * last wait the refusal stands, and the cycle backs off. */
 export const BUSY_RETRY_MS: readonly number[] = [2000, 4000, 8000];
 const isBusy = (error: unknown) => error instanceof WorkspaceError && error.code === "busy" && error.rejectedBeforeAdmission;
+
+/** How many reads of objects are on their way at once. One answers at most
+ * 1 MiB, so one after another a large copy would mostly wait for the way to
+ * the server and back. */
+const PARALLEL_READS = 4;
 
 /** The workspace store through the relay's `account` scope. A request
  * storage refuses `busy` is sent again as it was (`whenNotBusy`): a slice
@@ -86,6 +92,46 @@ export function relayWorkspaceStore(client: WorkspaceStorageClient): WorkspaceSt
   };
   const read = <T>(request: Parameters<WorkspaceStorageClient["read"]>[0]) => whenNotBusy(() => client.read<T>(request));
   const write = <T>(request: Parameters<WorkspaceStorageClient["workspaceWrite"]>[0]) => whenNotBusy(() => client.workspaceWrite<T>(request));
+  /** Reads `batch`, whatever an answer holds of it: whole objects while they
+   * fit and, when the first does not, its slice from `offset`. A large one's
+   * slices go to its sink as they come (never whole in memory). */
+  const readBatch = async (batch: readonly MissingObject[], each: (object: StoredObject) => Promise<void>, large?: (object: { id: string; kind: ObjectKind; size: number }) => Promise<StoredSink>) => {
+    let queue = [...batch];
+    const partial = new Map<string, { kind: ObjectKind; parts: Buffer[]; size: number; offset: number; sink: StoredSink | null }>();
+    try {
+      while (queue.length) {
+        const first = partial.get(queue[0]!.id);
+        const ids = first ? [queue[0]!.id] : queue.slice(0, WORKSPACE_WIRE_LIMITS.objects).map((object) => object.id);
+        const value = WorkspaceObjectsAnswer.parse(await read({ method: "workspace.objects.get", ids, ...(first ? { offset: first.offset } : {}) }));
+        if (!value.objects.length) throw new WorkspaceError("invalid_response", "Storage answered no object of a workspace read");
+        const answered = new Set<string>();
+        for (const object of value.objects) {
+          const data = Buffer.from(object.data, "base64");
+          let held = partial.get(object.id);
+          if (!held) {
+            held = { kind: object.kind, parts: [], size: object.size, offset: 0, sink: null };
+            if (large && data.length < object.size) held.sink = await large({ id: object.id, kind: object.kind, size: object.size });
+          }
+          if (object.offset !== held.offset || object.size !== held.size) throw new WorkspaceError("invalid_response", `Storage sent object ${object.id} out of order`);
+          if (held.sink) await held.sink.write(data);
+          else held.parts.push(data);
+          held.offset += data.length;
+          if (held.offset < held.size) {
+            if (!data.length) throw new WorkspaceError("invalid_response", `Storage sent an empty range of object ${object.id}`);
+            partial.set(object.id, held);
+            continue;
+          }
+          partial.delete(object.id);
+          answered.add(object.id);
+          if (held.sink) await held.sink.end();
+          else await each({ id: object.id, kind: held.kind, stored: Buffer.concat(held.parts) });
+        }
+        queue = queue.filter((object) => !answered.has(object.id));
+      }
+    } finally {
+      for (const held of partial.values()) await held.sink?.abort().catch(() => undefined);
+    }
+  };
   return {
     halt() {
       halted = true;
@@ -108,44 +154,22 @@ export function relayWorkspaceStore(client: WorkspaceStorageClient): WorkspaceSt
       return { objects: value.objects, next: value.next ?? null };
     },
     async objects(wanted, each, large) {
-      // Ids not answered yet, in order; an answer holds whole objects while
-      // they fit and, when the first does not, its slice from `offset`. A
-      // large one's slices go to its sink as they come (never whole in memory).
-      let queue = [...wanted];
-      const partial = new Map<string, { kind: ObjectKind; parts: Buffer[]; size: number; offset: number; sink: StoredSink | null }>();
-      try {
-        while (queue.length) {
-          const first = partial.get(queue[0]!.id);
-          const ids = first ? [queue[0]!.id] : queue.slice(0, WORKSPACE_WIRE_LIMITS.objects).map((object) => object.id);
-          const value = WorkspaceObjectsAnswer.parse(await read({ method: "workspace.objects.get", ids, ...(first ? { offset: first.offset } : {}) }));
-          if (!value.objects.length) throw new WorkspaceError("invalid_response", "Storage answered no object of a workspace read");
-          const answered = new Set<string>();
-          for (const object of value.objects) {
-            const data = Buffer.from(object.data, "base64");
-            let held = partial.get(object.id);
-            if (!held) {
-              held = { kind: object.kind, parts: [], size: object.size, offset: 0, sink: null };
-              if (large && data.length < object.size) held.sink = await large({ id: object.id, kind: object.kind, size: object.size });
-            }
-            if (object.offset !== held.offset || object.size !== held.size) throw new WorkspaceError("invalid_response", `Storage sent object ${object.id} out of order`);
-            if (held.sink) await held.sink.write(data);
-            else held.parts.push(data);
-            held.offset += data.length;
-            if (held.offset < held.size) {
-              if (!data.length) throw new WorkspaceError("invalid_response", `Storage sent an empty range of object ${object.id}`);
-              partial.set(object.id, held);
-              continue;
-            }
-            partial.delete(object.id);
-            answered.add(object.id);
-            if (held.sink) await held.sink.end();
-            else await each({ id: object.id, kind: held.kind, stored: Buffer.concat(held.parts) });
-          }
-          queue = queue.filter((object) => !answered.has(object.id));
+      // As many as one answer holds whole, by their size, or one large one.
+      const batches: MissingObject[][] = [];
+      let bytes = Infinity;
+      for (const object of wanted) {
+        if (bytes + object.size > WORKSPACE_WIRE_LIMITS.objectBytes || batches.at(-1)!.length >= WORKSPACE_WIRE_LIMITS.objects) {
+          batches.push([]);
+          bytes = 0;
         }
-      } finally {
-        for (const held of partial.values()) await held.sink?.abort().catch(() => undefined);
+        batches.at(-1)!.push(object);
+        bytes += object.size;
       }
+      let failure: { error: unknown } | null = null;
+      await Promise.all(Array.from({ length: Math.min(PARALLEL_READS, batches.length) }, async () => {
+        for (let batch = batches.shift(); batch && !failure; batch = batches.shift()) await readBatch(batch, each, large).catch((error: unknown) => void (failure ??= { error }));
+      }));
+      if (failure) throw (failure as { error: unknown }).error;
     },
     async put(objects) {
       let batch: Array<{ id: string; kind: ObjectKind; data: string }> = [], bytes = 0;
