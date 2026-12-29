@@ -11,6 +11,8 @@ export type BrowserCliOptions = {
   rootPath?: string;
   chromePath?: string;
   closeBrowserOnExit?: boolean;
+  /** `--open-when-needed`: Chrome opens when an agent first needs it, not at the start. */
+  openWhenNeeded?: boolean;
   autoUpdate?: boolean;
   /** `--keep-awake` or `--no-keep-awake`: this computer's setting from this start on, whether it is kept awake while
    * agents work on it. */
@@ -41,6 +43,10 @@ export function parseBrowserArgs(argv: string[]): { command: BrowserCommand; opt
     }
     if (arg === "--close-browser-on-exit") {
       options.closeBrowserOnExit = true;
+      continue;
+    }
+    if (arg === "--open-when-needed") {
+      options.openWhenNeeded = true;
       continue;
     }
     if (arg === "--no-passkey-detection") {

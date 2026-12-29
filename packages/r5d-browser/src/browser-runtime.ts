@@ -459,8 +459,15 @@ export class BrowserRuntime {
     profiler?: BrowserProfiler,
     /** A browser session's own tab state: its runtime shares the
      * downloads folder with the other sessions' runtimes, not their tabs.
-     * `chromeRestart` says whether this Chrome must restart first. */
-    options: { tabStatePath?: string; backgroundWindows?: boolean; chromeRestart?: () => ChromeRestart | undefined; passkeyDetection?: boolean } = {},
+     * `chromeRestart` says whether this Chrome must restart first, and
+     * `downloadStarted` hears of each download. */
+    private readonly options: {
+      tabStatePath?: string;
+      backgroundWindows?: boolean;
+      chromeRestart?: () => ChromeRestart | undefined;
+      passkeyDetection?: boolean;
+      downloadStarted?: () => void;
+    } = {},
   ) {
     this.uploads = new BrowserUploadStore<UploadTarget>(uploadsPath, (target) => {
       void target.element.dispose().catch(() => undefined);
@@ -531,6 +538,7 @@ export class BrowserRuntime {
       }),
     );
     page.on("download", (download) => {
+      this.options.downloadStarted?.();
       const finish = this.events.get(page)!.startDownload(download);
       const saved = Promise.resolve().then(() => this.persistDownload(download));
       this.savedDownloads.set(download, saved);

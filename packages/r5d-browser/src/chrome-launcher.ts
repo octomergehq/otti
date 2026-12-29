@@ -12,6 +12,8 @@ import { windowsNativeLoaded, windowsNativeProblem, windowsProcess, windowsProce
 import { chromeAppPath } from "./chrome-install";
 import { readChromeSession, writePrivateJson, type ChromeSessionRecord } from "./chrome-session-state";
 import { UnresponsiveTabGate, type GatedTab, type GateListener } from "./unresponsive-tab-gate";
+import { jsonObject, readPreferences, writePreferences } from "./profile-preferences";
+import { installWindowTheme, prepareWindowTheme, type WindowTheme } from "./window-theme";
 import { BROWSER_LOG } from "./log-prefix";
 import {
   LINUX_CHROME_PATH,
@@ -96,6 +98,10 @@ export type LaunchStableChromeOptions = {
    * browser session's Chrome, which an agent starts. The window is
    * minimized, except on Windows (backgroundPage). */
   background?: boolean;
+  /** The look of this Chrome's windows, for a profile that still has Chrome's
+   * own (window-theme.ts). A Chrome it reconnects to keeps the look it has
+   * until it starts again. */
+  theme?: WindowTheme;
   /** Where a Chrome launched for reconnecting (`sessionPath`) writes its own
    * messages, its stderr: emptied at each launch, private to this user, and
    * read for the message of a Chrome that fails to start, such as one whose
@@ -881,6 +887,16 @@ export function turnOffPasswordLeakWarnings(profilePath: string): void {
   }
 }
 
+/** Gives the profile its look before Chrome opens it (window-theme.ts). Best
+ * effort, as what follows: a profile it cannot write keeps the look it has. */
+function givesLook(profilePath: string, theme: WindowTheme): boolean {
+  try {
+    return prepareWindowTheme(profilePath, theme);
+  } catch {
+    return false;
+  }
+}
+
 /** The directories of a Chrome profile's profiles that have preferences:
  * `Default`, and `Profile <n>` for each one added in Chrome. */
 function profileDirectories(profilePath: string): string[] {
@@ -893,40 +909,11 @@ function profileDirectories(profilePath: string): string[] {
   return ["Default", ...names];
 }
 
-/** Writes a profile's Preferences whole: to a private temporary file, then
- * renamed over it. */
-function writePreferences(file: string, preferences: Record<string, unknown>): void {
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const temporary = `${file}.r5d-${process.pid}.tmp`;
-  try {
-    fs.writeFileSync(temporary, JSON.stringify(preferences), { mode: 0o600 });
-    fs.renameSync(temporary, file);
-  } finally {
-    fs.rmSync(temporary, { force: true });
-  }
-}
-
 function turnOffPasswordLeakWarning(file: string): void {
-  let preferences: Record<string, unknown> = {};
-  let text: string | undefined;
-  try {
-    text = fs.readFileSync(file, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return;
-  }
-  if (text !== undefined) {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      // Chrome replaces a file it cannot read; nothing here to keep.
-      return;
-    }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
-    preferences = parsed as Record<string, unknown>;
-  }
-  const current = preferences.profile;
-  const profile = current && typeof current === "object" && !Array.isArray(current) ? (current as Record<string, unknown>) : {};
+  // Chrome replaces a file it cannot read; nothing there to keep.
+  const preferences = readPreferences(file);
+  if (!preferences) return;
+  const profile = jsonObject(preferences.profile) ?? {};
   if (profile.password_manager_leak_detection === false) return;
   preferences.profile = { ...profile, password_manager_leak_detection: false };
   writePreferences(file, preferences);
@@ -1007,7 +994,11 @@ export function buildChromeLaunchArgs(
     // leaves the process running while unloading its default Profile, so
     // DevTools' GetDefaultBrowserContext() returns null, dropping the download
     // handler and making connecting fail on Browser.setDownloadBehavior.
-    "--disable-features=PdfGetSaveDataInBlocks,DestroyProfileOnBrowserClose",
+    // MacAppCodeSignClone: on macOS, Chrome links its program file into a
+    // temporary folder at each start, for updates while it runs. macOS takes
+    // that for changing an app, and warns the user (App Management) in the name
+    // of the app that this client runs in, such as a terminal.
+    "--disable-features=PdfGetSaveDataInBlocks,DestroyProfileOnBrowserClose,MacAppCodeSignClone",
     "--no-first-run",
     "--no-default-browser-check",
     "--disable-background-networking",
@@ -2118,6 +2109,8 @@ async function backgroundPage(browser: Browser, context: BrowserContext, timeout
 export type PreparedStableChrome = {
   chromePath: string;
   profilePath: string;
+  /** Whether a Chrome that an earlier start left open runs, which `launch` reconnects to. */
+  running: boolean;
   /** Launches Chrome, or reconnects to the Chrome an earlier start left open.
    * The session owns the run lock from then on: a failed launch releases it,
    * unless Chrome could not be stopped. */
@@ -2140,10 +2133,12 @@ export function prepareStableChrome(options: LaunchStableChromeOptions): Prepare
   const chromePath = resolveChromeExecutable({ chromePath: options.chromePath });
   const profilePath = validateChromeProfilePath(options.profilePath);
   const lock = acquireChromeRunLock(options.lockPath, profilePath);
+  let running = false;
   try {
     // Read-only: the launch decides again, under the same lock.
     const saved = options.sessionPath ? readChromeSession(options.sessionPath) : undefined;
     const previous = saved && runningChromeRecord(saved);
+    running = !!previous;
     if (previous) assertResumableSettings(previous, chromePath, profilePath);
     else assertChromeProfileAvailable(profilePath);
   } catch (error) {
@@ -2154,6 +2149,7 @@ export function prepareStableChrome(options: LaunchStableChromeOptions): Prepare
   return {
     chromePath,
     profilePath,
+    running,
     launch: () => {
       if (claimed) return Promise.reject(new Error("This prepared Chrome start was already used."));
       claimed = true;
@@ -2232,6 +2228,12 @@ async function launchPreparedChrome(
     const userChromeNotRunning = process.platform === "darwin" && !userChromeIsRunning();
     const smallSharedMemory = sharedMemoryIsSmall();
     // No Chrome has this profile open now, and the run lock keeps it so.
+    const { theme } = options;
+    const newProfile = !fs.existsSync(path.join(profilePath, "Local State"));
+    const themed = !!theme && givesLook(profilePath, theme);
+    // Chrome tells of a new theme in a bar in the window in front. A new
+    // profile has no window to reopen, so its first one opens after the theme.
+    const windowAfterTheme = themed && newProfile && !options.background;
     turnOffPasswordLeakWarnings(profilePath);
     let lastError: unknown;
     for (let attempt = 1; attempt <= MAX_LAUNCH_ATTEMPTS; attempt += 1) {
@@ -2239,7 +2241,7 @@ async function launchPreparedChrome(
       const sessionId = options.sessionPath ? crypto.randomUUID() : undefined;
       // A session's Chrome that reopens a leftover's tabs starts with windows:
       // Chrome restores none under --no-startup-window.
-      const launchArgs = buildChromeLaunchArgs(profilePath, debuggingPort, sessionId, { background: options.background && !reopenLeftoverTabs, smallSharedMemory });
+      const launchArgs = buildChromeLaunchArgs(profilePath, debuggingPort, sessionId, { background: (options.background || windowAfterTheme) && !reopenLeftoverTabs, smallSharedMemory });
       // A lock an earlier run of a container left (Linux) names a reused PID.
       clearStaleProfileLock(profilePath);
       // A resumable Chrome must survive terminal Ctrl+C and parent exit. Avoid
@@ -2315,6 +2317,8 @@ async function launchPreparedChrome(
         if (!context) throw new Error("Google Chrome did not expose its default browser context.");
         const chromeVersion = browser.version();
         if (!/^\d+(?:\.\d+)+$/.test(chromeVersion)) throw new Error(`Google Chrome reported an invalid version: ${chromeVersion}`);
+        // Refused, for example by a company's policy: the windows have its color without the mark.
+        if (themed) await installWindowTheme(browser, theme).catch(() => undefined);
         // A session's windows that Chrome reopened in front go out of the way at once.
         const minimizeReopened = options.background && reopenLeftoverTabs;
         if (minimizeReopened) await minimizeReopenedWindows(browser).catch(() => undefined);
@@ -2328,6 +2332,7 @@ async function launchPreparedChrome(
         } finally {
           if (hadExistingPages || options.background) await verificationPage.close().catch(() => undefined);
         }
+        if (windowAfterTheme && !verificationPage.isClosed()) await verificationPage.goto("chrome://newtab/").catch(() => undefined);
         // And one that came up while the client connected.
         if (minimizeReopened) await minimizeReopenedWindows(browser).catch(() => undefined);
 

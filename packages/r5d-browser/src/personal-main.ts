@@ -26,6 +26,8 @@ import { BrowserActionDeadlines, BrowserActionTimeout, browserTimeoutResult, ass
 import { BROWSER_TAKEOVER_CAPABILITY, BROWSER_TAKEOVER_WINDOWS_CAPABILITY } from "@ricsam/r5d-api/browser-takeover-protocol";
 import { startBrowserTakeoverChannel } from "./browser-takeover";
 import { ChromeStartStopped, prepareStableChrome, USER_CHROME_DOCK_TIP, type StableChromeSession } from "./chrome-launcher";
+import { installedChromeVersion } from "./chrome-install";
+import { OWN_LOOK } from "./window-theme";
 import { inBrowserContainer, LinuxChromeFreshness, sharedMemoryNote } from "./linux-chrome";
 import type { BrowserCliOptions } from "./cli-options";
 import { BrowserKeeper } from "./runtime/keeper";
@@ -573,23 +575,33 @@ export async function startPersonalBrowser(
   };
   let stopSignals: (() => void) | undefined;
   const hearStops = () => (stopSignals ??= onStopSignals(() => stop()));
+  /** Whether Chrome opens when an agent first needs it, and then comes and goes
+   * without the client. The variable is for a program that starts the client,
+   * such as the desktop app: a release that doesn't know it opens Chrome at
+   * the start, where an option it doesn't know would end the start. */
+  const whenNeeded = options.openWhenNeeded === true || process.env.OTTI_BROWSER_OPEN_WHEN_NEEDED === "1";
+  /** The default session's Chrome. The client's own start may replace one left
+   * over from an earlier window server; an update's restart reconnects all the
+   * same (above), and so does an agent's action. */
+  const prepareDefault = (clientStart: boolean) =>
+    prepareStableChrome({
+      profilePath: path.resolve(options.profilePath ?? path.join(root, "chrome-profile")),
+      chromePath: options.chromePath,
+      playwrightDownloadsPath: path.join(downloads, ".playwright"),
+      lockPath: path.join(root, "run.lock"),
+      sessionPath: path.join(root, "chrome-session.json"),
+      logPath: path.join(root, "chrome.log"),
+      background: whenNeeded,
+      theme: { look: OWN_LOOK, directory: path.join(root, "theme") },
+      restartLeftover: clientStart,
+      launchedByUpdater,
+      onNotice: (message) => process.stdout.write(`${BROWSER_LOG} ${browserNamed(message)}\n`),
+      ...(clientStart ? { onLaunching: hearStops, stop: startCalledOff.signal } : {}),
+    });
   // Whether this machine can run Chrome is settled before the server hears of
   // this browser, so a machine that cannot leaves no registration behind.
-  const chrome = prepareStableChrome({
-    profilePath: path.resolve(options.profilePath ?? path.join(root, "chrome-profile")),
-    chromePath: options.chromePath,
-    playwrightDownloadsPath: path.join(downloads, ".playwright"),
-    lockPath: path.join(root, "run.lock"),
-    sessionPath: path.join(root, "chrome-session.json"),
-    logPath: path.join(root, "chrome.log"),
-    // The client's start; an update's restart reconnects all the same (above).
-    restartLeftover: true,
-    launchedByUpdater,
-    onNotice: (message) => process.stdout.write(`${BROWSER_LOG} ${browserNamed(message)}\n`),
-    onLaunching: hearStops,
-    stop: startCalledOff.signal,
-  });
-  let binding: Binding, launch: StableChromeSession;
+  const chrome = prepareDefault(true);
+  let binding: Binding, launch: StableChromeSession | undefined;
   try {
     const enrolled = await registerWhenReachable(
       (timeoutMs) =>
@@ -618,7 +630,8 @@ export async function startPersonalBrowser(
     atomicJson(bindingPath, binding);
     fs.mkdirSync(downloads, { recursive: true, mode: 0o700 });
     fs.mkdirSync(uploads, { recursive: true, mode: 0o700 });
-    launch = await chrome.launch();
+    // One that opens when it is needed isn't opened now, but one that the last run left open is reconnected to.
+    if (!whenNeeded || chrome.running) launch = await chrome.launch();
   } catch (error) {
     chrome.release();
     if (error instanceof ChromeStartStopped) {
@@ -632,7 +645,7 @@ export async function startPersonalBrowser(
     userStopped = false,
     closingChrome = false;
   // A start that ends before it connected closes the Chrome it opened; one that was open before stays.
-  const openedInVain = () => !everConnected && !launch.resumed;
+  const openedInVain = () => !everConnected && !!launch && !launch.resumed;
   // The shutdown its settings asked of this process, once a poll's answer named it.
   let shutdownRequested: string | null = null;
   try {
@@ -647,8 +660,29 @@ export async function startPersonalBrowser(
       passkeyDetection: options.passkeyDetection !== false };
     // The default session is the browser's own profile, at its paths from
     // before sessions; each other session runs a Chrome of its own.
-    const defaultChrome = new SessionChrome(DEFAULT_BROWSER_SESSION, launch, { record: path.join(root, "chrome-session.json"), tabs: `${downloads}.tabs.json` }, shared, DEFAULT_BROWSER_SESSION);
-    const sessions = new BrowserSessions({ ...shared, chromePath: options.chromePath, launchedByUpdater }, defaultChrome);
+    const paths = { record: path.join(root, "chrome-session.json"), tabs: `${downloads}.tabs.json` };
+    /** Chrome's version for the server: of the one that runs or last ran, else of the one installed. */
+    let chromeVersion = launch?.chromeVersion ?? installedChromeVersion(chrome.chromePath);
+    // On Linux, Chrome has no updater of its own: the client says when a
+    // newer stable exists, and reports it beside Chrome's version.
+    let freshness = chromeVersion ? new LinuxChromeFreshness(chrome.chromePath, chromeVersion, log) : undefined;
+    const sessions = new BrowserSessions(
+      { ...shared, chromePath: options.chromePath, launchedByUpdater },
+      launch && new SessionChrome(DEFAULT_BROWSER_SESSION, launch, paths, shared, DEFAULT_BROWSER_SESSION, whenNeeded),
+      whenNeeded
+        ? {
+            paths,
+            ...(launch ? {} : { prepared: chrome }),
+            prepare: () => prepareDefault(false),
+            opened: (opened) => {
+              if (opened.chromeVersion !== chromeVersion) freshness = new LinuxChromeFreshness(opened.chromePath, opened.chromeVersion, log);
+              chromeVersion = opened.chromeVersion;
+              log("Opened Chrome in the background, for an agent's tab.");
+              if (opened.userChromeNotRunning) log(USER_CHROME_DOCK_TIP);
+            },
+          }
+        : undefined,
+    );
     // An action that outlives its deadline reconnects the Chrome it addresses.
     const deadlines = new BrowserActionDeadlines(() => undefined);
     /** The secret of one admitted fill_secret action, or the username
@@ -775,10 +809,7 @@ export async function startPersonalBrowser(
     let resumeWait: ReturnType<typeof setTimeout> | undefined;
     await Promise.race([sessions.resumeRunning(), new Promise<void>((resolve) => { resumeWait = setTimeout(resolve, 5_000); })]);
     clearTimeout(resumeWait);
-    // On Linux, Chrome has no updater of its own: the client says when a
-    // newer stable exists, and reports it beside Chrome's version.
-    const freshness = new LinuxChromeFreshness(launch.chromePath, launch.chromeVersion, log);
-    const reportedHostInfo = () => ({ ...hostInfo, chromiumVersion: launch.chromeVersion, ...(freshness.newest ? { chromiumStableVersion: freshness.newest } : {}) });
+    const reportedHostInfo = () => ({ ...hostInfo, chromiumVersion: chromeVersion, ...(freshness?.newest ? { chromiumStableVersion: freshness.newest } : {}) });
     let metadata: Record<string, unknown> = {
       hostInfo: reportedHostInfo(),
       version,
@@ -816,7 +847,7 @@ export async function startPersonalBrowser(
             instanceId,
             metadata: { ...metadata, actionProgress: deadlines.progress(), autoUpdate: updates?.status, portForwards: forwards.list(), wakeEvents: wakeEvents.snapshot(),
               [KEEP_AWAKE_METADATA_KEY]: keepAwake.report,
-              [CLIENT_IDENTITY_METADATA_KEY]: personalBrowserIdentity({ version, chromiumVersion: launch.chromeVersion, updatePolicy: updates?.policy ?? null, names }) },
+              [CLIENT_IDENTITY_METADATA_KEY]: personalBrowserIdentity({ version, chromiumVersion: chromeVersion, updatePolicy: updates?.policy ?? null, names }) },
             ...(updates?.checkRequested() ? { checkForUpdates: true } : {}),
           },
           shutdown.pollSignal,
@@ -881,13 +912,14 @@ export async function startPersonalBrowser(
     const downloadsCleanup = new BrowserDownloadsCleanup(downloads, log);
     downloadsCleanup.start();
     // A lost connection to Chrome is reconnected while Chrome runs (SessionChrome);
-    // the client stops when Chrome itself quits.
-    void launch.exited.then(() => {
-      // Quit by the user, for example to restart it after it was replaced on
-      // disk: the terminal says why the client stops.
-      if (!userStopped && !restartForUpdate && !closingChrome) log("Chrome quit, so the client stops. Run r5d-browser start again to start Chrome and reconnect.");
-      shutdown.stop();
-    });
+    // the client stops when Chrome itself quits, unless it opens again when it is needed.
+    if (!whenNeeded)
+      void launch?.exited.then(() => {
+        // Quit by the user, for example to restart it after it was replaced on
+        // disk: the terminal says why the client stops.
+        if (!userStopped && !restartForUpdate && !closingChrome) log("Chrome quit, so the client stops. Run r5d-browser start again to start Chrome and reconnect.");
+        shutdown.stop();
+      });
     try {
       const executor = browserRuntimeExecutor(boundedRuntime);
       keeper = new BrowserKeeper({
@@ -923,23 +955,23 @@ export async function startPersonalBrowser(
       });
       if (!shutdown.stopping) {
         process.stdout.write(
-          `${BROWSER_LOG} Connected to ${origin} (${version}); ${launch.resumed ? "reconnected to your open Chrome tabs and windows" : "Chrome and action receipts stay on this machine"}.\n`,
+          `${BROWSER_LOG} Connected to ${origin} (${version}); ${!launch ? "Chrome opens when an agent first needs it" : launch.resumed ? "reconnected to your open Chrome tabs and windows" : "Chrome and action receipts stay on this machine"}.\n`,
         );
         everConnected = true;
         // Tabs that did not answer while connecting stay open; browser tools
         // reach each one once its page answers.
-        const unresponsiveTabs = launch.unresponsiveTabs();
+        const unresponsiveTabs = launch?.unresponsiveTabs() ?? [];
         if (unresponsiveTabs.length)
           process.stdout.write(
             `${BROWSER_LOG} Not responding yet, so listed as not responding until they answer: ${unresponsiveTabs.map((tab) => `"${tab.title || "Untitled"}" (${tab.url || "no address"})`).join(", ")}.\n`,
           );
-        if (launch.userChromeNotRunning) process.stdout.write(`${BROWSER_LOG} ${USER_CHROME_DOCK_TIP}\n`);
+        if (launch?.userChromeNotRunning) process.stdout.write(`${BROWSER_LOG} ${USER_CHROME_DOCK_TIP}\n`);
         // A container's /dev/shm of 64 MiB (Linux): Chrome then uses /tmp instead.
         const sharedMemory = sharedMemoryNote();
         if (sharedMemory) log(sharedMemory);
-        freshness.poll();
+        freshness?.poll();
         // A Chrome left open at the last stop may have been replaced on disk since.
-        defaultChrome.install.check();
+        sessions.defaultChrome?.install.check();
         process.stdout.write(
           `${BROWSER_LOG} Ctrl+C disconnects the client${options.closeBrowserOnExit ? " and closes Chrome" : "; Chrome stays open for the next start"}.\n`,
         );
@@ -958,7 +990,7 @@ export async function startPersonalBrowser(
       while (!shutdown.stopping) {
         try {
           const tabs = await catalog();
-          freshness.poll();
+          freshness?.poll();
           metadata = { ...metadata, hostInfo: reportedHostInfo(), ...(tabs ? { tabs } : {}), ...sessions.metadata(), portForwards: forwards.list() };
           const polled = await poll();
           credentialRefused = false;
@@ -1057,19 +1089,21 @@ export async function startPersonalBrowser(
           log(`Chrome did not deliver ${recordings.length === 1 ? describeRecordings(recordings) : "every recording"} within ${STOP_RECORDINGS_WAIT_MS / 1000} seconds; the client stops without ${recordings.length === 1 ? "it" : "them"}.`);
         }
       } finally {
-        // Sessions' Chromes stay open for the next start like the default's,
-        // or close with it.
-        await sessions.closeSessions(!!options.closeBrowserOnExit && !restartForUpdate).catch(() => undefined);
+        const defaultChrome = sessions.defaultChrome;
+        const chromeConnected = !!defaultChrome?.connection.isConnected();
         const closeChrome = (!!options.closeBrowserOnExit && !restartForUpdate) || openedInVain();
-        const chromeConnected = defaultChrome.connection.isConnected();
-        if (defaultChrome.connection !== launch.browser) await defaultChrome.connection.close().catch(() => undefined);
+        // Sessions' Chromes stay open for the next start like the default's,
+        // or close with it. One that opened when it was needed is among them.
+        await sessions.closeSessions(!!options.closeBrowserOnExit && !restartForUpdate).catch(() => undefined);
+        if (!whenNeeded && launch && defaultChrome && defaultChrome.connection !== launch.browser) await defaultChrome.connection.close().catch(() => undefined);
         try {
           if (closeChrome) {
             closingChrome = true;
-            await launch.close();
+            await launch?.close();
             // After a Ctrl+C or a stop signal; a Chrome that quit by itself was already explained.
             if (userStopped && chromeConnected) log(everConnected ? "Disconnected and closed Chrome." : STOPPED_START);
-          } else await launch.detach();
+          } else await launch?.detach();
+          if (!chromeConnected && whenNeeded && !restartForUpdate) log("Disconnected.");
           if (!closeChrome && chromeConnected && !restartForUpdate)
             process.stdout.write(
               `${BROWSER_LOG} Disconnected. Chrome's tabs and windows are still open. Run ${BROWSER_COMMAND} start with the same options to reconnect.\n`,
@@ -1083,7 +1117,8 @@ export async function startPersonalBrowser(
   } catch (error) {
     // Startup/cleanup failures must also release the client lock and connection,
     // without destroying an already retained browser session.
-    await (openedInVain() ? launch.close() : launch.detach()).catch(() => undefined);
+    chrome.release();
+    await (openedInVain() ? launch?.close() : launch?.detach())?.catch(() => undefined);
     throw error;
   }
   if (shutdownRequested) {

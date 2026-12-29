@@ -21,7 +21,10 @@
  * A session's Chrome starts in the background when a tab is first opened in
  * it, stops after BROWSER_SESSION_IDLE_STOP_MS without tabs, and starts again,
  * still signed in, when a tab is next opened. Ending a session closes its
- * Chrome and only then deletes its directory.
+ * Chrome and only then deletes its directory. The default session's Chrome
+ * opens at the client's start and the client stops when it quits, unless the
+ * client was told to open it when it is needed (`OpenedWhenNeeded`): then it
+ * comes and goes like the others'.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -33,7 +36,9 @@ import { BrowserTabState } from "./browser-tab-state";
 import { BrowserDispatchRefusal } from "./browser-refusal";
 import { BrowserFailure } from "./browser-failure";
 import { BrowserActionTimeout, fencedBrowserObject, outsideBrowserActions } from "./browser-action-deadline";
-import { assertChromeProfileAvailable, connectRetainedChrome, prepareStableChrome, runningChromeRecord, type StableChromeSession } from "./chrome-launcher";
+import { assertChromeProfileAvailable, connectRetainedChrome, prepareStableChrome, runningChromeRecord, type PreparedStableChrome, type StableChromeSession } from "./chrome-launcher";
+import { markInDock } from "./dock-icon";
+import { sessionLook } from "./window-theme";
 import { ChromeInstallWatch, type ReplacedChrome } from "./chrome-install";
 import { readChromeSession, writePrivateJson } from "./chrome-session-state";
 import { diagnosticText } from "./diagnostic-redaction";
@@ -71,9 +76,13 @@ const EXIT_NOTICE_MS = 500;
  * terminal hears of it: a Chrome that quits closes its DevTools endpoint
  * before its process ends, and then its exit is what the terminal says. */
 const QUIT_NOTICE_MS = 3_000;
-/** Window colors that tell sessions' Chromes apart, as `#rrggbb`. The default
- * session keeps Chrome's own theme. */
-const SESSION_COLORS = ["#9334e6", "#188038", "#e37400", "#e52592", "#007b83", "#d93025", "#795548", "#1a73e8"];
+/** After a Chrome's first download, when its icon in the Dock gets the mark
+ * again: once Chrome drew its own there, and once more for a Mac that was busy. */
+const MARK_AFTER_DOWNLOAD_MS = [2_000, 15_000];
+/** Window colors that tell sessions' Chromes apart, as `#rrggbb`
+ * (window-theme.ts). The purple comes last: it is the closest to the default
+ * session's dark violet. */
+const SESSION_COLORS = ["#188038", "#e37400", "#e52592", "#007b83", "#d93025", "#795548", "#1a73e8", "#9334e6"];
 
 const SessionEntry = z
   .object({
@@ -117,6 +126,19 @@ export type BrowserSessionView = {
 
 /** Where one Chrome keeps its session record and tab state. */
 export type ChromePaths = { record: string; tabs: string };
+
+/** The default session's Chrome when it opens once it is needed, rather than
+ * at the client's start. */
+export type OpenedWhenNeeded = {
+  paths: ChromePaths;
+  /** The start that is prepared: Chrome can run here, and its profile is this
+   * client's. None while its Chrome runs. */
+  prepared?: PreparedStableChrome;
+  /** Prepares the next start, once that Chrome quit. */
+  prepare: () => PreparedStableChrome;
+  /** Hears of a Chrome it opened. */
+  opened: (launch: StableChromeSession) => void;
+};
 
 /** What every session's Chrome shares with the others. */
 export type SessionResources = {
@@ -193,6 +215,8 @@ export class SessionChrome {
   /** Whether this Chrome can still start processes. */
   readonly install: ChromeInstallWatch;
   private recovering?: Promise<void>;
+  /** It downloaded something since this client connected to it. */
+  private downloaded = false;
 
   constructor(
     readonly id: string,
@@ -201,10 +225,15 @@ export class SessionChrome {
     private readonly shared: SessionResources,
     /** The session's name, for messages. */
     readonly name: string,
+    /** Opens in the background and comes and goes: a session's, and the
+     * default's when it opens once it is needed. Otherwise the client stops
+     * when this Chrome quits. */
+    private readonly inBackground: boolean = id !== DEFAULT_BROWSER_SESSION,
   ) {
     this.connection = launch.browser;
     this.install = new ChromeInstallWatch(launch.chromePath, launch.chromeVersion, (replaced) => this.installChanged(replaced));
     this.runtime = this.makeRuntime(launch.context);
+    this.mark();
     launch.listen(this.connectionListener());
     void launch.exited.then(() => {
       this.quit = true;
@@ -232,6 +261,23 @@ export class SessionChrome {
     else lost();
   }
 
+  /** Puts the mark on this Chrome's icon in the Dock (dock-icon.ts). It stays
+   * for as long as Chrome runs, also without this client. */
+  private mark(): void {
+    void markInDock(this.connection, this.launch.chromePath).catch(() => undefined);
+  }
+
+  /** Chrome's first download puts Chrome's own icon back, with the download's
+   * progress; a mark that comes after it stays. */
+  private downloadStarted(): void {
+    if (this.downloaded) return;
+    this.downloaded = true;
+    for (const ms of MARK_AFTER_DOWNLOAD_MS)
+      setTimeout(() => {
+        if (!this.closing && this.connection.isConnected()) this.mark();
+      }, ms).unref();
+  }
+
   /** How the terminal names this session's Chrome after a lost connection. */
   private lostConnection(): string {
     return this.id === DEFAULT_BROWSER_SESSION
@@ -247,10 +293,11 @@ export class SessionChrome {
       this.shared.uploads,
       this.shared.wakeEvents,
       this.shared.profiler,
-      // Only the default session's Chrome opens its first window in front, as before sessions.
+      // Only a default session's Chrome that opens at the client's start opens its first window in front.
       {
         tabStatePath: this.paths.tabs,
-        backgroundWindows: this.id !== DEFAULT_BROWSER_SESSION,
+        backgroundWindows: this.inBackground,
+        downloadStarted: () => this.downloadStarted(),
         chromeRestart: () => this.restartRequired(),
         passkeyDetection: this.shared.passkeyDetection,
       },
@@ -289,7 +336,9 @@ export class SessionChrome {
     }
     const quit =
       this.id === DEFAULT_BROWSER_SESSION
-        ? "Quit this Chrome (r5d-browser stops with it), then run r5d-browser start again: Chrome reopens its tabs."
+        ? this.inBackground
+          ? "Quit this Chrome: it opens again on the new version, still signed in, when an agent next needs it; its tabs close."
+          : "Quit this Chrome (r5d-browser stops with it), then run r5d-browser start again: Chrome reopens its tabs."
         : `Quit that Chrome: bring one of its windows to the front with a tab link and press ⌘Q, or run kill ${this.launch.chromePid}. It starts again on the new version, still signed in, when a tab is next opened in the session; its tabs close.`;
     this.shared.log(
       `${this.subject()} was replaced on disk while it ran: ${installedSentence(replaced)}. It can no longer start pages, so browser actions in it that need one are refused until it restarts. ${quit}`,
@@ -313,7 +362,9 @@ export class SessionChrome {
           chrome,
           browserSession: { id: this.id, name: this.name },
           recovery: browserNamed(
-            "This Chrome must be quit and started again. Until then every browser action in it that needs a page is refused, so do not retry: tell the user that r5d-browser's Chrome must be restarted. They quit that Chrome (r5d-browser stops with it) and run r5d-browser start again; Chrome reopens its tabs with new tab IDs, so list tabs again afterwards. Listing, closing and bringing tabs to the front still work."),
+            this.inBackground
+              ? "This Chrome must be quit. Until then every browser action in it that needs a page is refused, so do not retry: tell the user that r5d-browser's Chrome must be quit. The next browser_open_tab opens it again on the new version, still signed in; its tabs are gone, so list tabs again afterwards. Listing, closing and bringing tabs to the front still work."
+              : "This Chrome must be quit and started again. Until then every browser action in it that needs a page is refused, so do not retry: tell the user that r5d-browser's Chrome must be restarted. They quit that Chrome (r5d-browser stops with it) and run r5d-browser start again; Chrome reopens its tabs with new tab IDs, so list tabs again afterwards. Listing, closing and bringing tabs to the front still work."),
         },
       };
     const session = `browser session "${this.name}"`;
@@ -376,6 +427,7 @@ export class SessionChrome {
       }
       this.connection = next;
       this.runtime = this.makeRuntime(context);
+      this.mark();
       this.available = true;
       this.watch(next);
       if (this.lost) {
@@ -425,8 +477,13 @@ export class SessionChrome {
   }
 }
 
+/** Stands in for the default session's Chrome while that isn't open: no page,
+ * and nothing it could tell. */
+const NO_CHROME = { pages: () => [], on: () => undefined, browser: () => null } as unknown as BrowserContext;
+
 /** The client's browser sessions: the default session's Chrome, which the
- * client launches at start, and the sessions' Chromes, started on demand. */
+ * client launches at start or once it is needed, and the sessions' Chromes,
+ * started on demand. */
 export class BrowserSessions {
   private registry: Registry;
   private readonly running = new Map<string, SessionChrome>();
@@ -434,15 +491,39 @@ export class BrowserSessions {
   private readonly starting = new Map<string, Promise<SessionChrome>>();
   private usageWrittenAt = 0;
   private usageChanged = false;
+  private filesOnly?: BrowserRuntime;
 
   constructor(
     /** `launchedByUpdater`: the update launcher started this client, so its
      * start may be an update's restart (personal-main.ts). */
     private readonly options: SessionResources & { chromePath?: string; launchedByUpdater?: boolean },
-    readonly defaultChrome: SessionChrome,
+    /** The default session's Chrome that runs at the client's start: always,
+     * unless it opens once it is needed; then only one that the last run left
+     * open. */
+    defaultChrome: SessionChrome | undefined,
+    private readonly whenNeeded?: OpenedWhenNeeded,
   ) {
     this.registry = readRegistry(this.registryPath());
+    if (!defaultChrome) return;
     this.running.set(DEFAULT_BROWSER_SESSION, defaultChrome);
+    if (whenNeeded) void defaultChrome.launch.exited.then(() => this.exited(defaultChrome));
+  }
+
+  /** The default session's Chrome, while it is open. */
+  get defaultChrome(): SessionChrome | undefined {
+    return this.running.get(DEFAULT_BROWSER_SESSION);
+  }
+
+  /** What acts for the default session: its Chrome, or without one its files
+   * alone. Such a runtime has no tab, so it lists, copies and deletes
+   * downloads, and refuses an action on a tab as one on a tab that is gone. */
+  private forDefault(): { id: string; execute: SessionChrome["execute"] } {
+    if (this.defaultChrome) return this.defaultChrome;
+    this.filesOnly ??= new BrowserRuntime(NO_CHROME, this.options.downloads, this.options.uploads, this.options.wakeEvents, this.options.profiler, {
+      tabStatePath: path.join(this.options.root, "no-chrome.tabs.json"),
+    });
+    const runtime = this.filesOnly;
+    return { id: DEFAULT_BROWSER_SESSION, execute: (action, input, execution) => runtime.execute(action, input, execution) };
   }
 
   private registryPath() {
@@ -567,7 +648,7 @@ export class BrowserSessions {
       case "get_download":
       case "delete_download":
         // One downloads folder for every session.
-        return await this.defaultChrome.execute(action, input, execution);
+        return await this.forDefault().execute(action, input, execution);
       case "open_tab": {
         const session = this.resolve(input.session);
         const { session: _session, ...tabInput } = input;
@@ -576,7 +657,7 @@ export class BrowserSessions {
         return labelled(session, await chrome.execute(action, tabInput, execution));
       }
       default: {
-        const chrome = typeof input.tabId === "string" ? await this.chromeOfTab(input.tabId) : this.defaultChrome;
+        const chrome = typeof input.tabId === "string" ? await this.chromeOfTab(input.tabId) : this.forDefault();
         this.used(chrome.id, execution);
         return labelled(this.label(chrome.id), await chrome.execute(action, input, execution));
       }
@@ -609,7 +690,7 @@ export class BrowserSessions {
   /** The running session whose Chrome has this tab. A tab of an ended session
    * is refused as ended; one no session knows goes to the default session,
    * whose runtime refuses it as before sessions. */
-  private async chromeOfTab(tabId: string): Promise<SessionChrome> {
+  private async chromeOfTab(tabId: string): Promise<{ id: string; execute: SessionChrome["execute"] }> {
     for (let waited = false; ; waited = true) {
       for (const chrome of this.running.values()) if (!chrome.closing && chrome.runtime.knowsTab(tabId)) return chrome;
       const ended = this.registry.ended.find((session) => session.tabIds.includes(tabId));
@@ -619,7 +700,7 @@ export class BrowserSessions {
           `Tab ${tabId} was in browser session "${ended.name}", which was ended at ${ended.endedAt}: its Chrome was closed and its sign-ins and site data deleted, so the tab is gone. The action was not sent.`,
           { tabId, browserSession: { id: ended.id, name: ended.name } },
         );
-      if (waited || !this.starting.size) return this.defaultChrome;
+      if (waited || !this.starting.size) return this.forDefault();
       // A session reconnecting after a restart knows its tabs once connected.
       await settleWithin(Promise.allSettled([...this.starting.values()]), RECONNECTING_WAIT_MS);
     }
@@ -681,18 +762,57 @@ export class BrowserSessions {
    * such a Chrome is reconnected as before: an action never brings a window to
    * the front. */
   private async ensureRunning(session: { id: string; entry?: SessionEntry }, restartLeftover = false): Promise<SessionChrome> {
-    if (session.id === DEFAULT_BROWSER_SESSION || !session.entry) return this.defaultChrome;
-    const running = this.running.get(session.id);
-    if (running && !running.closing) return running;
-    let starting = this.starting.get(session.id);
+    const { id, entry } = session;
+    const running = this.running.get(id);
+    // A default session's Chrome that opened at the client's start: when it quits, the client stops.
+    if (running && (!running.closing || (!entry && !this.whenNeeded))) return running;
+    let starting = this.starting.get(id);
     if (!starting) {
-      const entry = session.entry;
       // Outside the action's deadline: a start that outlives one action
       // still completes, and later actions use it.
-      starting = outsideBrowserActions(() => this.start(entry, restartLeftover)).finally(() => this.starting.delete(entry.id));
-      this.starting.set(entry.id, starting);
+      starting = outsideBrowserActions(() => (entry ? this.start(entry, restartLeftover) : this.startDefault())).finally(() => this.starting.delete(id));
+      this.starting.set(id, starting);
     }
     return await starting;
+  }
+
+  /** Opens the default session's Chrome, in the background, once an agent
+   * opens a tab in it. */
+  private async startDefault(): Promise<SessionChrome> {
+    const { whenNeeded } = this;
+    if (!whenNeeded) throw new BrowserFailure("browser_session_start_failed", "Chrome is not open, and the browser client is stopping.");
+    let launch: StableChromeSession;
+    try {
+      const prepared = whenNeeded.prepared ?? whenNeeded.prepare();
+      whenNeeded.prepared = undefined;
+      launch = await prepared.launch();
+    } catch (error) {
+      this.prepareDefault();
+      throw new BrowserFailure("browser_session_start_failed", `Could not open Chrome: ${message(error)}`);
+    }
+    if (this.options.stopping()) {
+      await launch.detach().catch(() => undefined);
+      throw new BrowserFailure("browser_session_start_failed", "The browser client is stopping; Chrome was not opened.");
+    }
+    // It started afresh, without the tabs of its last run: their IDs are gone.
+    if (!launch.resumed) fs.rmSync(whenNeeded.paths.tabs, { force: true });
+    const chrome = new SessionChrome(DEFAULT_BROWSER_SESSION, launch, whenNeeded.paths, this.options, DEFAULT_BROWSER_SESSION, true);
+    this.running.set(DEFAULT_BROWSER_SESSION, chrome);
+    void launch.exited.then(() => this.exited(chrome));
+    whenNeeded.opened(launch);
+    return chrome;
+  }
+
+  /** Prepares the default session's next start, which holds its profile for
+   * this client meanwhile. When it can't, the start itself says why. */
+  private prepareDefault(): void {
+    const { whenNeeded } = this;
+    if (!whenNeeded || whenNeeded.prepared || this.options.stopping()) return;
+    try {
+      whenNeeded.prepared = whenNeeded.prepare();
+    } catch {
+      // Chrome was removed, or its profile is open elsewhere: the next start looks again.
+    }
   }
 
   /** Starts the session's Chrome in the background, or reconnects to the one
@@ -712,6 +832,7 @@ export class BrowserSessions {
         sessionPath: paths.record,
         logPath: paths.log,
         background: true,
+        theme: { look: sessionLook(entry.color), directory: paths.theme },
         restartLeftover,
         launchedByUpdater: this.options.launchedByUpdater,
         onNotice: (notice) => this.options.log(`Browser session "${entry.name}": ${notice}`),
@@ -746,7 +867,8 @@ export class BrowserSessions {
   }
 
   /** Its Chrome quit by itself, for example the user quit it: the session
-   * stays, and its Chrome starts again when a tab is opened in it. */
+   * stays, and its Chrome starts again when a tab is opened in it. So does the
+   * default session, when its Chrome opens once it is needed. */
   private async exited(chrome: SessionChrome): Promise<void> {
     if (chrome.closing || this.running.get(chrome.id) !== chrome) return;
     this.running.delete(chrome.id);
@@ -754,6 +876,11 @@ export class BrowserSessions {
     await chrome.disconnect();
     // Removes its Chrome session record and releases its run lock.
     await chrome.launch.close().catch(() => undefined);
+    if (chrome.id === DEFAULT_BROWSER_SESSION) {
+      this.prepareDefault();
+      this.options.log("Chrome quit. It opens again, still signed in, when an agent opens a tab.");
+      return;
+    }
     const entry = this.registry.sessions.find((session) => session.id === chrome.id);
     if (entry) this.options.log(`Browser session "${entry.name}": its Chrome quit. It starts again, still signed in, when a tab is opened in it.`);
   }
@@ -766,27 +893,33 @@ export class BrowserSessions {
     chrome.release();
     await chrome.disconnect();
     await chrome.launch.close();
+    if (chrome.id === DEFAULT_BROWSER_SESSION) this.prepareDefault();
   }
 
-  /** Stops the Chrome of each session that has had no tabs for
-   * BROWSER_SESSION_IDLE_STOP_MS. Called between actions, after a listing. */
+  /** Stops the Chrome of each session that has had no tabs, and downloaded
+   * nothing, for BROWSER_SESSION_IDLE_STOP_MS: the default's only when it opens
+   * once it is needed. Called between actions, after a listing. */
   async stopIdle(now = Date.now()): Promise<void> {
     for (const chrome of [...this.running.values()]) {
-      if (chrome.id === DEFAULT_BROWSER_SESSION || chrome.closing) continue;
-      if (chrome.tabs.length || !chrome.available || chrome.runtime.hasPendingInteraction()) {
+      if ((chrome.id === DEFAULT_BROWSER_SESSION && !this.whenNeeded) || chrome.closing) continue;
+      if (chrome.tabs.length || !chrome.available || chrome.runtime.hasPendingInteraction() || chrome.runtime.downloadsInProgress) {
         chrome.emptySince = undefined;
         continue;
       }
       chrome.emptySince ??= now;
       if (now - chrome.emptySince < BROWSER_SESSION_IDLE_STOP_MS) continue;
-      const { name } = this.label(chrome.id);
+      const { id, name } = this.label(chrome.id);
+      const minutes = BROWSER_SESSION_IDLE_STOP_MS / 60_000;
       try {
         await this.stop(chrome);
         this.options.log(
-          `Browser session "${name}": stopped its Chrome after ${BROWSER_SESSION_IDLE_STOP_MS / 60_000} minutes without tabs. It starts again, still signed in, when a tab is opened in it.`,
+          id === DEFAULT_BROWSER_SESSION
+            ? `Closed Chrome after ${minutes} minutes without tabs. It opens again, still signed in, when an agent opens a tab.`
+            : `Browser session "${name}": stopped its Chrome after ${minutes} minutes without tabs. It starts again, still signed in, when a tab is opened in it.`,
         );
       } catch (error) {
-        this.options.log(`Browser session "${name}": its Chrome did not quit when it was stopped for being idle (${message(error)}).`);
+        const subject = id === DEFAULT_BROWSER_SESSION ? "Chrome" : `Browser session "${name}": its Chrome`;
+        this.options.log(`${subject} did not quit when it was stopped for being idle (${message(error)}).`);
       }
     }
   }
@@ -884,6 +1017,7 @@ export class BrowserSessions {
 
   closeUploads(): void {
     for (const chrome of this.running.values()) chrome.runtime.closeUploads();
+    this.filesOnly?.closeUploads();
   }
 
   /** Downloads in progress in every running session's Chrome, which a stop waits for (drainDownloads). */
@@ -898,13 +1032,15 @@ export class BrowserSessions {
   }
 
   /** The client stops: sessions' Chromes stay open for the next start, or
-   * close with --close-browser-on-exit. The default session's is the caller's. */
+   * close with --close-browser-on-exit. So does the default session's when it
+   * opens once it is needed; otherwise it is the caller's. */
   async closeSessions(closeChrome: boolean): Promise<void> {
     await settleWithin(Promise.allSettled([...this.starting.values()]), 5_000);
     this.flush();
+    this.whenNeeded?.prepared?.release();
     await Promise.all(
       [...this.running.values()]
-        .filter((chrome) => chrome.id !== DEFAULT_BROWSER_SESSION)
+        .filter((chrome) => chrome.id !== DEFAULT_BROWSER_SESSION || !!this.whenNeeded)
         .map(async (chrome) => {
           this.running.delete(chrome.id);
           chrome.release();
@@ -947,12 +1083,13 @@ function sessionPaths(root: string, id: string) {
     record: path.join(directory, "chrome-session.json"),
     log: path.join(directory, "chrome.log"),
     tabs: path.join(directory, "tabs.json"),
+    theme: path.join(directory, "theme"),
   };
 }
 
-/** A new session's directory and its Chrome profile, labelled before Chrome
- * first starts: the profile's name, and a window color that tells this
- * session's Chrome apart from the others'. */
+/** A new session's directory and its Chrome profile, named after the session
+ * before Chrome first starts. Its color, which tells its windows apart from
+ * the others', comes with each start (window-theme.ts). */
 function createSessionDirectory(root: string, entry: SessionEntry): void {
   const parent = sessionsDirectory(root);
   fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
@@ -961,10 +1098,8 @@ function createSessionDirectory(root: string, entry: SessionEntry): void {
   fs.mkdirSync(directory, { mode: 0o700 });
   const profile = path.join(directory, "chrome-profile");
   fs.mkdirSync(path.join(profile, "Default"), { recursive: true, mode: 0o700 });
-  // Chrome keeps the color as an ARGB SkColor, a signed 32-bit integer in JSON.
-  const color = (0xff000000 | Number.parseInt(entry.color.slice(1), 16)) | 0;
   const seed = (filename: string, value: unknown) => fs.writeFileSync(filename, JSON.stringify(value), { mode: 0o600, flag: "wx" });
-  seed(path.join(profile, "Default", "Preferences"), { browser: { theme: { user_color: color, color_variant: 1 } }, profile: { name: entry.name } });
+  seed(path.join(profile, "Default", "Preferences"), { profile: { name: entry.name } });
   seed(path.join(profile, "Local State"), { profile: { info_cache: { Default: { name: entry.name, is_using_default_name: false } } } });
 }
 

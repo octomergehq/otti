@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -96,6 +97,20 @@ function installedVersion(versions: string): string | null {
     // No Current link: the newest version present.
   }
   return versionEntries(versions).sort(compareVersions).at(-1) ?? null;
+}
+
+/** The version of the Chrome installed at this path, read without opening
+ * it; null when it cannot be told. macOS and Windows keep each version in a
+ * directory it names; on Linux Chrome's command prints it. */
+export function installedChromeVersion(chromePath: string, platform: NodeJS.Platform = process.platform): string | null {
+  if (platform === "darwin") {
+    const app = chromeAppPath(chromePath);
+    const versions = app && versionsDirectory(app);
+    return versions ? installedVersion(versions) : null;
+  }
+  if (platform === "win32") return versionEntries(path.dirname(chromePath)).sort(compareVersions).at(-1) ?? null;
+  const printed = spawnSync(chromePath, ["--version"], { encoding: "utf8", timeout: 5_000 }).stdout ?? "";
+  return /\b\d+(?:\.\d+){3}\b/.exec(printed)?.[0] ?? null;
 }
 
 /** Whether the Chrome running `runningVersion` from `chromePath` can still start processes. */

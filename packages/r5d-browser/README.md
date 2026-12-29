@@ -101,6 +101,7 @@ stay on the machine through server deployments and connection retries.
 | `--root <path>` | The base of the client's private state, `~/.local/share/otti-browser` by default. The client adds a subdirectory for the server beneath it and resolves symbolic links in the path, so macOS's `/tmp` works. It doesn't change Chrome's `HOME`. |
 | `--profile <path>` | The default session's Chrome profile, `chrome-profile` in the state directory by default. Your own Chrome's profile folder is refused. |
 | `--chrome-path <path>` | The Chrome executable, instead of the standard installation location. |
+| `--open-when-needed` | Open Chrome when an agent first opens a tab, in the background, instead of at the start ([When Chrome opens](#when-chrome-opens)). |
 | `--close-browser-on-exit` | Close Chrome, and the Chromes of isolated sessions, when you stop the client. An update's restart still leaves Chrome open. |
 | `--no-auto-update`, `--auto-update` | Turn automatic updates off, or back on. The choice is saved ([Updates](#updates)). |
 | `--no-keep-awake`, `--keep-awake` | Let the computer go to sleep by itself while agents work on it, or keep it awake again. The choice is the computer's ([Staying awake](#staying-awake)). |
@@ -112,6 +113,7 @@ stay on the machine through server deployments and connection retries.
 | `OTTI_BASE_URL` | The server, when neither `--base-url` nor a `--config` file names one. |
 | `OTTI_TOKEN`, `OTTI_API_KEY` | A credential, sent only to the server it was issued for: `OTTI_BASE_URL`'s, or `https://octomerge.dev` when that is unset. |
 | `OTTI_BROWSER_CHROME_PATH` | The Chrome executable, when `--chrome-path` isn't given. |
+| `OTTI_BROWSER_OPEN_WHEN_NEEDED` | `1` does what `--open-when-needed` does, for a program that starts the client: an earlier release ignores it and opens Chrome at the start. |
 | `OTTI_BROWSER_DIAGNOSTICS` | `1` writes connection diagnostics to stderr as `[otti-browser-diagnostic]` lines: counts, codes and categories, never requests, page data or error text. |
 | `DEBUG` | Playwright's debug logging. While it includes `pw:protocol`, `pw:*` or `*`, the client refuses secret fills, since that log would print the value. |
 | `DISPLAY`, `WAYLAND_DISPLAY` | On Linux, the display Chrome draws on; one of them is required. |
@@ -121,6 +123,25 @@ Exit codes: 0 after a clean stop; 1 for a failed start or stop and for usage err
 or the server refuses it, so that a service manager that restarts failed services leaves it stopped until someone signs
 in, and after a shutdown from its settings (Settings → Browser, Shut down or remove…), which stops it as Ctrl+C does
 and keeps it on your lists; 127 when the launcher finds no Bun.
+
+### When Chrome opens
+
+Chrome opens when the client starts, and the client stops when you quit that Chrome.
+
+With `--open-when-needed`, as the desktop app starts the client, there is no Chrome until an agent opens a tab. It then
+opens in the background, still signed in where it was, and closes after 10 minutes without tabs. It doesn't reopen the
+tabs of its last run. When you quit it, the client goes on, and the next tab opens it again. A Chrome that the last run
+left open is reconnected to at the start.
+
+### How to tell it from your own Chrome
+
+- Its windows are dark violet, with an octopus in the tab bar. Each isolated session's have a color of their own.
+- On a Mac, its icon in the Dock wears the octopus too. The app's name there is still Google Chrome.
+
+The windows' look is a Chrome theme that the client keeps in its state directory and loads into the profile over the
+DevTools protocol. The client gives it to a profile once, when Chrome next starts with it, and only while that profile
+has Chrome's own look. A theme you choose in Chrome stays, and so does Chrome's own when you go back to it. Where a
+company's policy blocks Chrome extensions, the windows have the color without the octopus.
 
 ### Staying awake
 
@@ -143,7 +164,8 @@ directory, state file or `--config` file that other users can access, and names 
   server; start with another `--root` to connect the machine as a new browser.
 - `chrome-profile/`, `run.lock`, `chrome-session.json`, `chrome.log`: the default session's Chrome profile, the lock
   that keeps a second client off the same state, the running Chrome (for reconnecting) and Chrome's own messages.
-- `sessions.json`, `sessions/<id>/`: isolated sessions, each with its own profile, lock and Chrome.
+- `theme/`: the look of its windows ([above](#how-to-tell-it-from-your-own-chrome)).
+- `sessions.json`, `sessions/<id>/`: isolated sessions, each with its own profile, lock, look and Chrome.
 - `downloads/`, `uploads/`: the downloads folder and the staging of uploads.
 - `ledger/`, `epoch.json`: the receipts of browser actions.
 - `cli-updates/`: the saved update choice and the releases that updates installed.
@@ -157,7 +179,7 @@ browser fails there and leaves no browser registration behind.
 **macOS.** Chrome is `/Applications/Google Chrome.app` or `~/Applications/Google Chrome.app`.
 
 - The client's Chrome is the same app as your own Chrome, so the Dock, Applications and Spotlight bring up whichever
-  Chrome runs. When the client starts Chrome while your own is closed, the terminal says so; `open -na "Google Chrome"`
+  Chrome runs. When the client opens Chrome while your own is closed, the terminal says so; `open -na "Google Chrome"`
   opens your own beside it.
 - A new Chrome must start its GPU process, where it draws pages and takes screenshots, within 30 seconds. macOS holds
   that process while it asks whether to open a Chrome downloaded from the Internet that nobody has opened yet, as one
@@ -252,11 +274,13 @@ running again; an action whose outcome is unknown is never replayed by itself.
 - **Profiles.** Every server gets its own state directory, so its own Chrome profile, and the sign-ins in that profile
   remain available whenever you reconnect.
 - **Flags.** Chrome starts with `--enable-features=WebMCPTesting`, so pages' WebMCP tools work without
-  `chrome://flags`, and with `--disable-features=PdfGetSaveDataInBlocks,DestroyProfileOnBrowserClose`: the PDF viewer's
+  `chrome://flags`, and with
+  `--disable-features=PdfGetSaveDataInBlocks,DestroyProfileOnBrowserClose,MacAppCodeSignClone`: the PDF viewer's
   Download button saves through Chrome's downloads, never through a save dialog, and on macOS closing Chrome's last
-  window doesn't unload its profile. If an earlier Chrome unloaded its profile with no windows left, `start` closes it
-  and launches a fresh Chrome on the same profile. A Chrome that an older client started keeps its flags until it
-  restarts.
+  window doesn't unload its profile. The last one keeps macOS from warning that your terminal, or the app that runs the
+  client, tried to change other apps (App Management): at each start, Chrome otherwise links its own program into a
+  temporary folder. If an earlier Chrome unloaded its profile with no windows left, `start` closes it and launches a
+  fresh Chrome on the same profile. A Chrome that an older client started keeps its flags until it restarts.
 - **Data-breach warnings.** Before Chrome starts, the client turns off the password manager's warning that a password
   appeared in a data breach (`profile.password_manager_leak_detection`) in the profiles it runs. That warning is a window
   of Chrome's own that holds every click and key for the tab, an agent's or a remote takeover's included, until someone
