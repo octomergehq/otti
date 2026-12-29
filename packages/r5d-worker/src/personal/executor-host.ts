@@ -3,14 +3,13 @@ import { createHash, randomBytes } from "node:crypto";
 import { promises as fs, readdirSync } from "node:fs";
 import { z } from "zod";
 import { RuntimeHello, RuntimeId, OwnershipFence, canonicalJson } from "@ricsam/r5d-api/runtime-protocol";
-import { AGENT_COMMAND_DIRECTORIES, type KeeperIdentity } from "@ricsam/r5d-api/client-identity";
+import type { KeeperIdentity } from "@ricsam/r5d-api/client-identity";
 import { CommandSlots, DEFAULT_COMMAND_SLOTS } from "@ricsam/r5d-api/worker-capacity";
 import { HostExecutorClient } from "../runtime/client";
 import { tokenHash } from "../runtime/executor";
 import { EXECUTOR_CAPABILITY, EXECUTOR_CAPACITY_CAPABILITY, EXECUTOR_PIPE_TERMINAL_CAPABILITY, EXECUTOR_RELEASE_CAPABILITY, EXECUTOR_STORE_RECOVERY_CAPABILITY, ExecutorError, PRODUCT_CREDENTIAL_ID, type AdapterGrant, type ExecutorCredential, type ExecutorStatus } from "../runtime/protocol";
 import { privateDirectory, readPrivateJson, removePatiently, renamePatiently } from "../runtime/storage";
 import { lacksRoom, storeProblem, storeProblemMessage, storeProblemReason, type StoreProblem } from "../runtime/store-problem";
-import { environmentName } from "../runtime/host-environment";
 import { createPrivateJson, othersMayChange } from "@ricsam/r5d-api/private-access";
 import { GitIdentity, ProjectGitAttribution } from "../runtime/workspace/git-identity";
 import { allStopped, KeeperStartError, openPersonalKeeper, type PersonalKeeper } from "./keeper";
@@ -27,6 +26,7 @@ import {
 } from "./keeper-generations";
 import { keeperSocketPath, prepareKeeperSocketDirectory } from "./keeper-socket";
 import { untrustedPackageFile } from "./cli-entrypoint";
+import type { AgentSearchPath } from "./search-path";
 import { StartCredentials } from "./start-credentials";
 import { WORKER_LOG } from "../log-prefix";
 
@@ -295,21 +295,6 @@ export function personalExecutorSocketPath(stateRoot: string): string {
   return keeperSocketPath(stateRoot);
 }
 
-/** The search path of agents' commands: r5d's own directory first, then
- * AGENT_COMMAND_DIRECTORIES (where the worker's tools are looked up too).
- * On Windows, r5d's directory, then the host's own `Path` (the
- * variable's spelling as the host has it): Windows' programs are found
- * nowhere else. */
-export function agentSearchPath(cliDirectory: string, environment: Record<string, string | undefined> = process.env): Record<string, string> {
-  if (process.platform === "win32") {
-    const env: Record<string, string> = {};
-    for (const [name, value] of Object.entries(environment)) if (typeof value === "string") env[name] = value;
-    const name = environmentName(env, "PATH", "win32") ?? "Path";
-    return { [name]: [cliDirectory, env[name]].filter(Boolean).join(";") };
-  }
-  return { PATH: [cliDirectory, ...AGENT_COMMAND_DIRECTORIES].join(":") };
-}
-
 /**
  * Where a personal keeper lets commands start: its principals' `cwdRoots`.
  * The keeper admits a command only in a directory under one of them, by real
@@ -351,6 +336,7 @@ export async function openPersonalExecutorHost(options: {
   grant: PersonalWorkerGrant;
   version?: string;
   cliEntrypoint?: string;
+  searchPath: AgentSearchPath;
   cwd?: string;
 }) {
   const grant = PersonalWorkerGrant.parse(options.grant), root = path.resolve(options.root);
@@ -373,17 +359,16 @@ export async function openPersonalExecutorHost(options: {
   const log = (line: string) => process.stderr.write(`${WORKER_LOG} ${line}\n`);
   let cliDirectory: string | undefined;
   /** The credential snapshots the server sends with each start, which the
-   * keeper hands to that command alone (`start-credentials.ts`). Its search
-   * path is r5d's own directory first (`agentSearchPath`): then
-   * AGENT_COMMAND_DIRECTORIES, where the worker's tools are looked up too, or
-   * on Windows the host's own Path. */
+   * keeper hands to that command alone (`start-credentials.ts`), with the
+   * search path of agents' commands: Octomerge's own folder first
+   * (`search-path.ts`). */
   const startCredentials = new StartCredentials({
     root,
     directory: credentialsRoot,
-    prepare(sent) {
+    check(sent) {
       if (sent.installationId !== grant.installationId || sent.userId !== grant.userId || !PRODUCT_CREDENTIAL_ID.test(sent.id)) throw new Error("Invalid personal credential scope");
-      return cliDirectory ? { ...sent, env: { ...sent.env, ...agentSearchPath(cliDirectory) } } : sent;
     },
+    environment: () => options.searchPath.environment(cliDirectory),
     log,
   });
   // Fields an older adopted keeper would refuse are sent only once its
@@ -1203,6 +1188,10 @@ export async function openPersonalExecutorHost(options: {
       renew,
       /** Runs a request with the credential snapshots it carries: the starts it makes get them. */
       withCredentials: <T>(sent: readonly ExecutorCredential[], task: () => Promise<T>) => startCredentials.during(sent, task),
+      /** The search path of a command that gets no credential snapshot, a
+       * restricted remote's: without Octomerge's own folder, whose `otti` has
+       * no sign-in there. */
+      searchPathEnvironment: () => options.searchPath.environment(),
       release,
     };
   } catch (error) {

@@ -12,6 +12,9 @@ import { LAUNCHER_VARIABLE_NAMES } from "@ricsam/r5d-api/client-launch";
  * inside checkouts, where the publication guard measured them and two workers
  * conflicted on them.
  *
+ * Agents' commands and terminals get another PATH over it: the one of the
+ * person's own terminal (`personal/search-path.ts`).
+ *
  * A worker npx started has the environment of the person who ran npx: its
  * launcher already removed what npm's exec added (`npm_*` and its PATH
  * prefix). The variables the worker's own launcher and updater pass to

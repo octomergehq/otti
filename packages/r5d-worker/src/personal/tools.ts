@@ -4,24 +4,23 @@
  * Settings, the onboarding and the account instructions it drafts say which
  * worker has what.
  *
- * "Found" means found where agents look: their commands get the PATH
- * `<r5d's own directory>:/usr/local/bin:/usr/bin:/bin` (executor-host.ts), not
- * the worker's own, so a tool only in `/opt/homebrew/bin`, `~/.bun/bin` or
- * `~/.orbstack/bin` is one agents can't run by name, and is not reported.
+ * "Found" means found where agents' commands look: on the search path of the
+ * person's own shell (search-path.ts), not on the worker's own.
  *
  * The check is cheap and bounded: each probe is a `--version` (or `docker
  * version`) of an absolute path, run in parallel, in a session of its own with
  * stdin closed, killed with its process group after TOOL_PROBE_TIMEOUT_MS, and
  * read up to PROBE_OUTPUT_BYTES. It runs in the background when the worker
- * starts and again after a reconnect, at most every TOOL_RECHECK_INTERVAL_MS;
- * nothing waits for it.
+ * starts, once that search path is known, and again after a reconnect, at most
+ * every TOOL_RECHECK_INTERVAL_MS; nothing waits for it.
  */
 import path from "node:path";
 import os from "node:os";
 import { spawn, type ChildProcess } from "node:child_process";
-import { AGENT_COMMAND_DIRECTORIES, type WorkerTools } from "@ricsam/r5d-api/client-identity";
+import type { WorkerTools } from "@ricsam/r5d-api/client-identity";
 import { hostEnvironment } from "../runtime/host-environment";
 import { executableFile, findGitBash, findWindowsProgram } from "../runtime/shell-command";
+import { searchDirectories, type AgentSearchPath } from "./search-path";
 
 /** How long one probe may take: a tool that answers later counts as not
  * found, and Docker as not responding. */
@@ -123,12 +122,12 @@ export function runToolProbe(file: string, args: readonly string[], options: { e
 }
 
 /** The program agents' commands run as `name`: the first executable file of
- * that name in AGENT_COMMAND_DIRECTORIES; null when there is none. On
- * Windows (a native remote), the first on the host's Path by PATHEXT
+ * that name on `env`'s PATH (`agentProbeEnvironment`); null when there is
+ * none. On Windows (a native remote), the first on the host's Path by PATHEXT
  * (`findWindowsProgram`), where agents' commands look too; for git, Git for
  * Windows' own beside Git Bash's, which puts it on the search path of every
  * command it runs. */
-export function agentCommand(name: string, executable: (file: string) => boolean = executableFile, env: Record<string, string> = hostEnvironment()): string | null {
+export function agentCommand(name: string, env: Record<string, string>, executable: (file: string) => boolean = executableFile): string | null {
   if (process.platform === "win32") {
     const found = findWindowsProgram(name, env, executable);
     if (found) return found;
@@ -137,7 +136,7 @@ export function agentCommand(name: string, executable: (file: string) => boolean
     const git = bash ? path.win32.join(path.win32.dirname(bash), "git.exe") : null;
     return git && executable(git) ? git : null;
   }
-  for (const directory of AGENT_COMMAND_DIRECTORIES) {
+  for (const directory of searchDirectories(env.PATH ?? "")) {
     const file = path.join(directory, name);
     if (executable(file)) return file;
   }
@@ -157,9 +156,9 @@ export function toolVersion(output: string): string | null {
 /** The environment of an agent's command, as far as finding and running a
  * tool goes: the worker's own (HOME, DOCKER_HOST, DOCKER_CONTEXT…) with the
  * agents' PATH; on Windows the host's own Path, which agents' commands keep. */
-export function agentProbeEnvironment(): Record<string, string> {
+export function agentProbeEnvironment(directories: readonly string[]): Record<string, string> {
   if (process.platform === "win32") return hostEnvironment();
-  return { ...hostEnvironment(), PATH: AGENT_COMMAND_DIRECTORIES.join(":") };
+  return { ...hostEnvironment(), PATH: directories.join(":") };
 }
 
 type ProbeOptions = { env: Record<string, string>; timeoutMs?: number; signal?: AbortSignal };
@@ -177,7 +176,7 @@ async function macGitStubWithoutTools(file: string, options: ProbeOptions): Prom
 /** The version of the `name` agents run; null when there is none, or it did
  * not print a version in time. */
 export async function probeToolVersion(name: "git" | "node" | "bun", options: ProbeOptions): Promise<string | null> {
-  const file = agentCommand(name, executableFile, options.env);
+  const file = agentCommand(name, options.env);
   if (!file || (name === "git" && (await macGitStubWithoutTools(file, options)))) return null;
   const result = await runToolProbe(file, ["--version"], options);
   return result.code === 0 ? toolVersion(result.stdout) : null;
@@ -213,7 +212,7 @@ export function dockerErrorLine(output: string): string | null {
 /** Whether Docker works for this user as agents' commands would run it:
  * `docker version` answers with the engine's version, or why it did not. */
 export async function probeDocker(options: ProbeOptions): Promise<DockerTool> {
-  const file = agentCommand("docker", executableFile, options.env);
+  const file = agentCommand("docker", options.env);
   if (!file) return { state: "missing", version: null, reason: null, detail: null };
   const timeoutMs = options.timeoutMs ?? TOOL_PROBE_TIMEOUT_MS;
   const result = await runToolProbe(file, ["version", "--format", "{{.Server.Version}}"], options);
@@ -226,8 +225,9 @@ export async function probeDocker(options: ProbeOptions): Promise<DockerTool> {
 }
 
 /** One check of every tool, in parallel; null when `signal` aborted it. */
-export async function detectWorkerTools(options: { signal?: AbortSignal; timeoutMs?: number; env?: Record<string, string> } = {}): Promise<WorkerTools | null> {
-  const probe: ProbeOptions = { env: options.env ?? agentProbeEnvironment(), timeoutMs: options.timeoutMs, signal: options.signal };
+export async function detectWorkerTools(searchPath: AgentSearchPath, options: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<WorkerTools | null> {
+  const { directories, report } = await searchPath.settled;
+  const probe: ProbeOptions = { env: agentProbeEnvironment(directories), timeoutMs: options.timeoutMs, signal: options.signal };
   const [git, node, bun, docker] = await Promise.all([
     probeToolVersion("git", probe),
     probeToolVersion("node", probe),
@@ -235,7 +235,7 @@ export async function detectWorkerTools(options: { signal?: AbortSignal; timeout
     probeDocker(probe),
   ]);
   if (options.signal?.aborted) return null;
-  return { git, node, bun, docker, checkedAt: new Date().toISOString() };
+  return { git, node, bun, docker, ...(report ? { searchPath: report } : {}), checkedAt: new Date().toISOString() };
 }
 
 /** The worker's latest check, started at once. `current()` is undefined until
@@ -243,14 +243,14 @@ export async function detectWorkerTools(options: { signal?: AbortSignal; timeout
  * (after a reconnect) checks again unless a check started within
  * TOOL_RECHECK_INTERVAL_MS; a check never runs twice at once, and `signal`
  * (the worker's stop) ends the one running. */
-export function startWorkerToolsCheck(signal?: AbortSignal, detect: typeof detectWorkerTools = detectWorkerTools) {
+export function startWorkerToolsCheck(searchPath: AgentSearchPath, signal?: AbortSignal) {
   let current: WorkerTools | undefined;
   let running: Promise<void> | undefined;
   let startedAt = 0;
   const check = () => {
     if (running || signal?.aborted) return;
     startedAt = Date.now();
-    running = detect({ signal })
+    running = detectWorkerTools(searchPath, { signal })
       .then((tools) => {
         if (tools) current = tools;
       })

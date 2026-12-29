@@ -269,12 +269,33 @@ opt-in that replaces it. A worker run from source keeps updates off unless start
 The worker reports its tools: the version of the `git`, `node` and `bun` that agents' commands run, and whether
 `docker version` answers for its user (with the engine's version, or why not: no permission on the socket, no daemon
 running, no answer within 5 s, another error), so Settings → Workers, the onboarding and the account instructions it
-drafts say which worker has what. They are looked up where agents look, in `/usr/local/bin`, `/usr/bin` and `/bin`
-after the worker's own directory (the `PATH` agents' commands get), not on the worker's own `PATH`. Agents' commands
-run `<shell> -c`, and `zsh -c` also reads `/etc/zshenv` and `~/.zshenv`, which can add to that `PATH`; the check
-reads no startup file, so on a zsh worker a tool found only that way shows as not found. The check runs in the
-background when the worker starts and again after a reconnect (at most every 5 minutes), each probe in its own
-process group, killed after 5 s ([`src/personal/tools.ts`](src/personal/tools.ts)).
+drafts say which worker has what. The check runs in the background when the worker starts and again after a reconnect
+(at most every 5 minutes), each probe in its own process group, killed after 5 s
+([`src/personal/tools.ts`](src/personal/tools.ts)).
+
+## Where agents find programs
+
+Agents' commands and terminals look for programs where your own terminal does, after the worker's own folder with
+`otti`: what Homebrew, Bun, nvm or your own startup files add to your `PATH`, agents find too. The worker asks your
+login shell (`$SHELL`, or the one your account is set up with: zsh, bash, fish and others) once, when it starts: it
+runs the shell as a new terminal window does, with its startup files, and reads the `PATH` it ends up with. A change
+to these files counts from the worker's next start.
+
+- The worker starts and connects without waiting for your shell. A command that starts within the worker's first 5
+  seconds waits for the answer that long at most, and a shell that takes longer than a minute, ends early or prints
+  more than 16 MB is given up on.
+- Only the `PATH` is taken over. Your startup files' other variables stay with the shell, and what they print is
+  neither kept nor logged.
+- After your shell's folders come those of the worker's own `PATH` that it lacks, such as a container's or a service's.
+  Relative entries, such as `./node_modules/.bin`, are left out.
+- Until your shell answers, or when it doesn't, agents look where it said at an earlier start of the worker. The first
+  time they look in the folders of the worker's own `PATH` and those the usual installers use (`/opt/homebrew/bin`,
+  `~/.bun/bin`, `~/.local/bin`, `/usr/sbin` and others). The worker's log and Settings → Workers say when your shell gave
+  no answer.
+- `zsh` reads `/etc/zshenv` and `~/.zshenv` for each command, agents' included, so these can change the `PATH` again.
+- On Windows agents' commands have the `Path` the remote started with.
+
+The code is in [`src/personal/search-path.ts`](src/personal/search-path.ts).
 
 ## The screen of a macOS VM
 

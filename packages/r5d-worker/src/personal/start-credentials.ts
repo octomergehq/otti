@@ -75,17 +75,24 @@ export class StartCredentials {
       root: string;
       /** Where an older keeper reads the snapshots. */
       directory: string;
-      /** A snapshot as the worker's commands get it, with its own search path; throws for one that isn't this worker's. */
-      prepare: (sent: ExecutorCredential) => ExecutorCredential;
+      /** Throws for a snapshot that isn't this worker's. */
+      check: (sent: ExecutorCredential) => void;
+      /** What every command gets besides, from this worker: its search path. */
+      environment: () => Promise<Record<string, string>>;
       log: (line: string) => void;
     },
   ) {}
 
   /** Runs `task` with the snapshots its request carries: the starts it makes find them (`send`). */
   async during<T>(sent: readonly ExecutorCredential[], task: () => Promise<T>): Promise<T> {
+    sent.forEach(this.options.check);
+    // Right after the worker's start this may take a moment. It is waited for
+    // here, before the start is recorded: until its keeper has it, a list
+    // would show a command that nobody knows.
+    if (sent.length) await this.options.environment();
     const keys: string[] = [];
     try {
-      for (const credential of sent.map(this.options.prepare)) {
+      for (const credential of sent) {
         const key = referenceKey(credential), held = this.held.get(key);
         // A generation is a digest of its content: whoever names it means the same.
         if (held && canonicalJson(held.credential) !== canonicalJson(credential)) throw new Error("Another request holds a different credential snapshot under this generation");
@@ -104,11 +111,13 @@ export class StartCredentials {
 
   /** Hands a start to a keeper, with the snapshots it references. */
   async send(client: HostExecutorClient, operation: OperationEnvelope): Promise<RunReceipt> {
-    const credentials = ShellPayload.parse(operation.payload).credentials.map((reference) => {
+    const sent = ShellPayload.parse(operation.payload).credentials.map((reference) => {
       const held = this.held.get(referenceKey(reference));
       if (!held) throw new Error("The start's credential snapshot is not at hand");
       return held.credential;
     });
+    const environment = sent.length ? await this.options.environment() : {};
+    const credentials = sent.map((credential) => ({ ...credential, env: { ...credential.env, ...environment } }));
     if (!credentials.length || client.takesStartCredentials) return client.start(operation, credentials);
     return this.sendStaged(client, operation, credentials);
   }

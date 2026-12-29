@@ -28,6 +28,7 @@ import { definiteControlRefusal, definiteReleaseRefusal, fileToolWriteRefusal, u
 import { RESERVED_ARTIFACT_ENV } from "../runtime/workspace/artifacts";
 import { isPortablePath, PORTABLE_ROOT, portablePath, refuseRetiredPortableRoot } from "../runtime/workspace/portable-paths";
 import { commandLimitMessage, keeperRefusalMessage, openPersonalExecutorHost, PersonalWorkerGrant, startDirectoryRefusalMessage, TERMINAL_LANE, terminalLimitMessage, terminalOpenPayload } from "./executor-host";
+import type { AgentSearchPath } from "./search-path";
 import { resolveWorkerShell } from "./shell";
 import { PersonalRemoteRequest, WORKER_WITHOUT_WORKSPACE } from "./remote-protocol";
 import { WORKER_COMMAND } from "../log-prefix";
@@ -99,6 +100,7 @@ export async function openPersonalRemoteRuntime(options: {
   cliEntrypoint?: string;
   version?: string;
   shell?: WorkerShell;
+  searchPath: AgentSearchPath;
 }) {
   const grant = PersonalWorkerGrant.parse(options.grant),
     root = path.resolve(options.root),
@@ -147,7 +149,7 @@ export async function openPersonalRemoteRuntime(options: {
   };
   let host: Awaited<ReturnType<typeof openPersonalExecutorHost>>;
   try {
-    host = await openPersonalExecutorHost({ root, grant, version: options.version, cliEntrypoint: options.cliEntrypoint, cwd });
+    host = await openPersonalExecutorHost({ root, grant, version: options.version, cliEntrypoint: options.cliEntrypoint, searchPath: options.searchPath, cwd });
   } catch (error) {
     await releaseLock();
     throw error;
@@ -290,14 +292,15 @@ export async function openPersonalRemoteRuntime(options: {
       }
     }
   }
-  function shellPayload(sessionId: string, credentials: Array<{ id: string; generation: number }>, input: { argv: string[]; env?: Record<string, string>; interactive?: boolean; pty?: { cols: number; rows: number }; lane?: unknown; timeoutMs?: unknown; terminal?: true }) {
+  async function shellPayload(sessionId: string, credentials: Array<{ id: string; generation: number }>, input: { argv: string[]; env?: Record<string, string>; interactive?: boolean; pty?: { cols: number; rows: number }; lane?: unknown; timeoutMs?: unknown; terminal?: true }) {
     if (input.env && RESERVED_ARTIFACT_ENV.some(name => name in input.env!))
       throw new WorkspaceError("reserved_environment", "OTTI_ROOT and OTTI_SESSION_ID are set by the remote", true);
     return ShellPayload.parse({
       ...input,
       cwd,
       // A Shell page terminal belongs to no conversation: no session id.
-      env: { ...input.env, OTTI_ROOT: remoteRoot, ...(sessionId.startsWith("remote-terminal-") ? {} : { OTTI_SESSION_ID: sessionId }) },
+      // Credentials bring the search path with them.
+      env: { ...input.env, ...(credentials.length ? {} : await host.searchPathEnvironment()), OTTI_ROOT: remoteRoot, ...(sessionId.startsWith("remote-terminal-") ? {} : { OTTI_SESSION_ID: sessionId }) },
       credentials,
     });
   }
@@ -405,7 +408,7 @@ export async function openPersonalRemoteRuntime(options: {
             throw new WorkspaceError("forbidden", "Command identity does not match this remote's conversation", true);
           const { fence: _fence, ...intent } = operation;
           const requestHash = sha256(canonicalJson({ intent, credentials: references }));
-          const payload = shellPayload(sessionId, references, z.object({ argv: z.array(z.string()).min(1) }).passthrough().parse(operation.payload) as any);
+          const payload = await shellPayload(sessionId, references, z.object({ argv: z.array(z.string()).min(1) }).passthrough().parse(operation.payload) as any);
           refuseUnrunnableShellCommand(payload.argv, keeper.capabilities);
           try {
             return await host.withCredentials(credentials, () => startRun(sessionId, { ...operation, payload }, requestHash, payload.argv));
@@ -441,7 +444,7 @@ export async function openPersonalRemoteRuntime(options: {
           const terminal = terminalOpenPayload(input, keeper.capabilities);
           // A machine node-pty has no binary for opens no terminal, and says why.
           if (terminal.pty && !keeper.capabilities.includes(EXECUTOR_PTY_CAPABILITY)) throw new WorkspaceError("pty_unavailable", terminalsUnavailableReason(), true);
-          const payload = shellPayload(sessionId, references, { argv, ...terminal });
+          const payload = await shellPayload(sessionId, references, { argv, ...terminal });
           const operation = OperationEnvelope.parse({ protocol: 1, installationId: grant.installationId, operationId: `terminal:${input.id}`, userId: grant.userId, sessionId,
             kind: "host.shell", fence: host.current.workerFence, payload });
           const requestHash = sha256(canonicalJson({ input, credentials: references }));

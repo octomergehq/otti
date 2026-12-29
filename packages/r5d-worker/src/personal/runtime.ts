@@ -10,6 +10,7 @@ import { promises as fs } from "node:fs";
 import { z } from "zod";
 import { RuntimeId, OperationEnvelope, WorkspacePublicationReport, canonicalJson } from "@ricsam/r5d-api/runtime-protocol";
 import { selectWorkerShell, ShellName, type WorkerShell } from "@ricsam/r5d-api/client-identity";
+import type { AgentSearchPath } from "./search-path";
 import { resolveWorkerShell } from "./shell";
 import { ExecutorCredential, EXECUTOR_PTY_CAPABILITY, EXECUTOR_TERMINAL_CAPABILITY, isDefiniteStartRejection } from "../runtime/protocol";
 import { terminalsUnavailableReason } from "../runtime/pty-support";
@@ -162,6 +163,8 @@ export async function openPersonalWorkerRuntime(options: {
   /** The default shell the worker reported; resolved from this
    * process's environment when omitted. */
   shell?: WorkerShell;
+  /** Where agents' commands look for programs. */
+  searchPath: AgentSearchPath;
   /** `--archive-workspace-lock`, or a yes to the start's question: a
    * workspace lock that cannot tell whether the process that took it still
    * runs is archived. */
@@ -194,7 +197,7 @@ export async function openPersonalWorkerRuntime(options: {
   // place in its records: they are repaired before anything reads them, and
   // what cannot be repaired is refused below as before (`state-repair.ts`).
   await repairMovedState({ stateDirectory: root, installationId: grant.installationId, log });
-  const host = await openPersonalExecutorHost({ root, grant, version: options.version, cliEntrypoint: options.cliEntrypoint });
+  const host = await openPersonalExecutorHost({ root, grant, version: options.version, cliEntrypoint: options.cliEntrypoint, searchPath: options.searchPath });
   const keeper = host.keeper, renew = host.renew;
   /** What a start that fails closes again, the last one opened first: left
    * open, it would keep this process alive with the workspace locked, and the

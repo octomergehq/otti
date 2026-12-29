@@ -24,9 +24,8 @@
  *
  * The worker reports the Bun it runs on in its identity (`runtime`), so that
  * Settings → Workers shows it apart from the Bun agents' commands find
- * (`tools.bun`, tools.ts), which can be another: a worker started on Bun
- * 1.3.2 from `~/.bun/bin` lists the Bun 1.4.5 in `/usr/local/bin` under
- * Tools.
+ * (`tools.bun`, tools.ts), which can be another: the first on the search path
+ * of the person's own shell when the worker started.
  */
 import { WORKER_MINIMUM_BUN } from "@ricsam/r5d-api/worker-state";
 import { WorkerRuntime } from "@ricsam/r5d-api/client-identity";

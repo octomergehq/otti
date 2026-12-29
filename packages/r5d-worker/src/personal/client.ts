@@ -42,6 +42,7 @@ import { startForwardStream } from "./forward-stream";
 import { PersonalTcpError } from "./tcp";
 import { TCP_FORWARD_FLOW_CAPABILITY, TCP_FORWARD_STREAM_CAPABILITY } from "@ricsam/r5d-api/forward-stream-protocol";
 import { RUN_OUTPUT_ORDER_CAPABILITY, RUN_RELEASE_CAPABILITY, RUN_REQUESTS_CAPABILITY } from "./run-protocol";
+import { startAgentSearchPath } from "./search-path";
 import { parseShellOption, resolveWorkerShell, shellFallbackNotice, WindowsShellMissing, windowsShellsNotice } from "./shell";
 import { startWorkerToolsCheck } from "./tools";
 import { bunStartupRefusal, runningBun } from "./bun-version";
@@ -761,10 +762,6 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
   const halted = () => halt.signal.aborted;
   if (stop?.aborted) halt.abort();
   else stop?.addEventListener("abort", () => halt.abort(), { once: true });
-  // The tools agents' commands find here, checked in the background
-  // from now on: the identity names them once the first check finishes, and
-  // a reconnect checks again. A stop ends a check in progress.
-  const tools = startWorkerToolsCheck(halt.signal);
   const checkStop = () => {
     if (halted()) throw new PersonalWorkerStopped();
   };
@@ -828,6 +825,12 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
   if (shellNotice) process.stderr.write(`${WORKER_LOG} ${shellNotice}\n`);
   const windowsShells = windowsShellsNotice(shell);
   if (windowsShells) process.stderr.write(`${WORKER_LOG} ${windowsShells}\n`);
+  // Where agents' commands look for programs, asked of the person's own shell
+  // in the background, and the tools they find there: the identity names them
+  // once the first check finishes, and a reconnect checks again. A stop ends
+  // both.
+  const searchPath = startAgentSearchPath({ root, shell, signal: halt.signal, log: (line) => process.stderr.write(`${WORKER_LOG} ${line}\n`) });
+  const tools = startWorkerToolsCheck(searchPath, halt.signal);
   // One id per process: the web runtime rotates this worker's executor
   // authority when it sees a new one, since a restarted keeper's executor
   // refuses the epoch its predecessor held. A keeper whose authority lapsed
@@ -1123,6 +1126,7 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
       cwd: options.cwd ?? os.homedir(),
       version,
       shell,
+      searchPath,
       cliEntrypoint: cli.entrypoint,
       grant,
     });
@@ -1131,6 +1135,7 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
       root,
       version,
       shell,
+      searchPath,
       cliEntrypoint: cli.entrypoint,
       grant,
       archiveWorkspaceLock: options.archiveWorkspaceLock,

@@ -1,5 +1,5 @@
-import os from "node:os";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { SHELL_NAMES, shellName, WINDOWS_SHELL_NAMES, type ShellName, type WorkerShell } from "@ricsam/r5d-api/client-identity";
 import { isWindowsAbsolutePath } from "@ricsam/r5d-api/host-paths";
 import { executableFile, fallbackShell, findCmd, findGitBash, findOnPath, findPwsh, findWindowsPowerShell } from "../runtime/shell-command";
@@ -83,13 +83,23 @@ export function resolveWindowsShell(input: { option?: string; environment?: Reco
   );
 }
 
-/** The user's login shell from the passwd entry; null where none is known. */
+let passwdEntryShell: string | null | undefined;
+/** The user's login shell from the passwd entry; null where none is known. The
+ * system is asked for it, once: Bun's `os.userInfo()` only repeats `$SHELL`. */
 function passwdShell(): string | null {
+  if (passwdEntryShell !== undefined) return passwdEntryShell;
+  const [file, ...args] = process.platform === "darwin" ? ["/usr/bin/id", "-P"] : ["getent", "passwd", String(process.getuid?.())];
   try {
-    return os.userInfo().shell || null;
+    passwdEntryShell = execFileSync(file!, args, { encoding: "utf8", timeout: 5_000, stdio: ["ignore", "pipe", "ignore"] }).trim().split(":").at(-1) || null;
   } catch {
-    return null;
+    passwdEntryShell = null;
   }
+  return passwdEntryShell;
+}
+/** The user's login shell: `$SHELL`, else the passwd entry's (`passwd`, read
+ * from the system when omitted); null where none is known. */
+export function loginShell(environment: Record<string, string | undefined> = process.env, passwd?: string | null): string | null {
+  return environment.SHELL || (passwd === undefined ? passwdShell() : passwd) || null;
 }
 
 /** The worker's default shell, reported at registration and used by
@@ -113,7 +123,7 @@ export function resolveWorkerShell(input: {
     const file = findOnPath(name, environment.PATH, executable);
     if (file) available[name] = file;
   }
-  const login = environment.SHELL || (input.loginShell === undefined ? passwdShell() : input.loginShell) || null;
+  const login = loginShell(environment, input.loginShell);
   const requested = input.option ?? login;
   const source: WorkerShell["source"] = input.option ? "option" : login ? "login" : "default";
   const chosen = (path: string, reason: NonNullable<WorkerShell["fallback"]>["reason"] | null): WorkerShell => {

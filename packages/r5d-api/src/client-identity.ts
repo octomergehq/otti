@@ -207,11 +207,6 @@ export type WorkerShell = z.infer<typeof WorkerShell>;
 /** What a worker that predates reporting its shells ran agent commands in. */
 export const LEGACY_AGENT_SHELL = "/bin/sh";
 
-/** The directories, in order, where agents' commands look for programs by
- * name, after r5d's own (the worker's private r5dctl): their PATH is not the
- * worker's own. A worker's tools are what is found here. */
-export const AGENT_COMMAND_DIRECTORIES = ["/usr/local/bin", "/usr/bin", "/bin"] as const;
-
 /** A tool's version as it printed it, such as `2.43.0` or `1.3.2-canary.1+a1b2c3`. */
 const ToolVersion = z.string().regex(/^\d+(?:\.\d+)+(?:[-+][0-9A-Za-z][0-9A-Za-z.+-]*)?$/).max(64);
 /** What `docker version` answered as the worker's user: `usable` when
@@ -223,9 +218,8 @@ export const DOCKER_STATES = ["usable", "unusable", "missing"] as const;
  * didn't answer in time; `error`, any other failure. */
 export const DOCKER_UNUSABLE_REASONS = ["permission", "not_running", "not_responding", "error"] as const;
 export const WorkerTools = z.object({
-  /** The version of the `git`, `node` and `bun` that agents' commands run
-   * (`AGENT_COMMAND_DIRECTORIES`); null when none is there, or it did not
-   * print its version in time. */
+  /** The version of the `git`, `node` and `bun` that agents' commands run;
+   * null when they find none, or it did not print its version in time. */
   git: ToolVersion.nullable(),
   node: ToolVersion.nullable(),
   bun: ToolVersion.nullable(),
@@ -238,6 +232,14 @@ export const WorkerTools = z.object({
     /** docker's own first error line, null unless unusable. */
     detail: z.string().min(1).max(200).nullable(),
   }),
+  /** Where agents' commands look for programs: where the person's own terminal
+   * does. `shell` is the shell the worker asked for its search path when it
+   * started. `read` is false when that shell gave none, which leaves what it
+   * said at an earlier start, else the worker's own search path and the
+   * folders of the usual installers. Absent on Windows, where they look where
+   * every program there does, and from workers that predate it, which look in
+   * `/usr/local/bin`, `/usr/bin` and `/bin` only. */
+  searchPath: z.object({ shell: ExecutablePath, read: z.boolean() }).optional(),
   /** When the worker checked, by its clock. */
   checkedAt: z.string().max(64),
 });
@@ -247,7 +249,7 @@ export type WorkerTools = z.infer<typeof WorkerTools>;
  * and its executable (`process.execPath`), the Bun that ran its command or
  * the one its launcher found (`findBun`), with which its life vest and its
  * updater start it again. It need not be the Bun agents' commands find
- * (`WorkerTools.bun`): their PATH is not the worker's. */
+ * (`WorkerTools.bun`): their PATH is the one of the person's own shell. */
 export const WorkerRuntime = z.object({
   bun: ToolVersion,
   path: ExecutablePath,
