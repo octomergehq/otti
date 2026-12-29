@@ -38,6 +38,33 @@ export function resolveExistingPath(filename: string): string {
   }
 }
 
+/** Whether a group is this user's own: the one that Linux systems give each user, with nobody else in it. Where the umask
+ * is 002, as on Ubuntu, that group may write to every directory the user makes, `~/.config` included. As OpenSSH on Debian
+ * and Ubuntu, this asks for every other user of the group, whom `/etc/group` names or whose first group it is in
+ * `/etc/passwd`. An answer that these files don't give counts as no. */
+function isOwnGroup(gid: number): boolean {
+  if (process.platform !== "linux" || gid === 0) return false;
+  const uid = process.getuid?.();
+  try {
+    const [users, groups] = ["/etc/passwd", "/etc/group"].map((file) =>
+      fs
+        .readFileSync(file, "utf8")
+        .split("\n")
+        .map((line) => line.split(":")),
+    );
+    const names = users!.filter((user) => Number(user[2]) === uid && user.length > 3).map((user) => user[0]!);
+    const group = groups!.filter((entry) => entry.length > 3 && Number(entry[2]) === gid);
+    return (
+      names.length > 0 &&
+      group.length > 0 &&
+      group.every((entry) => entry[3]!.split(",").every((member) => !member || names.includes(member))) &&
+      users!.every((user) => user.length <= 3 || Number(user[3]) !== gid || Number(user[2]) === uid)
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** Reject symlink ancestors, non-canonical paths and writable-by-other-user
  * ancestors. On Windows, whose modes and owners say nothing, the ancestors are
  * checked for links only, and the path itself by its owner and access list
@@ -61,7 +88,8 @@ export function assertPrivatePath(filename: string, kind: "directory" | "file", 
       if (stat.uid !== 0 && stat.uid !== process.getuid?.())
         throw refused("unsafe_private_ancestor", filename, kind, `${current} belongs to another user (uid ${stat.uid})`);
       // /tmp is acceptable: its sticky bit protects our owned private child from unrelated users.
-      if ((stat.mode & 0o022) !== 0 && (stat.mode & 0o1000) === 0)
+      const othersWrite = (stat.mode & 0o002) !== 0 || ((stat.mode & 0o020) !== 0 && !isOwnGroup(stat.gid));
+      if (othersWrite && (stat.mode & 0o1000) === 0)
         throw refused("unsafe_private_ancestor", filename, kind, `other users can write to ${current} (mode ${octal(stat)}) and it has no sticky bit`);
       continue;
     }
