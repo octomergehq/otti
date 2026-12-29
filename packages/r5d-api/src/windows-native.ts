@@ -1,8 +1,9 @@
 /**
  * The Windows API calls the clients need on Windows, through Bun's FFI
  * (`bun:ffi`), which loads Windows DLLs: what a process runs (its command
- * line and executable), when it started, whether it still runs and how it
- * exited; the processes of this machine; which boot this is; who owns a file
+ * line and executable), when it started, whether it still runs, how it
+ * exited and how much memory it holds; the processes of this machine and its
+ * memory; which boot this is; who owns a file
  * and who may access it, and a directory only this account may enter; which
  * process is in front, and letting another come to the front; whether anyone
  * sees this session's desktop; keeping the computer awake; and the job objects
@@ -29,6 +30,8 @@ const KERNEL32 = {
   GetProcessTimes: { args: ["ptr", "ptr", "ptr", "ptr", "ptr"], returns: "i32" },
   QueryFullProcessImageNameW: { args: ["ptr", "u32", "ptr", "ptr"], returns: "i32" },
   K32EnumProcesses: { args: ["ptr", "u32", "ptr"], returns: "i32" },
+  K32GetProcessMemoryInfo: { args: ["ptr", "ptr", "u32"], returns: "i32" },
+  GlobalMemoryStatusEx: { args: ["ptr"], returns: "i32" },
   LocalFree: { args: ["ptr"], returns: "ptr" },
   CreateDirectoryW: { args: ["ptr", "ptr"], returns: "i32" },
   CreateJobObjectW: { args: ["ptr", "ptr"], returns: "ptr" },
@@ -659,6 +662,35 @@ export function windowsJobProcessIds(job: WindowsHandle): number[] {
     if (code !== ERROR_MORE_DATA) throw new WindowsApiError("QueryInformationJobObject", code);
   }
   throw new Error("A job held more than 65536 processes");
+}
+
+/** This machine's memory: what is installed, and what programs can get without
+ * anything being paged out (Task Manager's Available). */
+export function windowsMemoryStatus(): { totalBytes: number; availableBytes: number } {
+  const { kernel32 } = loaded();
+  // MEMORYSTATUSEX: { DWORD length; DWORD load; DWORDLONG totalPhys, availPhys, … }. How much more it could promise
+  // (availPageFile) says nothing here: Windows lets that run low before it makes its page file larger.
+  const buffer = new Uint8Array(64), view = new DataView(buffer.buffer);
+  view.setUint32(0, buffer.byteLength, true);
+  if (!kernel32.GlobalMemoryStatusEx(buffer)) throw new WindowsApiError("GlobalMemoryStatusEx", kernel32.GetLastError());
+  return { totalBytes: Number(view.getBigUint64(8, true)), availableBytes: Number(view.getBigUint64(16, true)) };
+}
+
+/** The memory process `pid` holds that no other process shares, in memory or
+ * paged out (its private commit); null when it is gone or not ours to ask. */
+export function windowsProcessMemory(pid: number): number | null {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0xffff_ffff) return null;
+  const { kernel32 } = loaded();
+  const handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+  if (!handle) return null;
+  try {
+    // PROCESS_MEMORY_COUNTERS_EX: two DWORDs, then SIZE_Ts; PrivateUsage is the last, at 72.
+    const buffer = new Uint8Array(80), view = new DataView(buffer.buffer);
+    view.setUint32(0, buffer.byteLength, true);
+    return kernel32.K32GetProcessMemoryInfo(handle, buffer, buffer.byteLength) ? Number(view.getBigUint64(72, true)) : null;
+  } finally {
+    kernel32.CloseHandle(handle);
+  }
 }
 
 /** Ends every process of `job` at once, with `exitCode` (it needs

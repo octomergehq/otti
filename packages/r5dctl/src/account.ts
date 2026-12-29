@@ -484,14 +484,16 @@ function commandSlotsText(worker: R5dctlWorkerSummary): string {
   return `commands ${commands.used}/${commands.total}${pending ? ` (${pending} after its keeper restarts)` : ""}`;
 }
 
-/** "cpu 13% mem 37% disk 47%": load average over a minute per CPU, memory and disk in use. */
+/** "cpu 13% mem 37% (4.9 GB free) disk 47%": load average over a minute per
+ * CPU, memory and disk in use. The memory left is what tells whether a build
+ * fits: 53% of a small machine is little. */
 function hostLoadText(worker: R5dctlWorkerSummary): string {
   const load = worker.load;
   if (!load || !worker.live) return "load unknown";
   const percent = (used: number, total: number) => (total > 0 ? `${Math.round((used / total) * 100)}%` : "?");
   return [
     load.cpu ? `cpu ${percent(load.cpu.load1, load.cpu.cores)}` : null,
-    load.memory ? `mem ${percent(load.memory.totalBytes - load.memory.availableBytes, load.memory.totalBytes)}` : null,
+    load.memory ? `mem ${percent(load.memory.totalBytes - load.memory.availableBytes, load.memory.totalBytes)} (${(load.memory.availableBytes / 2 ** 30).toFixed(1)} GB free)` : null,
     load.disk ? `disk ${percent(load.disk.totalBytes - load.disk.availableBytes, load.disk.totalBytes)}` : null,
   ].filter(Boolean).join(" ") || "load unknown";
 }

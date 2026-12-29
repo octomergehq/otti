@@ -2634,6 +2634,8 @@ export type R5dctlProcessRun = {
   exitCode?: number;
   /** The signal that ended the run, such as SIGHUP. */
   signal?: string;
+  /** Its worker ended it because its machine's memory was running out: its output ends with how much was left. */
+  outOfMemory?: true;
   logPath: string;
   stdoutBytes: number;
   stderrBytes: number;

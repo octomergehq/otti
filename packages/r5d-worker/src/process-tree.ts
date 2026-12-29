@@ -194,9 +194,9 @@ export function parseLinuxProcStat(stat: string) {
   const open = stat.indexOf("("), close = stat.lastIndexOf(")");
   if (open < 0 || close < open) return null;
   const rest = stat.slice(close + 2).split(" ");
-  const state = rest[0], pgid = Number(rest[2]), session = Number(rest[3]), startTicks = Number(rest[19]);
+  const state = rest[0], parent = Number(rest[1]), pgid = Number(rest[2]), session = Number(rest[3]), startTicks = Number(rest[19]);
   if (!state || !Number.isSafeInteger(pgid) || !Number.isSafeInteger(session)) return null;
-  return { command: stat.slice(open + 1, close), state, pgid, session, ...(Number.isSafeInteger(startTicks) ? { startTicks } : {}) };
+  return { command: stat.slice(open + 1, close), state, parent, pgid, session, ...(Number.isSafeInteger(startTicks) ? { startTicks } : {}) };
 }
 
 function linuxSessionMembers(sid: number): SessionMember[] {
@@ -306,7 +306,12 @@ export type SessionTermination = { scope: "session" | "process_group"; leftovers
  */
 export async function terminateProcessSession(
   subprocess: KillableSubprocess,
-  options: TerminateProcessTreeOptions & { leaderExited: () => boolean; leaderStartTicks?: number },
+  options: TerminateProcessTreeOptions & {
+    leaderExited: () => boolean;
+    leaderStartTicks?: number;
+    /** False leaves `leftovers` empty, without reading any command line. */
+    describeLeftovers?: boolean;
+  },
 ): Promise<SessionTermination> {
   const sid = subprocess.pid;
   if (!Number.isSafeInteger(sid) || sid <= 0) throw new Error(`Cannot terminate invalid subprocess PID: ${sid}`);
@@ -324,7 +329,7 @@ export async function terminateProcessSession(
     return { scope: "process_group", leftovers: { count: 0, processes: [] } };
   }
   // Described before any signal: their command lines are gone afterwards.
-  const leftovers = describeLeftovers(members.filter((member) => member.pid !== sid));
+  const leftovers = describeLeftovers(options.describeLeftovers === false ? [] : members.filter((member) => member.pid !== sid));
   const signalGroups = (signal: NodeJS.Signals) => {
     for (const pgid of new Set(members!.map((member) => member.pgid))) signalSessionGroup(pgid, signal);
   };

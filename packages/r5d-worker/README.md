@@ -238,6 +238,23 @@ worker, and revives it where nobody watches it.
 
 Its code is in [`src/life-vest/`](src/life-vest/).
 
+## When memory runs out
+
+A machine that runs out of memory can stand still for as long as whatever uses it goes on. So the worker watches it, and
+before that happens ends the agent's command that uses the most, with everything it started. The other commands go on.
+
+- The command's output ends with why: how much memory was left and how much the command used. Its agent is told too, also
+  when its turn had ended.
+- The worker acts when under 5% of the memory is left (at most 1 GB) and it won't recover by itself: swap is running out
+  too, or programs already wait for memory. On Linux it also acts when under 10% is left and the machine stands still,
+  because all its programs wait for memory. On macOS it goes by the system's own memory pressure. In a container with a
+  memory limit it goes by that limit, which the kernel would answer by ending the worker too.
+- Terminals are never ended, and nothing outside the worker is, such as containers or your own programs. When the
+  agents' commands use too little for it to help, none is ended.
+- While less than 10% is free, the results of agents' commands say so.
+
+Its code is in [`src/runtime/memory-guard.ts`](src/runtime/memory-guard.ts).
+
 ## Logs
 
 Each line the processes of `start` write (the launchers, the life vest, the worker and its keeper) starts with its

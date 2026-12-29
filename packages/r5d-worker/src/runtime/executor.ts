@@ -6,6 +6,9 @@ import { windowsCloseHandle, windowsExitCode, windowsOpenProcess, type WindowsHa
 import { PtySession } from "./pty";
 import { shellSpawnArguments } from "./shell-command";
 import { jobHostArgument } from "./job-host";
+import { readHostMemory, type HostMemory } from "../host-memory";
+import type { MeasuredRun } from "./run-memory";
+import { MEMORY_STOP_GRACE_MS, memoryShort, watchMemory, type MemoryWatch } from "./memory-guard";
 import { closeRunJob, createRunJob, JOB_HOST_ENTRYPOINT, reopenRunJob, runJobActive, runJobProcesses, terminateRunJob, type RunJob } from "./windows-jobs";
 import {
   canonicalJson,
@@ -35,6 +38,7 @@ import {
   EXECUTOR_END_TIME_CAPABILITY,
   EXECUTOR_LAST_KNOWN_END_CAPABILITY,
   EXECUTOR_LIFETIME_CAPABILITY,
+  EXECUTOR_MEMORY_GUARD_CAPABILITY,
   EXECUTOR_NUL_INPUT_CAPABILITY,
   EXECUTOR_OUTPUT_BATCHED_CAPABILITY,
   EXECUTOR_OUTPUT_ORDER_CAPABILITY,
@@ -47,6 +51,7 @@ import {
   EXECUTOR_TERMINAL_CAPABILITY,
   EXECUTOR_WINDOWS_SHELLS_CAPABILITY,
   KEEPER_STORE_FAILED_MESSAGE,
+  OUT_OF_MEMORY_REASON,
   PROCESS_STOP_GRACE_MS,
   PRODUCT_CREDENTIAL_ID,
   STREAM_CHUNK_BYTES,
@@ -135,6 +140,11 @@ type ActiveRun = {
   unrecordedHost?: boolean;
   /** The store did not take its receipt as it is now (`record`). */
   unrecorded?: boolean;
+  /** It is ended because memory ran out (`endForMemory`): why, as the last
+   * line of its output. */
+  memoryEnd?: string;
+  /** Its stderr ends in the middle of a line, as far as this keeper read it. */
+  openLine?: boolean;
 };
 type Lane = RunReceipt["lane"];
 /** How long a cancellation's reply waits for its run to settle, outside the
@@ -214,6 +224,8 @@ export type HostExecutorHooks = {
   /** The owning process's log, for what the executor did by itself (a
    * compaction of its store). Nothing is logged without it. */
   log?(line: string): void;
+  /** Reads this machine's memory in place of `readHostMemory`. */
+  memory?(): HostMemory | null;
 };
 
 /** Resource owner, never instantiated in a replaceable adapter. No legacy worker singleton imports. */
@@ -288,6 +300,8 @@ export class HostExecutor {
   private compactionDue = false;
   private compactedAt = Number.NEGATIVE_INFINITY;
   private readonly compactionLog: { deferred?: boolean } = {};
+  /** Ends an agent's command before this machine runs out of memory. */
+  private readonly memoryWatch: MemoryWatch;
 
   constructor(
     config: ExecutorConfig,
@@ -329,14 +343,22 @@ export class HostExecutor {
         EXECUTOR_END_TIME_CAPABILITY,
         EXECUTOR_LAST_KNOWN_END_CAPABILITY,
         EXECUTOR_START_CREDENTIALS_CAPABILITY,
+        EXECUTOR_MEMORY_GUARD_CAPABILITY,
         ...(windows ? [EXECUTOR_WINDOWS_SHELLS_CAPABILITY] : []),
         ...(nativePty ? [EXECUTOR_PTY_CAPABILITY] : []),
       ],
     };
+    this.memoryWatch = watchMemory({
+      ended: (id, why) => this.endForMemory(id, why),
+      log: (line) => this.hooks.log?.(line),
+      ...(hooks.memory ? { read: () => hooks.memory!() } : {}),
+      fallback: readHostMemory,
+    });
     this.leaseTimer = setInterval(() => {
       const now = performance.now();
       if (now - this.lastTick > SUSPENDED_GAP_MS) this.lastContact = now;
       this.lastTick = now;
+      this.watchMemory();
       // A run whose processes could not be confirmed stopped is
       // checked for its last processes once its leader exited, and stopped
       // again every CLEANUP_RETRY_MS, through this keeper's own process
@@ -839,6 +861,23 @@ export class HostExecutor {
     const waiting = run?.paused && this.storeFailure ? { outputWaiting: { since: new Date(run.pausedAt!).toISOString(), reason: this.storeFailure.code } } : {};
     return { ...receipt, stdoutBytes, stderrBytes, ...waiting };
   }
+  /** Tells the memory guard which commands it may end: agents' that run, and
+   * no terminal, which is a person's whichever lane it takes. */
+  private watchMemory(): void {
+    const runs: MeasuredRun[] = [];
+    let ending = false;
+    for (const run of this.active.values()) {
+      if (run.memoryEnd !== undefined) ending = true;
+      else if (!run.terminal && run.receipt.lane === "general" && !run.finishing && !run.cleanupPending && run.process.pid)
+        runs.push({ id: run.receipt.operationId, pid: run.process.pid, ...(run.job ? { job: run.job } : {}) });
+    }
+    this.memoryWatch.update({ runs, ending });
+  }
+  /** What a poll says of this machine's memory: nothing unless it is short. */
+  private shortMemory(): Pick<PollResult, "memory"> {
+    const memory = this.hooks.memory ? this.hooks.memory() : readHostMemory();
+    return memory && memoryShort(memory) ? { memory: { totalBytes: memory.totalBytes, availableBytes: memory.availableBytes } } : {};
+  }
   /** When a settled run ended, beside its receipt: as this keeper has it in
    * memory, or as the store recorded it. */
   private endOf(receipt: RunReceipt): RunEnd {
@@ -1238,6 +1277,7 @@ export class HostExecutor {
       return {
         receipt: this.counted(receipt, held),
         ...this.endOf(receipt),
+        ...this.shortMemory(),
         ...output,
         stdout: readFromAsked(output.stdout, offsets[0], asked[0]),
         stderr: readFromAsked(output.stderr, offsets[1], asked[1]),
@@ -1509,6 +1549,7 @@ export class HostExecutor {
    */
   private output(run: ActiveRun, stream: "stdout" | "stderr", data: Buffer): void {
     if (run.outputSealed || !data.length) return;
+    if (stream === "stderr") run.openLine = data[data.length - 1] !== 0x0a;
     run.pending.push({ stream, data });
     run.pendingBytes += data.length;
     this.outputQueue.add(run);
@@ -1693,13 +1734,33 @@ export class HostExecutor {
     ]);
     clearTimeout(timer);
   }
+  /**
+   * Settles an agent's command that is ended because this machine runs out of
+   * memory (`memory-guard.ts`, whose thread signals it itself): it ends
+   * `cancelled`, and its output with `why`. One that was seen to exit first,
+   * by that signal, ends so too; one that ended by itself, or that someone
+   * stopped, ends as it did.
+   */
+  private endForMemory(operationId: string, why: string): void {
+    const run = this.active.get(operationId);
+    if (!run || run.cancelled || (run.finishing && run.receipt.exitCode === 0)) return;
+    run.memoryEnd = why;
+    if (run.finishing) {
+      run.cancelled = true;
+      run.receipt.reason = OUT_OF_MEMORY_REASON;
+      return;
+    }
+    void this.finish(run, true, OUT_OF_MEMORY_REASON).catch(() => {});
+  }
   private finish(run: ActiveRun, cancelled: boolean, reason?: string): Promise<void> {
     if (run.finishing) return run.finishing;
     if (cancelled) run.cancelled = true;
     if (reason) {
       run.receipt.reason = reason;
-      // Polls during the grace period see why the run is ending.
-      this.record(run);
+      // Polls during the grace period see why the run is ending: from memory
+      // when it ends for want of it, and the store takes it with the end.
+      if (run.memoryEnd !== undefined) run.unrecorded = true;
+      else this.record(run);
     }
     run.finishing = (async () => {
       clearTimeout(run.timer);
@@ -1718,12 +1779,14 @@ export class HostExecutor {
     return run.finishing;
   }
   /** Stops what remains of a run's processes and waits for its leader to
-   * exit: its stop signal, PROCESS_STOP_GRACE_MS, then SIGKILL. Throws when
+   * exit: its stop signal, PROCESS_STOP_GRACE_MS (less when memory runs out),
+   * then SIGKILL. Throws when
    * that cannot be confirmed: a signal was refused, processes remained after
    * SIGKILL, or the leader's exit was not seen. Ending a run and stopping one
    * whose cleanup was uncertain again both use it. */
   private async terminate(run: ActiveRun): Promise<void> {
     const pid = run.process.pid;
+    const graceMs = run.memoryEnd === undefined ? PROCESS_STOP_GRACE_MS : MEMORY_STOP_GRACE_MS;
     if (run.job && pid) {
       // Windows: every process of the run's job (`windows-jobs.ts`), Ctrl+Break
       // to its process group first; what a command that exited by itself
@@ -1732,7 +1795,7 @@ export class HostExecutor {
       // ends with its job after the grace period.
       const ended = await terminateRunJob(run.job, {
         hostPid: pid,
-        graceMs: PROCESS_STOP_GRACE_MS,
+        graceMs,
         forceKillWaitMs: 2000,
         exitedByItself: run.exited,
         ...(run.pty ? { polite: () => run.pty!.hangup() } : {}),
@@ -1752,9 +1815,12 @@ export class HostExecutor {
         // session, whichever process groups its descendants made.
         const ended = await terminateProcessSession(run.process, {
           signal: "SIGTERM",
-          graceMs: PROCESS_STOP_GRACE_MS,
+          graceMs,
           forceKillWaitMs: 2000,
           leaderExited: () => run.exited,
+          // Only a command that exited by itself left anything running, and
+          // reading the command lines of one that is stopped waits for memory.
+          describeLeftovers: !run.cancelled,
         });
         if (ended.scope === "process_group") run.receipt.cleanupScope = "process_group";
         // What a command that exited by itself left running was stopped with it.
@@ -1778,6 +1844,7 @@ export class HostExecutor {
       new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), 2000); }),
     ]);
     clearTimeout(timer);
+    if (run.memoryEnd !== undefined) this.output(run, "stderr", Buffer.from(`${run.openLine ? "\n" : ""}${run.memoryEnd}\n`));
     // Once the owned process group is gone, an inherited pipe belongs to a
     // detached process. Bound its lifetime, mark the truncation, and freeze
     // offsets before publishing a terminal receipt.
@@ -1851,6 +1918,7 @@ export class HostExecutor {
   }
   async close(): Promise<void> {
     this.closing = true;
+    this.memoryWatch.close();
     clearInterval(this.leaseTimer);
     clearInterval(this.syncTimer);
     for (const [sink] of this.subscribers) {

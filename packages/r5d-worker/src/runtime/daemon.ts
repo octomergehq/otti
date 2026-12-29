@@ -3,10 +3,12 @@ import { createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import { windowsAccessProblem } from "@ricsam/r5d-api/private-access";
 import { loadWindowsNative, windowsNativeProblem, WindowsApiError } from "@ricsam/r5d-api/windows-native";
+import { prepareHostMemory } from "../host-memory";
 import { HostExecutor, type HostExecutorHooks } from "./executor";
 import { ExecutorConfig, ExecutorError, isStartNonAdmissionCode, MAX_FRAME_BYTES, type ExecutorConfig as Config, type StreamFrame, type StreamSink } from "./protocol";
 import { preflightNativePty } from "./pty";
 import { nativePtyBlockedOnMusl } from "./pty-support";
+import { prepareRunMemory } from "./run-memory";
 import { storeFailure } from "./storage";
 
 const windows = process.platform === "win32";
@@ -49,6 +51,8 @@ export async function startHostExecutor(input: Config, hooks: HostExecutorHooks 
   // identities, its boot and its job objects.
   if (windows && !(await loadWindowsNative())) throw new ExecutorError("unsupported_platform", `The keeper needs the Windows API: ${windowsNativeProblem()}`);
   const config = ExecutorConfig.parse(input);
+  // What the executor watches of the machine's memory (`memory-guard.ts`).
+  await Promise.all([prepareHostMemory(), prepareRunMemory()]);
   let terminals = false;
   if (windows) {
     // On Windows the keeper (Bun) never loads node-pty itself: its helper,

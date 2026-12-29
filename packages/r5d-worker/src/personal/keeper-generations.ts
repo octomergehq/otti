@@ -6,7 +6,7 @@ import { syncDirectory } from "@ricsam/r5d-api/private-access";
 import { RUN_UNREADABLE_CODE } from "@ricsam/r5d-api/worker-execution";
 import type { OperationEnvelope, OwnershipFence } from "@ricsam/r5d-api/runtime-protocol";
 import type { ExecutorStreamHandlers, HostExecutorClient } from "../runtime/client";
-import { EXECUTOR_DISCARD_CAPABILITY, EXECUTOR_END_TIME_CAPABILITY, EXECUTOR_LAST_KNOWN_END_CAPABILITY, EXECUTOR_OUTPUT_BATCHED_CAPABILITY, EXECUTOR_START_CREDENTIALS_CAPABILITY, EXECUTOR_STORE_RECOVERY_CAPABILITY, ExecutorError, isDefiniteStartRejection, type DiscardResult, type RunIdentity, type RunReceipt, type StopReason } from "../runtime/protocol";
+import { EXECUTOR_DISCARD_CAPABILITY, EXECUTOR_END_TIME_CAPABILITY, EXECUTOR_LAST_KNOWN_END_CAPABILITY, EXECUTOR_MEMORY_GUARD_CAPABILITY, EXECUTOR_OUTPUT_BATCHED_CAPABILITY, EXECUTOR_START_CREDENTIALS_CAPABILITY, EXECUTOR_STORE_RECOVERY_CAPABILITY, ExecutorError, isDefiniteStartRejection, type DiscardResult, type RunIdentity, type RunReceipt, type StopReason } from "../runtime/protocol";
 import { readPrivateJson, renamePatiently } from "../runtime/storage";
 import { WorkspaceError } from "../runtime/workspace/contracts";
 
@@ -53,7 +53,9 @@ import { WorkspaceError } from "../runtime/workspace/contracts";
  * (`host-last-known-end-v1`): so would one that goes down with a keeper
  * without it, however long the machine was off; and credentials inside the
  * start (`host-start-credentials-v1`): a keeper without it reads each
- * command's secrets from a file. */
+ * command's secrets from a file; and an eye on the machine's memory
+ * (`host-memory-guard-v1`): under a keeper without it, commands that use up
+ * the memory freeze the machine. */
 export const REQUIRED_KEEPER_CAPABILITIES: readonly string[] = [
   EXECUTOR_OUTPUT_BATCHED_CAPABILITY,
   EXECUTOR_DISCARD_CAPABILITY,
@@ -61,6 +63,7 @@ export const REQUIRED_KEEPER_CAPABILITIES: readonly string[] = [
   EXECUTOR_END_TIME_CAPABILITY,
   EXECUTOR_LAST_KNOWN_END_CAPABILITY,
   EXECUTOR_START_CREDENTIALS_CAPABILITY,
+  EXECUTOR_MEMORY_GUARD_CAPABILITY,
 ];
 /** The capabilities a keeper lacks of those, by its executor hello. */
 export const missingKeeperCapabilities = (capabilities: readonly string[]) =>

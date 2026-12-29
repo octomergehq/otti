@@ -87,6 +87,11 @@ export const EXECUTOR_LAST_KNOWN_END_CAPABILITY = "host-last-known-end-v1";
  * the file its worker staged for the start (`productCredentialDirectory`,
  * `personal/start-credentials.ts`). */
 export const EXECUTOR_START_CREDENTIALS_CAPABILITY = "host-start-credentials-v1";
+/** Memory that runs out: the keeper ends the agent's command that uses the
+ * most, before the machine freezes (`memory-guard.ts`, reason
+ * `OUT_OF_MEMORY_REASON`), and a poll says when memory is short
+ * (`PollResult.memory`). */
+export const EXECUTOR_MEMORY_GUARD_CAPABILITY = "host-memory-guard-v1";
 /** A native Windows keeper that runs PowerShell 7, Windows PowerShell and cmd
  * commands by their own rules (`shell-command.ts`).
  * A keeper without it would start `pwsh.exe -c …` as an ordinary program,
@@ -143,6 +148,9 @@ export const WINDOWS_SOCKET_PATH_MAX = 107;
  * early (a cancellation, a limit, an executor shutdown) and to processes a
  * finished command left behind. */
 export const PROCESS_STOP_GRACE_MS = 10_000;
+/** The receipt's `reason` of a command its keeper ended because the machine's
+ * memory was running out. */
+export const OUT_OF_MEMORY_REASON = "out_of_memory";
 const text = z
   .string()
   .max(256 * 1024)
@@ -577,6 +585,9 @@ export type PollResult = RunAnswer & {
   /** Only for an `ordered` poll of a run whose order the keeper recorded
    * (`EXECUTOR_OUTPUT_ORDER_CAPABILITY`). */
   order?: OutputOrder;
+  /** The machine's memory, only while it is short (`memoryShort`), from a
+   * keeper with `EXECUTOR_MEMORY_GUARD_CAPABILITY`. */
+  memory?: { totalBytes: number; availableBytes: number };
 };
 export class ExecutorError extends Error {
   constructor(
