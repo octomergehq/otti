@@ -31,7 +31,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { WorkspaceError } from "./contracts";
-import { git, gitResult, gitTransportResult } from "./files";
+import { git, gitResult, gitTransportResult, readHostRegular } from "./files";
 import { historyChannelFailureSince } from "./history-channel-failures";
 import { GitOid } from "./storage-wire";
 
@@ -223,6 +223,29 @@ export async function configureHistoryRemote(repo: string, repositoryId: string,
     await git(repo, ["config", "--local", "--replace-all", key, value]);
   }
   return renamed;
+}
+
+/** Whether a linked checkout is on `branch`, and the branch at `commit`, as
+ * Git's own files say: the checkout's `HEAD` (in `gitDirectory`), then the
+ * branch's file, else its line in `packed-refs`, in the order Git reads them.
+ * False wherever they don't say exactly that (`HEAD` elsewhere, another
+ * commit, a symbolic branch, another ref storage, an unreadable file): only
+ * Git can tell what holds then. */
+export async function checkoutFilesAt(repo: string, gitDirectory: string, branch: string, commit: string): Promise<boolean> {
+  const ref = `refs/heads/${branch}`;
+  const read = (file: string) =>
+    readHostRegular(file).then((bytes) => bytes.toString("utf8"), (error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+  try {
+    if ((await read(path.join(gitDirectory, "HEAD"))) !== `ref: ${ref}\n`) return false;
+    const own = await read(path.join(repo, ...ref.split("/")));
+    if (own !== null) return own === `${commit}\n`;
+    return !!(await read(path.join(repo, "packed-refs")))?.includes(`\n${commit} ${ref}\n`);
+  } catch {
+    return false;
+  }
 }
 
 /** Whether the repository holds `commit`, without fetching it. */

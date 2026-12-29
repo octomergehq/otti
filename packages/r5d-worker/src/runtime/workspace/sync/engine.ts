@@ -620,13 +620,14 @@ export class WorkspaceSync {
     this.noteActivity([scope]);
     this.trigger();
   }
-  /** Polls work again after failing. A working Linux watcher missed nothing
-   * meanwhile (its events kept marking paths, and failed cycles mark theirs
-   * again): only the subtrees it leaves unwatched are scanned. Otherwise a
-   * full stat scan. */
+  /** Polls work again after failing. A working watcher missed nothing
+   * meanwhile: its events kept marking paths, failed cycles mark theirs
+   * again, and where it lost events it asked for a scan itself. Only the
+   * subtrees that the Linux watcher leaves unwatched are scanned. Without a
+   * watcher, a full stat scan. */
   reconnected() {
-    if (this.watcher?.state().mode === "directories") this.unwatchedScan = true;
-    else this.fullScan = true;
+    if ((this.watcher?.state().mode ?? "none") === "none") this.fullScan = true;
+    else this.unwatchedScan = true;
     this.history = "all";
     this.trigger();
   }

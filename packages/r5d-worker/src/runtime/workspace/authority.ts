@@ -44,6 +44,7 @@ import { refusedBeforeAdmission, SHORT_PLATFORM_FAILURES, shortFailureRetryDelay
 import type { KeepAsideOutcome, KeptAsideTarget, ResetLosses, SyncCheckout, WorkspaceSync } from "./sync/engine";
 import { isKeptAsideEntry, KEPT_AFTER_RESTORE_DIRECTORY } from "./sync/format";
 import {
+  checkoutFilesAt,
   completeTree,
   configureHistoryRemote,
   connectHistory,
@@ -3430,6 +3431,15 @@ export class WorkspaceAuthority {
    * doesn't build on the local head waits. */
   private async mirrorInnerIdle(b: Bench, identity: WorkspaceIdentity, heads?: Readonly<Record<string, string>>, options: { rewrites?: boolean; restore?: "republish" | "hold" } = {}): Promise<{ head: string | null; unchanged: boolean }> {
     if (!b.state.initialized || !this.linkedWorkbench(b) || b.state.blocked?.code === "archived" || b.state.blocked?.code === RESET_UNFINISHED_CODE) return { head: b.state.head, unchanged: true };
+    const known = heads && Object.hasOwn(heads, b.config.branch) ? heads[b.config.branch]! : null;
+    // Nothing moved on either side: no request at all, and no Git process
+    // either where the checkout's files say so. Whenever a branch moves
+    // anywhere in the account, every checkout comes here, and two processes
+    // for each took seconds where starting one is slow (macOS).
+    if (known && known === b.state.mirroredHead && !b.state.mirrorAdoption) {
+      const gitDirectory = await this.linkedGitDirectory(b).catch(() => null);
+      if (gitDirectory && (await checkoutFilesAt(b.repo, gitDirectory, b.config.branch, known))) return { head: known, unchanged: true };
+    }
     const head = await this.innerHead(b);
     if (!head) return { head, unchanged: true };
     const branchRef = `refs/heads/${b.config.branch}`;
@@ -3488,8 +3498,7 @@ export class WorkspaceAuthority {
       delete b.state.mirrorAdoption;
       await this.save(b);
     }
-    const known = heads && Object.hasOwn(heads, b.config.branch) ? heads[b.config.branch]! : null;
-    // Nothing moved on either side: no request at all.
+    // The same as Git says it, or after a move that a restart interrupted.
     if (head === b.state.mirroredHead && known === head) return { head, unchanged: true };
     const history = await this.history(b, identity);
     // The history scope never provisions: a project's repository exists

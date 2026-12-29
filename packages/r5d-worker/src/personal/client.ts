@@ -1935,7 +1935,7 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
         if (reconnecting) {
           reconnecting = false;
           tools.recheck();
-          // Changes made while the relay was unreachable are found by a full scan.
+          // Synchronizes what changed while the relay was unreachable.
           if (activeRuntime.remote === null) activeRuntime.reconnected();
         }
       } catch (error) {

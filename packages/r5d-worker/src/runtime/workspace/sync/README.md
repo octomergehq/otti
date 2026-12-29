@@ -106,9 +106,9 @@ Project history is separate: each checkout mirrors its branch through the
   watcher leaves unwatched past its limit get a stat scan; without one, a
   stat scan of its checkout or the root); a poll answer whose sequence
   differs from the base or whose inventory revision changed; start (a full
-  stat scan); reconnection (a full stat scan, or with a working Linux
-  watcher a scan of what it leaves unwatched: it missed nothing meanwhile);
-  the scans that stand in for watching ([Watching](#watching)); a
+  stat scan); reconnection (a scan of what the Linux watcher leaves
+  unwatched: a working watcher missed nothing meanwhile; without one, a full
+  stat scan); the scans that stand in for watching ([Watching](#watching)); a
   remediation's confirmation; the server's
   `sync` action. One cycle runs at a time; a trigger during one makes exactly
   one more. A cycle that fails is tried again after 1 s, doubling to 60 s
@@ -122,8 +122,11 @@ Project history is separate: each checkout mirrors its branch through the
   10 minutes. The server moves the inventory revision after every history
   publication that moved a head, so a worker's own publication makes every
   worker, itself included, read its inventory again and look at every
-  checkout's history: a few Git processes per checkout, no storage request
-  for a checkout whose head did not move.
+  checkout's history. A checkout whose head did not move costs no storage
+  request, and no Git process either: its `HEAD` and the branch's file (or
+  `packed-refs`) say so (`checkoutFilesAt`). Git is asked wherever they don't.
+  Two processes for each took 6.6 s of processor time for 235 checkouts on an
+  M3 Mac, after each commit made anywhere in the account.
   - **By checkout.** A run goes over the checkouts by their own IDs
     (`WorkspaceIdentity.workbenchId`), never through the conversation that used
     each last: that one may have moved to another branch since.
@@ -1397,7 +1400,12 @@ read.
   other workers' publications start never put them off.
 - **macOS:** one recursive FSEvents watch. Bun rebuilds its stream on every
   watch added or closed, losing events meanwhile, so a change of the
-  checkouts' Git directories is followed by a probe and a full scan.
+  checkouts' Git directories is followed by a probe and a full scan. When
+  macOS drops events (the worker's process stood still while more than a few
+  hundred files changed), it says so with an event for the root, which starts
+  a full scan too. So a reconnection needs none: scanning after each failed
+  poll would keep a large workspace's computer busy for as long as its
+  connection is bad (897,000 files: 80 s at 1.5 cores each time).
 - The checkouts' Git directories (index, `HEAD`, reflog, `info/exclude`)
   are watched as external directories.
 
