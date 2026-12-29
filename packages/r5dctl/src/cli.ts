@@ -219,6 +219,7 @@ import { lifetimeFields, lifetimeText, type EnvLifetimeRule, type EnvLifetimeSta
 import { environmentValueProblem } from "@ricsam/r5d-api/environment-limits";
 import { importProgressWords } from "@ricsam/r5d-api/import-progress";
 import { archiveFrees, archivedOwnPhrase, COUNTED_ONCE_CLAUSE } from "@ricsam/r5d-api/workspace-counting";
+import { dropUnreadOutput, stdoutReader } from "@ricsam/r5d-api/unread-output";
 
 export type GlobalOptions = {
   baseUrl?: string;
@@ -8289,11 +8290,15 @@ function isAbortError(error: unknown): boolean {
 export async function followR5dctlSession(client: R5dctlFollowClient, sessionId: string, options: R5dctlFollowOptions): Promise<number> {
   const writeOut = options.stdout ?? ((text: string) => process.stdout.write(text));
   const writeErr = options.stderr ?? ((text: string) => process.stderr.write(text));
-  const reportFollowError = (error: unknown) => reportCliError(error, "r5dctl_command_failed", {
-    ...classifyR5dctlError(error, options.signal),
-    command_category: options.commandCategory ?? "unknown",
-    failure_phase: "follow",
-  });
+  const reportFollowError = (error: unknown) => {
+    // A reader that has what it wants is no failure.
+    if (stdoutReader.aborted) return;
+    reportCliError(error, "r5dctl_command_failed", {
+      ...classifyR5dctlError(error, options.signal),
+      command_category: options.commandCategory ?? "unknown",
+      failure_phase: "follow",
+    });
+  };
   const seenNodeIds = new Set<string>();
   let latestRevision = 0;
   let streamedAssistantText = "";
@@ -9069,7 +9074,8 @@ async function executeConversationFilesCommand(client: R5dctlClient, command: R5
     const agentPath = placed.path ? agentPathOf(placed.path, process.env) : null;
     const summary = renderConversationFileSaved({ destination: placed.path, agentPath, reused: placed.reused, size, sha256 });
     if (destination.kind === "stdout") {
-      process.stderr.write(summary);
+      // Written whole, so only where somebody read all of it.
+      if (!stdoutReader.aborted) process.stderr.write(summary);
       return 0;
     }
     writeDataOutput(json, withConversationReader({
@@ -10815,9 +10821,13 @@ async function followWithInterrupt(client: R5dctlFollowClient, sessionId: string
   const controller = new AbortController();
   const detach = () => controller.abort();
   process.once("SIGINT", detach);
+  // Nobody reads it any more (`| head`): there is nothing left to follow for.
+  stdoutReader.addEventListener("abort", detach, { once: true });
+  if (stdoutReader.aborted) detach();
   try {
     return await followR5dctlSession(client, sessionId, { ...options, signal: controller.signal });
   } finally {
+    stdoutReader.removeEventListener("abort", detach);
     // bun-types 1.4.0 shadows Process's inherited listener-removal overloads;
     // remove via the generic EventEmitter surface.
     const processEvents: NodeJS.EventEmitter = process;
@@ -11116,6 +11126,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
   // The command that started this process (`otti` or `r5dctl`), read once and
   // taken out of the environment, so nothing it runs inherits it.
   takeClientLaunch("r5dctl");
+  dropUnreadOutput(cli());
   try {
     const { options, rest } = parseGlobalArgs(argv);
     if (!options.version && !requestedHelpPath(options, rest) && rest.length) {

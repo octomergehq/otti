@@ -288,6 +288,11 @@
       "import": "./dist/mjs/terminal-exit.mjs",
       "require": "./dist/cjs/terminal-exit.cjs"
     },
+    "./unread-output": {
+      "types": "./dist/types/unread-output.d.ts",
+      "import": "./dist/mjs/unread-output.mjs",
+      "require": "./dist/cjs/unread-output.cjs"
+    },
     "./windows-native": {
       "types": "./dist/types/windows-native.d.ts",
       "import": "./dist/mjs/windows-native.mjs",

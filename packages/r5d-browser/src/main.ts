@@ -8,6 +8,7 @@ import { BrowserSettingError, startPersonalBrowser, personalBrowserConnected, pe
 import { assertSupportedPlatform } from "./chrome-launcher";
 import { runUpdatingClient } from "@ricsam/r5d-api/client-update";
 import { loadWindowsNative } from "@ricsam/r5d-api/windows-native";
+import { dropUnreadOutput } from "@ricsam/r5d-api/unread-output";
 import { browserStatePathsFloor } from "./state-paths";
 import { BROWSER_COMMAND, browserNamed } from "./log-prefix";
 import { CLI_COMMAND_HEADER } from "@ricsam/r5d-api/command-names";
@@ -36,6 +37,7 @@ async function main() {
   }
   if (keeperMode) return await startKeeper(args[1]!);
   if (args[0] === "auth") {
+    dropUnreadOutput(BROWSER_COMMAND);
     // The shared sign-in: the same flow and saved credential as r5dctl's.
     await initializeCliTelemetry("r5d-browser", VERSION);
     try {

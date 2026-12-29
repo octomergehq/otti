@@ -248,7 +248,9 @@ projects or branches.
 
 `<project>` is a project's slug or ID, `<branch>` a branch name, `<label>` a worker's label and `<session-id>` a
 session's ID. Commands exit 0 on success and 1 on a failure, unless a command below says otherwise. A refusal from the
-server prints its reason and its code in parentheses, for example `Branch feat already exists (branch_exists)`.
+server prints its reason and its code in parentheses, for example `Branch feat already exists (branch_exists)`. Where a
+reader stops early (`otti … | head`, `| grep -q`), what nobody reads is dropped: the command does its work and exits with
+its own code, and following a conversation ends.
 
 ### Auth
 

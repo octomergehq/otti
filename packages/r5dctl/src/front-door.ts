@@ -5,6 +5,8 @@
 import { clientLaunchValue, CLIENT_LAUNCH_VARIABLE, detectClientLaunch } from "@ricsam/r5d-api/client-launch";
 import { main, parseGlobalArgs } from "./cli";
 
+export { dropUnreadOutput } from "@ricsam/r5d-api/unread-output";
+
 /** Whether `argv` asks for the version, as r5dctl reads it. The front door
  * answers that itself, with its own name: r5dctl's own answer stays
  * `r5dctl <version>`, which the worker's update checks of its bundled CLI. */

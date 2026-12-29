@@ -20,6 +20,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { CliValidationError } from "@ricsam/r5d-api/telemetry-node";
+import { stdoutReader } from "@ricsam/r5d-api/unread-output";
 import {
   R5dctlApiError,
   r5dctlErrorCode,
@@ -496,6 +497,7 @@ async function placeInFolder(received: ReceivedFile, folder: string, name: strin
   throw new CliValidationError(`${name} and ${numberedName(name, 1)} to ${numberedName(name, NUMBERED_NAMES)} already hold other files in ${folder}: name the destination with --output <path>.`);
 }
 
+/** Writes `file` to stdout, or as much of it as somebody reads (`| head`). */
 async function writeFileToStdout(file: string): Promise<void> {
   let failure: Error | null = null;
   const failed = (error: Error) => {
@@ -512,6 +514,8 @@ async function writeFileToStdout(file: string): Promise<void> {
       if (!process.stdout.write(buffer.subarray(0, bytesRead))) await once(process.stdout, "drain");
     }
     if (failure) throw failure;
+  } catch (error) {
+    if (!stdoutReader.aborted) throw error;
   } finally {
     await handle.close();
     const stdout: NodeJS.EventEmitter = process.stdout;

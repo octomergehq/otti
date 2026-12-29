@@ -4,6 +4,8 @@
 import { launchClient } from "@ricsam/r5d-api/client-launch";
 import { stampLogLines } from "./log-timestamps";
 
+export { dropUnreadOutput } from "@ricsam/r5d-api/unread-output";
+
 /** Whether `argv` asks for the version, as `main` reads it. The front door
  * answers that itself, with its own name: this package's own answer stays
  * `r5d-worker <version>`, which every updater checks. */

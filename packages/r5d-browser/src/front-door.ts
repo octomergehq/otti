@@ -3,6 +3,8 @@
 // depends on this package at exactly its version and calls these.
 import { launchClient } from "@ricsam/r5d-api/client-launch";
 
+export { dropUnreadOutput } from "@ricsam/r5d-api/unread-output";
+
 /** Whether `argv` asks for the version, as `main` reads it: `--version`
  * anywhere, or `-v` where `main` parses the arguments. The front door answers
  * that itself, with its own name: this package's own answer stays
