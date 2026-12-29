@@ -232,8 +232,8 @@ the approved credential in the configuration file), `clientAuthStatus`, `clientL
   `signTeamWebhookPayload(body, secret)`, `branchNameProblem(name)` (why a branch name is refused, or null),
   `folderPaths(folders, projectSlug)` (each folder's path), `teamProjectName(key)`, `teamProjectKey(name)`,
   `FOLDER_PLACES_MAX`, `ICON_COLORS`, `ICON_COLOR_NAMES`,
-  `MESSAGE_SENDER_MAX_LENGTH`, `COMPACTION_REFUSAL_CODES`, `AGENT_MESSAGE_KINDS`, the model efforts below, the drafts'
-  limits `OCTOMERGE_SESSION_DRAFT_MAX_CHARS` and `OCTOMERGE_SESSION_DRAFTS_MAX`, and the stop
+  `MESSAGE_MAX_CHARACTERS` with `messageLength(text)`, `MESSAGE_SENDER_MAX_LENGTH`, `COMPACTION_REFUSAL_CODES`,
+  `AGENT_MESSAGE_KINDS`, the model efforts below, the drafts' limit `OCTOMERGE_SESSION_DRAFTS_MAX`, and the stop
   and continue choices' `OCTOMERGE_SUBAGENT_CHOICES`, `OCTOMERGE_PARENT_CHOICES`, `OCTOMERGE_GROUP_CHOICES`,
   `OCTOMERGE_BRANCH_CHOICES`, `OCTOMERGE_STOP_REASON_MAX_CHARS` and `OCTOMERGE_CHOICE_REFUSAL_CODES`
   ([below](#stop-and-continue-choices)).
@@ -280,6 +280,11 @@ without a `model` runs on the branch's default model.
 - `group`: `all` or `this`, needed while a Stop that reached other sessions too holds the session
   ([Stop and continue choices](#stop-and-continue-choices)). `answerQuestions(...)`, `answerEnvRequest(...)` and a
   `dismissRequest(...)` that tells the agent take it too.
+
+A message has at most `MESSAGE_MAX_CHARACTERS` (200,000) characters, counted by `messageLength(text)`: an emoji counts
+once. So do the prompt of a new session, a draft, a schedule and a queued job, and the answers of one reply together. A
+longer one is refused with 400 `message_too_long` before anything exists for it: put longer text in a file the agent can
+read, and name the file in the message.
 
 An input reaches the session on the worker it runs on now and never moves it (`OctomergeInputWorker`). `worker` only
 checks: when the session runs on another worker, or on none, the input is refused with 409
@@ -465,8 +470,7 @@ conversation is shared with sees its drafts on its page; these calls are its own
   `sessions.prompt(...)` (an option alone: the model the conversation runs on now, with it); `worker` is the worker the message is
   sent to (sending it to another worker than the conversation's moves the conversation there, as the chat's worker
   menu does), null for the conversation's. What a save leaves out, a new draft doesn't name, and a replacement keeps
-  from the draft, its files too. A draft saved with the API carries text only, at most
-  `OCTOMERGE_SESSION_DRAFT_MAX_CHARS` (256,000) characters.
+  from the draft, its files too. A draft saved with the API carries text only.
 - `sessions.discardDraft(sessionId, draftId)` answers `{ session, draftId, discarded }`; `discarded` is false when
   the draft was gone already (sent or discarded).
 - An agent's credential replaces and discards only the drafts its own session saved, and only until a person changes

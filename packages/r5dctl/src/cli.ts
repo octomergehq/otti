@@ -38,6 +38,10 @@ import {
   shownBranchName,
   agentBranchName,
   agentRootPath,
+  excessMessageLength,
+  LONG_TEXT_AS_FILE,
+  MESSAGE_MAX_CHARACTERS,
+  messageTooLong,
   MESSAGE_SENDER_MAX_LENGTH,
   messageSenderRefusal,
   shortenMessageSender,
@@ -48,7 +52,6 @@ import {
   COMPACTION_INSTRUCTIONS_MAX_CHARS,
   R5DCTL_GROUP_CHOICES,
   R5DCTL_PARENT_CHOICES,
-  R5DCTL_SESSION_DRAFT_MAX_CHARS,
   R5DCTL_SESSION_DRAFTS_MAX,
   R5DCTL_STOP_REASON_MAX_CHARS,
   R5DCTL_SUBAGENT_CHOICES,
@@ -512,6 +515,7 @@ const SESSION_RUN_HELP_TEXT = [
   "or write it to a file for --prompt-file <path>. An answer (-a1 -), --context - and --note - read stdin the same way, one",
   "text per command. Text from stdin or a file is UTF-8 without NUL characters and is sent without its leading and trailing",
   "whitespace; an empty one sends nothing. Retrying with --request-id needs the same text again.",
+  `A message has at most ${MESSAGE_MAX_CHARACTERS.toLocaleString("en-US")} characters: put longer text in a file and name the file in the message.`,
   "draft saves a message in a session as a draft for the user to send, instead of sending it: the user sees it as a chip",
   "above the chat's composer, and reads it, edits it, sends it or discards it there. Nothing runs until",
   "the user sends it, or a teammate with prompt access does: once sent, it is that person's message. An agent replaces a draft",
@@ -933,7 +937,7 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
     usage:
       'session prompt [--worker <label>|--move-to <label>] [--model <id>] [--effort <effort>] [--speed standard|fast] [--daybreak on|off] [--provider <name>] [--delivery queue|steer|force] [--kind <kind>] [--sender <name>] [--group all|this] [--request-id <uuid>] <session-id> ("<prompt>"|-|--prompt-file <path>)',
     description:
-      `Prompt a session: steer after the next tool result, ending a wait (default); queue a follow-up for after the recipient's whole turn (a wait does not end a turn, so that can be hours); or force in place of the current tool round. The prompt is its words, - to read it from stdin, or --prompt-file <path> (- for stdin). Inside double quotes the shell expands $VAR, \`…\` and $(…) before r5dctl runs, and replaces a substitution that fails by nothing while the command still runs, so pass a message with code, commands, paths, $ or backticks on stdin from a heredoc with a quoted delimiter, which the shell leaves as written (r5dctl session prompt --prompt-file - <session-id> <<'EOF', the message, then EOF on a line of its own), or in a file. Text from stdin or a file is UTF-8 without NUL characters; an empty one sends nothing. The prompt reaches the session on the worker it runs on now and never moves it; the receipt names that worker. --worker <label> only checks: when the session runs on another worker the prompt is refused, nothing delivered or moved. --move-to <label> moves an idle or stopped session to that worker first; the receipt says it moved, and so does the message the recipient's agent reads. A command prompting its own session ($OTTI_SESSION_ID) is how a long command wakes the agent that started it once its turn has ended, since a run's exit wakes an agent only while it waits. The first output line says how it was delivered. The session keeps its current model and options; --model, --effort, --speed and --daybreak deliberately change them, so omit them in reports to another agent. An idle unfinished session may require explicit continuation or confirmation of interrupted tools. Blocked delivery reports the saved message/queue ID and reason; inspect the existing queue in the session UI instead of sending duplicates. --kind says what the message asks of its recipient: ${AGENT_MESSAGE_KIND_HELP}; a message that mixes them takes the kind that asks the most. The recipient reads the kind in the message's header, and when its context is reset, its fresh context quotes word for word the latest direction, question or answer of the session that started it and the messages the model writing its summary chose to keep, never a notification; a message without --kind from the starting session counts as a direction. The recipient sees the verified sender session id; --sender only adds a display title of at most ${MESSAGE_SENDER_MAX_LENGTH} characters (in an agent shell it defaults to the session's name, shortened to fit). A refusal prints only its reason: nothing was accepted. A call whose outcome is unknown (no answer, or a server error) prints its request ID: check session status, then retry the identical command with --request-id <id> so the prompt is delivered at most once. An unavailable status on its receipt still means the prompt was accepted. --group is needed when a Stop that reached other sessions too holds the session (it was stopped together with them): --group all continues every one of them (each resumes, goes back to waiting or back to idle, and the stop notices they left are removed), --group this only this session, which reads that the others stay stopped. Without it the prompt is refused, nothing accepted; session status lists the sessions stopped together. --group all is refused where it would run interrupted tool calls again: session resume --confirm --group all confirms them.`,
+      `Prompt a session: steer after the next tool result, ending a wait (default); queue a follow-up for after the recipient's whole turn (a wait does not end a turn, so that can be hours); or force in place of the current tool round. The prompt is its words, - to read it from stdin, or --prompt-file <path> (- for stdin). Inside double quotes the shell expands $VAR, \`…\` and $(…) before r5dctl runs, and replaces a substitution that fails by nothing while the command still runs, so pass a message with code, commands, paths, $ or backticks on stdin from a heredoc with a quoted delimiter, which the shell leaves as written (r5dctl session prompt --prompt-file - <session-id> <<'EOF', the message, then EOF on a line of its own), or in a file. Text from stdin or a file is UTF-8 without NUL characters; an empty one sends nothing. A message has at most ${MESSAGE_MAX_CHARACTERS.toLocaleString("en-US")} characters: put longer text in a file and name the file in the message. The prompt reaches the session on the worker it runs on now and never moves it; the receipt names that worker. --worker <label> only checks: when the session runs on another worker the prompt is refused, nothing delivered or moved. --move-to <label> moves an idle or stopped session to that worker first; the receipt says it moved, and so does the message the recipient's agent reads. A command prompting its own session ($OTTI_SESSION_ID) is how a long command wakes the agent that started it once its turn has ended, since a run's exit wakes an agent only while it waits. The first output line says how it was delivered. The session keeps its current model and options; --model, --effort, --speed and --daybreak deliberately change them, so omit them in reports to another agent. An idle unfinished session may require explicit continuation or confirmation of interrupted tools. Blocked delivery reports the saved message/queue ID and reason; inspect the existing queue in the session UI instead of sending duplicates. --kind says what the message asks of its recipient: ${AGENT_MESSAGE_KIND_HELP}; a message that mixes them takes the kind that asks the most. The recipient reads the kind in the message's header, and when its context is reset, its fresh context quotes word for word the latest direction, question or answer of the session that started it and the messages the model writing its summary chose to keep, never a notification; a message without --kind from the starting session counts as a direction. The recipient sees the verified sender session id; --sender only adds a display title of at most ${MESSAGE_SENDER_MAX_LENGTH} characters (in an agent shell it defaults to the session's name, shortened to fit). A refusal prints only its reason: nothing was accepted. A call whose outcome is unknown (no answer, or a server error) prints its request ID: check session status, then retry the identical command with --request-id <id> so the prompt is delivered at most once. An unavailable status on its receipt still means the prompt was accepted. --group is needed when a Stop that reached other sessions too holds the session (it was stopped together with them): --group all continues every one of them (each resumes, goes back to waiting or back to idle, and the stop notices they left are removed), --group this only this session, which reads that the others stay stopped. Without it the prompt is refused, nothing accepted; session status lists the sessions stopped together. --group all is refused where it would run interrupted tool calls again: session resume --confirm --group all confirms them.`,
   },
   {
     section: "sessions",
@@ -944,7 +948,7 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
       "--replace <draft-id> saves a new version of a draft in place of the revision it reads first: a change made meanwhile is refused, never overwritten. The new version keeps the draft's model, worker and files unless --model, one of its options (--effort, --speed, --daybreak), --provider or --worker name others. An agent replaces a draft, or withdraws it with --discard, only when it saved the draft and nobody has changed it since: a person's change makes a draft theirs. " +
       "--model, --effort, --speed, --daybreak and --provider choose the model the message is sent with, as for session prompt (an option alone: the model the session runs on now, with that option); without them, a new draft names no model. --worker <label> is the worker it is sent to: sending it to another worker than the session's moves the session there, as the chat's worker menu does (session prompt's --worker only checks); without it, a new draft goes to the session's worker. " +
       "A draft from r5dctl carries text only: file references in its text work as in a prompt. The text is its words, - to read it from stdin, or --prompt-file <path> (- for stdin), as for session prompt: text with code, commands, paths, $ or backticks goes on stdin from a heredoc with a quoted delimiter (r5dctl session draft --prompt-file - <session-id> <<'EOF', the text, then EOF on a line of its own) or in a file, since the shell expands those inside double quotes. " +
-      `A session holds at most ${R5DCTL_SESSION_DRAFTS_MAX} drafts, and a draft at most ${R5DCTL_SESSION_DRAFT_MAX_CHARS.toLocaleString("en-US")} characters. A refusal prints only its reason: nothing was saved. A call whose outcome is unknown prints the draft's request ID: check session drafts, then retry the identical command with --request-id <id>, which saves the draft once.`,
+      `A session holds at most ${R5DCTL_SESSION_DRAFTS_MAX} drafts, and a draft is as long as a message may be: ${MESSAGE_MAX_CHARACTERS.toLocaleString("en-US")} characters. A refusal prints only its reason: nothing was saved. A call whose outcome is unknown prints the draft's request ID: check session drafts, then retry the identical command with --request-id <id>, which saves the draft once.`,
   },
   {
     section: "sessions",
@@ -1632,6 +1636,19 @@ async function readMessageText(source: R5dctlMessageText, label: string): Promis
         : `${label} in ${source.path} is empty, so nothing was sent.`,
     );
   return trimmed;
+}
+
+/** Refuses texts of one message that are together longer than a message may be. `label` names them at the start of a sentence. */
+function refuseLongMessage(label: string, ...texts: string[]): void {
+  const length = excessMessageLength(...texts);
+  if (length !== null) throw new CliValidationError(`${messageTooLong(length, label)} ${LONG_TEXT_AS_FILE} Nothing was sent.`);
+}
+
+/** `readMessageText` of a message to a session, refused before anything is sent when it is longer than one may be. */
+async function readSessionMessage(source: R5dctlMessageText, label: string): Promise<string> {
+  const text = await readMessageText(source, label);
+  refuseLongMessage(label, text);
+  return text;
 }
 
 function requireWorker(values: ReadonlyMap<string, string>): string {
@@ -4359,9 +4376,7 @@ export async function executeDraftCommand(
     });
     return { data: response, human: renderDraftDiscarded(response) };
   }
-  const message = await readMessageText(command.message, "The draft");
-  if (message.length > R5DCTL_SESSION_DRAFT_MAX_CHARS)
-    throw new CliValidationError(`A draft holds at most ${R5DCTL_SESSION_DRAFT_MAX_CHARS.toLocaleString("en-US")} characters; this one has ${message.length.toLocaleString("en-US")}. Nothing was saved.`);
+  const message = await readSessionMessage(command.message, "The draft");
   const content = {
     message,
     ...command.choice,
@@ -7790,7 +7805,7 @@ async function withPromptRead(command: R5dctlSessionRunCommand): Promise<R5dctlS
   if (command.kind === "compact")
     return command.instructions ? { ...command, instructions: { kind: "text", text: await compactionInstructions(command.instructions) } } : command;
   if (command.kind !== "start" && command.kind !== "prompt") return command;
-  return { ...command, prompt: { kind: "text", text: await readMessageText(command.prompt, "The prompt") } };
+  return { ...command, prompt: { kind: "text", text: await readSessionMessage(command.prompt, "The prompt") } };
 }
 
 /** The instructions for the summary `session compact` sends, read and checked before anything is sent. */
@@ -7822,7 +7837,7 @@ export async function dispatchSessionRunCommand(
 ): Promise<R5dctlCommandDispatchResult> {
   const waitOptions = { ...(options.reader ? { reader: options.reader } : {}), ...(options.stderr ? { stderr: options.stderr } : {}) };
   if (command.kind === "start") {
-    const prompt = await readMessageText(command.prompt, "The prompt");
+    const prompt = await readSessionMessage(command.prompt, "The prompt");
     const requestId = command.requestId ?? randomUUID();
     // A draft start's output says what became of the prompt, in the words of whoever reads it.
     const startRenderOptions = { ...(command.draft ? { draftRequested: true } : {}), ...(options.reader ? { reader: options.reader } : {}) };
@@ -7914,7 +7929,7 @@ export async function dispatchSessionRunCommand(
     return { data, human: renderSessionRunStatus(data) };
   }
   if (command.kind === "prompt") {
-    const prompt = await readMessageText(command.prompt, "The prompt");
+    const prompt = await readSessionMessage(command.prompt, "The prompt");
     const requestId = command.requestId ?? randomUUID();
     let data: R5dctlCommandResponse;
     try {
@@ -9873,7 +9888,9 @@ async function executeR5dctlCommand(client: R5dctlClient, json: boolean, args: s
     const input = parseAnswerQuestionsCommandArgs(args.slice(offset + 1));
     // An answer on stdin is read before anything is sent.
     const answers: string[] = [];
-    for (const [index, answer] of input.answers.entries()) answers.push(await readMessageText(answer, `Answer ${index + 1}`));
+    for (const [index, answer] of input.answers.entries()) answers.push(await readSessionMessage(answer, `Answer ${index + 1}`));
+    // One reply holds them all.
+    refuseLongMessage("This reply", ...answers);
     const requestId = input.requestId ?? randomUUID();
     let read: R5dctlCommandResponse;
     try {
@@ -9888,7 +9905,7 @@ async function executeR5dctlCommand(client: R5dctlClient, json: boolean, args: s
     const offset = first === "answer-env-request" ? 1 : 2;
     const sessionId = requireValue(args[offset], "Missing session id");
     const { additionalContext: context, ...input } = parseAnswerEnvRequestCommandArgs(args.slice(offset + 1));
-    const additionalContext = context ? await readMessageText(context, "The context (--context)") : undefined;
+    const additionalContext = context ? await readSessionMessage(context, "The context (--context)") : undefined;
     const requestId = input.requestId ?? randomUUID();
     let read: R5dctlCommandResponse;
     try {
@@ -9907,7 +9924,7 @@ async function executeR5dctlCommand(client: R5dctlClient, json: boolean, args: s
     const offset = first === "dismiss-request" ? 1 : 2;
     const sessionId = requireValue(args[offset], "Missing session id");
     const { note: noteText, ...input } = parseDismissRequestCommandArgs(args.slice(offset + 1));
-    const note = noteText ? await readMessageText(noteText, "The note (--note)") : undefined;
+    const note = noteText ? await readSessionMessage(noteText, "The note (--note)") : undefined;
     const requestId = input.requestId ?? randomUUID();
     let read: R5dctlSessionDismissResponse;
     try {
@@ -10900,7 +10917,7 @@ async function runCommand(argv: string[], diagnostic: CliInvocationDiagnostic, c
 
   if (execution.kind === "queue") {
     // A message on stdin or in a file is read as session prompt reads one.
-    const result = await executeQueueCommand(client, execution.command, { readMessage: readMessageText });
+    const result = await executeQueueCommand(client, execution.command, { readMessage: readSessionMessage });
     writeDataOutput(options.json, result.data, result.human);
     return 0;
   }

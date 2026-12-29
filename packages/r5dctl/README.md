@@ -936,6 +936,9 @@ command reads one text from stdin at most. Text from stdin or a file must be UTF
 without its leading and trailing whitespace, and an empty one is refused before anything is sent (an agent's command has
 a closed stdin unless it pipes or redirects one).
 
+A message, a draft, an answer and the prompt of a schedule or a queued job have at most 200,000 characters. A longer one is
+refused before anything is sent: put longer text in a file the agent can read, and name the file in the message.
+
 **Receipts and retries.** The output of a prompt or answer is a short receipt. Its first line is the delivery:
 `Delivery: steered`, `forced`, `starting`, `queued` or `blocked`, with what that means for this recipient (for a queued
 message, that it is held until the recipient's turn ends). The next lines say whether `--move-to` moved the recipient,
@@ -1009,8 +1012,7 @@ any session the user owns, an agent's own (`"$OTTI_SESSION_ID"`) included; `sess
 message of a new session.
 
 - The draft's text is given as a prompt's is (words, `-`, or `--prompt-file`; see **Prompt text** above), and a draft
-  saved with otti carries text only: file references in its text work as in a prompt. A draft holds at most 256,000
-  characters, and a session at most 50 drafts.
+  saved with otti carries text only: file references in its text work as in a prompt. A session holds at most 50 drafts.
 - `--model`, `--effort`, `--speed`, `--daybreak` and `--provider` choose the model the message is sent with, as for
   `session prompt` (an option alone: the model the session runs on now, with it); without them, a new draft names no
   model.

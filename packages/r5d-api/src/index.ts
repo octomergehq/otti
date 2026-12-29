@@ -1722,9 +1722,6 @@ export type R5dctlSessionDraft = {
   updatedAt: string;
 };
 
-/** The most characters a draft's text holds, as a message's (the server's SESSION_DRAFT_MAX_CHARS). */
-export const R5DCTL_SESSION_DRAFT_MAX_CHARS = 256_000;
-
 /** The most drafts a conversation holds: a save beyond them is refused until one is sent or discarded (the server's
  * SESSION_DRAFTS_MAX). */
 export const R5DCTL_SESSION_DRAFTS_MAX = 50;
@@ -1745,6 +1742,7 @@ export type R5dctlSessionDraftsResponse = { session: R5dctlSessionDescription; d
 export type R5dctlSessionDraftSaveInput = {
   id: string;
   expectedRevision: number | null;
+  /** Its text, at most `MESSAGE_MAX_CHARACTERS` long, as the message it becomes. */
   message: string;
   /** A model ID (`models.list`). */
   model?: string;
@@ -5223,6 +5221,7 @@ export * from "./model-options";
 export * from "./credential-scopes";
 export * from "./credential-uses";
 export * from "./branch-names";
+export * from "./message-length";
 export * from "./message-sender";
 export * from "./message-kind";
 export * from "./context-compaction";

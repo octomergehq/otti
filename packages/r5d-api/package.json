@@ -183,6 +183,11 @@
       "import": "./dist/mjs/message-kind.mjs",
       "require": "./dist/cjs/message-kind.cjs"
     },
+    "./message-length": {
+      "types": "./dist/types/message-length.d.ts",
+      "import": "./dist/mjs/message-length.mjs",
+      "require": "./dist/cjs/message-length.cjs"
+    },
     "./message-sender": {
       "types": "./dist/types/message-sender.d.ts",
       "import": "./dist/mjs/message-sender.mjs",
