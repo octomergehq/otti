@@ -33,7 +33,7 @@ import { BrowserTabState } from "./browser-tab-state";
 import { BrowserDispatchRefusal } from "./browser-refusal";
 import { BrowserFailure } from "./browser-failure";
 import { BrowserActionTimeout, fencedBrowserObject, outsideBrowserActions } from "./browser-action-deadline";
-import { assertChromeProfileAvailable, chromeRecordRunning, connectRetainedChrome, prepareStableChrome, type StableChromeSession } from "./chrome-launcher";
+import { assertChromeProfileAvailable, connectRetainedChrome, prepareStableChrome, runningChromeRecord, type StableChromeSession } from "./chrome-launcher";
 import { ChromeInstallWatch, type ReplacedChrome } from "./chrome-install";
 import { readChromeSession, writePrivateJson } from "./chrome-session-state";
 import { diagnosticText } from "./diagnostic-redaction";
@@ -990,7 +990,7 @@ function removeSessionDirectory(root: string, id: string): void {
 function liveChromeRecord(filename: string): boolean {
   try {
     const record = readChromeSession(filename);
-    return !!record && chromeRecordRunning(record);
+    return !!record && !!runningChromeRecord(record);
   } catch {
     return false;
   }

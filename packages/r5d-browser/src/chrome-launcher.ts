@@ -8,7 +8,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { chromium, type Browser, type BrowserContext, type ConnectOverCDPOptions, type ConnectOverCDPTransport, type Page } from "playwright-core";
 import WebSocket from "ws";
 import { currentLockProcess, lockProcessRunning, type LockProcess } from "@ricsam/r5d-api/client-update";
-import { windowsNativeLoaded, windowsNativeProblem, windowsProcess } from "@ricsam/r5d-api/windows-native";
+import { windowsNativeLoaded, windowsNativeProblem, windowsProcess, windowsProcessIds } from "@ricsam/r5d-api/windows-native";
 import { chromeAppPath } from "./chrome-install";
 import { readChromeSession, writePrivateJson, type ChromeSessionRecord } from "./chrome-session-state";
 import { UnresponsiveTabGate, type GatedTab, type GateListener } from "./unresponsive-tab-gate";
@@ -36,6 +36,11 @@ const GRACEFUL_CLOSE_TIMEOUT_MS = 5_000;
  * 5 s to wind down an unloaded Chrome process. */
 const UNLOADED_CHROME_CLOSE_TIMEOUT_MS = 20_000;
 const TERMINATE_TIMEOUT_MS = 3_000;
+/** How long a Chrome that a stopped start was opening may take until it
+ * answers, so that it can be closed in order, and then to close. Chrome misses
+ * a SIGTERM that comes before it has opened its windows, and one that is
+ * killed while it reopens the last session's tabs can lose them. */
+const STOPPED_START_TIMEOUT_MS = 10_000;
 /** How long a Chrome left over from an earlier window server
  * (`chromePredatesWindowServers`) may take to quit: after `Browser.close`, as
  * long as an unloaded Chrome; after SIGTERM, which Chrome 154 and later on
@@ -119,7 +124,45 @@ export type LaunchStableChromeOptions = {
    * (`runUpdatingClient`'s `launched`): then its start may be an update's
    * restart, which `startedByUpdateRestart` tells by the launcher's age. */
   launchedByUpdater?: boolean;
+  /** Called right before Chrome's process starts. From here on the client has
+   * to hear a stop itself, and abort `stop`: a signal that ended the client
+   * now would leave that Chrome open. Not called for a Chrome it reconnects
+   * to, which stays open whatever becomes of the client. */
+  onLaunching?: () => void;
+  /** Calls the start off: the Chrome it launched is closed as soon as it
+   * answers, and `launch` fails with ChromeStartStopped. */
+  stop?: AbortSignal;
 };
+
+/** A start that was stopped before Chrome was ready (`stop`), which left no
+ * Chrome behind. */
+export class ChromeStartStopped extends Error {
+  constructor() {
+    super("The start was stopped before Chrome was ready.");
+  }
+}
+
+/** `work`, which has `ms` more to end once `stop` aborts: then this fails with
+ * ChromeStartStopped, and what becomes of `work` is dropped. */
+async function unlessStopped<T>(work: Promise<T>, stop: AbortSignal | undefined, ms: number): Promise<T> {
+  if (!stop) return await work;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onStop!: () => void;
+  const stopped = new Promise<never>((_, reject) => {
+    onStop = () => {
+      timer = setTimeout(() => reject(new ChromeStartStopped()), ms);
+    };
+  });
+  if (stop.aborted) onStop();
+  else stop.addEventListener("abort", onStop, { once: true });
+  work.catch(() => undefined);
+  try {
+    return await Promise.race([work, stopped]);
+  } finally {
+    stop.removeEventListener("abort", onStop);
+    clearTimeout(timer);
+  }
+}
 
 export type StableChromeSession = {
   browser: Browser;
@@ -624,7 +667,7 @@ function clearStaleProfileLock(profilePath: string): void {
  * container's restart, which reuses PIDs, and never start Chrome again. Where
  * the command line cannot be read, a process with the PID counts, and the
  * endpoint's own check decides (`verifyEndpointOwnership`). */
-export function chromeRecordRunning(record: ChromeSessionRecord, platform: NodeJS.Platform = process.platform): boolean {
+function chromeRecordRunning(record: ChromeSessionRecord, platform: NodeJS.Platform = process.platform): boolean {
   if (!isProcessAlive(record.chromePid)) return false;
   let command: ProcessCommand | undefined;
   try {
@@ -633,6 +676,47 @@ export function chromeRecordRunning(record: ChromeSessionRecord, platform: NodeJ
     return true;
   }
   return !!command && isLaunchedChrome(command, record.chromePath, chromeIdentityArgs(record.profilePath, record.debuggingPort, record.sessionId));
+}
+
+/** The endpoint in a record that is written right before its Chrome starts.
+ * Only Chrome knows its own, and says it once it listens; the start then
+ * writes the record anew, with Chrome's PID too. A record that still names
+ * this one is of a start that was ended by force. */
+const startingEndpoint = (debuggingPort: number): string => `ws://127.0.0.1:${debuggingPort}/devtools/browser/starting`;
+
+const startUnfinished = (record: ChromeSessionRecord): boolean => record.webSocketDebuggerUrl === startingEndpoint(record.debuggingPort);
+
+/** The record of a saved Chrome that still runs, or undefined. Where the
+ * record's start never finished, its Chrome is the process that has the
+ * launch marker, which is random, among its arguments. */
+export function runningChromeRecord(record: ChromeSessionRecord): ChromeSessionRecord | undefined {
+  if (!startUnfinished(record)) return chromeRecordRunning(record) ? record : undefined;
+  const chromePid = markedChromePid(sessionMarker(record.sessionId));
+  return chromePid === undefined ? undefined : { ...record, chromePid };
+}
+
+/** The browser process that has `marker` among its arguments; Chrome's other
+ * processes name their type. */
+function markedChromePid(marker: string): number | undefined {
+  const matches = (command: ProcessCommand | undefined) => !!command?.has(marker) && !command.line.includes(" --type=");
+  if (process.platform === "darwin") {
+    // One ps for all of them.
+    const result = spawnSync("/bin/ps", ["-axww", "-o", "pid=,command="], { encoding: "utf8", timeout: SYSTEM_TOOL_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024 });
+    for (const line of (result.stdout ?? "").split("\n")) {
+      const match = /^\s*(\d+)\s+(.*)$/.exec(line);
+      if (match && matches(lineCommand(match[2]!))) return Number(match[1]);
+    }
+    return undefined;
+  }
+  const pids = process.platform === "win32" ? windowsProcessIds() : fs.readdirSync("/proc").filter((name) => /^\d+$/.test(name)).map(Number);
+  return pids.find((pid) => {
+    try {
+      return matches(processCommand(pid));
+    } catch {
+      // Another user's process, or one that ended meanwhile.
+      return false;
+    }
+  });
 }
 
 /** A process as one run of macOS's `ps` lists it (`macProcesses`): its start
@@ -898,9 +982,12 @@ function chromeIdentityArgs(profilePath: string, debuggingPort: number, sessionI
     `--user-data-dir=${path.resolve(profilePath)}`,
     "--remote-debugging-address=127.0.0.1",
     `--remote-debugging-port=${debuggingPort}`,
-    ...(sessionId ? [`--r5d-browser-session=${sessionId}`] : []),
+    ...(sessionId ? [sessionMarker(sessionId)] : []),
   ];
 }
+
+/** The launch marker, by which a Chrome that this client launched is told from any other. */
+const sessionMarker = (sessionId: string): string => `--r5d-browser-session=${sessionId}`;
 
 export function buildChromeLaunchArgs(
   profilePath: string,
@@ -1354,16 +1441,6 @@ async function quarantineOf(file: string): Promise<Quarantine | undefined> {
   });
 }
 
-/** A start that ended because macOS did not start Chrome's GPU process. */
-class ChromeGpuProcessError extends Error {
-  constructor(
-    message: string,
-    readonly gpuPid: number | undefined,
-  ) {
-    super(message);
-  }
-}
-
 /** `psField`, or undefined when `ps` fails: for what only informs a message
  * or a wait that goes on. */
 function psFieldIfAny(pid: number, field: "comm" | "time"): string | undefined {
@@ -1437,15 +1514,21 @@ function gpuProcessCanBeHeld(platform: NodeJS.Platform = process.platform): bool
  * waits until someone answers, on the Mac's screen, whether to open it.
  * Chrome answers DevTools and runs pages' scripts meanwhile, but draws
  * nothing. */
-async function waitForGpuProcess(cdp: RawCdpConnection, chromePath: string, onNotice?: (message: string) => void): Promise<void> {
+async function waitForGpuProcess(
+  cdp: RawCdpConnection,
+  chromePath: string,
+  onNotice?: (message: string) => void,
+  onHeld?: (gpuPid: number | undefined) => void,
+): Promise<void> {
   const started = Date.now();
   let noticed = false;
   for (;;) {
     const result = (await cdp.send("SystemInfo.getProcessInfo", {}, PROCESS_INFO_TIMEOUT_MS)) as { processInfo?: ChromeProcessInfo[] };
     const gpu = gpuProcessState(result.processInfo);
+    onHeld?.(gpu?.running ? undefined : gpu?.pid);
     if (gpu?.running) return;
     const waited = Date.now() - started;
-    if (waited >= GPU_PROCESS_TIMEOUT_MS) throw new ChromeGpuProcessError(gpuProcessFailure(gpu?.pid, await heldApp(gpu?.pid, chromePath)), gpu?.pid);
+    if (waited >= GPU_PROCESS_TIMEOUT_MS) throw new Error(gpuProcessFailure(gpu?.pid, await heldApp(gpu?.pid, chromePath)));
     if (onNotice && !noticed && waited >= GPU_PROCESS_NOTICE_MS) {
       noticed = true;
       const notice = gpuProcessNotice(await heldApp(gpu?.pid, chromePath));
@@ -1554,6 +1637,21 @@ async function waitForPidExit(pid: number, timeoutMs: number): Promise<boolean> 
     await sleep(100);
   }
   return !isProcessAlive(pid);
+}
+
+/** The exit of a Chrome that an earlier start launched, which only its PID
+ * tells. The watch never keeps the client running. */
+function watchPidExit(pid: number): { exited: Promise<ChromeExit>; end(): void } {
+  let timer: ReturnType<typeof setInterval> | undefined;
+  const exited = new Promise<ChromeExit>((resolve) => {
+    timer = setInterval(() => {
+      if (isProcessAlive(pid)) return;
+      clearInterval(timer);
+      resolve({ code: null, signal: null });
+    }, 100);
+    timer.unref();
+  });
+  return { exited, end: () => clearInterval(timer) };
 }
 
 export type CloseUnloadedRetainedChromeOutcome = "closed" | "has_pages" | "not_owned" | "did_not_exit";
@@ -1727,9 +1825,10 @@ type LeftoverEnd = "closed" | "terminated" | "killed";
 
 /** Waits for a leftover Chrome to quit after `Browser.close`, then ends it:
  * SIGTERM, then SIGKILL, each sent only while its PID is proven to be that
- * Chrome (`recordedChromeOwnership`). Throws, naming the PID, when it cannot
- * be proven, and when the PID still runs after SIGKILL. */
-async function endLeftoverChrome(record: ChromeSessionRecord, closeRequested: boolean): Promise<LeftoverEnd> {
+ * Chrome (`recordedChromeOwnership`). Throws, naming the PID and where that
+ * Chrome is from (`from`), when it cannot be proven, and when the PID still
+ * runs after SIGKILL. */
+async function endLeftoverChrome(record: ChromeSessionRecord, closeRequested: boolean, from = "an earlier window-server session"): Promise<LeftoverEnd> {
   const pid = record.chromePid;
   if (closeRequested && (await waitForPidExit(pid, LEFTOVER_CLOSE_TIMEOUT_MS))) return "closed";
   const steps = [
@@ -1742,7 +1841,7 @@ async function endLeftoverChrome(record: ChromeSessionRecord, closeRequested: bo
     if (ownership === "gone") return ended;
     if (ownership === "unknown")
       throw new Error(
-        `The Chrome left over from an earlier window-server session (PID ${pid}) still runs, but PID ${pid} can no longer be shown to run the Chrome r5d-browser started, so it was not sent ${step.signal}. If it is that Chrome, end it with kill ${pid}, then start r5d-browser again.`,
+        `The Chrome left over from ${from} (PID ${pid}) still runs, but PID ${pid} can no longer be shown to run the Chrome r5d-browser started, so it was not sent ${step.signal}. If it is that Chrome, end it with kill ${pid}, then start r5d-browser again.`,
       );
     try {
       process.kill(pid, step.signal);
@@ -1754,7 +1853,7 @@ async function endLeftoverChrome(record: ChromeSessionRecord, closeRequested: bo
     if (await waitForPidExit(pid, step.waitMs)) return ended;
   }
   throw new Error(
-    `The Chrome left over from an earlier window-server session (PID ${pid}) still runs after SIGKILL, so r5d-browser started no other Chrome on its profile. Check that process (ps -p ${pid}), then start r5d-browser again.`,
+    `The Chrome left over from ${from} (PID ${pid}) still runs after SIGKILL, so r5d-browser started no other Chrome on its profile. Check that process (ps -p ${pid}), then start r5d-browser again.`,
   );
 }
 
@@ -1862,6 +1961,48 @@ function assertResumableSettings(record: ChromeSessionRecord, chromePath: string
     );
 }
 
+/**
+ * Goes on with a start that was ended by force before its Chrome was ready,
+ * such as one whose client was killed: the record of that Chrome with the
+ * endpoint it has said since, so that this start reconnects to it like to any
+ * Chrome an earlier start left open, and what someone did in its windows
+ * meanwhile stays. A Chrome that isn't ready within the time a start has for
+ * it never will be: it is ended, as that start would have, and undefined says
+ * to launch another. The caller holds the run lock.
+ */
+async function finishInterruptedStart(
+  record: ChromeSessionRecord,
+  options: LaunchStableChromeOptions & { sessionPath: string },
+  startupTimeoutMs: number,
+): Promise<ChromeSessionRecord | undefined> {
+  const { exited, end: endWatch } = watchPidExit(record.chromePid);
+  let webSocketDebuggerUrl: string;
+  try {
+    ({ webSocketDebuggerUrl } = await waitForDebuggerEndpoint({ debuggingPort: record.debuggingPort, exited, startupTimeoutMs, stderr: () => "" }));
+    const { transport } = await verifyEndpointOwnership({
+      webSocketDebuggerUrl,
+      chromePid: record.chromePid,
+      chromePath: record.chromePath,
+      launchArgs: chromeIdentityArgs(record.profilePath, record.debuggingPort, record.sessionId),
+    });
+    try {
+      if (gpuProcessCanBeHeld()) await waitForGpuProcess(transport, record.chromePath, options.onNotice);
+    } finally {
+      transport.close();
+    }
+  } catch {
+    options.onNotice?.("The Chrome that an interrupted start left open does not answer; restarting it.");
+    await endLeftoverChrome(record, false, "a start that was interrupted");
+    fs.rmSync(options.sessionPath, { force: true });
+    return undefined;
+  } finally {
+    endWatch();
+  }
+  const finished = { ...record, webSocketDebuggerUrl };
+  writePrivateJson(options.sessionPath, finished);
+  return finished;
+}
+
 async function resumeStableChrome(
   record: ChromeSessionRecord,
   options: LaunchStableChromeOptions,
@@ -1890,17 +2031,7 @@ async function resumeStableChrome(
     const connected = browser;
     const context = connected.contexts()[0];
     if (!context) throw new Error("The retained Chrome did not expose its browser context.");
-    let resolveExit!: (exit: ChromeExit) => void;
-    const exited = new Promise<ChromeExit>((resolve) => {
-      resolveExit = resolve;
-    });
-    const monitor = setInterval(() => {
-      if (!isProcessAlive(record.chromePid)) {
-        clearInterval(monitor);
-        resolveExit({ code: null, signal: null });
-      }
-    }, 100);
-    monitor.unref();
+    const { exited, end: endWatch } = watchPidExit(record.chromePid);
     let finish: Promise<void> | undefined;
     return {
       browser: connected,
@@ -1923,7 +2054,7 @@ async function resumeStableChrome(
             await connected.close();
           } finally {
             // CDP close disconnects; it does not send Browser.close.
-            clearInterval(monitor);
+            endWatch();
             lock.release();
           }
         })());
@@ -1941,7 +2072,7 @@ async function resumeStableChrome(
             fs.rmSync(options.sessionPath!, { force: true });
           } finally {
             await connected.close().catch(() => undefined);
-            clearInterval(monitor);
+            endWatch();
             lock.release();
           }
         })());
@@ -2011,8 +2142,9 @@ export function prepareStableChrome(options: LaunchStableChromeOptions): Prepare
   const lock = acquireChromeRunLock(options.lockPath, profilePath);
   try {
     // Read-only: the launch decides again, under the same lock.
-    const previous = options.sessionPath ? readChromeSession(options.sessionPath) : undefined;
-    if (previous && chromeRecordRunning(previous)) assertResumableSettings(previous, chromePath, profilePath);
+    const saved = options.sessionPath ? readChromeSession(options.sessionPath) : undefined;
+    const previous = saved && runningChromeRecord(saved);
+    if (previous) assertResumableSettings(previous, chromePath, profilePath);
     else assertChromeProfileAvailable(profilePath);
   } catch (error) {
     lock.release();
@@ -2043,6 +2175,9 @@ async function launchPreparedChrome(
   startupTimeoutMs: number,
 ): Promise<StableChromeSession> {
   const playwrightDownloadsPath = path.resolve(options.playwrightDownloadsPath);
+  const unlessCalledOff = (): void => {
+    if (options.stop?.aborted) throw new ChromeStartStopped();
+  };
   let releaseLockOnError = true;
 
   try {
@@ -2056,15 +2191,19 @@ async function launchPreparedChrome(
     let restartedLeftover = false;
     let reopenLeftoverTabs = false;
     if (options.sessionPath) {
-      const previous = readChromeSession(options.sessionPath);
-      const running = !!previous && chromeRecordRunning(previous);
-      if (previous && running && options.restartLeftover && replacesLeftover(previous, !!options.launchedByUpdater)) {
+      const saved = readChromeSession(options.sessionPath);
+      let previous = saved && runningChromeRecord(saved);
+      if (previous && startUnfinished(previous)) {
+        assertResumableSettings(previous, chromePath, profilePath);
+        previous = await finishInterruptedStart(previous, { ...options, sessionPath: options.sessionPath }, startupTimeoutMs);
+      }
+      if (previous && options.restartLeftover && replacesLeftover(previous, !!options.launchedByUpdater)) {
         // Its windows cannot appear on any screen: reconnecting would list
         // tabs nobody sees and screenshots that never come. An update's
         // restart never gets here: it reconnects, as before.
         reopenLeftoverTabs = await closeLeftoverChrome(previous, { ...options, sessionPath: options.sessionPath }, chromePath, profilePath);
         restartedLeftover = true;
-      } else if (previous && running) {
+      } else if (previous) {
         try {
           return await resumeStableChrome(previous, options, lock, chromePath, profilePath);
         } catch (error) {
@@ -2082,10 +2221,10 @@ async function launchPreparedChrome(
           fs.rmSync(options.sessionPath, { force: true });
           options.onNotice?.("Chrome had no open windows left; restarting it.");
         }
-      } else if (previous) {
+      } else if (saved) {
         // A dead saved process gives no authority to connect to its old port or
         // terminate a replacement PID. Normal profile ownership checks still run.
-        fs.rmSync(options.sessionPath);
+        fs.rmSync(options.sessionPath, { force: true });
       }
     }
     assertChromeProfileAvailable(profilePath);
@@ -2106,9 +2245,20 @@ async function launchPreparedChrome(
       // A resumable Chrome must survive terminal Ctrl+C and parent exit. Avoid
       // inherited pipes that would keep the old CLI alive or give Chrome SIGPIPE:
       // its messages go to its log file, if it has one.
+      const writeRecord = (pid: number, webSocketDebuggerUrl: string): void => {
+        if (!options.sessionPath) return;
+        const record: ChromeSessionRecord = { version: 1, sessionId: sessionId!, chromePid: pid, chromePath, profilePath, debuggingPort, webSocketDebuggerUrl };
+        writePrivateJson(options.sessionPath, record);
+      };
       const logFd = options.sessionPath && options.logPath ? openChromeLog(options.logPath) : undefined;
       let child: ChildProcess;
       try {
+        options.onLaunching?.();
+        unlessCalledOff();
+        // Before Chrome's process exists: whenever this client is ended by
+        // force, the next start knows the Chrome that stays. The PID is this
+        // client's until Chrome has one (runningChromeRecord).
+        writeRecord(process.pid, startingEndpoint(debuggingPort));
         child = spawn(chromePath, launchArgs, {
           detached: !!options.sessionPath,
           stdio: ["ignore", "ignore", logFd ?? (options.sessionPath ? "ignore" : "pipe")],
@@ -2120,11 +2270,13 @@ async function launchPreparedChrome(
       const chromePid = child.pid;
       if (chromePid === undefined) {
         await observed.exited;
+        if (options.sessionPath) fs.rmSync(options.sessionPath, { force: true });
         throw new Error(`Could not start Google Chrome${observed.stderr().trim() ? `: ${observed.stderr().trim()}` : "."}`);
       }
 
       let ownedWebSocketDebuggerUrl: string | undefined;
-      try {
+      let heldGpuPid: number | undefined;
+      const open = async (): Promise<StableChromeSession> => {
         const endpoint = await waitForDebuggerEndpoint({
           debuggingPort,
           exited: observed.exited,
@@ -2138,13 +2290,19 @@ async function launchPreparedChrome(
           launchArgs,
         });
         ownedWebSocketDebuggerUrl = endpoint.webSocketDebuggerUrl;
-        // Chrome that cannot draw would connect, then hang on every screenshot:
-        // macOS can hold its GPU process.
-        if (gpuProcessCanBeHeld())
-          await waitForGpuProcess(ownedEndpoint.transport, chromePath, options.onNotice).catch((error: unknown) => {
-            ownedEndpoint.transport.close();
-            throw error;
-          });
+        try {
+          unlessCalledOff();
+          // Chrome that cannot draw would connect, then hang on every screenshot:
+          // macOS can hold its GPU process.
+          if (gpuProcessCanBeHeld())
+            await waitForGpuProcess(ownedEndpoint.transport, chromePath, options.onNotice, (gpuPid) => {
+              heldGpuPid = gpuPid;
+              unlessCalledOff();
+            });
+        } catch (error) {
+          ownedEndpoint.transport.close();
+          throw error;
+        }
 
         // A session restore can reopen a tab that freezes again.
         const { browser, gate } = await connectThroughGate(ownedEndpoint.transport, {
@@ -2152,6 +2310,7 @@ async function launchPreparedChrome(
           isLocal: true,
           timeout: startupTimeoutMs,
         });
+        unlessCalledOff();
         const context = browser.contexts()[0];
         if (!context) throw new Error("Google Chrome did not expose its default browser context.");
         const chromeVersion = browser.version();
@@ -2172,16 +2331,8 @@ async function launchPreparedChrome(
         // And one that came up while the client connected.
         if (minimizeReopened) await minimizeReopenedWindows(browser).catch(() => undefined);
 
-        if (options.sessionPath)
-          writePrivateJson(options.sessionPath, {
-            version: 1,
-            sessionId: sessionId!,
-            chromePid,
-            chromePath,
-            profilePath,
-            debuggingPort,
-            webSocketDebuggerUrl: endpoint.webSocketDebuggerUrl,
-          } satisfies ChromeSessionRecord);
+        unlessCalledOff();
+        writeRecord(chromePid, endpoint.webSocketDebuggerUrl);
         let closePromise: Promise<void> | undefined;
         const close = (): Promise<void> => {
           closePromise ??= (async () => {
@@ -2233,20 +2384,23 @@ async function launchPreparedChrome(
             })());
           },
         };
+      };
+      try {
+        return await unlessStopped(open(), options.stop, STOPPED_START_TIMEOUT_MS);
       } catch (error) {
         lastError = error;
-        options.onLaunchAttemptFailed?.(attempt, MAX_LAUNCH_ATTEMPTS, error);
-        await terminateOwnedProcess({
-          child,
-          exited: observed.exited,
-          chromePid,
-          ownedWebSocketDebuggerUrl,
-          stderr: observed.stderr,
-        }).catch((terminationError) => {
+        const stopped = !!options.stop?.aborted;
+        if (!stopped) options.onLaunchAttemptFailed?.(attempt, MAX_LAUNCH_ATTEMPTS, error);
+        await terminateOwnedProcess(
+          { child, exited: observed.exited, chromePid, ownedWebSocketDebuggerUrl, stderr: observed.stderr },
+          { gracefulCloseMs: stopped ? STOPPED_START_TIMEOUT_MS : GRACEFUL_CLOSE_TIMEOUT_MS, terminateMs: TERMINATE_TIMEOUT_MS },
+        ).catch((terminationError) => {
           releaseLockOnError = false;
           throw terminationError;
         });
-        if (error instanceof ChromeGpuProcessError && error.gpuPid !== undefined) endLeftoverGpuProcess(error.gpuPid, profilePath);
+        if (options.sessionPath) fs.rmSync(options.sessionPath, { force: true });
+        if (heldGpuPid !== undefined) endLeftoverGpuProcess(heldGpuPid, profilePath);
+        if (stopped) throw new ChromeStartStopped();
         const occupied = occupiedProfileError(profilePath);
         if (occupied) throw occupied;
         if (!(error instanceof DebuggerPortCollisionError)) throw error;

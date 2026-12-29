@@ -89,8 +89,9 @@ otti-browser start
 `start` registers the browser with the server, starts Chrome on the browser's own profile, or reconnects to the Chrome
 that the last run left open, and stays connected while agents use it: keep it running. It prints
 `Connected to <server> (<version>)`. Ctrl+C or a stop signal disconnects the client after the current browser action
-and leaves Chrome's tabs and windows open; `start` with the same options reconnects to them. Chrome, its tabs and the
-receipts of browser actions stay on the machine through server deployments and connection retries.
+and leaves Chrome's tabs and windows open; `start` with the same options reconnects to them. Before the client has
+connected, a stop closes the Chrome that this start opened instead. Chrome, its tabs and the receipts of browser actions
+stay on the machine through server deployments and connection retries.
 
 | Option | |
 | --- | --- |

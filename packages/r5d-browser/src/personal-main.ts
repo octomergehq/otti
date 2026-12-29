@@ -25,7 +25,7 @@ import { BrowserWakeEvents } from "./browser-wake-events";
 import { BrowserActionDeadlines, BrowserActionTimeout, browserTimeoutResult, assertBrowserActionLive, outsideBrowserActions } from "./browser-action-deadline";
 import { BROWSER_TAKEOVER_CAPABILITY, BROWSER_TAKEOVER_WINDOWS_CAPABILITY } from "@ricsam/r5d-api/browser-takeover-protocol";
 import { startBrowserTakeoverChannel } from "./browser-takeover";
-import { prepareStableChrome, USER_CHROME_DOCK_TIP, type StableChromeSession } from "./chrome-launcher";
+import { ChromeStartStopped, prepareStableChrome, USER_CHROME_DOCK_TIP, type StableChromeSession } from "./chrome-launcher";
 import { inBrowserContainer, LinuxChromeFreshness, sharedMemoryNote } from "./linux-chrome";
 import type { BrowserCliOptions } from "./cli-options";
 import { BrowserKeeper } from "./runtime/keeper";
@@ -467,6 +467,10 @@ async function settleWithin(work: Promise<unknown>, ms: number): Promise<boolean
   }
 }
 
+/** What a stop says that comes before the browser connected, first and last. */
+const STOPPING_START = "Stopping, and closing the Chrome that this start opened…";
+const STOPPED_START = "Stopped. The Chrome that this start opened is closed.";
+
 /** How long a stop waits for downloads in progress, and for recordings to be collected. */
 const STOP_DOWNLOADS_WAIT_MS = 2000;
 const STOP_RECORDINGS_WAIT_MS = 20_000;
@@ -556,6 +560,19 @@ export async function startPersonalBrowser(
   };
   const downloads = path.join(root, "downloads"),
     uploads = path.join(root, "uploads");
+  // Ctrl+C, a stop signal, and the hangup of a closed terminal or console
+  // window: on Windows, closing the client's console window gives it about
+  // 5 seconds before Windows ends it, enough to disconnect cleanly. The client
+  // hears them from right before it launches Chrome: until it has connected, a
+  // stop calls the start off and closes that Chrome. Before that there is
+  // nothing to close, and a stop ends the client at once.
+  const startCalledOff = new AbortController();
+  let stop = () => {
+    if (!startCalledOff.signal.aborted) process.stdout.write(`${BROWSER_LOG} ${STOPPING_START}\n`);
+    startCalledOff.abort();
+  };
+  let stopSignals: (() => void) | undefined;
+  const hearStops = () => (stopSignals ??= onStopSignals(() => stop()));
   // Whether this machine can run Chrome is settled before the server hears of
   // this browser, so a machine that cannot leaves no registration behind.
   const chrome = prepareStableChrome({
@@ -569,6 +586,8 @@ export async function startPersonalBrowser(
     restartLeftover: true,
     launchedByUpdater,
     onNotice: (message) => process.stdout.write(`${BROWSER_LOG} ${browserNamed(message)}\n`),
+    onLaunching: hearStops,
+    stop: startCalledOff.signal,
   });
   let binding: Binding, launch: StableChromeSession;
   try {
@@ -602,11 +621,18 @@ export async function startPersonalBrowser(
     launch = await chrome.launch();
   } catch (error) {
     chrome.release();
+    if (error instanceof ChromeStartStopped) {
+      process.stdout.write(`${BROWSER_LOG} ${STOPPED_START}\n`);
+      return;
+    }
+    stopSignals?.();
     throw error;
   }
   let restartForUpdate = false,
     userStopped = false,
     closingChrome = false;
+  // A start that ends before it connected closes the Chrome it opened; one that was open before stays.
+  const openedInVain = () => !everConnected && !launch.resumed;
   // The shutdown its settings asked of this process, once a poll's answer named it.
   let shutdownRequested: string | null = null;
   try {
@@ -734,16 +760,15 @@ export async function startPersonalBrowser(
         startBrowserTakeoverChannel({ url: url.toString(), credential: token, version, chromeOfTab: (tabId) => sessions.takeoverChrome(tabId) }),
       );
     };
-    const stop = () => {
+    stop = () => {
       userStopped = true;
-      if (!shutdown.stopping) process.stdout.write(`${BROWSER_LOG} Disconnecting after the current browser action finishes…\n`);
+      if (!shutdown.stopping && !startCalledOff.signal.aborted)
+        process.stdout.write(`${BROWSER_LOG} ${openedInVain() ? STOPPING_START : "Disconnecting after the current browser action finishes…"}\n`);
       if (sessions.hasPendingInteraction()) process.stdout.write(`${BROWSER_LOG} An interaction is unfinished. Handle any open dialog in Chrome before reconnecting. Its initiating action will not be repeated.\n`);
       shutdown.stop();
     };
-    // Ctrl+C, a stop signal, and the hangup of a closed terminal or console
-    // window: on Windows, closing the client's console window gives it about
-    // 5 seconds before Windows ends it, enough to disconnect cleanly.
-    const stopSignals = onStopSignals(stop);
+    hearStops();
+    if (startCalledOff.signal.aborted) stop();
     // Sessions' Chromes that the last start left running reconnect in the
     // background, each on its own; the default session waits for them
     // at most a few seconds, so that its first tab catalog usually lists theirs.
@@ -896,27 +921,29 @@ export async function startPersonalBrowser(
         atomicJson(counterPath, epoch);
         return epoch;
       });
-      process.stdout.write(
-        `${BROWSER_LOG} Connected to ${origin} (${version}); ${launch.resumed ? "reconnected to your open Chrome tabs and windows" : "Chrome and action receipts stay on this machine"}.\n`,
-      );
-      everConnected = true;
-      // Tabs that did not answer while connecting stay open; browser tools
-      // reach each one once its page answers.
-      const unresponsiveTabs = launch.unresponsiveTabs();
-      if (unresponsiveTabs.length)
+      if (!shutdown.stopping) {
         process.stdout.write(
-          `${BROWSER_LOG} Not responding yet, so listed as not responding until they answer: ${unresponsiveTabs.map((tab) => `"${tab.title || "Untitled"}" (${tab.url || "no address"})`).join(", ")}.\n`,
+          `${BROWSER_LOG} Connected to ${origin} (${version}); ${launch.resumed ? "reconnected to your open Chrome tabs and windows" : "Chrome and action receipts stay on this machine"}.\n`,
         );
-      if (launch.userChromeNotRunning) process.stdout.write(`${BROWSER_LOG} ${USER_CHROME_DOCK_TIP}\n`);
-      // A container's /dev/shm of 64 MiB (Linux): Chrome then uses /tmp instead.
-      const sharedMemory = sharedMemoryNote();
-      if (sharedMemory) log(sharedMemory);
-      freshness.poll();
-      // A Chrome left open at the last stop may have been replaced on disk since.
-      defaultChrome.install.check();
-      process.stdout.write(
-        `${BROWSER_LOG} Ctrl+C disconnects the client${options.closeBrowserOnExit ? " and closes Chrome" : "; Chrome stays open for the next start"}.\n`,
-      );
+        everConnected = true;
+        // Tabs that did not answer while connecting stay open; browser tools
+        // reach each one once its page answers.
+        const unresponsiveTabs = launch.unresponsiveTabs();
+        if (unresponsiveTabs.length)
+          process.stdout.write(
+            `${BROWSER_LOG} Not responding yet, so listed as not responding until they answer: ${unresponsiveTabs.map((tab) => `"${tab.title || "Untitled"}" (${tab.url || "no address"})`).join(", ")}.\n`,
+          );
+        if (launch.userChromeNotRunning) process.stdout.write(`${BROWSER_LOG} ${USER_CHROME_DOCK_TIP}\n`);
+        // A container's /dev/shm of 64 MiB (Linux): Chrome then uses /tmp instead.
+        const sharedMemory = sharedMemoryNote();
+        if (sharedMemory) log(sharedMemory);
+        freshness.poll();
+        // A Chrome left open at the last stop may have been replaced on disk since.
+        defaultChrome.install.check();
+        process.stdout.write(
+          `${BROWSER_LOG} Ctrl+C disconnects the client${options.closeBrowserOnExit ? " and closes Chrome" : "; Chrome stays open for the next start"}.\n`,
+        );
+      }
       const deliveryLifetime = new PersonalActionLifecycle({
         admit: action => request(`${route}/admit`, { instanceId, ...action }),
         candidates: () => processor.retirementCandidates(),
@@ -1033,29 +1060,30 @@ export async function startPersonalBrowser(
         // Sessions' Chromes stay open for the next start like the default's,
         // or close with it.
         await sessions.closeSessions(!!options.closeBrowserOnExit && !restartForUpdate).catch(() => undefined);
+        const closeChrome = (!!options.closeBrowserOnExit && !restartForUpdate) || openedInVain();
         const chromeConnected = defaultChrome.connection.isConnected();
         if (defaultChrome.connection !== launch.browser) await defaultChrome.connection.close().catch(() => undefined);
         try {
-          if (options.closeBrowserOnExit && !restartForUpdate) {
+          if (closeChrome) {
             closingChrome = true;
             await launch.close();
             // After a Ctrl+C or a stop signal; a Chrome that quit by itself was already explained.
-            if (userStopped && chromeConnected) process.stdout.write(`${BROWSER_LOG} Disconnected and closed Chrome.\n`);
+            if (userStopped && chromeConnected) log(everConnected ? "Disconnected and closed Chrome." : STOPPED_START);
           } else await launch.detach();
-          if (!options.closeBrowserOnExit && chromeConnected && !restartForUpdate)
+          if (!closeChrome && chromeConnected && !restartForUpdate)
             process.stdout.write(
               `${BROWSER_LOG} Disconnected. Chrome's tabs and windows are still open. Run ${BROWSER_COMMAND} start with the same options to reconnect.\n`,
             );
         } finally {
           keepAwake.stop({ restarting: restartForUpdate && !userStopped });
-          stopSignals();
+          stopSignals?.();
         }
       }
     }
   } catch (error) {
     // Startup/cleanup failures must also release the client lock and connection,
     // without destroying an already retained browser session.
-    await launch.detach().catch(() => undefined);
+    await (openedInVain() ? launch.close() : launch.detach()).catch(() => undefined);
     throw error;
   }
   if (shutdownRequested) {
