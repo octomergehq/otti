@@ -999,6 +999,11 @@ export function buildChromeLaunchArgs(
     // that for changing an app, and warns the user (App Management) in the name
     // of the app that this client runs in, such as a terminal.
     "--disable-features=PdfGetSaveDataInBlocks,DestroyProfileOnBrowserClose,MacAppCodeSignClone",
+    // Back and forward load the page again. Playwright cannot work with a page
+    // Chrome kept and shows again: it hears of no loading, so waits for the
+    // page run out, and it finds none of the page's iframes. Playwright starts
+    // its own browsers with this as well.
+    "--disable-back-forward-cache",
     "--no-first-run",
     "--no-default-browser-check",
     "--disable-background-networking",

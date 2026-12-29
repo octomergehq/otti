@@ -277,10 +277,12 @@ running again; an action whose outcome is unknown is never replayed by itself.
   `chrome://flags`, and with
   `--disable-features=PdfGetSaveDataInBlocks,DestroyProfileOnBrowserClose,MacAppCodeSignClone`: the PDF viewer's
   Download button saves through Chrome's downloads, never through a save dialog, and on macOS closing Chrome's last
-  window doesn't unload its profile. The last one keeps macOS from warning that your terminal, or the app that runs the
-  client, tried to change other apps (App Management): at each start, Chrome otherwise links its own program into a
-  temporary folder. If an earlier Chrome unloaded its profile with no windows left, `start` closes it and launches a
-  fresh Chrome on the same profile. A Chrome that an older client started keeps its flags until it restarts.
+  window doesn't unload its profile. The last one keeps macOS from warning that your terminal, or the app that runs
+  the client, tried to change other apps (App Management): at each start, Chrome otherwise links its own program into
+  a temporary folder. `--disable-back-forward-cache` makes Back and Forward load a page again: the client can't work
+  with a page that Chrome kept and shows at once. If an earlier Chrome unloaded its profile with no windows left,
+  `start` closes it and launches a fresh Chrome on the same profile. A Chrome that an older client started keeps its
+  flags until it restarts.
 - **Data-breach warnings.** Before Chrome starts, the client turns off the password manager's warning that a password
   appeared in a data breach (`profile.password_manager_leak_detection`) in the profiles it runs. That warning is a window
   of Chrome's own that holds every click and key for the tab, an agent's or a remote takeover's included, until someone

@@ -1246,6 +1246,22 @@ export class BrowserRuntime {
     return {};
   }
 
+  /** Goes back or forward, and waits for the document as page.goBack does for
+   * domcontentloaded. A Chrome that an earlier release started shows the page
+   * it kept (buildChromeLaunchArgs): Playwright then hears of the navigation
+   * and of nothing else, so the page itself says whether it is there. */
+  private async traverseHistory(page: Page, direction: "back" | "forward") {
+    const deadline = Date.now() + NAVIGATION_TIMEOUT_MS,
+      options = { timeout: NAVIGATION_TIMEOUT_MS, waitUntil: "commit" as const };
+    const response = await (direction === "back" ? page.goBack(options) : page.goForward(options));
+    await page.waitForFunction(
+      () => document.readyState === "complete" || ((performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined)?.domContentLoadedEventEnd ?? 0) > 0,
+      undefined,
+      { polling: 50, timeout: Math.max(1, deadline - Date.now()) },
+    );
+    return response;
+  }
+
   /** A navigation that a JavaScript dialog held past its own wait: a
    * beforeunload prompt, or a dialog its new page opened while it loaded.
    * Once the dialogs are answered, however long that takes, a dismissed
@@ -2534,13 +2550,14 @@ export class BrowserRuntime {
         let response: Awaited<ReturnType<Page["reload"]>> = null,
           held: HeldNavigation | undefined;
         try {
-          response = await (input.direction === "back"
-            ? page.goBack({ timeout: NAVIGATION_TIMEOUT_MS, waitUntil: "domcontentloaded" })
-            : input.direction === "forward"
-              ? page.goForward({ timeout: NAVIGATION_TIMEOUT_MS, waitUntil: "domcontentloaded" })
-              : page.reload({ timeout: NAVIGATION_TIMEOUT_MS, waitUntil: "domcontentloaded" }));
+          response = await (input.direction === "back" || input.direction === "forward"
+            ? this.traverseHistory(page, input.direction)
+            : page.reload({ timeout: NAVIGATION_TIMEOUT_MS, waitUntil: "domcontentloaded" }));
         } catch (error) {
-          held = playwrightTimeout(error) ? await this.navigationAfterDialogs(page, started, document) : undefined;
+          if (!playwrightTimeout(error)) throw error;
+          // The page is loaded again, so a slow server holds it as it holds navigate.
+          const wait = this.events.get(page)?.navigationState().wait;
+          held = wait ? { pendingNavigation: wait } : await this.navigationAfterDialogs(page, started, document);
           if (!held) throw error;
         }
         return {
@@ -2552,7 +2569,7 @@ export class BrowserRuntime {
             urlChanged: before !== page.url(),
             responseStatus: response?.status() ?? null,
           },
-          ...(held?.pendingNavigation ? { pendingNavigation: pendingNavigation(held.pendingNavigation) } : {}),
+          ...this.navigationOutcome({ pendingNavigation: held?.pendingNavigation }),
           outcomeVerified: false,
         };
       }
