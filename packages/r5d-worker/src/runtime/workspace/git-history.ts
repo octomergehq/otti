@@ -538,18 +538,24 @@ export async function publicationExclusions(repo: string, head: string, storageH
   return parents;
 }
 
-/** Keeps a repository close to the size of the history it holds: the file
- * versions written from working files (loose, one compressed file each: an
- * installation writes one per file) and the small packs of incremental and
- * on-demand fetches are consolidated once they accumulate. Unreachable
- * objects stay (`-k`): a checkout's index or a reflog may still need them. */
-export async function maintainPacks(repo: string) {
+/** As many packs as Git itself lets a repository collect (`gc.autoPackLimit`). */
+const PACKS = 50;
+/** Keeps a repository close to the size of the history it holds, once small things pile up in it. The file versions
+ * written from working files (loose, one compressed file each: an installation writes one per file) go into a pack:
+ * `loose-objects` takes them as they are, a second's work, where a `repack` would first walk the whole history and
+ * the index of every checkout. Past PACKS packs, of fetches mostly, all become one; that does walk them, for a minute
+ * on a busy machine. Unreachable objects stay (`-k`): a checkout's index or a reflog may still need them. Every other
+ * Git command works meanwhile, so nobody waits for it. */
+export async function maintainPacks(repo: string, signal?: AbortSignal) {
   const counts = new Map(
     (await git(repo, ["count-objects", "-v"])).toString("utf8").split("\n").map((line) => line.split(": ") as [string, string]),
   );
-  const loose = Number(counts.get("count") ?? 0), packs = Number(counts.get("packs") ?? 0);
-  if (packs > 20) await git(repo, ["repack", "-a", "-d", "-k", "-l", "-q"], undefined, undefined, undefined, { timeoutMs: 600_000 });
-  else if (loose > 256) await git(repo, ["repack", "-d", "-l", "-q"], undefined, undefined, undefined, { timeoutMs: 600_000 });
+  const count = (name: string) => Number(counts.get(name) ?? 0), run = (args: string[]) => git(repo, args, undefined, undefined, undefined, { timeoutMs: 600_000, signal });
+  if (count("packs") > PACKS) await run(["repack", "-a", "-d", "-k", "-l", "-q"]);
+  else if (count("count") - count("prune-packable") > 256) {
+    await run(["maintenance", "run", "--task=loose-objects", "--quiet"]);
+    await run(["prune-packed", "-q"]);
+  }
 }
 
 /** The bundle path (a storage foundation without `storage-git-protocol-v1`):

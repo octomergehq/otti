@@ -234,6 +234,7 @@ export async function openPersonalWorkerRuntime(options: {
     // One write at a time, each of the manifest as it is when the write runs,
     // so a slower earlier write never lands over a later one.
     let manifestWrite: Promise<void> = Promise.resolve();
+    let manifestNext: Promise<void> | null = null;
     /** The last write failed: the next approval makes it again. */
     let manifestBehind = false;
     const persistManifest = () => {
@@ -255,9 +256,13 @@ export async function openPersonalWorkerRuntime(options: {
           throw error;
         }
       };
-      const next = manifestWrite.catch(() => undefined).then(write);
-      manifestWrite = next;
-      return next;
+      // One that waits for its turn takes along whatever changes until then: many callers at once wait for two writes
+      // at most, not for one each. A busy disk may take a second for each.
+      manifestNext ??= manifestWrite.catch(() => undefined).then(() => {
+        manifestNext = null;
+        return write();
+      });
+      return (manifestWrite = manifestNext);
     };
     const describe = (workbenchId: string) => {
       const row = manifests.get(workbenchId);
@@ -463,11 +468,16 @@ export async function openPersonalWorkerRuntime(options: {
         manifestBehind = true;
       }
       // A disk that takes nothing refuses no request for its row, which this
-      // process has: a poll or a stop of a run may be what follows.
-      if (manifestBehind)
-        await persistManifest().catch((error: unknown) => {
+      // process has: a poll or a stop of a run may be what follows. Nor does
+      // one wait where only the conversation changed, as with each request
+      // where several share a checkout: the file is written beside it.
+      if (manifestBehind) {
+        const written = persistManifest().catch((error: unknown) => {
           if (!isDiskFailure(error)) throw error;
         });
+        if (!previous || relocated) await written;
+        else void written.catch((error) => log(`workbench records not saved: ${publicationFailureDetail(error).code}`));
+      }
       routes.set(input.sessionId,input.id);
       approvedAt.set(input.id, Date.now());
       if (row.rootProfile === "project") publicationSessions.set(row.id,input.sessionId);
@@ -1802,6 +1812,7 @@ export async function openPersonalWorkerRuntime(options: {
           // Git commands of checkouts reach storage through this process
           // only; the next worker process listens again.
           await gitChannel?.close().catch(() => undefined);
+          await manifestWrite.catch(() => undefined);
           if (closeOptions.handover) {
             try {
               // The successor needs the workspace lock more than a clean stream close.

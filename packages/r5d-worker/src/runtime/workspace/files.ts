@@ -253,6 +253,8 @@ export type GitOptions = {
   /** Hears the process's stderr as it comes, such as the progress `--progress` makes git write there (the server's
    * repository imports). A listener that throws is dropped. */
   onStderr?: (chunk: Buffer) => void;
+  /** Ends the process early, as its deadline does: the operation fails. */
+  signal?: AbortSignal;
 };
 /** Committers of platform-authored history that hydration peels so a checkout's
  * history is its own: per-project snapshots, and the one-time legacy import
@@ -303,6 +305,7 @@ function runGit(
   const place = indexFile && path.dirname(indexFile);
   if (place && place !== cwd && !(path.dirname(place) === cwd && path.basename(place).startsWith(SCRATCH_PREFIX)))
     throw new WorkspaceError("unsafe_path", "Index override must be authority-owned");
+  if (options.signal?.aborted) return Promise.reject(new WorkspaceError("git_failed", "A private Git operation was ended before it began"));
   return new Promise((resolve, reject) => {
     const child = spawnGit(cwd, args, indexFile, transport, options);
     let bytes = 0,
@@ -318,6 +321,7 @@ function runGit(
       settled = true;
       clearTimeout(timer);
       if (watch) clearInterval(watch);
+      options.signal?.removeEventListener("abort", fail);
       ending?.();
       done();
     };
@@ -330,6 +334,7 @@ function runGit(
       ending = endGit(child, () => settle(() => reject(failure())));
     };
     const timer = setTimeout(fail, options.timeoutMs ?? 30_000);
+    options.signal?.addEventListener("abort", fail, { once: true });
     if (options.packGrowth) {
       const { repository, bytes: limit } = options.packGrowth;
       const directory = path.join(repository, "objects", "pack");

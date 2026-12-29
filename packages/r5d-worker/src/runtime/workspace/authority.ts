@@ -32,6 +32,7 @@ import { resolveWorkbenchRecord } from "./state-conversion";
 import { lockBusyMessage, workspaceLockOwner, WORKSPACE_LOCK } from "./lock";
 import { SessionArtifactStore, SessionArtifactChunk, RESERVED_ARTIFACT_ENV, sessionArtifactMetrics } from "./artifacts";
 import { fileWriteOutcome, WorkspaceFileWrite, WorkspaceFileWriteLookup, writeFileOnce } from "./file-write";
+import { CheckoutGate } from "./checkout-gate";
 import { readRegularRange, WorkerFileRange } from "./file-range";
 import { isPortablePath, PORTABLE_ROOT, portablePath, refuseRetiredPortableRoot } from "./portable-paths";
 import { GITHUB_CREDENTIAL_HELPER, migrateRepositoryNames } from "./repository-names";
@@ -171,6 +172,9 @@ export function shortFailureRefusal(error: WorkspaceError, attempts: number, ela
  * `serialKey` refuses it (the re-entrancy guard): a wait the holder never
  * ends would otherwise hang the queue for good. */
 const QUEUE_REENTRY_MS = 20_000;
+/** Polls, input and stops of runs at once, a terminal's keystrokes among them. The relay's scheduler gives them 16
+ * places, and terminals bring theirs beside it. */
+const ACTIONS_AT_ONCE = 64;
 /** Where a worker deletes the checkouts whose branch was deleted:
  * the removal renames the directory here, out of the workspace in one step,
  * and the deletion in the background removes it. Nothing here is kept. */
@@ -474,11 +478,16 @@ export class WorkspaceAuthority {
   /** Workspace metadata and run records. */
   private store!: WorkspaceStateStore;
   private readonly queues = new Map<string, Promise<unknown>>();
+  /** Who uses each checkout now, by its ID. A command's start and a file tool's write wait for nothing else (`beside`);
+   * a step of the queue that changes the checkout as a whole takes it alone too (`changing`). */
+  private readonly gate = new CheckoutGate(() => this.sync()?.queueDrained());
   private readonly lockId = randomUUID();
   private closing = false;
   private closed = false;
   private closeTask?: Promise<void>;
   private readonly actions = new Set<Promise<unknown>>();
+  /** Starts and file writes under way, or waiting for their checkout (`beside`). */
+  private readonly uses = new Set<Promise<unknown>>();
   private readonly subscriptions = new Set<ExecutorSubscription>();
   private readonly repositoryInitializations = new Map<string, Promise<string>>();
   private pending = 0;
@@ -1013,9 +1022,9 @@ export class WorkspaceAuthority {
     return metadata.workbench.rootProfile === "account" ? { ...metadata, ...this.accountState() } : metadata;
   }
   /** What a call needs to know of its checkout before it starts a command
-   * there: where it is, and what blocks it. Answered as it is now, never
-   * behind the Git work its project's queue runs for other checkouts: the
-   * start itself waits its turn there, and is refused then if it has to be. */
+   * there: where it is, and what blocks it. Answered as it is now. The start
+   * itself waits while a step changes the checkout (`changing`), and is
+   * refused then if it has to be. */
   async commandCheckout(identity: WorkspaceIdentity) {
     const b = await this.bench(identity), workbench = await this.currentWorkbench(identity);
     return { ...workbench, ...(b.config.rootProfile === "account" && b.state.blocked ? { workbenchBlocked: structuredClone(b.state.blocked) } : {}) };
@@ -1188,7 +1197,7 @@ export class WorkspaceAuthority {
   async fileHistoryDates(identity: WorkspaceIdentity, file: string) {
     safeTreePath(file);
     const b = await this.bench(identity);
-    return this.serial(b, async () => {
+    return this.serialKey(`inspect:${b.config.id}`, async () => {
       if (!b.state.initialized || !b.state.head) throw new WorkspaceError("not_initialized", "Initialize workspace first");
       const target = path.join(b.config.cwd, file);
       await noSymlinkAncestors(target);
@@ -1400,17 +1409,40 @@ export class WorkspaceAuthority {
     if (owner.lockId !== this.lockId) throw new WorkspaceError("authority_lost", "Never release a successor's lock");
     await fs.rm(lock, { recursive: true });
   }
-  /** `mutation` is false only for work that changes no checkout: inspection
+  /** Git work on a checkout, one after the other with that of its project's other checkouts: they share a repository.
+   * `mutation` is false only for work that changes no checkout: inspection
    * and run-state recording still queue here for ordering, but never hold a
    * process handover (`readyForHandover`). */
   private serial<T>(b: Bench, fn: () => Promise<T>, admitted = false, mutation = true): Promise<T> {
     return this.serialKey(this.linkedWorkbench(b) ? b.repo : b.config.id, fn, admitted, mutation);
   }
+  /** Such work that changes the checkout as a whole: an installation, a reset, a pull. No command starts in it and no
+   * file tool writes there meanwhile. */
+  private changing<T>(b: Bench, fn: () => Promise<T>): Promise<T> {
+    return this.serial(b, () => this.gate.alone(b.config.id, fn));
+  }
+  /** A command's start or a file tool's write: beside the others of its checkout, and never behind the Git work of the
+   * project's queue. That can last a minute on a busy machine, for branches this one has nothing to do with. Nothing
+   * in it may wait for that queue: a step there may be waiting for this one (`changing`). */
+  private beside<T>(b: Bench, fn: () => Promise<T>): Promise<T> {
+    if (this.closing) return Promise.reject(new WorkspaceError("authority_closed", "Workspace authority is closing", true));
+    this.mutations++;
+    const task = this.gate.beside(b.config.id, async () => {
+      await this.owned();
+      return fn();
+    });
+    this.uses.add(task);
+    void task.finally(() => {
+      this.mutations--;
+      this.uses.delete(task);
+    }).catch(() => {});
+    return task;
+  }
   private serialKey<T>(queueKey: string, fn: () => Promise<T>, admitted = false, mutation = true): Promise<T> {
     // A refusal while closing precedes every effect: the caller may retry it
     // against the successor.
     if (this.closing && !admitted) return Promise.reject(new WorkspaceError("authority_closed", "Workspace authority is closing", true));
-    if (this.pending >= 32) return Promise.reject(new WorkspaceError("busy", "Workspace request budget reached"));
+    if (this.pending >= 32 && !admitted) return Promise.reject(new WorkspaceError("busy", "Too much work is waiting on this worker already. Nothing was started; repeat the call in a moment.", true));
     this.pending++;
     if (mutation) this.mutations++;
     // The re-entrancy guard: a task waiting for a queue that the task it runs
@@ -1610,9 +1642,10 @@ export class WorkspaceAuthority {
     const b = await this.bench(identity);
     return this.store.hasUnsettledRun(b.config.id);
   }
+  /** A read like `inspectGit`: it waits for no Git work of the project's queue. */
   async status(identity: WorkspaceIdentity) {
     const b = await this.bench(identity);
-    return this.serial(b, async () => {
+    return this.serialKey(`status:${b.config.id}`, async () => {
       await this.refresh(b);
       let files: string[] | null = null;
       if (b.state.initialized) {
@@ -1650,7 +1683,7 @@ export class WorkspaceAuthority {
   private async hydrate(b: Bench, identity: WorkspaceIdentity): Promise<void> {
     if (b.state.blocked?.code === RESET_UNFINISHED_CODE) return this.finishReset(b, identity);
     if (!this.inWorkspace(b)) {
-      await this.serial(b, () => this.hydrateIdle(b, identity));
+      await this.changing(b, () => this.hydrateIdle(b, identity));
       return;
     }
     if (b.state.initialized) return;
@@ -1667,7 +1700,7 @@ export class WorkspaceAuthority {
       const reason = failure instanceof WorkspaceError ? `${failure.code}: ${failure.message}` : failure instanceof Error ? failure.message : String(failure);
       this.assertDelivered(b, sync, `This branch's files have not arrived on this worker yet, so its checkout is not installed here: the workspace synchronization that brings them did not complete (${reason.replace(/\s+/g, " ").slice(0, 400)}). Nothing was changed; retry in a moment.`);
     }
-    await this.serial(b, () => this.hydrateLinkedIdle(b, identity, undefined, true));
+    await this.changing(b, () => this.hydrateLinkedIdle(b, identity, undefined, true));
   }
   /** Hydrates a workbench of the layout before linked checkouts
    * (`workbenches/<id>`): its canonical branch's tree, from the bundle of its
@@ -1887,13 +1920,17 @@ export class WorkspaceAuthority {
    * config. Also repairs retained
    * checkouts when a keeper restarts after an upgrade. Call on the repo queue. */
   private async configureGitIdentity(b: Bench) {
-    if (!this.linkedWorkbench(b) || !this.options.resolveGitIdentity) return;
-    const identity = GitIdentity.parse(await this.options.resolveGitIdentity(b.config.userId, b.config.repositoryId));
-    const key = canonicalJson(identity);
-    if (this.configuredGitIdentities.get(b.repo) === key) return;
+    const identity = await this.newGitIdentity(b);
+    if (!identity) return;
     await git(b.repo, ["config", "--local", "--replace-all", "user.name", identity.name]);
     await git(b.repo, ["config", "--local", "--replace-all", "user.email", identity.email]);
-    this.configuredGitIdentities.set(b.repo, key);
+    this.configuredGitIdentities.set(b.repo, canonicalJson(identity));
+  }
+  /** The identity that the project's Git metadata does not have yet, or null. */
+  private async newGitIdentity(b: Bench): Promise<GitIdentity | null> {
+    if (!this.linkedWorkbench(b) || !this.options.resolveGitIdentity) return null;
+    const identity = GitIdentity.parse(await this.options.resolveGitIdentity(b.config.userId, b.config.repositoryId));
+    return this.configuredGitIdentities.get(b.repo) === canonicalJson(identity) ? null : identity;
   }
   /** Persist a changed manifest of a dynamic workbench; a fixed one lives in the process configuration. */
   private saveManifest(b: Bench) {
@@ -1995,7 +2032,15 @@ export class WorkspaceAuthority {
     // Do not compete with another local Git operation or a running command:
     // refused (`busy`) before any file change, and moved once it ended.
     // Terminals in the directory are hung up instead.
-    await this.clearForDirectoryChange(affected, "checkout_moved", `move:${from}:${to}`, "move");
+    const done = await this.clearForDirectoryChange(affected, "checkout_moved", `move:${from}:${to}`, "move");
+    try {
+      await this.moveDirectory(workTree, fromAbs, toAbs, from, to);
+      for (const b of affected) await this.rebindCheckout(b, path.join(toAbs, path.relative(fromAbs, b.config.cwd)));
+    } finally {
+      done();
+    }
+  }
+  private async moveDirectory(workTree: string, fromAbs: string, toAbs: string, from: string, to: string) {
     if (await fileExists(fromAbs)) {
       await noSymlinkAncestors(fromAbs);
       await fs.mkdir(path.dirname(toAbs), { recursive: true, mode: 0o700 });
@@ -2020,21 +2065,30 @@ export class WorkspaceAuthority {
         if (await fs.rmdir(parent).then(() => false, () => true)) break;
       }
     }
-    for (const b of affected) await this.rebindCheckout(b, path.join(toAbs, path.relative(fromAbs, b.config.cwd)));
   }
   /** Clears the checkouts a directory move or deletion affects: it
    * waits for no other local Git operation and hangs up their terminals.
    * A deletion stops everything else started from them too;
    * a move refuses with a transient `busy`, before any file changes, while
-   * anything else started from them still runs. */
-  private async clearForDirectoryChange(affected: Bench[], reason: StopReason, step: string, change: "move" | "deletion") {
+   * anything else started from them still runs. From then on nothing starts in
+   * them and no file tool writes there, until the caller says that the change
+   * is done (the answer). */
+  private async clearForDirectoryChange(affected: Bench[], reason: StopReason, step: string, change: "move" | "deletion"): Promise<() => void> {
     const busy = () => new WorkspaceError("busy", `A local process must finish before the checkout's directory can be ${change === "move" ? "moved" : "deleted"}`, true);
     if (affected.some((b) => this.queues.has(b.repo))) throw busy();
-    const live = affected.filter((b) => this.store.hasUnsettledRun(b.config.id));
-    if (!live.length) return;
-    const everything = change === "deletion";
-    if (!everything) for (const b of live) if ((await this.liveRuns(b)).others.length) throw busy();
-    if (!(await this.hangUpTerminals(live, reason, step, everything)) || affected.some((b) => this.queues.has(b.repo) || this.store.hasUnsettledRun(b.config.id))) throw busy();
+    const done = this.gate.tryAlone(affected.map((b) => b.config.id));
+    if (!done) throw busy();
+    try {
+      const live = affected.filter((b) => this.store.hasUnsettledRun(b.config.id));
+      if (!live.length) return done;
+      const everything = change === "deletion";
+      if (!everything) for (const b of live) if ((await this.liveRuns(b)).others.length) throw busy();
+      if (!(await this.hangUpTerminals(live, reason, step, everything)) || affected.some((b) => this.queues.has(b.repo) || this.store.hasUnsettledRun(b.config.id))) throw busy();
+      return done;
+    } catch (error) {
+      done();
+      throw error;
+    }
   }
   /** Rebind a linked checkout to the path it now has: the common repository's
    * worktree record (`git worktree repair`) and the manifest (slug layout). */
@@ -2054,16 +2108,18 @@ export class WorkspaceAuthority {
   async fileWriteResult(identity: WorkspaceIdentity, input: { id: string }) {
     WorkspaceFileWriteLookup.parse({ method: "fileWriteResult", ...input });
     const b = await this.bench(identity);
-    return this.serial(b, () => fileWriteOutcome(path.join(b.directory, `product-${sha256(input.id)}.json`), identity));
+    // After every write that came before.
+    return this.action(() => this.gate.alone(b.config.id, () => fileWriteOutcome(path.join(b.directory, `product-${sha256(input.id)}.json`), identity)));
   }
   /** A file tool's write (`writeFileOnce`): of a file of the checkout, or of any path of the host. */
   async fileWrite(identity: WorkspaceIdentity, raw: WorkspaceFileWrite, allowBlockedConflict = false) {
     // Refused with its reason before the input is parsed, host path or not.
     if (typeof raw?.path === "string") refuseRetiredPortableRoot(raw.path, !raw.hostPath);
     const request = WorkspaceFileWrite.parse(raw);
-    const b = await this.bench(identity), file = request.hostPath ? this.resolveHostPath(request.path) : path.join(b.config.cwd, request.path);
+    const b = await this.bench(identity);
     if (request.hostPath) await this.ensureSessionMemory(identity);
-    return this.serial(b, async () => {
+    return this.beside(b, async () => {
+      const file = request.hostPath ? this.resolveHostPath(request.path) : path.join(b.config.cwd, request.path);
       const result = await writeFileOnce({
         receipt: path.join(b.directory, `product-${sha256(request.id)}.json`), request, userId: identity.userId, sessionId: identity.sessionId,
         target: { file, label: request.path, checkout: request.hostPath ? null : b.config.cwd },
@@ -2183,7 +2239,7 @@ export class WorkspaceAuthority {
       ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
     };
     let message = input.message;
-    return this.serial(b, () => this.productAction(b,input.id,fingerprint,async()=>{
+    return this.changing(b, () => this.productAction(b,input.id,fingerprint,async()=>{
       if (this.inWorkspace(b)) {
         const result = await this.commitInnerIdle(b, identity, message, input.expectedTreeHash);
         return {...result,treeHash:(await git(b.repo,["rev-parse",`${result.head}^{tree}`])).toString().trim()};
@@ -2274,7 +2330,7 @@ export class WorkspaceAuthority {
     let previousHead = "", target = "";
     // The shared project repository's queue is held throughout preflight,
     // integration and the history publication.
-    return this.serial(b, () => this.productAction(b, input.id, fingerprint, async () => {
+    return this.changing(b, () => this.productAction(b, input.id, fingerprint, async () => {
       const head = await integratePull(b.config.cwd, b.config.branch, previousHead, target);
       // Local HEAD is authoritative for this explicit action, including no-op
       // pulls: do not let background mirror adoption substitute another head.
@@ -2282,7 +2338,7 @@ export class WorkspaceAuthority {
       await this.save(b);
       // The history goes out through the history scope; the engine takes the
       // files the merge wrote, as after any Git write in a checkout.
-      await this.mirrorInnerIdle(b, identity);
+      await this.mirrorInnerIdle(b, identity, undefined, { alone: true });
       if ((await this.innerHead(b)) !== head) throw new WorkspaceError("product_action_unknown", "Project HEAD changed during Pull publication; inspect the original action");
       // Do not claim a clean completed Pull if the checkout changed meanwhile.
       await inspectPullCheckout(b.config.cwd, b.config.branch, head);
@@ -2381,7 +2437,7 @@ export class WorkspaceAuthority {
     const inWorkspace = this.inWorkspace(b);
     // A caller that states no expected head still needs a lossless receipt
     // payload: an omitted head is recorded as no precondition, not as undefined.
-    return this.serial(b,()=>this.productAction(b,input.id,{method:"reset",expectedHead:input.expectedHead??null,retain:true},async()=>{
+    return this.changing(b,()=>this.productAction(b,input.id,{method:"reset",expectedHead:input.expectedHead??null,retain:true},async()=>{
       await this.assertAvailable(b,true);
       if(input.expectedHead!==undefined&&input.expectedHead!==b.state.head) throw new WorkspaceError("conflict","Workbench base changed before reset");
       if(b.state.blocked?.code==="archived") throw new WorkspaceError("archived","A deleted branch cannot be reset");
@@ -2439,7 +2495,7 @@ export class WorkspaceAuthority {
    * history is next synchronized, when the worker starts, or when the reset
    * runs again. */
   private destructiveReset(b: Bench, identity: WorkspaceIdentity, input: { id: string; expectedHead?: string|null }) {
-    return this.serial(b, () => this.productAction(b, input.id, { method: "reset", expectedHead: input.expectedHead ?? null, retain: false }, async () =>
+    return this.changing(b, () => this.productAction(b, input.id, { method: "reset", expectedHead: input.expectedHead ?? null, retain: false }, async () =>
       ({ ...(await this.resetCheckoutIdle(b, identity, input.id)), reset: true, retained: false }), async () => {
       if (b.config.rootProfile !== "project") throw new WorkspaceError("invalid_input", "Only a project checkout can be reset");
       if (b.state.blocked?.code === "archived") throw new WorkspaceError("archived", "A deleted branch cannot be reset");
@@ -2652,7 +2708,7 @@ export class WorkspaceAuthority {
   /** Finishes a reset that began deleting the checkout, under the queue the
    * reset holds. Nothing happens once another caller finished it. */
   private finishReset(b: Bench, identity: WorkspaceIdentity) {
-    return this.serial(b, async () => {
+    return this.changing(b, async () => {
       if (b.state.blocked?.code === RESET_UNFINISHED_CODE) await this.resetCheckoutIdle(b, identity);
     });
   }
@@ -2671,7 +2727,7 @@ export class WorkspaceAuthority {
    * it isn't set up, or another block has to be settled first. */
   async deferReset(identity: WorkspaceIdentity): Promise<boolean> {
     const b = await this.bench(identity);
-    return this.serial(b, async () => {
+    return this.changing(b, async () => {
       if (b.state.blocked) return b.state.blocked.code === RESET_UNFINISHED_CODE;
       if (!b.state.initialized) return false;
       await this.markResetUnfinished(b);
@@ -2733,18 +2789,23 @@ export class WorkspaceAuthority {
     safeTreePath(directory);
     const cwd = path.join(this.config.workspaceRoot!, ...directory.split("/"));
     const affected = [...this.benches.values()].filter((b) => b.config.userId === userId && (b.config.cwd === cwd || b.config.cwd.startsWith(`${cwd}${path.sep}`)));
+    let done: () => void;
     try {
-      await this.clearForDirectoryChange(affected, "checkout_deleted", `sync-remove:${directory}`, "deletion");
+      done = await this.clearForDirectoryChange(affected, "checkout_deleted", `sync-remove:${directory}`, "deletion");
     } catch (error) {
       if (error instanceof WorkspaceError && error.code === "busy") return "busy";
       throw error;
     }
-    const live = affected.filter((b) => b.state.blocked?.code !== "archived");
-    for (const b of live) b.state.blocked = { code: "archived", message: "The branch was deleted, and this worker deleted its checkout" };
-    if (live.length) await this.saveAll(live);
-    // A fresh entry each time: a later incarnation of the directory is another removal.
-    await this.discardDirectory(cwd, `sync-remove:${directory}:${randomUUID()}`);
-    for (const b of affected) if (this.linkedWorkbench(b)) await this.forgetLinkedCheckout(b, true);
+    try {
+      const live = affected.filter((b) => b.state.blocked?.code !== "archived");
+      for (const b of live) b.state.blocked = { code: "archived", message: "The branch was deleted, and this worker deleted its checkout" };
+      if (live.length) await this.saveAll(live);
+      // A fresh entry each time: a later incarnation of the directory is another removal.
+      await this.discardDirectory(cwd, `sync-remove:${directory}:${randomUUID()}`);
+      for (const b of affected) if (this.linkedWorkbench(b)) await this.forgetLinkedCheckout(b, true);
+    } finally {
+      done();
+    }
     await this.scheduleDeletion();
     return "removed";
   }
@@ -2876,20 +2937,33 @@ export class WorkspaceAuthority {
     await noSymlinkAncestors(here);
     const registration = await this.linkedRegistrationAt(here);
     const affected = [...this.benches.values()].filter((b) => b.config.userId === userId && (b.config.cwd === fromAbs || b.config.cwd.startsWith(`${fromAbs}${path.sep}`)));
+    let done: (() => void) | null = null;
     if (fromThere) {
       if (registration && this.queues.has(registration.repo)) return { outcome: "busy", reason: "this worker's Git work in its project's repository is running" };
       for (const marker of registration ? WORKBENCH_OPERATION_MARKERS : [])
         if (await fileExists(path.join(registration!.gitDirectory, marker))) return { outcome: "busy", reason: `a Git operation is in progress in it (${marker})` };
       try {
-        await this.clearForDirectoryChange(affected, "checkout_moved", `kept-aside:${from}`, "move");
+        done = await this.clearForDirectoryChange(affected, "checkout_moved", `kept-aside:${from}`, "move");
       } catch (error) {
         if (error instanceof WorkspaceError && error.code === "busy") return { outcome: "busy", reason: "a process started from it is running" };
         throw error;
       }
     }
+    try {
+      return await this.moveCheckoutAside({ ...input, here, fromThere, fromAbs, toAbs, registration, affected });
+    } finally {
+      done?.();
+    }
+  }
+  private async moveCheckoutAside(input: {
+    from: string; to: string; ref: string; workbenchId?: string; live?: (workbenchId: string) => boolean | undefined;
+    here: string; fromThere: boolean; fromAbs: string; toAbs: string; affected: Bench[];
+    registration: { repo: string; repositoryId: string; gitDirectory: string } | null;
+  }): Promise<KeepAsideOutcome> {
+    const { from, to, ref, here, fromThere, fromAbs, toAbs, registration, affected } = input;
     let commit: string | null = null;
     if (registration) {
-      const branch = fromParts.slice(2).join("/"), branchRef = `refs/heads/${branch}`, reason = "worker: kept after a restore of the server's database";
+      const branch = from.split("/").slice(2).join("/"), branchRef = `refs/heads/${branch}`, reason = "worker: kept after a restore of the server's database";
       const resolve = async (cwd: string, name: string) => {
         const { code, stdout } = await gitResult(cwd, ["rev-parse", "--verify", "--quiet", `${name}^{commit}`]);
         return code === 0 ? GitOid.parse(stdout.toString("utf8").trim()) : null;
@@ -2963,7 +3037,7 @@ export class WorkspaceAuthority {
     let count = 0;
     for (const b of [...this.benches.values()]) {
       if (b.config.userId !== userId || !this.linkedWorkbench(b) || !b.state.initialized || b.state.blocked || (await pointer(b))) continue;
-      await this.serial(b, async () => {
+      await this.changing(b, async () => {
         if (!b.state.initialized || b.state.blocked || (await pointer(b))) return;
         await this.forgetLinkedCheckout(b);
         b.state.initialized = false;
@@ -3266,7 +3340,7 @@ export class WorkspaceAuthority {
       const archived = b.state.blocked?.code === "archived";
       // An archived one is done once its directory is gone.
       if (archived && !(await fileExists(b.config.cwd))) continue;
-      const done = await this.serial(b, async () => {
+      const done = await this.changing(b, async () => {
         if (this.store.hasUnsettledRun(b.config.id)) await this.refresh(b);
         if (this.store.hasUnsettledRun(b.config.id)) return false;
         await this.discardDirectory(b.config.cwd, `retire-legacy-workbench:${b.config.id}`);
@@ -3330,8 +3404,9 @@ export class WorkspaceAuthority {
    * is neither, and the step is refused (`history_diverged_after_restore`)
    * until the checkout's head moves (a commit publishes it) or meets the
    * server's. With `hold` (the restore is not known this time), one that
-   * doesn't build on the local head waits. */
-  private async mirrorInnerIdle(b: Bench, identity: WorkspaceIdentity, heads?: Readonly<Record<string, string>>, options: { rewrites?: boolean; restore?: "republish" | "hold" } = {}): Promise<{ head: string | null; unchanged: boolean }> {
+   * doesn't build on the local head waits. `alone`: the caller has the
+   * checkout alone already (`changing`). */
+  private async mirrorInnerIdle(b: Bench, identity: WorkspaceIdentity, heads?: Readonly<Record<string, string>>, options: { rewrites?: boolean; restore?: "republish" | "hold"; alone?: true } = {}): Promise<{ head: string | null; unchanged: boolean }> {
     if (!b.state.initialized || !this.linkedWorkbench(b) || b.state.blocked?.code === "archived" || b.state.blocked?.code === RESET_UNFINISHED_CODE) return { head: b.state.head, unchanged: true };
     const known = heads && Object.hasOwn(heads, b.config.branch) ? heads[b.config.branch]! : null;
     // Nothing moved on either side: no request at all, and no Git process
@@ -3366,11 +3441,15 @@ export class WorkspaceAuthority {
       // It records the step's start durably before the index moves, so a
       // crash anywhere in between is carried out after it too.
       await this.historyHook(b, "start", from, to);
-      const index = await gitResult(b.config.cwd, ["read-tree", "-i", "-m", from, to]);
-      if (index.code !== 0)
-        throw new WorkspaceError("mirror_index_conflict", "Remote history overlaps the local index; commit or unstage local staged changes and retry synchronization", true);
-      // The reflog says why the branch moved under whoever works in the checkout, and so does the log.
-      await git(b.config.cwd, ["update-ref", "-m", `worker: ${why}`, branchRef, to, from]);
+      const move = async () => {
+        const index = await gitResult(b.config.cwd, ["read-tree", "-i", "-m", from, to]);
+        if (index.code !== 0)
+          throw new WorkspaceError("mirror_index_conflict", "Remote history overlaps the local index; commit or unstage local staged changes and retry synchronization", true);
+        // The reflog says why the branch moved under whoever works in the checkout, and so does the log.
+        await git(b.config.cwd, ["update-ref", "-m", `worker: ${why}`, branchRef, to, from]);
+      };
+      // No command starts between the two: a `git commit` there would put what others changed into a commit on the old head.
+      await (options.alone ? move() : this.gate.alone(b.config.id, move));
       this.options.log?.(`the branch of ${JSON.stringify(this.workspaceRelative(b) ?? b.config.branch)} moved from ${from.slice(0, 12)} to ${to.slice(0, 12)}: ${why}`);
       await this.historyHook(b, "done", from, to);
       b.state.head = to;
@@ -3428,7 +3507,7 @@ export class WorkspaceAuthority {
       b.state.mirrorAdoption = { from: head, to: commit };
       await this.save(b);
       const adopted = await adopt(head, commit, why);
-      if (history.gitProtocol) await maintainPacks(b.repo).catch(() => undefined);
+      if (history.gitProtocol) this.consolidatePacks(b.repo);
       return adopted;
     };
     const mirrored = b.state.mirroredHead;
@@ -3494,6 +3573,26 @@ export class WorkspaceAuthority {
     await this.save(b);
     return { head, unchanged: false };
   }
+  /** The repositories whose packs are being consolidated, and whether one was asked for again meanwhile. */
+  private readonly packing = new Map<string, { again: boolean; task: Promise<void> }>();
+  /** Consolidates a repository's packs where it's time (`maintainPacks`), beside everything else that Git does there. */
+  private consolidatePacks(repo: string) {
+    const running = this.packing.get(repo);
+    if (running) running.again = true;
+    if (running || this.closing) return;
+    const entry = { again: false, task: Promise.resolve() };
+    this.packing.set(repo, entry);
+    entry.task = maintainPacks(repo, this.ending.signal).catch(() => undefined).then(() => {
+      this.packing.delete(repo);
+      if (entry.again) this.consolidatePacks(repo);
+    });
+  }
+  /** Ends what runs in the background, with the authority. */
+  private readonly ending = new AbortController();
+  private async endBackground() {
+    this.ending.abort();
+    await Promise.allSettled([...this.packing.values()].map((entry) => entry.task));
+  }
   /** Tells the workspace engine that this checkout's history step from
    * `from` to `to` starts or is done (`historyStepStarting`,
    * `historyStepDone`); a failure is logged, never the step's. */
@@ -3537,7 +3636,7 @@ export class WorkspaceAuthority {
     if (b.state.initialized) return { installed: false, head: b.state.head };
     const sync = this.sync(), root = this.workspaceRelative(b);
     if (!sync || !root || !sync.delivered(root)) return { installed: false, head: b.state.head };
-    const result = await this.serial(b, () => this.hydrateLinkedIdle(b, identity, install));
+    const result = await this.changing(b, () => this.hydrateLinkedIdle(b, identity, install));
     return { installed: true, head: result.head };
   }
   /** Whether the checkout `workbenchId` names is installed, or cannot be:
@@ -3562,7 +3661,7 @@ export class WorkspaceAuthority {
     const { config, state } = record;
     return state.initialized || (!!state.blocked && !installationInterrupted(config, state));
   }
-  /** Commit the checkout's working tree to its own history on the user's behalf. */
+  /** Commit the checkout's working tree to its own history on the user's behalf. The caller has the checkout alone. */
   private async commitInnerIdle(b: Bench, identity: WorkspaceIdentity, message: string, expectedTreeHash?: string): Promise<{ head: string; unchanged?: boolean }> {
     if (!b.state.initialized) throw new WorkspaceError("not_initialized", "Hydrate first", true);
     await git(b.config.cwd, ["add", "-A"]);
@@ -3573,7 +3672,7 @@ export class WorkspaceAuthority {
     if (!dirty && before) return { head: before, unchanged: true };
     await git(b.config.cwd, ["commit", "--quiet", "--allow-empty", "-m", message], undefined, undefined, undefined, { env: await this.projectGitEnvironment(b) });
     const head = (await this.innerHead(b))!;
-    await this.mirrorInnerIdle(b, identity);
+    await this.mirrorInnerIdle(b, identity, undefined, { alone: true });
     return { head };
   }
   /** Installs a project checkout of the account workspace from its mirror,
@@ -3613,7 +3712,7 @@ export class WorkspaceAuthority {
       // So `git merge <source>` works in a shallow checkout. Best effort: the
       // checkout is complete without it.
       if (install.sourceBranch) await deepenToMergeBase(b.repo, b.config.branch, install.sourceBranch).catch(() => undefined);
-      await maintainPacks(b.repo).catch(() => undefined);
+      this.consolidatePacks(b.repo);
     }
     b.state.initialized = true;
     b.state.head = source.mirror ?? source.visible;
@@ -3786,7 +3885,7 @@ export class WorkspaceAuthority {
       else if (await fileExists(b.config.cwd)) return false;
     }
     if (!leftover && !this.store.hasUnsettledRun(b.config.id)) return true;
-    return this.serial(b, async () => {
+    return this.changing(b, async () => {
       if (this.store.hasUnsettledRun(b.config.id)) await this.refresh(b);
       if (this.store.hasUnsettledRun(b.config.id)) return false;
       if (b.state.blocked?.code === "archived") return true;
@@ -3975,7 +4074,8 @@ export class WorkspaceAuthority {
     await this.bench(identity);
     return this.artifactStore().materialize(identity, input);
   }
-  /** Shell admission is independent of workspace synchronization. A start that
+  /** Shell admission is independent of workspace synchronization, and of the Git work of the project's other branches
+   * (`beside`). A start that
    * the disk fails before anything of it reached the keeper is refused
    * definitely, with why (a full disk records none). */
   async start(identity: WorkspaceIdentity, input: OperationEnvelope, allowBlockedConflict = false) {
@@ -3991,7 +4091,10 @@ export class WorkspaceAuthority {
   private async admit(identity: WorkspaceIdentity, input: OperationEnvelope, allowBlockedConflict: boolean, delivery: { begun: boolean }) {
     const b = await this.bench(identity);
     const operation = OperationEnvelope.parse(JSON.parse(canonicalJson(input)));
-    return this.serial(b, async () => {
+    // Commits made by the command carry the user's identity. A new one is written on the repository's queue, so before
+    // the start has its place beside the others (`beside`); a start that is delivered again needs none.
+    if (!this.store.run(b.config.id, operation.operationId) && (await this.newGitIdentity(b))) await this.serial(b, () => this.configureGitIdentity(b));
+    return this.beside(b, async () => {
       delivery.begun = !!this.store.run(b.config.id, operation.operationId);
       const conflictBlocked = !!b.state.blocked && WORKBENCH_CONFLICT_CODES.has(b.state.blocked.code);
       if (!b.state.initialized || (b.state.blocked && !(allowBlockedConflict && conflictBlocked)))
@@ -4009,7 +4112,8 @@ export class WorkspaceAuthority {
       if(RESERVED_ARTIFACT_ENV.some(name=>name in payload.env))throw new WorkspaceError('reserved_environment','OTTI_ROOT and OTTI_SESSION_ID are set by the workspace authority');
       const requestedEnv=payload.env,prior=this.store.run(b.config.id, operation.operationId);
       if(!prior||prior.artifactEnvironment){payload.env={...payload.env,...await new SessionArtifactStore(this.config.workspaceRoot ?? this.config.root).environment(identity)};operation.payload=payload;}
-      if (payload.cwd !== b.config.cwd) throw new WorkspaceError("forbidden_cwd", "Shell cwd must be exact approved workbench");
+      // Its directory may have moved while the start waited (a project renamed).
+      if (payload.cwd !== b.config.cwd) throw new WorkspaceError("forbidden_cwd", `The command's directory is not its checkout's, which is ${b.config.cwd}. Nothing was started; repeat the call.`, !prior);
       let route = await this.route(b,identity);
       if (
         operation.fence.installationId !== this.config.installationId ||
@@ -4038,7 +4142,6 @@ export class WorkspaceAuthority {
         this.recordStart(b, operation.operationId, previous.startedAt, answer);
         return answer.receipt;
       }
-      await this.configureGitIdentity(b);
       const admittedAt = new Date().toISOString();
       // Persist same-ID intent before the executor can spawn. A write that
       // fails commits nothing, so no record of an unadmitted run remains.
@@ -4138,7 +4241,7 @@ export class WorkspaceAuthority {
     // Register synchronously before any route/auth await; close freezes admission
     // and cannot miss an action which might still invoke the old executor client.
     if (this.closing) return Promise.reject(new WorkspaceError("authority_closed", "Workspace authority is closing", true));
-    if (this.actions.size >= 32) return Promise.reject(new WorkspaceError("busy", "Workspace action budget reached"));
+    if (this.actions.size >= ACTIONS_AT_ONCE) return Promise.reject(new WorkspaceError("busy", "This worker has too many requests at once. Nothing was done; repeat the call in a moment.", true));
     const task = Promise.resolve().then(fn);
     this.actions.add(task);
     void task.finally(() => this.actions.delete(task)).catch(() => {});
@@ -4352,12 +4455,15 @@ export class WorkspaceAuthority {
       });
     });
   }
+  private working() {
+    return this.closing || !!this.actions.size || !!this.uses.size || !!this.queues.size;
+  }
   /** Read/refresh only. Automatic maintenance must never cancel live runs. An
    * unfinished reset does not hold it: the next start finishes it. */
   async readyForUpdate(): Promise<boolean> {
-    if (this.closing || this.actions.size || this.queues.size) return false;
+    if (this.working()) return false;
     for (const b of this.benches.values()) await this.refresh(b);
-    return !this.closing && !this.actions.size && !this.queues.size && ![...this.benches.values()].some(b => this.holdsUpdate(b));
+    return !this.working() && ![...this.benches.values()].some(b => this.holdsUpdate(b));
   }
   /** What holds an update whose release cannot adopt the keeper (its keeper
    * ends every process): a run or sync intent whose outcome is not settled,
@@ -4411,8 +4517,9 @@ export class WorkspaceAuthority {
     for (const subscription of this.subscriptions) subscription.close();
     // Settling work may admit follow-ups (run-state recording, a blocked
     // action receipt); wait until nothing is left in flight.
-    while (this.actions.size || this.queues.size || this.registrations.size || this.hydrations.size)
-      await Promise.allSettled([...this.actions, ...this.queues.values(), ...this.registrations.values(), ...this.hydrations.values()]);
+    while (this.actions.size || this.uses.size || this.queues.size || this.registrations.size || this.hydrations.size)
+      await Promise.allSettled([...this.actions, ...this.uses, ...this.queues.values(), ...this.registrations.values(), ...this.hydrations.values()]);
+    await this.endBackground();
     await this.releaseLock();
     this.closed = true;
     this.store.close();
@@ -4440,7 +4547,7 @@ export class WorkspaceAuthority {
    * stop too, since nothing settles an outcome no keeper knows. */
   private async finishClose() {
     for (const subscription of this.subscriptions) subscription.close();
-    await Promise.allSettled([...this.actions]);
+    await Promise.allSettled([...this.actions, ...this.uses]);
     await Promise.allSettled([...this.queues.values()]);
     for (const b of this.benches.values()) await this.refresh(b);
     await this.drainLiveRuns();
@@ -4449,6 +4556,7 @@ export class WorkspaceAuthority {
       this.options.log?.(
         `stopping with ${[left.runs ? `${left.runs} run${left.runs === 1 ? "" : "s"} whose outcome is not settled` : "", left.blocked.length ? `${left.blocked.length} blocked checkout${left.blocked.length === 1 ? "" : "s"} (${left.blocked.slice(0, 5).map((entry) => `${entry.workbenchId}: ${entry.code}`).join(", ")}${left.blocked.length > 5 ? ", …" : ""})` : ""].filter(Boolean).join(" and ")}; they stay recorded for the next start`,
       );
+    await this.endBackground();
     await this.releaseLock();
     this.closed = true;
     this.store.close();
