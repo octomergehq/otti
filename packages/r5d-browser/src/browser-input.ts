@@ -7,6 +7,7 @@ import { validateFillSecretInput } from "@ricsam/r5d-api/browser-secret-input";
 import { validateHttpAuthCredentials } from "@ricsam/r5d-api/browser-http-auth-input";
 import { validateBrowserSessionInput } from "./browser-session-input";
 import { parseDownloadListInput, validateDownloadDeleteInput } from "./browser-download-input";
+import { assertWholeAddress } from "./page-address";
 
 type InputFields = { required: readonly string[]; optional: readonly string[] };
 
@@ -117,6 +118,7 @@ export function preflightBrowserInput(action: BrowserInputAction, raw: Readonly<
     if (!crop || !["x", "y", "width", "height"].every(key => Number.isInteger(crop[key]) && crop[key]! >= (key === "x" || key === "y" ? 0 : 1)) || input.fullPage === true) throw new Error("crop requires nonnegative x/y and positive width/height in viewport CSS pixels; omit fullPage");
   }
   validateControlInput(action, input);
+  for (const at of [input, input.expect, input.expectNavigation]) assertWholeAddress((at as { url?: unknown } | undefined)?.url);
   if (input.expect !== undefined) {
     if (!observedActions.has(action) || !input.observe) throw new Error("expect requires observe on a supported action.");
     parseWaitInput(input.expect as Record<string, unknown>);

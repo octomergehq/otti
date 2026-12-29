@@ -1,5 +1,6 @@
 import type { Frame, Page } from "playwright-core";
 import type { NavigationExpectation } from "./browser-wait-input";
+import { pageAddress } from "./page-address";
 
 // URL globs for composed actions support * within a path segment and ** across
 // segments. Other characters are literal, including query-string punctuation.
@@ -29,7 +30,7 @@ export function observeNavigation(page: Page, input: NavigationExpectation) {
     page.off("framenavigated", onNavigation);
     page.off("close", onClose);
     page.off("crash", onClose);
-    resolve({ matched, url: page.url(), elapsedMs: Date.now() - started, waitUntil: input.waitUntil, ...(code ? { code, error } : {}) });
+    resolve({ matched, url: pageAddress(page.url()), elapsedMs: Date.now() - started, waitUntil: input.waitUntil, ...(code ? { code, error } : {}) });
   };
   const onClose = () =>
     finish(false, "navigation_tab_closed", "The tab closed before navigation was observed. Inspect tabs before another action.");

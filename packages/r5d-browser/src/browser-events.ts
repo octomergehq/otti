@@ -7,6 +7,7 @@ import type { NavigationState, NavigationWait } from "./browser-tab-health";
 import { wakeEventUrl, type BrowserWakeEvent } from "./browser-wake-events";
 import { diagnosticText, diagnosticUrl } from "./diagnostic-redaction";
 import { boundStacks, consoleDiagnostic, pageErrorDiagnostic } from "./diagnostic-stacks";
+import { pageAddress } from "./page-address";
 import { MAX_PASSKEY_REQUESTS, parsePasskeyReport, PASSKEY_PROMPT_RECOVERY, passkeyGuardSource, type PasskeyRequest } from "./passkey-guard";
 import { BROWSER_COMMAND } from "./log-prefix";
 
@@ -281,7 +282,7 @@ export class BrowserPageEvents {
     page.on("request", (r) => {
       this.requests.set(r, { started: Date.now(), url: diagnosticUrl(r.url()), actionId: this.actionId() });
       // A redirect's next request, or another navigation, replaces the one before.
-      if (mainFrameNavigation(page, r)) this.navigation = { request: r, url: diagnosticUrl(r.url()), since: Date.now() };
+      if (mainFrameNavigation(page, r)) this.navigation = { request: r, url: pageAddress(r.url()), since: Date.now() };
     });
     page.on("requestfailed", (r) => {
       this.navigationAnswered(r);

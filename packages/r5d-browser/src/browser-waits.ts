@@ -1,6 +1,7 @@
 import type { ElementHandle, FrameLocator, Locator, Page } from "playwright-core";
 import { snapshotSelector } from "./snapshot-input";
 import type { WaitInput, WaitState } from "./browser-wait-input";
+import { pageAddress } from "./page-address";
 
 // Fixed observation code returns counts only: no HTML, field values, names or
 // selector error previews are emitted. Handles prevent nth-match retargeting.
@@ -72,14 +73,14 @@ export async function waitForBrowserCondition(page: Page, input: WaitInput) {
   const result = (matched: boolean, extra: Record<string, unknown> = {}) => ({
     matched,
     elapsedMs: Date.now() - started,
-    url: page.url(),
+    url: pageAddress(page.url()),
     ...extra,
   });
   const timedOut = (counts: Record<string, unknown> = {}) =>
     result(false, {
       ...counts,
       code: "wait_timeout",
-      error: `wait_for gave up after ${input.timeoutMs}ms. Current URL: ${page.url()}. Take a browser_read_page snapshot to inspect or disambiguate the target.`,
+      error: `wait_for gave up after ${input.timeoutMs}ms. Current URL: ${pageAddress(page.url())}. Take a browser_read_page snapshot to inspect or disambiguate the target.`,
     });
   const invalidTarget = () =>
     result(false, {

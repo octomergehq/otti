@@ -431,10 +431,14 @@ which changes the page, goes through the receipt ledger like any other action.
   used up, and a refused attach discards its staged bytes.
 - Screenshots and the artifacts of `run_js` return descriptors of local downloads, never file bytes in receipts.
 
-### Chrome pages and PDFs
+### Addresses, Chrome pages and PDFs
 
 Tabs take any address Chrome navigates to: `chrome://` pages, `data:` and `blob:` URLs and PDFs, with no URL or origin
-check of the client's own. Chrome shows a PDF in its PDF viewer, whose frame sits in a shadow root that outlines can't
+check of the client's own. Results name the page a tab shows by its address up to the first `?` or `#`, with `…` for
+what follows (`https://www.youtube.com/watch?…`); `run_js` with `return location.href` reads the whole one. Waiting and
+matching go by the whole address, and so does the list of tabs that the account's own settings show.
+
+Chrome shows a PDF in its PDF viewer, whose frame sits in a shadow root that outlines can't
 enter: `read_page` reads each viewer into the outline of the closest frame it read, under `- document "PDF viewer":`,
 with refs of the viewer's frame, and waits up to 3 seconds for a viewer still loading. A read that shows a viewer has a
 `note` on how to read and save the PDF; the document's text is in no outline. `export_page` with format `pdf` on a PDF

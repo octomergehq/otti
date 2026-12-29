@@ -10,6 +10,8 @@
  * Events live in memory: a browser restart loses the undelivered ones, and a
  * waiting agent then wakes on its timer as before. */
 
+import { pageAddress } from "./page-address";
+
 export type BrowserWakeEvent =
   // `origin`: the server an HTTP sign-in (dialogType http_auth) is for.
   | { kind: "dialog"; tabId: string; eventId: string; dialogType: string; origin?: string }
@@ -21,19 +23,12 @@ export type ReportedBrowserWakeEvent = BrowserWakeEvent & { ageMs: number };
 
 export const BROWSER_WAKE_EVENT_LIMITS = { maxAgeMs: 10 * 60_000, events: 32, navigations: 24, navigationsPerTab: 4, urlChars: 2000 };
 
-/** A navigation URL as the server matches it: http(s) only, credentials and
- * fragment removed. Undefined for other schemes and oversized URLs. */
+/** A navigation's address as results name it. Undefined unless it is http(s),
+ * and for one that is oversized. */
 export function wakeEventUrl(raw: string): string | undefined {
-  try {
-    const url = new URL(raw);
-    if (url.protocol !== "http:" && url.protocol !== "https:") return undefined;
-    url.username = "";
-    url.password = "";
-    url.hash = "";
-    return url.href.length <= BROWSER_WAKE_EVENT_LIMITS.urlChars ? url.href : undefined;
-  } catch {
-    return undefined;
-  }
+  if (!/^https?:/i.test(raw)) return undefined;
+  const url = pageAddress(raw);
+  return url.length <= BROWSER_WAKE_EVENT_LIMITS.urlChars ? url : undefined;
 }
 
 export class BrowserWakeEvents {

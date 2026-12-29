@@ -48,6 +48,7 @@ import type { BrowserProfiler } from "./browser-profiling";
 import type { BrowserWakeEvents } from "./browser-wake-events";
 import { DEFAULT_BROWSER_SESSION, MAX_BROWSER_SESSIONS, browserSessionNameProblem, isBrowserSessionAction, isBrowserSessionId } from "./browser-session-input";
 import { browserNamed } from "./log-prefix";
+import { tabInResult } from "./page-address";
 
 /** A session whose Chrome has had no tabs this long is stopped to save memory.
  * It starts again, still signed in, when a tab is next opened in it. */
@@ -643,7 +644,7 @@ export class BrowserSessions {
       case "end_session":
         return await this.end(input, execution);
       case "list_tabs":
-        return { tabs: await this.collectTabs(true) };
+        return { tabs: (await this.collectTabs(true)).map(tabInResult) };
       case "list_downloads":
       case "get_download":
       case "delete_download":

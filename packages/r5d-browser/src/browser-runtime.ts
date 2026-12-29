@@ -17,6 +17,7 @@ import { desktopHidden, whileScreencast } from "./keep-drawing";
 import { parseNavigationExpectation, parseWaitInput } from "./browser-wait-input";
 import { waitForBrowserCondition } from "./browser-waits";
 import { observeNavigation } from "./navigation-observer";
+import { pageAddress, pageTitle, tabInResult } from "./page-address";
 import { BROWSER_RECOVERY, MEDIA_FEATURES, observedActions, parseMediaEmulationInput, parseObservation, type MediaEmulation } from "./browser-control-input";
 import { BrowserPageEvents, HTTP_AUTH_RECOVERY, type CredentialsReveal, type HttpAuthPrompt, type PageWakeEvent, type PasskeyPrompt } from "./browser-events";
 import { HTTP_AUTH_DIALOG } from "@ricsam/r5d-api/browser-http-auth-input";
@@ -827,7 +828,7 @@ export class BrowserRuntime {
     if (magic.toString("latin1") !== "%PDF-")
       return failed(
         "pdf_download_not_pdf",
-        `Downloading the tab's address (${address}) again gave a file that is not a PDF, for example a sign-in or error page: the website serves this PDF only once, or only to the request that opened it. Chrome saved what it got in the browser's downloads folder as ${filename}. Save the PDF with the viewer's Download button (browser_read_page lists it), then browser_events with kind "download" and browser_get_download, or read its pages with browser_screenshot.`,
+        `Downloading the tab's address (${pageAddress(address)}) again gave a file that is not a PDF, for example a sign-in or error page: the website serves this PDF only once, or only to the request that opened it. Chrome saved what it got in the browser's downloads folder as ${filename}. Save the PDF with the viewer's Download button (browser_read_page lists it), then browser_events with kind "download" and browser_get_download, or read its pages with browser_screenshot.`,
       );
     if (stats.size > MAX_EXPORT_BYTES)
       return failed(
@@ -1399,9 +1400,10 @@ export class BrowserRuntime {
     return !!entry && entry.url !== "" && Date.now() - entry.since >= UNRESPONSIVE_AFTER_MS;
   }
 
-  /** Tab inventory from the browser process. It never waits on a page's
-   * renderer: a tab stuck in a script is listed, and marked once known, instead
-   * of holding up every other tab. `fresh` refreshes cached window IDs. */
+  /** Tab inventory from the browser process, with whole addresses. It never
+   * waits on a page's renderer: a tab stuck in a script is listed, and marked
+   * once known, instead of holding up every other tab. `fresh` refreshes
+   * cached window IDs. */
   async listTabs({ fresh = true }: { fresh?: boolean } = {}): Promise<TabInfo[]> {
     const targets = await this.pageTargets();
     const now = Date.now(),
@@ -1447,13 +1449,18 @@ export class BrowserRuntime {
       const tabId = this.tabState.peek(targetId)?.tabId;
       if (tabId && this.stuckUnidentified(targetId)) tabs.push({ tabId, url: entry.url, title: entry.title });
     }
-    return tabs;
+    return tabs.map(tabInResult);
   }
 
-  /** A tab's URL and title from the browser process, for results that name it.
-   * Chrome reports no URL for some tabs while a navigation is pending:
-   * then the last one known. */
+  /** A tab's URL and title, for results that name it. */
   private async describeTab(tab: Tab): Promise<UnresponsiveTab> {
+    return tabInResult(await this.shownTab(tab));
+  }
+
+  /** A tab's whole URL and its title, from the browser process. Chrome
+   * reports no URL for some tabs while a navigation is pending: then the last
+   * one known. */
+  private async shownTab(tab: Tab): Promise<UnresponsiveTab> {
     const known = () => (tab.page && this.urls.get(tab.page)) || this.unidentified.get(tab.targetId)?.url || "unknown";
     try {
       const { targetInfo } = await this.browserCall((cdp) => cdp.send("Target.getTargetInfo", { targetId: tab.targetId }), WINDOW_CALL_TIMEOUT_MS);
@@ -1469,7 +1476,7 @@ export class BrowserRuntime {
       targetId = this.targetIds.get(page);
     if (!tabId || !targetId) throw new Error("This tab could not be identified. List tabs before retrying.");
     const { title } = await this.describeTab({ tabId, targetId, page });
-    return { ...this.tabState.forTarget(targetId), tabId, windowId: await this.windowId(targetId, true), title: title ?? "", url: page.url() };
+    return tabInResult({ ...this.tabState.forTarget(targetId), tabId, windowId: await this.windowId(targetId, true), title: title ?? "", url: page.url() });
   }
 
   /** Lets pages reported during an action receive their tab IDs. Bounded, and
@@ -1540,7 +1547,7 @@ export class BrowserRuntime {
       `Tab ${tab.tabId} has not reached browser automation: it is still opening its first page${openerTabId ? `, which tab ${openerTabId} opened` : ""}. Its navigation waits for the server's response, and Chrome holds everything sent to the tab until it finishes. The action was not sent.`,
       {
         tabId: tab.tabId,
-        tab: { tabId: tab.tabId, url: "", title: target.title ?? "" },
+        tab: { tabId: tab.tabId, url: "", title: pageTitle(target.title ?? "") },
         ...(openerTabId ? { openerTabId } : {}),
         recovery: `${NAVIGATION_WAITS} A download it starts is reported on the tab that opened it: browser_events there, with kind "download" and a timeoutMs, lists it, with the downloadId browser_get_download takes once it completes, and a completed download also wakes you from wait; Chrome then closes this tab. browser_list_tabs shows this tab's address once its page has opened. Do not close this tab meanwhile: that cancels the navigation and the download it may start. Then repeat the action if it is still needed.`,
       },
@@ -1850,10 +1857,10 @@ export class BrowserRuntime {
     if (page && !page.isClosed()) await page.close({ runBeforeUnload: true });
   }
 
-  /** The tab around a takeover's picture: its title and address from the
-   * browser process, and its open JavaScript dialog, passkey prompt and HTTP
-   * sign-in from this client's records, so a dialog that blocks the page does
-   * not hold this. Null once the tab is gone. */
+  /** The tab around a takeover's picture: its title and whole address from
+   * the browser process, and its open JavaScript dialog, passkey prompt and
+   * HTTP sign-in from this client's records, so a dialog that blocks the page
+   * does not hold this. Null once the tab is gone. */
   async takeoverState(tabId: string): Promise<{
     title: string;
     url: string;
@@ -1864,7 +1871,7 @@ export class BrowserRuntime {
     const page = this.pages.get(tabId);
     if (!page || page.isClosed()) return null;
     const targetId = this.targetIds.get(page);
-    const described = targetId ? await this.describeTab({ tabId, targetId, page }) : { tabId, url: this.urls.get(page) ?? page.url() };
+    const described = targetId ? await this.shownTab({ tabId, targetId, page }) : { tabId, url: this.urls.get(page) ?? page.url() };
     const open = this.events.get(page)?.javascriptDialog() as (Record<string, unknown> & { dialogId: string }) | null | undefined;
     return {
       title: described.title ?? "",
@@ -2273,7 +2280,7 @@ export class BrowserRuntime {
       return { tabId: input.tabId, uploadId: input.uploadId, ...this.uploads.status(input.uploadId, input.tabId as string, execution.sessionId) };
     }
     if (action === "upload_status") return this.uploads.status(input.uploadId, input.tabId as string, execution.sessionId);
-    if (action === "list_tabs") return { tabs: await this.listTabs() };
+    if (action === "list_tabs") return { tabs: (await this.listTabs()).map(tabInResult) };
     if (action === "list_downloads") return this.listDownloads(input);
     if (action === "get_download") return await this.getDownloadChunk(input);
     if (action === "delete_download") return this.deleteDownload(input);
@@ -2540,8 +2547,8 @@ export class BrowserRuntime {
           tab: await this.tabInfo(page),
           navigation: {
             direction: input.direction,
-            before,
-            url: page.url(),
+            before: pageAddress(before),
+            url: pageAddress(page.url()),
             urlChanged: before !== page.url(),
             responseStatus: response?.status() ?? null,
           },
@@ -2654,7 +2661,7 @@ export class BrowserRuntime {
           // recovery guidance without treating this read as a lost effect.
           return {
             tabId,
-            url: page.url(),
+            url: pageAddress(page.url()),
             text: "",
             complete: false,
             truncated: false,
@@ -2676,8 +2683,8 @@ export class BrowserRuntime {
         const outlineNote = "note" in rendered ? rendered.note : undefined;
         const result = {
           tabId,
-          url: page.url(),
-          title: await page.title().catch(() => ""),
+          url: pageAddress(page.url()),
+          title: pageTitle(await page.title().catch(() => "")),
           ...rendered,
           ...(pdfNote ? { note: outlineNote ? `${outlineNote} ${pdfNote}` : pdfNote } : {}),
         };
@@ -2690,7 +2697,7 @@ export class BrowserRuntime {
         const record = (width: number, height: number, originX: number, originY: number) => {
           const transform = { id: crypto.randomUUID(), state, width, height, originX, originY };
           this.screenshots.set(tabId, transform);
-          return { screenshotId: transform.id, screenshotTransform: transform, coordinateSpace: "original screenshot pixels are CSS pixels; origin is document CSS; actions without screenshotId use viewport CSS" };
+          return { screenshotId: transform.id, screenshotTransform: { ...transform, state: { ...state, url: pageAddress(state.url) } }, coordinateSpace: "original screenshot pixels are CSS pixels; origin is document CSS; actions without screenshotId use viewport CSS" };
         };
         if (input.crop) {
           const crop = input.crop as { x: number; y: number; width: number; height: number };

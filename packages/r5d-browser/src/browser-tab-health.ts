@@ -15,7 +15,7 @@ const WATCH_TICK_MS = 250;
  * it decides only once it has the response: the headers and about 1 KB of the
  * body, or all of it. A slow server, such as one that generates a report
  * before sending it, keeps a page that is fine from answering anything. `url`
- * is redacted like the navigation and download events'. */
+ * is its address as results name it (`pageAddress`). */
 export type NavigationWait = { url: string; since: number };
 /** A tab's main-frame navigation that waits for its response, if any, and
  * when the last one stopped waiting. */
