@@ -1308,23 +1308,46 @@ export class ClientAlreadyRunningError extends Error {
   override name = "ClientAlreadyRunningError";
 }
 
+/** Whether this process has heard a stop (`onStopSignals`). */
+let stopHeard = false;
+let outputWatched = false;
+/** How long output that nobody reads any more waits for a stop: less than a
+ * life vest waits before it starts a worker again, so that one whose own
+ * output nobody reads starts none. */
+const UNREAD_OUTPUT_MS = 1_000;
+
+/** Whoever reads a client's output may be gone by its stop: a hangup leaves no
+ * terminal to write to, and Ctrl+C also ends the program that the output is
+ * piped into (`| tee log`), at once. So from a stop on, stdout and stderr
+ * write errors are dropped instead of ending the process mid-shutdown, which
+ * would keep a worker's workspace lock, and leave the Chrome open that a
+ * browser's start had just opened. A busy Windows computer ends the reader a
+ * few tenths of a second before the client hears the same Ctrl+C: a write that
+ * fails before a stop waits for one, and ends the process only without. */
+function watchOutput(): void {
+  if (outputWatched) return;
+  outputWatched = true;
+  let failed = false;
+  const onError = (error: Error) => {
+    if (stopHeard || failed) return;
+    failed = true;
+    setTimeout(() => {
+      if (!stopHeard) throw error;
+    }, UNREAD_OUTPUT_MS).unref();
+  };
+  process.stdout.on("error", onError);
+  process.stderr.on("error", onError);
+}
+
 /** Ctrl+C, a stop request and the hangup of a closed Terminal window stop a
- * client the same way. Whoever reads its output may be gone by then: a hangup
- * leaves no terminal to write to, and Ctrl+C also ends the program that the
- * output is piped into (`| tee log`), at once. So from a stop on, stdout and
- * stderr write errors are dropped instead of ending the process mid-shutdown,
- * which would keep a worker's workspace lock, and leave the Chrome open that a
- * browser's start had just opened. Returns the deregistration. */
+ * client the same way, also when nobody reads its output any more
+ * (`watchOutput`). Returns the deregistration. */
 export function onStopSignals(stop: (signal: NodeJS.Signals) => void): () => void {
   const events: NodeJS.EventEmitter = process;
-  let stopping = false;
+  watchOutput();
   const handlers = (["SIGINT", "SIGTERM", "SIGHUP"] as const).map((signal) => {
     const handler = () => {
-      if (!stopping) {
-        stopping = true;
-        process.stdout.on("error", () => undefined);
-        process.stderr.on("error", () => undefined);
-      }
+      stopHeard = true;
       stop(signal);
     };
     events.on(signal, handler);
