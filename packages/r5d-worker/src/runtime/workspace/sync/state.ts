@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import fs from "node:fs";
+import fs, { type BigIntStats } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import { PublicationEvidence } from "@ricsam/r5d-api/runtime-protocol";
@@ -31,6 +31,8 @@ CREATE TABLE pending (id INTEGER PRIMARY KEY CHECK (id = 1), expected INTEGER NO
  * in the same timestamp tick could leave the same stat data, so the file is
  * hashed again the next time it is looked at. */
 export type StatRow = { path: string; size: number; mtime: string; ctime: string; ino: string; mode: FileMode; id: string; verified: boolean };
+/** Whether a file's stat data is what `row` says. */
+export const asRecorded = (stat: BigIntStats, row: StatRow) => Number(stat.size) === row.size && String(stat.mtimeNs) === row.mtime && String(stat.ctimeNs) === row.ctime && String(stat.ino) === row.ino;
 export type ConflictKind = string;
 export type ConflictEntry = { mode: TreeMode; id: string } | null;
 /** One conflicted path of a merge, kept until the stop it caused ends: the
@@ -58,9 +60,31 @@ export const STILL_TO_WRITE = String(2n ** 63n - 1n);
  * what the file beside the state held that was written after they were moved
  * into place (`WorkspaceSync.lookAfterStart`). */
 export type UnflushedRow = { boot: string | null; stamp: string; folders: string[] };
+/** What an apply is about to do, noted right before it changes the first file
+ * and gone with the save that records what it did. One that is there at the next
+ * cycle was cut short (`WorkspaceSync.resumeApply`). `from`: the disk tree it
+ * sets out from; `to`: what it leaves, with `from`'s entries where it leaves
+ * paths alone; `theirs`: the snapshot it brings, without the masked
+ * directories. `base`: the sequence of the base then, and `boot` the boot of
+ * the system (`hostBootId`). `whole`: the folders the disk did not hold.
+ * `apart`: where this worker took no part, which the trees lack.
+ * `rulesWait`: ignore rules took files out of the snapshot that the base still
+ * holds. The rest is what the reconciliation had done to the checkouts;
+ * `moving`: a move it was about to make, before any of the files
+ * (`WorkspaceSync.noteMove`). */
+export type ApplyingRow = z.infer<typeof Applying>;
 
 const Entry = z.object({ mode: z.enum(["100644", "100755", "120000", "40000"]), id: z.string().regex(OBJECT_ID) }).strict().nullable();
 const Unflushed = z.object({ boot: z.string().nullable(), stamp: z.string(), folders: z.array(z.string()) });
+const Id = z.string().regex(OBJECT_ID);
+const Move = z.object({ from: z.string(), to: z.string(), branchId: z.string(), projectId: z.string() });
+const Applying = z.object({
+  boot: z.string().nullable(), base: z.number(), sequence: z.number(), from: Id, to: Id, theirs: Id, conflicts: z.array(z.string()), whole: z.array(z.string()), apart: z.array(z.string()), rulesWait: z.boolean(),
+  removed: z.array(z.string()),
+  moved: z.array(Move),
+  moving: Move.optional(),
+  delivered: z.array(z.object({ directory: z.string(), branchId: z.string(), projectId: z.string() })),
+});
 const json = <T>(schema: z.ZodType<T>, value: string | null): T => schema.parse(value === null ? null : JSON.parse(value));
 
 /** The engine's durable state. One connection, WAL; every write is an
@@ -166,6 +190,15 @@ export class SyncState {
     const value = this.meta("unflushed");
     return value === null ? null : Unflushed.parse(JSON.parse(value));
   }
+  applying(): ApplyingRow | null {
+    const value = this.meta("applying");
+    return value === null ? null : Applying.parse(JSON.parse(value));
+  }
+  /** Checkouts held whose files are not all here yet: an apply that brought
+   * them was cut short. */
+  incomplete(): string[] {
+    return z.array(z.string()).parse(JSON.parse(this.meta("incomplete") ?? "[]"));
+  }
   /** Writes stat rows a part at a time, so that hundreds of thousands never
    * hold the event loop up at once. Durable with the next `commit`. */
   async putManyStats(parts: Iterable<readonly StatRow[]>): Promise<void> {
@@ -255,6 +288,12 @@ export class SyncStateTransaction {
   }
   setUnflushed(row: UnflushedRow | null) {
     this.setMeta("unflushed", row ? JSON.stringify(row) : null);
+  }
+  setApplying(row: ApplyingRow | null) {
+    this.setMeta("applying", row ? JSON.stringify(row) : null);
+  }
+  setIncomplete(directories: readonly string[]) {
+    this.setMeta("incomplete", directories.length ? JSON.stringify(directories) : null);
   }
   setConflicts(rows: readonly ConflictRow[]) {
     this.db.query("DELETE FROM conflicts").run();

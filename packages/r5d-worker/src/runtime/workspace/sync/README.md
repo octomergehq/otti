@@ -85,6 +85,7 @@ Project history is separate: each checkout mirrors its branch through the
 | `removals.ts` | Scope changes a cycle carries into the snapshot after the merge: what a `.gitignore` change newly excludes, gitfiles, entries beneath new gitlinks |
 | `case-collisions.ts` | Names that differ only in case on a case-insensitive file system: which one of each group this worker holds |
 | `apply.ts` | Writes the merge result to disk under the safety rules |
+| `arrived.ts` | What an apply that was cut short had already written, and the look at the disk that tells |
 | `engine.ts` | `WorkspaceSync`: the cycle, its triggers, stops, hydration (a first copy), resets, carries, rechecks, status |
 
 ## How the worker uses it
@@ -938,7 +939,8 @@ that this worker's disk no longer holds where the base holds it.
    the disk is not tried again until there is more room (`noRoom`). A
    path left alone (its disk no longer holds ours, an ancestor is not a real
    directory, or it is out of scope) keeps its older base and ours, and is
-   published as the snapshot holds it.
+   published as the snapshot holds it. The state says what the apply is about
+   to do before its first change ([below](#an-apply-that-was-cut-short-arrivedts)).
    A conflict writes its result (markers in text files, this worker's version
    of everything else), records the conflicts and the stop with the base in
    one transaction, reports it, and ends the cycle. What the apply wrote is
@@ -1047,6 +1049,69 @@ and with the download: 41 s instead of 201 on that server, 21 s instead of
 205 on the iMac. The disk has it later: 43 s on the server, at once on the
 iMac, whose clones hold no content of their own. 844,590 files (31 GiB) in
 470 branches took the iMac 84 s without the download, and 1.3 GB of its disk.
+
+## An apply that was cut short (`arrived.ts`)
+
+The save at the end of a cycle records what it brought. A worker that is ended
+before that, or whose system stops, has a part of the snapshot's files on its
+disk and nothing about them in its state. Taken for changes made here, they
+would conflict with what others made of them since, come back for everyone
+where somebody deleted them, and go where somebody brought them back.
+
+- **Noted before.** Right before the apply changes the disk, the state gets a
+  row (meta `applying`): the disk tree it sets out from, what it leaves, the
+  snapshot's tree, the conflicted paths, the folders the disk does not hold yet,
+  and what the reconciliation did to the checkouts. Every save ends it. A cycle
+  that changes nothing on this disk writes none, and a first copy has rows of its
+  own. It costs a cycle one more fsync.
+- **Sooner, when a checkout takes another one's place** (a project renamed to the
+  name of a deleted one, both in one cycle). The state still has the other one
+  there. Ended before the save, the next cycle would take the directory for that
+  one's and delete it, with everything nobody published yet. So the same row,
+  without files, is noted right before such a move (`noteMove`).
+- **Looked at first.** Whatever reads the base (a cycle, a check, a carry, a
+  reset) begins with `initialize`, which compares a row that is still there
+  with the disk (`whatArrived`). So a stopped worker's check and its
+  confirmation start from the same.
+  - **Arrived** is a path that holds exactly what it was to get. The base takes
+    the snapshot's entry there, the disk tree the result's. One function says
+    so (`DiskEntries.holds`): only beneath real directories, spelled as the
+    path is, the same kind, executable bit and content. The files of a whole
+    folder came together, and the state had their stat entries before: they are
+    not read, and one that was changed or deleted since had arrived, too.
+  - **Changed alike on both sides:** the apply had nothing to do there, and only
+    the base lacks it. It takes the snapshot's entry, too, where the disk still
+    holds it.
+  - **Everything else** is as it was before the apply, and the next cycle finds
+    it like any change. An edit made since is an edit; it conflicts only where
+    it changed the very lines that had arrived. A new file that had arrived on
+    its own, not in a whole folder, conflicts after any edit: nobody can tell it
+    from one that somebody made there.
+  - **Checkouts:** one that was moved is held at its new place, and a new one as
+    soon as a file of it is there. While others are missing (meta
+    `incomplete`), it is not `delivered`: Git installed around a part of the
+    files would call the rest deleted. The next cycle that applies a snapshot
+    completes it.
+  - Folders that the deletions emptied go, as the apply would have done next: a
+    case-insensitive disk would keep `dir/` out while an empty `Dir/` is there.
+- **Two kinds of files never count as arrived:**
+  - The file of a conflict. Where it still holds what the apply wrote, this
+    worker's version is put back, so the next cycle makes the conflict once and
+    whole, and none if the other side took its change back.
+  - A `.gitignore`, while the base still holds files that ignore rules took out
+    of the snapshot in that cycle. With the new rules in the base, the next one
+    would read their removal as a deletion ([Scope
+    changes](#scope-changes-removalsts)).
+- **After another boot** a file can be there in part: empty, cut off, or with
+  zeros. Its content says so, and its ctime, which is older than the system's
+  start, where an edit made since is newer. It is written again from the result,
+  whose objects are durable before the row is. A file as it was before the
+  apply did not arrive. Whatever nobody can tell stays as it is. A checkout
+  directory that was removed or moved can be back, too: then the next cycle does
+  that again.
+- **A row that is of no use** (one of its objects is lost, or an older release
+  synchronized in between) goes with a line in the log, and the files count as
+  changed here. A full disk only puts it off.
 
 ## Stops and remediation
 

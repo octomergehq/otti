@@ -5,7 +5,7 @@ import { AsyncResource } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import type { PublicationEvidence, PublicationRefusal, PublicationRefusalPath, WorkspacePublicationReport } from "@ricsam/r5d-api/runtime-protocol";
 import { CHECKOUT_KEPT_AFTER_RESTORE_CODE, keptAsideText, restoreKeptText } from "@ricsam/r5d-api/worker-state";
-import { hostBootId } from "../../../process-tree";
+import { hostBootId, hostStartedAt } from "../../../process-tree";
 import { WorkspaceError } from "../contracts";
 import { gitTransportResult } from "../files";
 import { gitBelowMinimum } from "../git-version";
@@ -16,17 +16,18 @@ import { hasConflictMarkers, mergeTrees, type MergeConflict, type MergeResult } 
 import { DirectoryEntriesError, LocalObjectStore, MissingObjectError, STREAM_BYTES } from "./objects";
 import { buildOurs, type DiskSource, type OursResult } from "./ours";
 import { applyResult, hashFile, type ApplyInput, type ApplyResult } from "./apply";
+import { DiskEntries, isPartOf, nearest, reconciled, whatArrived, type Arrived } from "./arrived";
 import { FSYNC_BATCH, makeDurable } from "./durable";
 import { DISK_FULL } from "./folder-thread";
 import { flushWorkspace } from "./folders";
 import { burstMoves, DepartureLedger, pairingOrder, pairMoves, type BurstFile, type Departure, type RememberedDeparture } from "./moves";
 import { scopeChanges, type ScopeChanges, type Tracking } from "./removals";
 import { blobsAt, changedBetween, checkoutFromIndex, downloadLfsContent, holdsLfsPointer, indexBlobsOf, indexVersionComparer, lfsFiltered, lfsFilteredByFiles, lfsFilteredStdin, lfsPointerSize, lfsSetup, listIndex, modifiedOf, NAMES_LFS_FILTER, POINTER_BYTES, recordOf, rememberPointer, RESTORE_LIMITS, sameAsRecord, sameRecord, sameStatOf, UNLISTED_RECORDS, type PointerCache, type ProvidedRecord } from "./oversized";
-import { SyncState, SYNC_STATE_DATABASE, EMPTY_BASE, STILL_TO_WRITE, type BaseRow, type ConflictRow, type StatRow, type StopKind, type StopRow, type SyncStateTransaction, type UnflushedRow } from "./state";
+import { asRecorded, SyncState, SYNC_STATE_DATABASE, EMPTY_BASE, STILL_TO_WRITE, type ApplyingRow, type BaseRow, type ConflictRow, type StatRow, type StopKind, type StopRow, type SyncStateTransaction, type UnflushedRow } from "./state";
 import { refusalReason, type LargeStoredObject, type StoredObject, type WorkspaceSnapshot, type WorkspaceStore } from "./store-client";
 import { collectObjects, diffTrees, editTree, entryAt, isDirectoryMode, listFiles, newObjects, parentOf, sameEntry, within, type PathEntry } from "./tree";
 import type { Inclusion } from "./scope";
-import { vanished } from "./looks";
+import { passing, vanished } from "./looks";
 import { walkIncluded, type WalkItem } from "./walk";
 import { WorkspaceWatcher, type WatchEvent, type WatchLimit } from "./watcher";
 import { DirtyPaths, type DirtyTake } from "./dirty";
@@ -359,8 +360,10 @@ export function keptNotice(directory: string): string {
 /** What a cycle saves in one transaction (`save`). */
 type SaveInput = {
   base?: BaseRow; ours: string; stats: Map<string, StatRow | null>; structure: CheckoutStructure;
-  /** Record the delivered checkouts: their files were written. */
+  /** Record the delivered checkouts: their files were written, except those
+   * still missing in the ones `incomplete` names. */
   delivered?: boolean;
+  incomplete?: readonly string[];
   conflicts?: ConflictRow[]; pending?: { expected: number; root: string } | null; resolved?: boolean; hydrated?: boolean;
   stop?: StopRow;
   /** Meta rows the cycle moves on (null: delete). */
@@ -1004,14 +1007,14 @@ export class WorkspaceSync {
   private settleEchoes() {
     for (const [file, entry] of this.echo) if (entry.holds === "pending") this.echo.delete(file);
   }
-  /** What did not fit on the disk (`""`: the cycles' result; else a reset's
-   * directory), the room there was, and until when it is not tried again
-   * without more. */
+  /** What did not fit on the disk (`""`: the cycles' result; `again`:
+   * `writeAgain`'s; else a reset's directory), the room there was, and until
+   * when it is not tried again without more. */
   private readonly noRoom = new Map<string, { room: number; until: number; error: unknown }>();
   /** Applies a result (`applyResult`). What did not fit on the disk is not
    * written again, for minutes maybe, only to be deleted again: it doesn't
    * fit until there is more room. */
-  private async apply(input: Pick<ApplyInput, "ours" | "result" | "stat" | "directories" | "keep" | "excluded" | "force" | "firstCopy">, what = ""): Promise<ApplyResult> {
+  private async apply(input: Pick<ApplyInput, "ours" | "result" | "stat" | "directories" | "keep" | "excluded" | "force" | "firstCopy" | "begin">, what = ""): Promise<ApplyResult> {
     const { workspaceRoot, stateDirectory } = this.options, before = this.noRoom.get(what);
     const room = await fs.statfs(workspaceRoot).then((disk) => disk.bavail * disk.bsize, () => Infinity);
     if (before && room <= before.room && performance.now() < before.until) throw before.error;
@@ -1799,6 +1802,8 @@ export class WorkspaceSync {
       excluded: (file, isDirectory, absent) => this.outOfScope(file, isDirectory, { absent }),
       force: new Set(scope.remove.keys()),
       firstCopy,
+      // The rows of a first copy say what came of it.
+      ...(firstCopy ? {} : { begin: (leftAlone: readonly string[], whole: readonly string[]) => this.noteApply(S, base, merge, structure, leftAlone, whole) }),
     }).finally(() => {
       this.applyLfsUnknown.clear();
       this.copying = false;
@@ -1849,7 +1854,7 @@ export class WorkspaceSync {
     const integrated: BaseRow = { sequence: S.sequence, root: newBase, snapshotRoot: S.root };
     // The snapshot's files are on disk now: this worker's copy is complete
     // (with conflicts, too: the remediation works on it).
-    if (structure.delivered.length) this.checkoutsDelivered = true;
+    if (structure.delivered.length || this.state.incomplete().length) this.checkoutsDelivered = true;
     const unsettled = ours.unsettled.length;
     if (merge.conflicts.length) {
       for (const root of sweepRoots) this.gitfileSweeps.delete(root);
@@ -2632,6 +2637,8 @@ export class WorkspaceSync {
         this.masked.add(row.directory);
         continue;
       }
+      const move = { from: row.directory, to: target, branchId: row.branchId, projectId: row.projectId };
+      if (held.some((other) => other.directory === target)) await this.noteMove(S, base, removed, moved, move);
       if ((await this.options.host.moveCheckout(row.directory, target)) === "busy") {
         // A process still runs in it: the move waits, and the directory takes no part meanwhile.
         this.masked.add(row.directory);
@@ -2641,7 +2648,7 @@ export class WorkspaceSync {
       const moveIn = async (root: string) => editTree(this.objects, root, [[row.directory, null], [target, await entryAt(this.objects, root, row.directory)]], (directory) => directory === target);
       baseRoot = await moveIn(baseRoot);
       oursRoot = await moveIn(oursRoot);
-      moved.push({ from: row.directory, to: target, branchId: row.branchId, projectId: row.projectId });
+      moved.push(move);
       this.dirty.clear(row.directory);
       this.departures.clear(row.directory);
       scans.push(target);
@@ -3435,7 +3442,13 @@ export class WorkspaceSync {
     // A checkout moved before the disk holds it is another folder to look at.
     for (const { from, to } of input.structure.moved) if ([...this.unflushed.keys()].some((folder) => within(from, folder) || within(folder, from))) this.unflushed.set(to, ++this.madeFolders);
     if (this.unflushed.size) await this.makeGoneDurable([...[...input.stats].flatMap(([file, row]) => (row ? [] : [file])), ...input.structure.removed, ...input.structure.moved.flatMap(({ from, to }) => [from, to])]);
+    // Written files complete a checkout, unless it took no part (masked) or some of its own are missing.
+    const incomplete = this.state.incomplete()
+      .filter((directory) => !input.structure.removed.includes(directory) && (!input.delivered || !!input.incomplete || this.isMasked(directory)))
+      .map((directory) => input.structure.moved.find((move) => move.from === directory)?.to ?? directory);
     await this.commit((tx) => {
+      tx.setApplying(null);
+      tx.setIncomplete([...new Set([...incomplete, ...(input.incomplete ?? [])])]);
       if (input.base) tx.setBase(input.base);
       tx.setMeta("oursRoot", input.ours);
       for (const directory of input.structure.removed) {
@@ -3698,6 +3711,7 @@ export class WorkspaceSync {
     const base = this.state.base();
     if (base) {
       if (!this.state.hydrated() && this.resume) await this.resumeFirstCopy(base);
+      await this.resumeApply();
       return;
     }
     this.fullScan = true;
@@ -3735,6 +3749,146 @@ export class WorkspaceSync {
     this.resume = false;
   }
 
+  // ---- An apply that was cut short (arrived.ts) --------------------------------
+
+  /** Notes what an apply is about to do, right before its first change to the
+   * disk (`ApplyingRow`). */
+  private async noteApply(S: WorkspaceSnapshot, base: BaseRow, merge: { root: string; ours: string; against: string; conflicts: readonly MergeConflict[]; scope: ScopeChanges }, { removed, moved, delivered, masked }: CheckoutStructure, leftAlone: readonly string[], whole: readonly string[]) {
+    const { scope } = merge, to = await this.overridden(merge.root, merge.ours, leftAlone);
+    await this.commit((tx) => tx.setApplying({
+      boot: hostBootId(), base: base.sequence, sequence: S.sequence, from: merge.ours, to, theirs: merge.against,
+      conflicts: merge.conflicts.map((conflict) => conflict.path), whole: [...whole], apart: [...masked, ...this.caseShadowed], rulesWait: scope.drop.size > scope.forRules.size || !!scope.guarded.length,
+      removed, moved, delivered,
+    }));
+  }
+  /** Notes a checkout's move to the place of another one, which left it in this
+   * cycle and which the state still has there. Ended before the save, the next
+   * cycle would take the directory for that other one's: it would delete it if
+   * that one's branch is gone, with what nobody published yet. */
+  private async noteMove(S: WorkspaceSnapshot, base: BaseRow, removed: readonly string[], moved: CheckoutStructure["moved"], moving: CheckoutStructure["moved"][number]) {
+    await this.commit((tx) => tx.setApplying({
+      boot: hostBootId(), base: base.sequence, sequence: S.sequence, from: EMPTY_TREE_ID, to: EMPTY_TREE_ID, theirs: EMPTY_TREE_ID, conflicts: [], whole: [], apart: [], rulesWait: false,
+      removed: [...removed], moved: [...moved], moving, delivered: [],
+    }));
+  }
+  /** Goes on from an apply that was cut short, in this process or an earlier
+   * one. Before anything else that reads the base: a check of a stopped worker
+   * and the confirmation after it start from the same. */
+  private async resumeApply() {
+    let snapshot = "the last snapshot";
+    try {
+      const row = this.state.applying();
+      if (!row) return;
+      snapshot = `snapshot ${row.sequence}`;
+      await this.recordArrived(row);
+    } catch (error) {
+      const code = String((error as NodeJS.ErrnoException | null)?.code ?? "");
+      // The next cycle tries again: what fails only for a moment, or for want of room.
+      if (this.closed || passing(error) || DISK_FULL.has(code) || code.startsWith("SQLITE_")) throw error;
+      this.log(`workspace snapshots: this worker was interrupted while it took in ${snapshot}, and which files had arrived is not known; one that changed elsewhere since can conflict: ${loggedReason(error instanceof Error ? error.message : String(error))}`);
+      await this.commit((tx) => tx.setApplying(null));
+    }
+  }
+  /** What had arrived counts as brought by that snapshot, so whatever happened
+   * to it elsewhere since is an update. Everything else is as it was before
+   * the apply, and the next cycle finds it like any change. */
+  private async recordArrived(applying: ApplyingRow) {
+    const { workspaceRoot, caseInsensitive, inclusion, host } = this.options, stat = (file: string) => this.state.stat(file);
+    const base = this.state.base() ?? EMPTY_BASE, ranOn = applying.boot !== null && applying.boot === hostBootId();
+    // Cycles of an older release, which doesn't know the row, ran since.
+    if (base.sequence !== applying.base) throw new Error("the workspace was synchronized since");
+    const done = await this.stillDone(applying, ranOn), { removed, moved } = done;
+    // A reset writes its directory again anyway.
+    const leftOut = [...host.frozen(), ...this.freezes.keys(), ...done.undone, ...applying.apart];
+    const disk = new DiskEntries({ workspaceRoot, caseInsensitive, stat }), before = await reconciled(this.objects, base.root, done, "base");
+    const found = await whatArrived({
+      store: this.objects, disk, stat, row: applying, base: before, startedAt: ranOn ? null : hostStartedAt(),
+      excluded: (file) => leftOut.some((directory) => within(file, directory)), halted: () => this.closed,
+    });
+    const { repaired, restored } = await this.writeAgain(found), { there, missing } = found;
+    // The new checkouts in which something arrived are held; `lacking`: those in which something did not.
+    const arriving = new Map(done.delivered.map((checkout) => [checkout.directory, checkout]));
+    const held = new Set<string>(), lacking = new Set([...missing.keys()].map((file) => nearest(file, arriving)));
+    for (const [file, { ours }] of there) if (ours && nearest(file, arriving)) held.add(nearest(file, arriving));
+    const checkouts = new Set([...this.state.checkouts().map(({ directory }) => directory), ...moved.map(({ to }) => to), ...held]);
+    // While what new ignore rules took out is still in the base, the rules
+    // stay as they were, too: else its removal would read as a deletion. The
+    // base has nothing of a new checkout.
+    const recorded = [...there].filter(([file]) => !applying.rulesWait || (file !== ".gitignore" && !file.endsWith("/.gitignore")) || nearest(file, arriving));
+    const tree = (which: "base" | "ours", from: string) => editTree(this.objects, from, recorded.map(([file, change]) => [file, change[which]]), (directory) => checkouts.has(directory));
+    const root = await tree("base", before), ours = await tree("ours", await reconciled(this.objects, this.state.meta("oursRoot") ?? base.root, done, "ours"));
+    // The save forgets the entries of a directory that a checkout left or moved to, those of whole folders included.
+    const forgotten = [...removed, ...moved.map(({ to }) => to)], stats = new Map<string, StatRow | null>();
+    for (const [file, { row, known }] of recorded) if (!known || forgotten.some((directory) => within(file, directory))) stats.set(file, row);
+    // Entries of whole folders that never came.
+    for (const [file, { from }] of missing) if (!from && this.state.hasStat(file)) stats.set(file, null);
+    // The rest of the deletions, then as after any apply: durable before the
+    // state names it. Whole folders are named already.
+    const written = [...there].filter(([, { alike }]) => !alike), gone = written.flatMap(([file, { ours }]) => (ours ? [] : [file]));
+    for (const checkout of new Set(gone.map((file) => inclusion.checkoutOf(file)))) if (checkout) await inclusion.ensureLoaded(checkout);
+    await disk.removeEmptied(gone, (directory) => checkouts.has(directory) || inclusion.isSubmoduleLoaded(directory));
+    await this.makeGoneDurable([...gone, ...removed, ...moved.flatMap(({ from, to }) => [from, to])]);
+    await this.makeAppliedDurable([...restored, ...written.flatMap(([file, { row, known }]) => (row && !known ? [{ path: file, stat: row }] : []))]);
+    this.followIgnoreFiles([...there].map(([file, { row }]) => ({ path: file, stat: row })));
+    await this.save({
+      base: { ...base, root }, ours, stats, delivered: true, incomplete: [...held].filter((directory) => lacking.has(directory)),
+      structure: { base: root, ours, scans: [], masked: [], removed, moved, delivered: [...held].map((directory) => arriving.get(directory)!) },
+    });
+    // Held now, so the next cycle would not scan them as new or moved.
+    for (const directory of [...held, ...moved.map(({ to }) => to)]) this.dirty.markScan(directory, performance.now());
+    if (held.size) this.checkoutsDelivered = true;
+    this.updateCheckouts(this.current);
+    const files = (count: number, what: string) => `${count.toLocaleString("en-US")} ${what}${count === 1 ? "" : "s"}`, total = written.length + missing.size;
+    // A cycle that keeps failing says it once.
+    if (this.lastError && !written.length && !restored.length) return;
+    this.log(`workspace snapshots: this worker was interrupted while it took in snapshot ${applying.sequence}, and goes on from there${
+      total ? `: ${written.length.toLocaleString("en-US")} of ${files(total, "changed file")} had arrived` : ""}${
+      repaired ? `; ${files(repaired, "file")} written again, which the disk had not taken in whole when the system stopped` : ""}${
+      restored.length ? `; ${files(restored.length, "conflicted file")} put back as this worker had it` : ""}`);
+  }
+  /** What the reconciliation had done to the checkouts before the apply. When
+   * the system stops, a directory that was removed or moved can be back: then
+   * the state keeps it, and the next cycle does the same again. `undone`:
+   * where nothing counts as arrived. A move that was only about to begin
+   * (`moving`) is the next cycle's in any case, which knows how to finish one. */
+  private async stillDone({ removed, moved, moving, delivered }: ApplyingRow, ranOn: boolean): Promise<Pick<ApplyingRow, "removed" | "moved" | "delivered"> & { undone: string[] }> {
+    if (ranOn) return { removed, moved, delivered, undone: [] };
+    const isThere = (directory: string) => fs.lstat(path.join(this.options.workspaceRoot, directory)).then(() => true, (error: unknown) => !vanished(error));
+    // The last move first: it can have gone where another checkout was.
+    const taken = new Set<string>(), undone = new Set<string>();
+    const left = async (directory: string) => taken.has(directory) || !(await isThere(directory));
+    for (const { from, to } of [...moved, ...(moving ? [moving] : [])].reverse()) ((await isThere(to)) && (await left(from)) ? taken : undone).add(to);
+    for (const directory of removed) if (!(await left(directory))) undone.add(directory);
+    return {
+      removed: removed.filter((directory) => !undone.has(directory)), moved: moved.filter(({ to }) => !undone.has(to)),
+      delivered: delivered.filter(({ directory }) => !undone.has(directory)), undone: [...undone],
+    };
+  }
+  /** Writes over what the apply left in `again`, through the apply, which looks
+   * once more. A file repaired counts as arrived then. What was changed since
+   * stays. */
+  private async writeAgain({ there, again, missing }: Arrived): Promise<{ repaired: number; restored: ApplyResult["touched"] }> {
+    let repaired = 0;
+    const restored: ApplyResult["touched"] = [];
+    if (!again.size) return { repaired, restored };
+    const { stats } = await this.apply({
+      ours: await editTree(this.objects, null, [...again].map(([file, { row }]) => [file, { mode: row.mode, id: row.id }])),
+      result: await editTree(this.objects, null, [...again].map(([file, { entry }]) => [file, entry])),
+      stat: (file) => again.get(file)?.row ?? null, directories: [], keep: () => true,
+    }, "again");
+    for (const [file, { conflicted, from, ours, base }] of again) {
+      const row = stats.get(file) ?? null;
+      if (conflicted) {
+        if (row) restored.push({ path: file, stat: row });
+        this.dirty.mark(file, "scan", performance.now());
+      } else if (row) {
+        there.set(file, { from, ours, base, row, known: false });
+        repaired++;
+      } else missing.set(file, { from, ours, base });
+    }
+    return { repaired, restored };
+  }
+
   // ---- Collecting local objects ------------------------------------------------
 
   /** Deletes the local objects nothing retains: the base, its snapshot, the
@@ -3747,7 +3901,8 @@ export class WorkspaceSync {
     const keep = new Set<string>();
     const base = this.state.base();
     try {
-      for (const root of [base?.root, base?.snapshotRoot, this.state.meta("oursRoot"), this.state.pending()?.root]) if (root && isObjectId(root)) await collectObjects(this.objects, root, keep);
+      const applying = this.state.applying();
+      for (const root of [base?.root, base?.snapshotRoot, this.state.meta("oursRoot"), this.state.pending()?.root, applying?.from, applying?.to, applying?.theirs]) if (root && isObjectId(root)) await collectObjects(this.objects, root, keep);
       for (const conflict of this.state.conflicts())
         for (const entry of [conflict.base, conflict.ours, conflict.theirs, conflict.result])
           if (entry) {
@@ -3863,6 +4018,7 @@ export class WorkspaceSync {
       await this.commit((tx) => {
         tx.setBase({ ...base, root: baseRoot });
         tx.setMeta("oursRoot", ours);
+        tx.setIncomplete(this.state.incomplete().filter((other) => other !== directory));
         for (const [file, row] of applied.stats) if (row) tx.putStat(row); else tx.deleteStat(file);
         tx.deleteConflictsUnder(directory);
         if (stop?.scopes.includes(directory)) {
@@ -5901,12 +6057,13 @@ export class WorkspaceSync {
     }
   }
   /** Whether the engine integrated the snapshot's files of a checkout
-   * directory. A kept checkout's directory holds the branch a restore
+   * directory, all of them (not yet where an apply was cut short: Git around
+   * a part of them would call the others deleted). A kept checkout's directory holds the branch a restore
    * lost, never the files of a branch listed there again, which come once it
    * moved aside: its row, or the row its move left, is no delivery. */
   delivered(directory: string): boolean {
     const row = this.state.checkouts().find((held) => held.directory === directory);
-    return !!row && !this.restoreKept().some((entry) => entry.branchId === row.branchId && (entry.aside?.from ?? entry.directory) === directory);
+    return !!row && !this.state.incomplete().includes(directory) && !this.restoreKept().some((entry) => entry.branchId === row.branchId && (entry.aside?.from ?? entry.directory) === directory);
   }
   /** Whether the workspace's file system ignores letter case (probed when the engine opened). */
   ignoresCase(): boolean {
@@ -6123,8 +6280,6 @@ async function* countWalk(walk: AsyncIterable<WalkItem>, root: string, measure: 
     yield item;
   }
 }
-/** Whether a file's stat data is what `row` says. */
-const asRecorded = (stat: BigIntStats, row: StatRow) => Number(stat.size) === row.size && String(stat.mtimeNs) === row.mtime && String(stat.ctimeNs) === row.ctime && String(stat.ino) === row.ino;
 /** What a power failure left of a file the disk may not have held yet: what
  * `row` says, nothing, what the worker's own writes leave (`damaged`), or
  * what somebody wrote since (`changed`). Its ctime tells the last two apart:
@@ -6149,7 +6304,7 @@ async function afterPowerFailure(file: string, row: StatRow, store: LocalObjectS
   const held = stat.isSymbolicLink() ? await fs.readlink(file, { encoding: "buffer" }) : await fs.readFile(file), id = objectId("blob", held);
   if (id === row.id) return right;
   const whole = await store.blob(row.id).catch((error: unknown) => (error instanceof MissingObjectError ? null : Promise.reject(error)));
-  return (whole && held.length <= whole.length && held.every((byte, at) => byte === 0 || byte === whole[at])) || (await store.verify(id).then(() => true, () => false)) ? "damaged" : "unknown";
+  return (whole && isPartOf(held, whole)) || (await store.verify(id).then(() => true, () => false)) ? "damaged" : "unknown";
 }
 /** `value` for something this user may not read, or the disk can't; any other error goes on. */
 function unlessUnreadable<T>(error: unknown, value: T): T {

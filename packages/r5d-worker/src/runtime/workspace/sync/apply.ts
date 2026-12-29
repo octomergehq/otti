@@ -33,6 +33,11 @@ export type ApplyInput = {
    * synchronize them (a gitfile another worker's snapshot gave it, which is
    * deleted); a directory above one is entered for it alone. */
   force?: ReadonlySet<string>;
+  /** Called once, right before the first change to the disk (files and folders
+   * made aside included), with the paths left alone as `excluded` and the
+   * folders the disk does not hold. Not at all when there is nothing to
+   * change. */
+  begin?: (excluded: readonly string[], folders: readonly string[]) => Promise<void>;
   /** A private directory on the workspace's file system for temporary
    * files, and for folders made whole, renamed into place from there.
    * Elsewhere (another file system) a temporary file goes beside its target,
@@ -145,6 +150,7 @@ export async function applyResult(input: ApplyInput): Promise<ApplyResult> {
     }
   };
   await walk(input.ours, input.result, "");
+  if (deletions.length || writes.length || [...folders.values()].some((files) => files.length)) await input.begin?.(skipped.map((skip) => skip.path), [...folders.keys()]);
   const stats = new Map<string, StatRow | null>();
   const touched: ApplyResult["touched"] = [];
   /** Whether `directory` and its ancestors are real directories; with

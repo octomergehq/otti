@@ -1,5 +1,6 @@
 import { execFile, execFileSync } from "node:child_process";
 import { readdirSync, readFileSync, readlinkSync } from "node:fs";
+import os from "node:os";
 import { windowsBootId, windowsNativeLoaded, windowsProcess } from "@ricsam/r5d-api/windows-native";
 
 const DEFAULT_TERMINATION_GRACE_MS = 2_000;
@@ -407,6 +408,9 @@ export function hostBootId(): string | null {
   }
   return boot;
 }
+/** When the system started, in nanoseconds of its clock as it is now: what a
+ * disk kept of a file from before is older. */
+export const hostStartedAt = () => BigInt(Math.round(Date.now() - os.uptime() * 1000)) * 1_000_000n;
 
 let epoch: string | null | undefined;
 /** What processes started now share with this process until the host
