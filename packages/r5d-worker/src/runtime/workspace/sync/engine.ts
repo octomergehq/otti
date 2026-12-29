@@ -205,8 +205,10 @@ export type SyncCheckoutHost = {
    * this removal waits. A directory without a checkout is moved out alone. */
   removeCheckout(directory: string, reason: string): Promise<"removed" | "busy">;
   /** Moves a checkout's directory and its registration; `busy` while a
-   * process started from it runs. */
-  moveCheckout(from: string, to: string): Promise<"moved" | "busy">;
+   * process started from it runs. Where there is a directory at `to`, the two
+   * are joined if no name is in both. `recordOnly`: it is the checkout's, and
+   * what is left at `from` stays there. */
+  moveCheckout(from: string, to: string, recordOnly?: boolean): Promise<"moved" | "busy">;
   /** Where the checkout kept for a restore at `directory` would move aside,
    * its branch created again under the same name: the first
    * `projects/<slug>/.kept-after-restore/<branch>` (then `-2`, `-3`, …) whose
@@ -423,6 +425,11 @@ export class WorkspaceSync {
   private lastCycle: { at: string; outcome: string; error?: string } | null = null;
   private lastError: { code: string; message: string; at: string } | null = null;
   private readonly masked = new Set<string>();
+  /** The checkouts that have to move and can't yet, by where they lie: where
+   * to, and what the log says of it, once each. */
+  private waitingMoves: ReadonlyMap<string, { to: string; said: string; copy: boolean }> = new Map();
+  /** The copies an earlier release left of checkouts, with what the log says of each, once. */
+  private copies: ReadonlyMap<string, string> = new Map();
   /** Kept checkouts' directories at which the snapshot lists a checkout
    * again, with what the new one waits for, logged once each. */
   private readonly keptListedLogged = new Map<string, string>();
@@ -440,6 +447,9 @@ export class WorkspaceSync {
   /** A checkout removal or move waits for a process or a local Git
    * operation: the end of either starts a cycle (`runEnded`, `queueDrained`). */
   private structureWaiting = false;
+  /** The reconciliation left the rest to the next cycle. It comes at once after
+   * one that succeeded; a failed one is tried again after its pause. */
+  private structureNext = false;
   private closing: Promise<void> | null = null;
   /** Cycles wait for `start`: its watcher must be ready before the first
    * full scan, or a change in between would go unseen. */
@@ -1190,7 +1200,7 @@ export class WorkspaceSync {
   private tailTimer: ReturnType<typeof setTimeout> | null = null;
   private async loop() {
     do {
-      this.again = false;
+      this.again = this.structureNext = false;
       const request = this.requests;
       const confirmation = this.confirmation && this.confirmation.request <= request ? this.confirmation : null;
       if (confirmation) this.confirmation = null;
@@ -1206,6 +1216,7 @@ export class WorkspaceSync {
         this.lastError = null;
         this.failures = 0;
         this.retryAt = 0;
+        if (this.structureNext) this.trigger();
       } catch (error) {
         cycle = { error };
         confirmation?.reject(error);
@@ -2507,7 +2518,8 @@ export class WorkspaceSync {
    * Checkout structure follows the server. A checkout this worker holds
    * whose branch the snapshot no longer lists is removed (only that removal
    * waits for a process still running in it); a branch listed at another
-   * directory is moved; a checkout of the snapshot this worker does not hold
+   * directory is moved, or waits with both directories until it can be; a
+   * checkout of the snapshot this worker does not hold
    * leaves the base there, so the merge writes its files (and merges them
    * with any that are already on disk, as on a new worker). A checkout the
    * server makes beside a directory to adopt it (`isAdoptingDirectory`) takes
@@ -2520,7 +2532,7 @@ export class WorkspaceSync {
   private async reconcile(S: WorkspaceSnapshot, base: BaseRow): Promise<CheckoutStructure> {
     let baseRoot = base.root, oursRoot = this.state.meta("oursRoot") ?? base.root;
     const scans: string[] = [], delivered: CheckoutStructure["delivered"] = [], removed: string[] = [], moved: CheckoutStructure["moved"] = [];
-    this.structureWaiting = false;
+    this.structureWaiting = this.structureNext = false;
     this.installed = await this.options.host.checkouts();
     this.pruneAttributeState();
     const unknown = await this.seedCheckouts(S);
@@ -2531,6 +2543,23 @@ export class WorkspaceSync {
     // waits (masked), never removed for it (as the seeding treats it).
     const adopting = new Set(Object.entries(S.checkouts).filter(([directory]) => isAdoptingDirectory(directory)).map(([, entry]) => entry.branchId));
     const exists = (directory: string) => fs.lstat(path.join(this.options.workspaceRoot, directory)).then(() => true, (error) => !vanished(error));
+    const sameFolder = async (left: string, right: string) => {
+      const [one, other] = await Promise.all([left, right].map((directory) => fs.lstat(path.join(this.options.workspaceRoot, directory), { bigint: true }).catch(() => null)));
+      return !!one && !!other && one.dev === other.dev && one.ino === other.ino;
+    };
+    /** The link or the file that lies there, or above it, instead of a directory. */
+    const insteadOf = async (directory: string) => {
+      let found = "";
+      for (let at = directory; at; at = parentOf(at)) {
+        const stat = await fs.lstat(path.join(this.options.workspaceRoot, at)).catch(() => null);
+        if (stat && !stat.isDirectory()) found = `the ${stat.isSymbolicLink() ? "link" : "file"} ${at}`;
+      }
+      return found;
+    };
+    const some = async <T>(items: Iterable<T> | AsyncIterable<T>, test: (item: T) => Promise<boolean>) => {
+      for await (const item of items) if (await test(item)) return item;
+      return undefined;
+    };
     const remove = async (directory: string) => {
       baseRoot = await editTree(this.objects, baseRoot, [[directory, null]]);
       oursRoot = await editTree(this.objects, oursRoot, [[directory, null]]);
@@ -2595,12 +2624,16 @@ export class WorkspaceSync {
     // restored head has nothing at its directory (it was made after the
     // restore point), or when there is no restored head to tell.
     const rebase = this.restoreRebase();
+    const delayed = new Map<string, { to: string; said: string; copy: boolean }>(), copies = new Map<string, string>(), vacated: string[] = [];
+    const key = (directory: string) => this.options.inclusion.pathKey(directory);
+    const overlap = (left: string, right: string) => within(key(left), key(right)) || within(key(right), key(left));
     // An installed checkout whose branch is not known yet takes no part
     // until it is (the seeding is tried again).
     for (const directory of unknown) this.masked.add(directory);
     if (unknown.length) this.retrySeeding();
     // An adoption's checkout beside its directory is the server's.
     for (const directory of Object.keys(S.checkouts)) if (isAdoptingDirectory(directory)) this.masked.add(directory);
+    const recordOf = new Map(this.installed.map((checkout) => [checkout.branchId, checkout.root]));
     for (const row of held) {
       if (keptNow.has(row.directory)) continue;
       if (keptFrom.get(row.directory)?.branchId === row.branchId) {
@@ -2615,7 +2648,15 @@ export class WorkspaceSync {
       const adoption = isAdoptingDirectory(row.directory);
       if (adoption && S.checkouts[row.directory]?.branchId === row.branchId) continue;
       const listed = adoption ? undefined : byBranch.get(row.branchId);
-      if (listed && listed.directory === row.directory) continue;
+      const record = recordOf.get(row.branchId) ?? row.directory, stays = listed?.directory === row.directory;
+      // Nearly every one, in every cycle, and a worker can have hundreds.
+      if (stays && record === row.directory) continue;
+      const twins = held.filter((it) => it !== row && it.branchId === row.branchId);
+      // Ended after a move and before its save, this worker has the checkout
+      // where its record says. By now the project can have a third name, or the
+      // old one again, and nothing lies at either.
+      const place = listed && record !== row.directory && !twins.length && !(await exists(row.directory)) && !(await exists(listed.directory)) && (await exists(record)) ? record : row.directory;
+      if (stays && place === row.directory) continue;
       if (!listed && !adoption && adopting.has(row.branchId)) {
         this.masked.add(row.directory);
         continue;
@@ -2645,25 +2686,114 @@ export class WorkspaceSync {
       }
       // Moved: the directory and its entries follow. A move an interruption
       // left done on disk is only recorded.
-      const target = listed.directory;
-      const [from, to] = [await exists(row.directory), await exists(target)];
-      if (from && to) {
-        this.log(`checkout ${row.directory} moves to ${target}, which exists already; both stay as they are until one of them is gone`);
-        this.masked.add(row.directory);
+      const target = listed.directory, twin = twins.some((it) => it.directory === target);
+      // Of two that an earlier release left, one that somebody emptied is gone, too.
+      const emptied = twin && (await fs.readdir(path.join(this.options.workspaceRoot, row.directory)).then((names) => !names.length, () => false));
+      const [from, to] = [!emptied && (await exists(place)), await exists(target)];
+      // Renamed by letter case only, on a disk that ignores it: what lies at the
+      // new place is this checkout, which nobody may be asked to take away.
+      const itself = from && to && (await sameFolder(row.directory, target));
+      // One that can't be made yet leaves both directories out: the branch
+      // goes on in the old one (`delivered`), nothing is written at the new
+      // one, and nothing of it is published as deleted.
+      const wait = (until: string, caution = "") => {
+        const said = itself
+          ? `checkout ${place} stays where it is: its new name ${target} is the same folder, because this disk doesn't tell the two names apart; it isn't synchronized until its project gets another name`
+          : `checkout ${place} moves to ${target} once ${until}; it isn't synchronized until then${caution}`;
+        if (this.waitingMoves.get(place)?.said !== said) this.log(said);
+        delayed.set(place, { to: target, said, copy: twin || this.waitsForCopy(place) });
+        this.masked.add(row.directory).add(place);
+      };
+      // Whoever reads that may know nothing else: the folder above holds other
+      // branches, and deleting them there deletes them on every computer.
+      const waitForPlace = () => wait(`somebody has moved the folder ${target} out of the workspace`, `. Move that one alone, never the folder above it: the other branches in there would be deleted on every computer. What was written in ${target} may be on no other computer`);
+      const takeNeither = ". Take neither folder away: the branch's files in it would be deleted on every computer";
+      // An earlier release wrote the branch's files at the new place all the
+      // same, and held both directories. The one without Git is a copy: left on
+      // the disk, out of synchronization, until somebody takes it away. That is
+      // the old one where that release began to join them and carried Git over.
+      const own = this.installed.find((checkout) => checkout.root === row.directory), git = twins.length > 0 && (await exists(`${target}/.git`));
+      // A move of anything but its directory would fail, and with it every cycle.
+      const instead = from && (own || !twins.length) && (await insteadOf(place));
+      if (instead) {
+        wait(`its folder itself lies at one of these two places and ${instead} is gone`, `. Whoever takes ${instead} away while the folder lies elsewhere deletes the branch's files on every computer`);
         continue;
       }
-      const move = { from: row.directory, to: target, branchId: row.branchId, projectId: row.projectId };
-      if (held.some((other) => other.directory === target)) await this.noteMove(S, base, removed, moved, move);
-      if ((await this.options.host.moveCheckout(row.directory, target)) === "busy") {
-        // A process still runs in it: the move waits, and the directory takes no part meanwhile.
-        this.masked.add(row.directory);
+      const carried = from && to && own && !own.gitDir && git;
+      if (twin && (carried ? !this.copies.has(row.directory) : from !== to && (own || (to && !git)))) {
+        // Somebody cleared up by hand, and the one that is left can be either:
+        // its own base goes with it. So can the one with Git where both are
+        // there, if somebody swapped them. The state has that base before
+        // anything else happens, so an interruption changes nothing about it.
+        const its = await this.baseOfTheOneLeft(baseRoot, to ? target : row.directory, row.directory, target, !to || (git && !from));
+        const noted = this.state.base()!, note = (root: string) => editTree(this.objects, root, [[carried ? target : row.directory, its], [target, its]], (directory) => directory === target);
+        const root = await note(noted.root);
+        if (root !== noted.root) await this.commit((tx) => tx.setBase({ ...noted, root }));
+        baseRoot = await note(baseRoot);
+        // Where Git went with the other one, it is set up again.
+        this.checkoutsDelivered = true;
+      }
+      if (twins.length && (!own || carried)) {
+        if (from) {
+          const said = `${row.directory} is a copy that an earlier release left; its branch goes on in ${target}. Nothing written in the copy is synchronized, so it may be on no other computer`;
+          if (this.copies.get(row.directory) !== said) this.log(said);
+          copies.set(row.directory, said);
+          this.masked.add(row.directory);
+          // Its record follows now, or once nothing uses the checkout any more.
+          if (own && (await this.options.host.moveCheckout(row.directory, target, true)) === "busy") this.structureWaiting = true;
+          else if (own) this.structureNext = true;
+        } else {
+          await remove(row.directory);
+          await this.removeEmptiedParents(row.directory);
+        }
+        continue;
+      }
+      if (from && twin) {
+        if (to) waitForPlace();
+        else {
+          await remove(target);
+          wait("this worker has noted that the copy there is gone");
+        }
+        continue;
+      }
+      // Another checkout that has to leave the place comes first, until the
+      // state doesn't have it there any more: it would be deleted for that one.
+      // Nor its record, which alone names it after a move without a save.
+      const other = held.flatMap((it) => [it, { branchId: it.branchId, directory: recordOf.get(it.branchId) ?? it.directory }])
+        .find((it) => it.branchId !== row.branchId && S.checkouts[it.directory]?.branchId !== it.branchId && overlap(it.directory, target));
+      if (other) {
+        wait(`this worker, by itself, has moved or removed the checkout at ${other.directory}`);
+        continue;
+      }
+      const join = from && to;
+      if (join) {
+        // Somebody may have begun to move it: the two go together unless a name
+        // is in both. Then the new one is only in the way where it has nothing
+        // of the branch that the old one lacks.
+        const both = itself || (await insteadOf(target)) ? "" : await some(await fs.readdir(path.join(this.options.workspaceRoot, row.directory)).catch(() => []), (name) => exists(`${target}/${name}`));
+        const files = listFiles(this.objects, (await entryAt(this.objects, baseRoot, row.directory))?.id ?? null);
+        if (both && (await some(files, async ({ path: file }) => !(await exists(`${row.directory}/${file}`)) && (await exists(`${target}/${file}`))))) wait(`no name is in both folders any more (now ${JSON.stringify(both)} is)`, takeNeither);
+        else if (both !== undefined) waitForPlace();
+        if (both !== undefined) continue;
+      }
+      const result = await this.options.host.moveCheckout(place, target).catch((error: unknown) => {
+        if (!join) throw error;
+        return error instanceof Error ? error.message : String(error);
+      });
+      if (result !== "moved") {
+        if (result === "busy") wait("nothing uses it any more (otti ps list shows its commands)");
+        else wait(`what is in ${row.directory} can be moved there (${loggedReason(result)})`, takeNeither);
         this.structureWaiting = true;
         continue;
       }
+      if ((from || to) && this.waitingMoves.has(place)) this.log(`checkout ${place} moved to ${target} and is synchronized again`);
+      // It was one of two until now, and Git may have gone with the other one.
+      if (this.waitsForCopy(place)) this.checkoutsDelivered = true;
       const moveIn = async (root: string) => editTree(this.objects, root, [[row.directory, null], [target, await entryAt(this.objects, root, row.directory)]], (directory) => directory === target);
       baseRoot = await moveIn(baseRoot);
       oursRoot = await moveIn(oursRoot);
-      moved.push(move);
+      if (target !== row.directory) moved.push({ from: row.directory, to: target, branchId: row.branchId, projectId: row.projectId });
+      vacated.push(place);
       this.dirty.clear(row.directory);
       this.departures.clear(row.directory);
       scans.push(target);
@@ -2710,6 +2840,13 @@ export class WorkspaceSync {
     }
     if (keptWaiting) this.retryKeptMove();
     else this.keptRetryMs = KEPT_RETRY_MS;
+    this.waitingMoves = delayed;
+    this.copies = copies;
+    for (const { to } of delayed.values()) {
+      this.masked.add(to);
+      // Another checkout left the place just now: the next cycle moves there.
+      if ([...removed, ...vacated].some((left) => overlap(left, to))) this.structureNext = true;
+    }
     const holding = new Map(this.state.checkouts().map((row) => [row.directory, row]));
     for (const move of moved) holding.set(move.to, { directory: move.to, branchId: move.branchId, projectId: move.projectId });
     for (const [directory, entry] of Object.entries(S.checkouts)) {
@@ -2740,6 +2877,32 @@ export class WorkspaceSync {
     }
     this.updateCheckouts(S);
     return { base: baseRoot, ours: oursRoot, scans, masked: [...this.masked], delivered, removed, moved };
+  }
+  /** The base of a branch for the one directory that is left of the two an
+   * earlier release held, or that has Git, now at `at`. In the tree `root` their
+   * bases are at `older`, from before the rename, and at `newer`. They differ in
+   * what others changed since, and there the content says which one a file is
+   * from. One that was changed here goes with the others, and has no base where
+   * they don't agree: its difference is a conflict then. It goes with the older
+   * if they say nothing, or if this can only be the old directory (`old`): what
+   * both sides changed is merged then, and nobody's version goes back silently. */
+  private async baseOfTheOneLeft(root: string, at: string, older: string, newer: string, old: boolean): Promise<PathEntry | null> {
+    const { workspaceRoot, caseInsensitive } = this.options, recent = await entryAt(this.objects, root, newer);
+    const disk = new DiskEntries({ workspaceRoot, caseInsensitive, stat: (file) => this.state.stat(file) });
+    const bases: Array<[string, PathEntry | null]> = [[at, recent]], changed: Array<[string, PathEntry | null, PathEntry | null]> = [];
+    let ofOlder = false, ofNewer = false;
+    await diffTrees(this.objects, (await entryAt(this.objects, root, older))?.id ?? null, recent?.id ?? null, async (file, before, after) => {
+      const place = `${at}/${file}`;
+      if (await disk.holds(place, before)) {
+        bases.push([place, before]);
+        ofOlder ||= !!before;
+      } else if (await disk.holds(place, after)) {
+        bases.push([place, after]);
+        ofNewer ||= !old && !!after;
+      } else changed.push([place, before, after]);
+    });
+    for (const [place, before, after] of changed) bases.push([place, !ofNewer ? before : ofOlder ? null : after]);
+    return entryAt(this.objects, await editTree(this.objects, root, bases), at);
   }
   /** Moves the kept checkout `entry` aside: its branch was created
    * again under the same name, by the project `projectId` (the one the
@@ -3454,9 +3617,13 @@ export class WorkspaceSync {
    * cache, the checkouts held, and the conflicts and stop a cycle recorded. */
   private async save(input: SaveInput) {
     const firstCopy = !!input.hydrated && !this.state.hydrated();
+    // A checkout left its place for good before the state says so. Back after a
+    // power failure, its files would count as new here, for everyone, and be in
+    // the way of the checkout that moves there next.
+    await this.makeGoneDurable([...input.structure.removed, ...input.structure.moved.flatMap(({ from, to }) => [from, to])]);
     // A checkout moved before the disk holds it is another folder to look at.
     for (const { from, to } of input.structure.moved) if ([...this.unflushed.keys()].some((folder) => within(from, folder) || within(folder, from))) this.unflushed.set(to, ++this.madeFolders);
-    if (this.unflushed.size) await this.makeGoneDurable([...[...input.stats].flatMap(([file, row]) => (row ? [] : [file])), ...input.structure.removed, ...input.structure.moved.flatMap(({ from, to }) => [from, to])]);
+    if (this.unflushed.size) await this.makeGoneDurable([...input.stats].flatMap(([file, row]) => (row ? [] : [file])));
     // Written files complete a checkout, unless it took no part (masked) or some of its own are missing.
     const incomplete = this.state.incomplete()
       .filter((directory) => !input.structure.removed.includes(directory) && (!input.delivered || !!input.incomplete || this.isMasked(directory)))
@@ -3776,16 +3943,6 @@ export class WorkspaceSync {
       removed, moved, delivered,
     }));
   }
-  /** Notes a checkout's move to the place of another one, which left it in this
-   * cycle and which the state still has there. Ended before the save, the next
-   * cycle would take the directory for that other one's: it would delete it if
-   * that one's branch is gone, with what nobody published yet. */
-  private async noteMove(S: WorkspaceSnapshot, base: BaseRow, removed: readonly string[], moved: CheckoutStructure["moved"], moving: CheckoutStructure["moved"][number]) {
-    await this.commit((tx) => tx.setApplying({
-      boot: hostBootId(), base: base.sequence, sequence: S.sequence, from: EMPTY_TREE_ID, to: EMPTY_TREE_ID, theirs: EMPTY_TREE_ID, conflicts: [], whole: [], apart: [], rulesWait: false,
-      removed: [...removed], moved: [...moved], moving, delivered: [],
-    }));
-  }
   /** Goes on from an apply that was cut short, in this process or an earlier
    * one. Before anything else that reads the base: a check of a stopped worker
    * and the confirmation after it start from the same. */
@@ -3864,16 +4021,13 @@ export class WorkspaceSync {
   /** What the reconciliation had done to the checkouts before the apply. When
    * the system stops, a directory that was removed or moved can be back: then
    * the state keeps it, and the next cycle does the same again. `undone`:
-   * where nothing counts as arrived. A move that was only about to begin
-   * (`moving`) is the next cycle's in any case, which knows how to finish one. */
-  private async stillDone({ removed, moved, moving, delivered }: ApplyingRow, ranOn: boolean): Promise<Pick<ApplyingRow, "removed" | "moved" | "delivered"> & { undone: string[] }> {
+   * where nothing counts as arrived. */
+  private async stillDone({ removed, moved, delivered }: ApplyingRow, ranOn: boolean): Promise<Pick<ApplyingRow, "removed" | "moved" | "delivered"> & { undone: string[] }> {
     if (ranOn) return { removed, moved, delivered, undone: [] };
     const isThere = (directory: string) => fs.lstat(path.join(this.options.workspaceRoot, directory)).then(() => true, (error: unknown) => !vanished(error));
-    // The last move first: it can have gone where another checkout was.
-    const taken = new Set<string>(), undone = new Set<string>();
-    const left = async (directory: string) => taken.has(directory) || !(await isThere(directory));
-    for (const { from, to } of [...moved, ...(moving ? [moving] : [])].reverse()) ((await isThere(to)) && (await left(from)) ? taken : undone).add(to);
-    for (const directory of removed) if (!(await left(directory))) undone.add(directory);
+    const undone = new Set<string>();
+    for (const { from, to } of moved) if (!(await isThere(to)) || (await isThere(from))) undone.add(to);
+    for (const directory of removed) if (await isThere(directory)) undone.add(directory);
     return {
       removed: removed.filter((directory) => !undone.has(directory)), moved: moved.filter(({ to }) => !undone.has(to)),
       delivered: delivered.filter(({ directory }) => !undone.has(directory)), undone: [...undone],
@@ -6075,10 +6229,23 @@ export class WorkspaceSync {
    * directory, all of them (not yet where an apply was cut short: Git around
    * a part of them would call the others deleted). A kept checkout's directory holds the branch a restore
    * lost, never the files of a branch listed there again, which come once it
-   * moved aside: its row, or the row its move left, is no delivery. */
+   * moved aside: its row, or the row its move left, is no delivery. Nor is a
+   * copy that an earlier release left, or wrote where a checkout still waits
+   * to move. */
   delivered(directory: string): boolean {
+    if (this.copies.has(directory) || [...this.waitingMoves.values()].some(({ to }) => to === directory)) return false;
     const row = this.state.checkouts().find((held) => held.directory === directory);
     return !!row && !this.state.incomplete().includes(directory) && !this.restoreKept().some((entry) => entry.branchId === row.branchId && (entry.aside?.from ?? entry.directory) === directory);
+  }
+  /** Whether the checkout at `directory` waits to move to its new place. Its
+   * files are not synchronized until then, so its history isn't either. */
+  waits(directory: string): boolean {
+    return this.waitingMoves.has(directory);
+  }
+  /** Whether it waits for a place where an earlier release left a copy of it, or
+   * did and still waits: the next cycle sees first what became of the two. */
+  waitsForCopy(directory: string): boolean {
+    return !!this.waitingMoves.get(directory)?.copy;
   }
   /** Whether the workspace's file system ignores letter case (probed when the engine opened). */
   ignoresCase(): boolean {

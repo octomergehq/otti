@@ -69,9 +69,7 @@ export type UnflushedRow = { boot: string | null; stamp: string; folders: string
  * the system (`hostBootId`). `whole`: the folders the disk did not hold.
  * `apart`: where this worker took no part, which the trees lack.
  * `rulesWait`: ignore rules took files out of the snapshot that the base still
- * holds. The rest is what the reconciliation had done to the checkouts;
- * `moving`: a move it was about to make, before any of the files
- * (`WorkspaceSync.noteMove`). */
+ * holds. The rest is what the reconciliation had done to the checkouts. */
 export type ApplyingRow = z.infer<typeof Applying>;
 
 const Entry = z.object({ mode: z.enum(["100644", "100755", "120000", "40000"]), id: z.string().regex(OBJECT_ID) }).strict().nullable();
@@ -82,7 +80,6 @@ const Applying = z.object({
   boot: z.string().nullable(), base: z.number(), sequence: z.number(), from: Id, to: Id, theirs: Id, conflicts: z.array(z.string()), whole: z.array(z.string()), apart: z.array(z.string()), rulesWait: z.boolean(),
   removed: z.array(z.string()),
   moved: z.array(Move),
-  moving: Move.optional(),
   delivered: z.array(z.object({ directory: z.string(), branchId: z.string(), projectId: z.string() })),
 });
 const json = <T>(schema: z.ZodType<T>, value: string | null): T => schema.parse(value === null ? null : JSON.parse(value));

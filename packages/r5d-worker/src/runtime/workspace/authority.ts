@@ -560,6 +560,13 @@ export class WorkspaceAuthority {
       true,
     );
   }
+  /** Refuses to synchronize the history of a checkout that waits to move: its
+   * files aren't synchronized meanwhile, and a commit that comes or goes
+   * without them reads as undone where it arrives. */
+  private assertInPlace(b: Bench) {
+    if (this.sync()?.waits(this.workspaceRelative(b) ?? ""))
+      throw new WorkspaceError("busy", "This checkout has to move to its new directory first and is synchronized after that; the worker's log says what it waits for", true);
+  }
   /** A checkout was installed since the engine last listed them. */
   private syncCheckoutsChanged = false;
   private expectedCwd(config: ReturnType<typeof ApprovedWorkbench.parse>) {
@@ -1024,6 +1031,14 @@ export class WorkspaceAuthority {
     const metadata=await this.metadata(identity);
     // The account workspace is the engine's copy.
     return metadata.workbench.rootProfile === "account" ? { ...metadata, ...this.accountState() } : metadata;
+  }
+  /** A registered checkout as its record has it, wherever it lies: nothing is
+   * registered or moved for it, and nothing waited for. */
+  recordedWorkbench(workbenchId: string) {
+    const b = this.benches.get(workbenchId);
+    if (!b) return null;
+    const { initialized, head, blocked } = b.config.rootProfile === "account" ? this.accountState() : b.state;
+    return { workbench: b.config, initialized, head, blocked };
   }
   /** What a call needs to know of its checkout before it starts a command
    * there: where it is, and what blocks it. Answered as it is now. The start
@@ -2028,7 +2043,7 @@ export class WorkspaceAuthority {
    * worktrees beneath it (`git worktree repair`) and their records. A worker
    * that never held `from` only rebinds its records.
    */
-  private async applyDirectoryMove(userId: string, from: string, to: string) {
+  private async applyDirectoryMove(userId: string, from: string, to: string, recordOnly?: boolean) {
     const workTree = path.resolve(this.config.workspaceRoot ?? this.config.root);
     const fromAbs = path.join(workTree, ...from.split("/")), toAbs = path.join(workTree, ...to.split("/"));
     const under = (cwd: string, root: string) => cwd === root || cwd.startsWith(`${root}${path.sep}`);
@@ -2038,25 +2053,31 @@ export class WorkspaceAuthority {
     // Terminals in the directory are hung up instead.
     const done = await this.clearForDirectoryChange(affected, "checkout_moved", `move:${from}:${to}`, "move");
     try {
-      await this.moveDirectory(workTree, fromAbs, toAbs, from, to);
+      await this.moveDirectory(workTree, fromAbs, toAbs, from, to, recordOnly);
       for (const b of affected) await this.rebindCheckout(b, path.join(toAbs, path.relative(fromAbs, b.config.cwd)));
     } finally {
       done();
     }
   }
-  private async moveDirectory(workTree: string, fromAbs: string, toAbs: string, from: string, to: string) {
+  private async moveDirectory(workTree: string, fromAbs: string, toAbs: string, from: string, to: string, recordOnly?: boolean) {
     if (await fileExists(fromAbs)) {
       await noSymlinkAncestors(fromAbs);
       await fs.mkdir(path.dirname(toAbs), { recursive: true, mode: 0o700 });
       if (await fileExists(toAbs)) {
+        // Git isn't at the old place: an earlier release began to join the two
+        // and had carried it over, so the checkout is at the new one. Only its
+        // record follows, and what is left at the old place stays there. The
+        // engine knows whether it is that, or somebody began to move it by hand.
+        if (recordOnly ?? !(await fileExists(path.join(fromAbs, ".git")))) return;
         // The destination exists already (a checkout of the new layout was
-        // created first): the old entries join it, nothing is replaced.
+        // created first): the old entries join it, nothing is replaced. All of
+        // them or none, else each place has half a checkout. Git goes last: it
+        // stays at the old place, as the record does, while another can't be moved.
         await noSymlinkAncestors(toAbs);
-        for (const entry of await fs.readdir(fromAbs)) {
-          const target = path.join(toAbs, entry);
-          if (await fileExists(target)) throw new WorkspaceError("conflict", `Cannot move ${from} to ${to}: ${to}/${entry} already exists`, true);
-          await fs.rename(path.join(fromAbs, entry), target);
-        }
+        const entries = await fs.readdir(fromAbs);
+        for (const entry of entries)
+          if (await fileExists(path.join(toAbs, entry))) throw new WorkspaceError("conflict", `Cannot move ${from} to ${to}: ${to}/${entry} already exists`, true);
+        for (const entry of [...entries.filter((name) => name !== ".git"), ...entries.filter((name) => name === ".git")]) await fs.rename(path.join(fromAbs, entry), path.join(toAbs, entry));
         await fs.rmdir(fromAbs);
       } else await fs.rename(fromAbs, toAbs);
       // Remove empty parent directories under `projects/` (e.g. `projects/<old-slug>/feat` and `projects/<old-slug>`).
@@ -2836,12 +2857,13 @@ export class WorkspaceAuthority {
   /** Moves a checkout directory with its registrations (a project renamed:
    * the snapshot lists its branch at another directory). `busy` before
    * any change while a process started from it runs. A move an interruption
-   * left done (nothing at `from`, the directory at `to`) only rebinds. */
-  async moveSyncedCheckout(userId: string, from: string, to: string): Promise<"moved" | "busy"> {
+   * left done (nothing at `from`, the directory at `to`) only rebinds, and so
+   * does one with `recordOnly`, where both are there. */
+  async moveSyncedCheckout(userId: string, from: string, to: string, recordOnly = false): Promise<"moved" | "busy"> {
     safeTreePath(from);
     safeTreePath(to);
     try {
-      await this.applyDirectoryMove(userId, from, to);
+      await this.applyDirectoryMove(userId, from, to, recordOnly);
     } catch (error) {
       if (error instanceof WorkspaceError && error.code === "busy") return "busy";
       throw error;
@@ -3060,7 +3082,7 @@ export class WorkspaceAuthority {
     });
     let count = 0;
     for (const b of [...this.benches.values()]) {
-      if (b.config.userId !== userId || !this.linkedWorkbench(b) || !b.state.initialized || b.state.blocked || (await pointer(b))) continue;
+      if (b.config.userId !== userId || !this.linkedWorkbench(b) || !b.state.initialized || b.state.blocked || this.sync()?.waitsForCopy(this.workspaceRelative(b) ?? "") || (await pointer(b))) continue;
       await this.changing(b, async () => {
         if (!b.state.initialized || b.state.blocked || (await pointer(b))) return;
         await this.forgetLinkedCheckout(b);
@@ -3433,6 +3455,7 @@ export class WorkspaceAuthority {
   private async mirrorInnerIdle(b: Bench, identity: WorkspaceIdentity, heads?: Readonly<Record<string, string>>, options: { rewrites?: boolean; restore?: "republish" | "hold"; alone?: true } = {}): Promise<{ head: string | null; unchanged: boolean }> {
     if (!b.state.initialized || !this.linkedWorkbench(b) || b.state.blocked?.code === "archived" || b.state.blocked?.code === RESET_UNFINISHED_CODE) return { head: b.state.head, unchanged: true };
     const known = heads && Object.hasOwn(heads, b.config.branch) ? heads[b.config.branch]! : null;
+    this.assertInPlace(b);
     // Nothing moved on either side: no request at all, and no Git process
     // either where the checkout's files say so. Whenever a branch moves
     // anywhere in the account, every checkout comes here, and two processes

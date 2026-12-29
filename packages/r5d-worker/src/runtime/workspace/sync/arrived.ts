@@ -158,14 +158,12 @@ export async function whatArrived(input: {
     const change = changes.get(file);
     if (change) change.base = theirs;
   });
-  if (!row.moving) {
-    const alike = new Map<string, FileEntry | null>();
-    await diffTrees(store, input.base, row.theirs, (file, _base, theirs) => {
-      if (!changes.has(file) && !input.excluded(file)) alike.set(file, theirs);
-    });
-    await diffTrees(store, row.from, row.theirs, (file) => void alike.delete(file));
-    for (const [file, entry] of alike) changes.set(file, { from: entry, ours: entry, base: entry, alike: true });
-  }
+  const alike = new Map<string, FileEntry | null>();
+  await diffTrees(store, input.base, row.theirs, (file, _base, theirs) => {
+    if (!changes.has(file) && !input.excluded(file)) alike.set(file, theirs);
+  });
+  await diffTrees(store, row.from, row.theirs, (file) => void alike.delete(file));
+  for (const [file, entry] of alike) changes.set(file, { from: entry, ours: entry, base: entry, alike: true });
   const conflicts = new Set(row.conflicts), arrived: Arrived = { there: new Map(), again: new Map(), missing: new Map() };
   const look = async (file: string, change: Change) => {
     const { from, ours } = change, held = await disk.holds(file, ours).catch(cannotSay);

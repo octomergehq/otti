@@ -428,6 +428,14 @@ export async function openPersonalWorkerRuntime(options: {
         cwd,
       });
       let previous = manifests.get(input.id);
+      // A checkout that still waits to move is where the authority has it, also
+      // when its row names the new place already.
+      const recorded = authority.recordedWorkbench(input.id)?.workbench;
+      if (previous && recorded && slugRenameTransition(previous, recorded)) {
+        previous = { ...previous, slug: recorded.slug, cwd: recorded.cwd };
+        manifests.set(input.id, previous);
+        manifestBehind = true;
+      }
       // The remote URL follows a renamed repository and never changes which checkout this is.
       const stable = (value: z.infer<typeof ApprovedWorkbench>) => {
         const { sessionId: _sessionId, sharedSessionId: _sharedSessionId, baseCommitHash: _baseCommitHash, remoteUrl: _remoteUrl, ...binding } = value;
@@ -1056,8 +1064,8 @@ export async function openPersonalWorkerRuntime(options: {
               }));
             },
             removeCheckout: (directory) => authority.removeSyncedCheckout(grant.userId, directory),
-            moveCheckout: async (from, to) => {
-              const result = await authority.moveSyncedCheckout(grant.userId, from, to);
+            moveCheckout: async (from, to, recordOnly) => {
+              const result = await authority.moveSyncedCheckout(grant.userId, from, to, recordOnly);
               if (result === "moved") {
                 const fromAbs = path.join(workspaceRoot, ...from.split("/"));
                 const toAbs = path.join(workspaceRoot, ...to.split("/"));
@@ -1629,27 +1637,17 @@ export async function openPersonalWorkerRuntime(options: {
       },
       async currentState() {
         const workbenches = [];
-        // Physical workbenches, not every conversation or historical operation.
-        // Metadata excludes run history and never invokes git ls-files.
-        for (const manifest of [...manifests.values()]) {
-          let metadata: Awaited<ReturnType<typeof authority.currentWorkbench>>;
-          try {
-            metadata = await authority.currentWorkbench({userId:grant.userId,sessionId:manifest.sessionId,workbenchId:manifest.id});
-          } catch (error) {
-            // A row dropped meanwhile is simply no longer reported.
-            if (manifests.get(manifest.id) !== manifest) continue;
-            // Nor is one yet that the disk does not let register: it holds
-            // back no other's report, nor the processes'.
-            if (isDiskFailure(error)) continue;
-            throw error;
-          }
-          if (manifests.get(manifest.id) !== manifest) continue;
-          // The authority's own record names the checkout's current directory:
-          // a relocated checkout moves there before the next request
-          // refreshes this retained manifest.
+        // Physical workbenches, not every conversation or historical operation,
+        // as the authority's records have them: also where each lies, which
+        // its row may not name yet. A report neither registers nor moves one, so
+        // one that can't be holds back no other's report, nor the processes'.
+        for (const manifest of manifests.values()) {
+          const recorded = authority.recordedWorkbench(manifest.id);
+          if (!recorded) continue;
+          const {workbench,initialized,head,blocked} = recorded;
           workbenches.push({id:manifest.id,sessionId:manifest.sessionId,repositoryId:manifest.repositoryId,branch:manifest.branch,
-            rootProfile:manifest.rootProfile,cwd:metadata.workbench.cwd ?? manifest.cwd,initialized:metadata.initialized,head:metadata.head,
-            blocked:metadata.blocked ? {code:metadata.blocked.code,message:metadata.blocked.message,...(metadata.blocked.operationId?{operationId:metadata.blocked.operationId}:{}),...(metadata.blocked.commit?{commit:metadata.blocked.commit}:{})} : null});
+            rootProfile:manifest.rootProfile,cwd:workbench.cwd,initialized,head,
+            blocked:blocked ? {code:blocked.code,message:blocked.message,...(blocked.operationId?{operationId:blocked.operationId}:{}),...(blocked.commit?{commit:blocked.commit}:{})} : null});
         }
         return WorkerStateSnapshot.parse({workbenches,processes:await authority.currentProcesses(),
           // The base, the first copy and the stop, once the engine is open.

@@ -906,7 +906,9 @@ that this worker's disk no longer holds where the base holds it.
    stays. A removal or
    move that must wait for a process or a local Git operation masks that
    directory (it takes no part) and is tried again when the process or the
-   operation ends. Reset directories are masked too (`freeze`, `frozen`).
+   operation ends; a move masks its new place, too
+   ([below](#a-checkout-that-cant-move-yet)). Reset directories are masked
+   too (`freeze`, `frozen`).
 4. Build ours from the settled dirty paths and scans; a path or file rule
    stops the worker before anything is applied (saving ours, and the base
    with what step 3 did to it, with the stop). A tracked file over the file
@@ -984,6 +986,58 @@ that this worker's disk no longer holds where the base holds it.
    its snapshot, the disk tree, a pending publication, recorded conflicts,
    and the objects the local store already holds of the snapshot the last
    cycle read (one that failed midway, so its fetch is never thrown away).
+
+## A checkout that can't move yet
+
+The checkouts of a renamed project move with it. One waits while a process or
+the worker's own Git work uses it, while another checkout that has to leave lies
+at its new place (or above or beneath it), or while anything else does. The log
+says once what it waits for, and when it has moved. Until then both places are
+masked:
+
+- **The branch goes on in its old directory on this worker.** The engine holds
+  no checkout at the new place (`delivered`), so a request for it goes to the
+  old one (`relocateBench`). Nothing is written at the new place, and a
+  publication leaves it as the snapshot has it.
+- **Nothing of it is synchronized, so its history isn't either** (`waits`): a
+  commit that came or went without its files would read as undone where it
+  arrives, and the next commit there would take it back.
+- **Then it moves with everything in it.** The base moves along, so what
+  changed on both sides meanwhile is merged as usual.
+- **A place that another checkout leaves is free from the next cycle on,** when
+  the state doesn't have that checkout there any more. Otherwise its removal
+  would take what moved there.
+- **Somebody may have begun to move it by hand.** What is at both places goes
+  together (`moveDirectory`) unless a name is in both. Then nothing is touched,
+  and the log asks to take the new directory away only where it has nothing of
+  the branch that the old one lacks.
+- **Something else than its directory lies at the old place,** such as a link that
+  somebody left there. Nothing is moved then: a move would fail, and with it every
+  cycle. The log says what lies there.
+- **A worker that ended after a move and before its save** still has the old
+  place in its state. By then the project can have a third name, or the old one
+  again, with nothing at either. The checkout's record, written with the move,
+  names its directory, and it moves on from there.
+- **A new place that is the same folder keeps the checkout where it is:** a
+  project renamed by letter case only, through a third name this worker never
+  saw, on a disk that ignores case. It waits until the project gets another
+  name. The log says that, and never asks to take the folder away.
+
+Earlier releases wrote the branch's files at the new place all the same, and
+held both directories. The one without Git is a copy. It stays on the disk, out
+of synchronization, and a checkout that has to move to its place waits until
+somebody takes the copy away. Nothing is published for that. The next request for
+the branch made such a release join the two, until it met a file that both have.
+Where Git had gone over by then, the branch goes on at the new place: its record
+follows (`moveDirectory`), and the old directory is the copy.
+
+Somebody can also clear up otherwise: leave one of the two, at either place, or
+swap them. The state has a base for each, and they differ in what others changed
+since the rename. With the wrong one, those changes would go back for everyone.
+So the base goes with the directory (`baseOfTheOneLeft`): where the two differ,
+the content says which one a file is from, and one that was changed here goes
+with the rest. The state notes that base before anything else happens. An old
+directory that somebody only emptied counts as gone.
 
 ## Folders made whole (`folders.ts`)
 
@@ -1064,11 +1118,6 @@ where somebody deleted them, and go where somebody brought them back.
   and what the reconciliation did to the checkouts. Every save ends it. A cycle
   that changes nothing on this disk writes none, and a first copy has rows of its
   own. It costs a cycle one more fsync.
-- **Sooner, when a checkout takes another one's place** (a project renamed to the
-  name of a deleted one, both in one cycle). The state still has the other one
-  there. Ended before the save, the next cycle would take the directory for that
-  one's and delete it, with everything nobody published yet. So the same row,
-  without files, is noted right before such a move (`noteMove`).
 - **Looked at first.** Whatever reads the base (a cycle, a check, a carry, a
   reset) begins with `initialize`, which compares a row that is still there
   with the disk (`whatArrived`). So a stopped worker's check and its
@@ -1086,7 +1135,8 @@ where somebody deleted them, and go where somebody brought them back.
     it like any change. An edit made since is an edit; it conflicts only where
     it changed the very lines that had arrived. A new file that had arrived on
     its own, not in a whole folder, conflicts after any edit: nobody can tell it
-    from one that somebody made there.
+    from one that somebody made there. Nor can anybody tell whether a file that
+    was deleted since had arrived: a changed one conflicts, a new one comes back.
   - **Checkouts:** one that was moved is held at its new place, and a new one as
     soon as a file of it is there. While others are missing (meta
     `incomplete`), it is not `delivered`: Git installed around a part of the
@@ -1534,7 +1584,9 @@ writes a first copy, an fsync takes seconds. What a state transaction
 names is durable before it commits (`durable.ts`): local objects
 (`LocalObjectStore.flush`), and the workspace files an apply wrote, which
 the stat cache records (else a power loss could leave a file empty or old
-that the cache calls new, and publish it as this worker's change).
+that the cache calls new, and publish it as this worker's change). So is that
+a checkout left its place, removed or moved (`makeGoneDurable`): back after a
+power failure, its files would count as new here, for everyone.
 
 **What a disk may take long for is named instead.** A disk can need minutes
 for a first copy, and a `syncfs` waits for everything else that was written
