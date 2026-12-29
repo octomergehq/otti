@@ -29,7 +29,7 @@
   "dependencies": {
     "@ricsam/r5d-api": "workspace:*",
     "playwright-core": "1.62.1",
-    "ws": "8.18.3",
+    "ws": "8.23.4",
     "zod": "4.6.7"
   },
   "engines": {
