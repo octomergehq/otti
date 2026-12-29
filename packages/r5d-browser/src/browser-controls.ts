@@ -1,6 +1,6 @@
 import type { CDPSession, Locator, Page } from "playwright-core";
 import { allowToFront, becomesFrontmost } from "./foreground";
-import { inputKind, probePointer, type InputKind, type PointerProbe } from "./browser-target";
+import { countElements, inputKind, probePointer, type InputKind, type PointerProbe } from "./browser-target";
 
 /** What a person can do with an element: what kind of input it takes,
  * and what a pointer reaches at its position. */
@@ -50,7 +50,7 @@ function pointerReach(probe: PointerProbe) {
 
 export async function inspectElement(page: Page, input: Record<string, unknown>) {
   const target = input.ref ? page.locator(`aria-ref=${input.ref}`) : page.locator(String(input.selector));
-  const count = await target.count();
+  const count = await countElements(target);
   if (count !== 1) return { inspected: false, code: count ? "ambiguous_target" : "target_missing", matchCount: count };
   const [details, info, probe] = await Promise.all([
     target.evaluate(

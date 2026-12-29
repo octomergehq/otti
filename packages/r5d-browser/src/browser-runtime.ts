@@ -33,6 +33,7 @@ import { isBrowserSessionAction, type BrowserSessionAction } from "./browser-ses
 import { BrowserFailure } from "./browser-failure";
 import { opensContextMenu, withoutChromeContextMenu } from "./context-menu-guard";
 import {
+  countElements,
   describeElement,
   focusedElementInPage,
   focusWithin,
@@ -929,7 +930,7 @@ export class BrowserRuntime {
    * once: waiting for it would only end in a timeout. */
   private async liveRef(page: Page, ref: string, verb: string) {
     const locator = this.refLocator(page, ref);
-    if (!(await locator.count())) throw staleRef(ref, verb);
+    if (!(await countElements(locator))) throw staleRef(ref, verb);
     return locator;
   }
 
@@ -2534,6 +2535,7 @@ export class BrowserRuntime {
         return { tabId, ref, dispatched: true, ...(await this.drawn(page, targetId, () => this.pointAtRef(page, tabId, ref, "hover", input))) };
       }
       case "drag":
+        for (const ref of [input.sourceRef, input.targetRef]) if (ref !== undefined) await this.liveRef(page, requireRef(ref), "dragged");
         this.cursor.delete(tabId);
         return { tabId, ...(await this.drawn(page, targetId, () => drag(page, input))) };
       case "select_text":

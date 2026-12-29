@@ -10,6 +10,15 @@ import type { ElementHandle, Locator } from "playwright-core";
  * These read-only probes say what a pointer reaches at an element's position,
  * and what kind of input the element takes. Nothing here changes the page. */
 
+/** How many elements a ref or selector finds. Playwright throws on a ref of an
+ * iframe that the page no longer has: it finds none, as one of an element that
+ * is gone does. */
+export const countElements = (locator: Locator): Promise<number> =>
+  locator.count().catch((error: unknown) => {
+    if (error instanceof Error && error.message.includes("Invalid frame in aria-ref selector")) return 0;
+    throw error;
+  });
+
 export type Point = { x: number; y: number };
 export type Box = { left: number; top: number; right: number; bottom: number };
 /** Why an element is not drawn where it is, although it takes input:
