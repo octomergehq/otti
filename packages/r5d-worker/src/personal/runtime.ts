@@ -749,6 +749,8 @@ export async function openPersonalWorkerRuntime(options: {
     let historyRun: Promise<void> | null = null;
     let historyRetry: { timer: ReturnType<typeof setTimeout>; at: number } | null = null;
     let historyRetryMs = HISTORY_RETRY_MS;
+    /** The checkouts whose deferred history step the log named last. */
+    const historyDeferred = new Set<string>();
     /** Requests a failure's retry waits with, and those a stop held back. */
     let historyRetrying: HistoryRequest | null = null;
     let historyHeld: HistoryRequest | null = null;
@@ -916,6 +918,10 @@ export async function openPersonalWorkerRuntime(options: {
           if (restoreChecked) await saveHistoryRestore().catch((error) => log(`the history steps' restore record was not saved: ${error instanceof Error ? error.message : String(error)}`));
           const deferred = results.filter((result) => result.error && !TRANSIENT_PUBLICATION_CODES.has(result.error) && result.error !== CHECKOUT_KEPT_CODE);
           if (deferred.length) log(`checkout history deferred: ${deferred.map((result) => `${result.workbenchId}:${result.error}${result.detail ? ` (${result.detail})` : ""}`).join(", ")}`);
+          // Said once it is over, so that a deferral is never the log's last word on a checkout that synchronizes.
+          const again = results.filter((result) => !result.error && historyDeferred.delete(result.workbenchId));
+          if (again.length) log(`checkout history works again: ${again.map((result) => describe(result.workbenchId)).join(", ")}`);
+          for (const result of deferred) historyDeferred.add(result.workbenchId);
           // A failure's own recovery: the failed steps again, later.
           if (failed.size || nextInstall !== Infinity) {
             retryHistory(Math.min(failed.size ? historyRetryMs : Infinity, nextInstall), { history: failed, installs: nextInstall !== Infinity });

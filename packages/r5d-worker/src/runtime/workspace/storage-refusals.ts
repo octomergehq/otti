@@ -183,11 +183,13 @@ export type StorageRefusalReasonCode = StorageRefusalReason["code"];
 /** The ids an `object_missing` reason lists at most. */
 export const OBJECT_MISSING_IDS = 10_000;
 
-/** A refusal's reason as it travels: one line, at most 500 characters. */
+/** A refusal's reason as it travels: one line, at most 1,000 characters (as
+ * much as a worker reads of a relay answer's `detail`), so that a long one
+ * keeps its last sentence, which says what happens next. */
 export function boundedRefusalMessage(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const text = [...value].map((char) => (char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127 ? " " : char)).join("").replace(/ {2,}/g, " ").trim();
-  return text ? text.slice(0, 500) : undefined;
+  return text ? text.slice(0, 1000) : undefined;
 }
 
 export const formatCount = (value: number) => value.toLocaleString("en-US");

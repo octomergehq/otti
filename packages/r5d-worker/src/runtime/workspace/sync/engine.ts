@@ -114,6 +114,15 @@ const COLLECT_AFTER_OBJECTS = 4000;
 /** Debounce of the burst measure (a burst over 5 MiB stops the
  * worker before it settles). */
 const BURST_CHECK_MS = 200;
+/** Why something failed as the log says it: one line and whole, since a
+ * reason's last sentence says what happens next (the server's are at most
+ * 1,000 characters). Only one without an end is cut, where it shows. */
+function loggedReason(reason: string): string {
+  const line = reason.replace(/\s+/g, " ").trim();
+  return line.length > 4000 ? `${line.slice(0, 4000)}…` : line;
+}
+/** How long something lasted, for the log. */
+const spanText = (ms: number) => (ms < 120_000 ? `${Math.max(1, Math.round(ms / 1000))} s` : ms < 120 * 60_000 ? `${Math.round(ms / 60_000)} min` : `${Math.round(ms / 3_600_000)} h`);
 /** A failed cycle is tried again after this long, doubling up to
  * RETRY_MAX_MS while it keeps failing (an event starts one sooner). */
 const RETRY_MS = 1000;
@@ -951,9 +960,10 @@ export class WorkspaceSync {
     }, Math.max(0, at - performance.now()));
     this.timer.unref?.();
   }
-  /** Cycles that failed in a row (a stop is no failure), and when the next
-   * may run by itself: the failure's own recovery, backing off. */
+  /** Cycles that failed in a row (a stop is no failure), since when, and when
+   * the next may run by itself: the failure's own recovery, backing off. */
   private failures = 0;
+  private failingSince = 0;
   private retryAt = 0;
   /** Starts a cycle, or makes exactly one more run after the one running.
    * Before `start`, the request waits for it. */
@@ -1006,11 +1016,18 @@ export class WorkspaceSync {
       if (confirmation) this.confirmation = null;
       let result: { error?: string; detail?: string } = {};
       let cycle: CycleResult;
+      const firstCopy = !this.state.hydrated();
       try {
         const outcome = await this.exclusive(() => this.cycle(request, confirmation?.confirm));
         cycle = { outcome };
         confirmation?.resolve({ sequence: outcome.sequence, published: outcome.published, ...(outcome.publishedChanges ? { publishedChanges: outcome.publishedChanges } : {}) });
         this.lastCycle = { at: new Date().toISOString(), outcome: outcome.published ? "published" : "synchronized" };
+        if (firstCopy && this.state.hydrated()) {
+          const files = this.state.statCount();
+          this.log(`workspace snapshots: this worker's first copy of the workspace is complete (snapshot ${outcome.sequence}, ${files.toLocaleString("en-US")} file${files === 1 ? "" : "s"})`);
+        }
+        // Said once it is over, so that a deferral is never the log's last word on a worker that synchronizes.
+        if (this.lastError) this.log(`workspace synchronization works again (snapshot ${outcome.sequence}), ${spanText(Date.now() - this.failingSince)} after it was deferred: ${this.lastError.code}`);
         this.lastError = null;
         this.failures = 0;
         this.retryAt = 0;
@@ -1022,7 +1039,8 @@ export class WorkspaceSync {
         this.lastCycle = { at: new Date().toISOString(), outcome: "failed", error: code };
         result = { error: code, ...(error instanceof SyncStoppedError ? {} : { detail: message.replace(/\s+/g, " ").slice(0, 300) }) };
         if (!(error instanceof SyncStoppedError)) {
-          if (this.lastError?.code !== code) this.log(`workspace synchronization deferred: ${code}: ${message.replace(/\s+/g, " ").slice(0, 300)}`);
+          if (!this.lastError) this.failingSince = Date.now();
+          if (this.lastError?.code !== code) this.log(`workspace synchronization deferred: ${code}: ${loggedReason(message)}`);
           this.lastError = { code, message: message.slice(0, 600), at: new Date().toISOString() };
           this.failures++;
           // Storage's `busy` (its decode gate full) lasts seconds: the
@@ -2967,7 +2985,7 @@ export class WorkspaceSync {
         tx.setMeta("stopCaseCollisions", collisionsValue);
         tx.setMeta(LARGE_CONTENT_RECHECK, recheck);
       });
-    if (!same) this.log(`workspace synchronization stopped (${kind}${recheckAt !== null ? ", reported once its content stays" : ""}): ${row.message.slice(0, 300)}`);
+    if (!same) this.log(`workspace synchronization stopped (${kind}${recheckAt !== null ? ", reported once its content stays" : ""}): ${loggedReason(row.message)}`);
     this.options.onStateChange?.();
     await this.reportStop();
     return new SyncStoppedError(row);
@@ -4036,7 +4054,7 @@ export class WorkspaceSync {
         this.oversizedDue.delete(root);
         await this.gitProvidedStep(root).catch((error) => {
           const problem = error instanceof Error ? error.message : String(error);
-          if (this.oversizedProblems.get(root) !== problem) this.log(`the files ${JSON.stringify(root)} has from its own Git were not brought in line with its index: ${problem.slice(0, 300)}`);
+          if (this.oversizedProblems.get(root) !== problem) this.log(`the files ${JSON.stringify(root)} has from its own Git were not brought in line with its index: ${loggedReason(problem)}`);
           this.oversizedProblems.set(root, problem);
         });
       }
@@ -4428,7 +4446,7 @@ export class WorkspaceSync {
     const known = this.historyPending()[root];
     if (known && known.from === from && known.to === to) return;
     await this.refreshProvidedRecords(root, checkout.gitDir).catch((error) => {
-      this.log(`the records of the files ${JSON.stringify(root)} has from its own Git were not brought up to date before the history step ${from.slice(0, 12)}..${to.slice(0, 12)}: ${error instanceof Error ? error.message : String(error)}`.slice(0, 400));
+      this.log(`the records of the files ${JSON.stringify(root)} has from its own Git were not brought up to date before the history step ${from.slice(0, 12)}..${to.slice(0, 12)}: ${loggedReason(error instanceof Error ? error.message : String(error))}`);
     });
     if (this.closed) return;
     const paths = Object.keys(this.providedRecords(root, checkout.gitDir));
@@ -5010,7 +5028,7 @@ export class WorkspaceSync {
       if (this.attributeFailures.has(root)) problem = this.attributeFailures.get(root)!;
       else {
         this.attributeFailures.set(root, (problem = { since: new Date().toISOString(), error: error.replace(/\s+/g, " ").slice(0, 600), held: new Set(), all: matched === null }));
-        this.log(`git check-attr fails in ${JSON.stringify(root)} (${problem.error.slice(0, 400)}): its paths' Git LFS attributes are unknown, and ${matched === null ? "all of its files are" : "those that may be Git LFS files (an lfs pattern of its attributes could match them, or they were Git LFS files when it last worked) are"} held back (neither published from this worker nor written here) until it works again`);
+        this.log(`git check-attr fails in ${JSON.stringify(root)} (${loggedReason(problem.error)}): its paths' Git LFS attributes are unknown, and ${matched === null ? "all of its files are" : "those that may be Git LFS files (an lfs pattern of its attributes could match them, or they were Git LFS files when it last worked) are"} held back (neither published from this worker nor written here) until it works again`);
         this.options.onStateChange?.();
       }
     }
