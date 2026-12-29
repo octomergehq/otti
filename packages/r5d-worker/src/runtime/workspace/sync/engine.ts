@@ -106,6 +106,11 @@ const STAMP = "unflushed";
  * whole, doubling up to the second. */
 const FLUSH_RETRY_MS = 30_000;
 const FLUSH_RETRY_MAX_MS = 10 * 60_000;
+/** The list of its refs that Git writes to a repository's `info` directory,
+ * by way of `refs_XXXXXX`, whenever it packs it (`git repack`, `git gc`): for
+ * servers without Git, and nothing about a checkout. `info/exclude` is why the
+ * directory is watched, and a change of it scans every checkout there. */
+const PACKED_REFS = /[\\/]info[\\/]refs(_\w{6})?$/;
 /** At most this long, the worker publishes nothing while a carry's uploads
  * wait for the server's `workspace.createDirectory` (a publication consumes
  * them): a failure-detection deadline, fixed by the
@@ -814,6 +819,7 @@ export class WorkspaceSync {
         // A copy of a kept checkout moved aside, or the directory holding it,
         // changed: the next cycle forgets one that is gone.
         if (!keptAside && this.keptAsideParents().some((directory) => within(event.external, directory))) keptAside = true;
+        if (PACKED_REFS.test(event.external)) continue;
         // A checkout's index, HEAD or reflog (its Git data) or its info/exclude.
         for (const checkout of this.installed) {
           const inGit = checkout.gitDir && within(event.external, checkout.gitDir);

@@ -1516,6 +1516,11 @@ read.
   a full scan too. So a reconnection needs none: scanning after each failed
   poll would keep a large workspace's computer busy for as long as its
   connection is bad (897,000 files: 80 s at 1.5 cores each time).
+- **A packed repository is no change.** Git writes `info/refs` whenever it
+  packs one, which the worker does itself every few hundred objects
+  (`maintainPacks`). Whatever else changes in `info`, such as `info/exclude`,
+  scans every checkout of the repository (264 of one project: 1.09 million
+  files).
 - The checkouts' Git directories (index, `HEAD`, reflog, `info/exclude`)
   are watched as external directories. A repository that the worker made has
   no `info/`, and one that isn't there can't be watched: the engine makes it,
