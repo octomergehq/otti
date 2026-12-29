@@ -1309,17 +1309,21 @@ export class ClientAlreadyRunningError extends Error {
 }
 
 /** Ctrl+C, a stop request and the hangup of a closed Terminal window stop a
- * client the same way. A hangup leaves no terminal to write to, so stdout and
+ * client the same way. Whoever reads its output may be gone by then: a hangup
+ * leaves no terminal to write to, and Ctrl+C also ends the program that the
+ * output is piped into (`| tee log`), at once. So from a stop on, stdout and
  * stderr write errors are dropped instead of ending the process mid-shutdown,
- * which would keep a worker's workspace lock. Returns the deregistration. */
+ * which would keep a worker's workspace lock, and leave the Chrome open that a
+ * browser's start had just opened. Returns the deregistration. */
 export function onStopSignals(stop: (signal: NodeJS.Signals) => void): () => void {
   const events: NodeJS.EventEmitter = process;
-  const ignore = () => {};
+  let stopping = false;
   const handlers = (["SIGINT", "SIGTERM", "SIGHUP"] as const).map((signal) => {
     const handler = () => {
-      if (signal === "SIGHUP") {
-        process.stdout.on("error", ignore);
-        process.stderr.on("error", ignore);
+      if (!stopping) {
+        stopping = true;
+        process.stdout.on("error", () => undefined);
+        process.stderr.on("error", () => undefined);
       }
       stop(signal);
     };
