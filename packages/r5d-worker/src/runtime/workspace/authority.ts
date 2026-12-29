@@ -2,7 +2,6 @@ import { z } from "zod";
 import { inspectPullCheckout, checkPullAncestry, integratePull } from "./pull";
 import { storageCompatibilityErrors, STORAGE_GIT_PROTOCOL_CAPABILITY } from "./storage-requirements";
 import fs from "node:fs/promises";
-import { constants } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -32,7 +31,7 @@ import { WorkspaceStateStore, WORKSPACE_STATE_DATABASE, type EndedRunPosition, t
 import { resolveWorkbenchRecord } from "./state-conversion";
 import { lockBusyMessage, workspaceLockOwner, WORKSPACE_LOCK } from "./lock";
 import { SessionArtifactStore, SessionArtifactChunk, RESERVED_ARTIFACT_ENV, sessionArtifactMetrics } from "./artifacts";
-import { WorkspaceFileWrite, WorkspaceFileWriteLookup } from "./file-write";
+import { fileWriteOutcome, WorkspaceFileWrite, WorkspaceFileWriteLookup, writeFileOnce } from "./file-write";
 import { readRegularRange, WorkerFileRange } from "./file-range";
 import { isPortablePath, PORTABLE_ROOT, portablePath, refuseRetiredPortableRoot } from "./portable-paths";
 import { GITHUB_CREDENTIAL_HELPER, migrateRepositoryNames } from "./repository-names";
@@ -343,25 +342,6 @@ const initialWorkspaceState = (config: { rootProfile: "account" | "project" }): 
 function installationInterrupted(config: unknown, state: WorkspaceState) {
   return !state.initialized && state.blocked?.code === HYDRATION_INCOMPLETE_CODE && !!config && typeof config === "object" &&
     linkedCheckoutConfig(config as { slug?: string; namespace?: string; projectName?: string });
-}
-/** A file-tool write refused before admission, with its reason. Filesystem
- * failures of the read-only precondition are as definite as its own checks. */
-export function fileToolWriteRefusal(error: unknown, label: string): unknown {
-  if (error instanceof WorkspaceError) return error;
-  switch ((error as NodeJS.ErrnoException | null)?.code) {
-    case "EACCES":
-    case "EPERM":
-      return new WorkspaceError("permission_denied", `Permission denied: the worker account may not write ${label}`);
-    case "EROFS":
-      return new WorkspaceError("permission_denied", `${label} is on a read-only file system`);
-    case "ELOOP":
-      return new WorkspaceError("symlink_loop", `Too many levels of symbolic links resolving ${label}`);
-    case "ENOTDIR":
-      return new WorkspaceError("unsafe_path", `A component of ${label} is not a directory`);
-    case "ENAMETOOLONG":
-      return new WorkspaceError("unsafe_path", `Path is too long: ${label}`);
-  }
-  return error;
 }
 /** A read of the checkout's remotes as the user's own Git sees them, with
  * the user's global and system configuration (where `url.<base>.insteadOf`
@@ -837,6 +817,14 @@ export class WorkspaceAuthority {
         this.options.log?.(
           `${missingLegacy.length} workbench${missingLegacy.length === 1 ? "" : "es"} of the layout before linked checkouts ha${missingLegacy.length === 1 ? "s" : "ve"} no directory under workbenches/ (deleted by hand); nothing routes to that layout any more, and ${missingLegacy.length === 1 ? "its record stays" : "their records stay"}: ${missingLegacy.slice(0, 5).join(", ")}${missingLegacy.length > 5 ? `, … and ${missingLegacy.length - 5} more` : ""}`,
         );
+    }
+    // Earlier releases blocked a checkout for a file write whose outcome they didn't know, for good. A write blocks
+    // nothing any more (`file-write.ts`).
+    const unblocked = [...this.benches.values()].filter((b) => b.state.blocked?.code === "file_write_unknown");
+    for (const b of unblocked) b.state.blocked = null;
+    if (unblocked.length) {
+      await this.saveAll(unblocked);
+      this.options.log?.(`${unblocked.length} checkout${unblocked.length === 1 ? "" : "s"} blocked by a file write of an earlier release take${unblocked.length === 1 ? "s" : ""} commands and file changes again: ${unblocked.slice(0, 5).map((b) => b.config.cwd).join(", ")}${unblocked.length > 5 ? ", …" : ""}`);
     }
     const pushPolicies = new Set<string>();
     for (const b of this.benches.values()) {
@@ -2062,118 +2050,32 @@ export class WorkspaceAuthority {
     b.config = ApprovedWorkbench.parse({ ...rest, slug: segments[1], cwd, ...(remoteUrl ? { remoteUrl } : {}) });
     this.saveManifest(b);
   }
-  /** Scoped receipt lookup never repeats a file effect; completion can clear its own crash marker. */
+  /** What became of a conversation's file write, by its ID (`fileWriteOutcome`). */
   async fileWriteResult(identity: WorkspaceIdentity, input: { id: string }) {
     WorkspaceFileWriteLookup.parse({ method: "fileWriteResult", ...input });
     const b = await this.bench(identity);
-    return this.serial(b, async () => {
-      const bytes = await readRegular(path.join(b.directory, `product-${sha256(input.id)}.json`), 1024 * 1024)
-        .catch(error => { if (error.code === "ENOENT") return null; throw error; });
-      if (!bytes) return { state: "absent" as const };
-      const receipt = JSON.parse(bytes.toString());
-      if (receipt.state !== "completed") throw new WorkspaceError("product_action_unknown", "The original file mutation outcome is not proven");
-      if (receipt.result?.method !== "fileWrite" || receipt.result.userId !== identity.userId || receipt.result.sessionId !== identity.sessionId)
-        throw new WorkspaceError("operation_payload_mismatch", "This action belongs to another operation or conversation");
-      if (b.state.blocked?.code === "file_write_unknown" && b.state.blocked.operationId === input.id) {
-        b.state.blocked = null;
-        await this.save(b);
-      }
-      return { state: "completed" as const, result: receipt.result };
-    });
+    return this.serial(b, () => fileWriteOutcome(path.join(b.directory, `product-${sha256(input.id)}.json`), identity));
   }
+  /** A file tool's write (`writeFileOnce`): of a file of the checkout, or of any path of the host. */
   async fileWrite(identity: WorkspaceIdentity, raw: WorkspaceFileWrite, allowBlockedConflict = false) {
     // Refused with its reason before the input is parsed, host path or not.
     if (typeof raw?.path === "string") refuseRetiredPortableRoot(raw.path, !raw.hostPath);
-    const input = WorkspaceFileWrite.parse(raw), bytes = Buffer.from(input.base64, "base64");
-    if (bytes.toString("base64") !== input.base64 || bytes.length > 768 * 1024)
-      throw new WorkspaceError("invalid_input", "Expected canonical base64 for at most 768 KiB", true);
-    const b = await this.bench(identity), target = input.hostPath ? this.resolveHostPath(input.path) : path.join(b.config.cwd, input.path);
-    if (input.hostPath) await this.ensureSessionMemory(identity);
-    const fingerprint = { ...input, userId: identity.userId, sessionId: identity.sessionId };
-    let mode = 0o644;
-    let retainedBlock: WorkspaceState["blocked"] = null;
-    const check = async () => {
-      if (
-        b.state.blocked &&
-        !(
-          allowBlockedConflict && WORKBENCH_CONFLICT_CODES.has(b.state.blocked.code)
-        )
-      )
-        throw new WorkspaceError(b.state.blocked.code, b.state.blocked.message);
-      retainedBlock = b.state.blocked;
-      if (!b.state.initialized) throw new WorkspaceError("uninitialized", "Hydrate this workspace before writing files");
-      // The write contract is strict and stays so: an existing parent must be a
-      // real directory (in a checkout, never a symlink) and the file itself a
-      // single-link regular file, never a link. The agent can now read files it
-      // may not write this way (a symlinked or hard-linked node_modules package,
-      // a checkout symlink, a read-only system file), so each of these refusals
-      // is made here, before admission, definite and with its reason; met only
-      // after admission it would leave an unknown outcome that blocks the run.
-      let previous: Buffer | null;
-      try {
-        let current = input.hostPath ? path.parse(target).root : b.config.cwd, writable = current;
-        const parentParts = (input.hostPath ? target.slice(current.length) : input.path).split(path.sep).filter(Boolean).slice(0, -1);
-        for (const part of parentParts) {
-          current = path.join(current, part);
-          const stat = await (input.hostPath ? fs.stat(current) : fs.lstat(current)).catch(error => { if (error.code === "ENOENT") return null; throw error; });
-          if (!stat) break;
-          const parent = input.hostPath ? current : path.relative(b.config.cwd, current);
-          if (!input.hostPath && stat.isSymbolicLink())
-            throw new WorkspaceError("unsafe_path", `${parent} is a symbolic link; in a checkout, file tools write only through real directories, so a linked directory (such as a package in node_modules) is never changed in place`);
-          if (!stat.isDirectory()) throw new WorkspaceError("unsafe_path", `File parent ${parent} is not a directory`);
-          writable = current;
-        }
-        const existing = await fs.lstat(target).catch(error => { if (error.code === "ENOENT") return null; throw error; });
-        if (existing?.isSymbolicLink())
-          throw new WorkspaceError("unsafe_path", `${input.path} is a symbolic link; file tools write only regular files, never through a link, so edit the file it points to instead`);
-        if (existing && !existing.isFile()) throw new WorkspaceError("unsafe_file", `${input.path} is not a regular file`);
-        if (existing && existing.nlink !== 1)
-          throw new WorkspaceError("unsafe_file", `${input.path} has ${existing.nlink} hard links; file tools write only single-link files, because an in-place write would also change every linked copy (a package manager's store, for example)`);
-        if (existing && existing.size > 8 * 1024 * 1024) throw new WorkspaceError("too_large", `${input.path} is over the 8 MiB file-tool write limit`);
-        // The write creates a temporary file beside the target and renames it
-        // into place, which needs the directory (or the ancestor it creates
-        // missing directories in) to be writable, not the file.
-        await fs.access(writable, constants.W_OK | constants.X_OK);
-        previous = await (input.hostPath ? readHostRegular : readRegular)(target, 8 * 1024 * 1024).catch(error => { if (error.code === "ENOENT") return null; throw error; });
-      } catch (error) {
-        throw fileToolWriteRefusal(error, input.path);
-      }
-      if ((previous === null ? null : sha256(previous)) !== input.expectedSha256)
-        throw new WorkspaceError("file_changed", "File changed since it was read; read it again before editing");
-      if (previous !== null) mode = (await fs.lstat(target)).mode & 0o777;
-    };
+    const request = WorkspaceFileWrite.parse(raw);
+    const b = await this.bench(identity), file = request.hostPath ? this.resolveHostPath(request.path) : path.join(b.config.cwd, request.path);
+    if (request.hostPath) await this.ensureSessionMemory(identity);
     return this.serial(b, async () => {
-      const result = await this.productAction(b, input.id, fingerprint, async () => {
-      // Persist a workspace gate before the first filesystem effect. A crash
-      // leaves review reads available, but later mutations cannot pass this intent.
-      b.state.blocked = { code: "file_write_unknown", operationId: input.id, message: "Inspect the original file write receipt before changing this workbench" };
-      await this.save(b);
-      await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o755 });
-      if (!input.hostPath) await noSymlinkAncestors(path.dirname(target));
-      const temporary = path.join(path.dirname(target), `.r5d-file-${randomUUID()}`);
-      const file = await fs.open(temporary, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, mode);
-      try { await file.writeFile(bytes); await file.sync(); } finally { await file.close(); }
-      // Check again before rename to detect a personal host editing outside the authority.
-      const current = await (input.hostPath ? readHostRegular : readRegular)(target, 8 * 1024 * 1024).catch(error => { if (error.code === "ENOENT") return null; throw error; });
-      if ((current === null ? null : sha256(current)) !== input.expectedSha256)
-        throw new WorkspaceError("product_action_unknown", "External file change raced an admitted write; preserve the original receipt");
-      await fs.rename(temporary, target);
-      const directory = await fs.open(path.dirname(target), constants.O_RDONLY);
-      try { await directory.sync(); } finally { await directory.close(); }
-      return { method: "fileWrite", id: input.id, userId: identity.userId, sessionId: identity.sessionId, path: input.path,
-        sha256: sha256(bytes), gitBlobHash: createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex"),
-        size: bytes.length, modifiedAt: (await fs.stat(target)).mtime.toISOString(), requestHash: sha256(canonicalJson(fingerprint)), ...(input.intentHash ? { intentHash: input.intentHash } : {}) };
-      }, check);
-      if (b.state.blocked?.code === "file_write_unknown" && b.state.blocked.operationId === input.id) {
-        // A remediation write may proceed through a retained conflict, but it
-        // must not clear that durable publication fence. Only a confirmed
-        // reconciliation/publication may release it.
-        b.state.blocked = retainedBlock;
-        await this.save(b);
-      }
+      const result = await writeFileOnce({
+        receipt: path.join(b.directory, `product-${sha256(request.id)}.json`), request, userId: identity.userId, sessionId: identity.sessionId,
+        target: { file, label: request.path, checkout: request.hostPath ? null : b.config.cwd },
+        admit: () => {
+          // A remediation writes on through the conflict it resolves.
+          if (b.state.blocked && !(allowBlockedConflict && WORKBENCH_CONFLICT_CODES.has(b.state.blocked.code))) throw new WorkspaceError(b.state.blocked.code, b.state.blocked.message);
+          if (!b.state.initialized) throw new WorkspaceError("uninitialized", "Hydrate this workspace before writing files");
+        },
+      });
       // The worker's own file tools' writes are synchronized at once: no
       // quiet period.
-      const written = this.workspacePath(target);
+      const written = this.workspacePath(file);
       if (written) this.sync()?.wrote([written]);
       return result;
     });

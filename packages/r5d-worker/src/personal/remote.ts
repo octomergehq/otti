@@ -1,7 +1,7 @@
 import path from "node:path";
 import os from "node:os";
 import { createHash, randomUUID } from "node:crypto";
-import { constants, promises as fs, realpathSync } from "node:fs";
+import { promises as fs, realpathSync } from "node:fs";
 import { Database } from "bun:sqlite";
 import { z } from "zod";
 import { ArtifactRequest } from "@ricsam/r5d-api/artifact-transfer";
@@ -13,7 +13,7 @@ import type { WorkerRemovalProblem } from "@ricsam/r5d-api/worker-removal";
 import { EXECUTOR_PTY_CAPABILITY, EXECUTOR_TERMINAL_CAPABILITY, EXECUTOR_WINDOWS_SHELLS_CAPABILITY, isDefiniteStartRejection, isStartDirectoryRefusal, recordedEnd, ShellPayload, WINDOWS_SHELLS_UNSUPPORTED_MESSAGE, type ReleaseResult, type RunAnswer, type RunReceipt } from "../runtime/protocol";
 import { interactiveShellArgv } from "../runtime/shell-command";
 import { terminalsUnavailableReason } from "../runtime/pty-support";
-import { privateDirectory, renamePatiently } from "../runtime/storage";
+import { privateDirectory } from "../runtime/storage";
 import { recorded, refuseUnrecordedStart } from "../runtime/store-problem";
 import { msysDrivePath } from "@ricsam/r5d-api/host-paths";
 import type { ExecutorStreamHandlers, ExecutorSubscription } from "../runtime/client";
@@ -23,8 +23,9 @@ import { OwnedArtifactStore, ArtifactError } from "../runtime/workspace/owned-ar
 import { readAgentFile, listAgentDirectory, agentFileError } from "../runtime/workspace/agent-files";
 import { walkDirectoryTree } from "../runtime/workspace/walk";
 import { searchDirectoryTree } from "../runtime/workspace/search";
-import { durableJson, readHostRegular, readRegular } from "../runtime/workspace/files";
-import { definiteControlRefusal, definiteReleaseRefusal, fileToolWriteRefusal, unansweredRun } from "../runtime/workspace/authority";
+import { durableJson, readRegular } from "../runtime/workspace/files";
+import { definiteControlRefusal, definiteReleaseRefusal, unansweredRun } from "../runtime/workspace/authority";
+import { fileWriteOutcome, writeFileOnce } from "../runtime/workspace/file-write";
 import { RESERVED_ARTIFACT_ENV } from "../runtime/workspace/artifacts";
 import { isPortablePath, PORTABLE_ROOT, portablePath, refuseRetiredPortableRoot } from "../runtime/workspace/portable-paths";
 import { commandLimitMessage, keeperRefusalMessage, openPersonalExecutorHost, PersonalWorkerGrant, startDirectoryRefusalMessage, TERMINAL_LANE, terminalLimitMessage, terminalOpenPayload } from "./executor-host";
@@ -305,80 +306,12 @@ export async function openPersonalRemoteRuntime(options: {
     });
   }
 
+  const writeReceipt = (id: string) => path.join(writes, `${sha256(id)}.json`);
   async function fileWrite(sessionId: string, raw: unknown) {
-    const input = FileWrite.parse(raw), bytes = Buffer.from(input.base64, "base64");
-    if (bytes.toString("base64") !== input.base64 || bytes.length > 768 * 1024)
-      throw new WorkspaceError("invalid_input", "Expected canonical base64 for at most 768 KiB", true);
-    const target = resolvePath(input.path), label = displayPath(target);
-    const receiptFile = path.join(writes, `${sha256(input.id)}.json`);
-    const fingerprint = { ...input, userId: grant.userId, sessionId }, hash = sha256(canonicalJson(fingerprint));
-    const previous = await readRegular(receiptFile, 1024 * 1024).then(value => JSON.parse(value.toString()), (error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return null; throw error; });
-    if (previous) {
-      if (previous.hash !== hash) throw new WorkspaceError("operation_payload_mismatch", "Action ID already bound to different input", true);
-      if (previous.state === "completed") return previous.result;
-      throw new WorkspaceError("product_action_unknown", "Inspect the original file write; its outcome is not yet proven");
-    }
-    // The read-only preconditions, all before admission and all definite:
-    // an existing parent must be a directory, the file a single-link regular
-    // file of at most 8 MiB, its directory writable, its bytes the ones read.
-    let mode = 0o644;
-    try {
-      let current = path.parse(target).root, writable = current;
-      for (const part of target.slice(current.length).split(path.sep).filter(Boolean).slice(0, -1)) {
-        current = path.join(current, part);
-        const stat = await fs.stat(current).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return null; throw error; });
-        if (!stat) break;
-        if (!stat.isDirectory()) throw new WorkspaceError("unsafe_path", `File parent ${current} is not a directory`);
-        writable = current;
-      }
-      const existing = await fs.lstat(target).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return null; throw error; });
-      if (existing?.isSymbolicLink())
-        throw new WorkspaceError("unsafe_path", `${label} is a symbolic link; file tools write only regular files, never through a link, so edit the file it points to instead`);
-      if (existing && !existing.isFile()) throw new WorkspaceError("unsafe_file", `${label} is not a regular file`);
-      if (existing && existing.nlink !== 1) throw new WorkspaceError("unsafe_file", `${label} has ${existing.nlink} hard links; file tools write only single-link files`);
-      if (existing && existing.size > 8 * 1024 * 1024) throw new WorkspaceError("too_large", `${label} is over the 8 MiB file-tool write limit`);
-      await fs.access(writable, constants.W_OK | constants.X_OK);
-      const before = existing ? await readHostRegular(target, 8 * 1024 * 1024) : null;
-      if ((before === null ? null : sha256(before)) !== input.expectedSha256)
-        throw new WorkspaceError("file_changed", "File changed since it was read; read it again before editing");
-      if (existing) mode = existing.mode & 0o777;
-    } catch (error) {
-      const refusal = fileToolWriteRefusal(error, label);
-      throw refusal instanceof WorkspaceError ? new WorkspaceError(refusal.code, refusal.message, true) : refusal;
-    }
-    await durableJson(receiptFile, { id: input.id, hash, state: "pending" });
-    await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o755 });
-    const temporary = path.join(path.dirname(target), `.r5d-file-${randomUUID()}`);
-    const file = await fs.open(temporary, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, mode);
-    try { await file.writeFile(bytes); await file.sync(); } finally { await file.close(); }
-    const current = await readHostRegular(target, 8 * 1024 * 1024).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return null; throw error; });
-    if ((current === null ? null : sha256(current)) !== input.expectedSha256) {
-      await fs.rm(temporary, { force: true });
-      throw new WorkspaceError("product_action_unknown", "External file change raced an admitted write; preserve the original receipt");
-    }
-    // On Windows a file another program holds open (an editor, a scanner)
-    // can't be replaced for that moment: tried again briefly.
-    renamePatiently(temporary, target);
-    // Windows opens no directory for an fsync, and NTFS journals its directories.
-    if (process.platform !== "win32") {
-      const directory = await fs.open(path.dirname(target), constants.O_RDONLY);
-      try { await directory.sync(); } finally { await directory.close(); }
-    }
-    const result = { method: "fileWrite", id: input.id, userId: grant.userId, sessionId, path: input.path,
-      sha256: sha256(bytes), gitBlobHash: createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex"),
-      size: bytes.length, modifiedAt: (await fs.stat(target)).mtime.toISOString(), requestHash: hash, ...(input.intentHash ? { intentHash: input.intentHash } : {}) };
-    await durableJson(receiptFile, { id: input.id, hash, state: "completed", result });
-    return result;
+    const request = FileWrite.parse(raw), file = resolvePath(request.path);
+    return writeFileOnce({ receipt: writeReceipt(request.id), request, userId: grant.userId, sessionId, target: { file, label: displayPath(file), checkout: null } });
   }
-  async function fileWriteResult(sessionId: string, id: unknown) {
-    const receipt = await readRegular(path.join(writes, `${sha256(RuntimeId.parse(id))}.json`), 1024 * 1024)
-      .then(value => JSON.parse(value.toString()), (error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return null; throw error; });
-    if (!receipt) return { state: "absent" as const };
-    if (receipt.state !== "completed") throw new WorkspaceError("product_action_unknown", "The original file mutation outcome is not proven");
-    if (receipt.result?.userId !== grant.userId || receipt.result.sessionId !== sessionId)
-      throw new WorkspaceError("operation_payload_mismatch", "This action belongs to another operation or conversation");
-    return { state: "completed" as const, result: receipt.result };
-  }
+  const fileWriteResult = (sessionId: string, id: unknown) => fileWriteOutcome(writeReceipt(RuntimeId.parse(id)), { userId: grant.userId, sessionId });
 
   function status() {
     return { workerLabel: grant.label ?? grant.resourceId, remote: true, workspace: false, cwd, home, r5dRoot: remoteRoot, workbench: { cwd } };
