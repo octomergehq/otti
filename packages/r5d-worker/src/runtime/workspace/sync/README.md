@@ -183,11 +183,19 @@ What a worker synchronizes (`Inclusion`, `scope.ts`) differs from worker to
 worker: each repository's `info/exclude` is its own, an index not read yet
 (a checkout whose files arrived before it was installed) tracks nothing, a
 case-insensitive file system matches ignore rules without regard to case,
-and indexes lag behind each other. Such differences never delete or
-overwrite anything:
+and indexes lag behind each other. Such differences never delete,
+overwrite or give away anything:
 
-- a path this worker does not synchronize is no opinion: ours keeps what it
-  held there, so no deletion of it is ever published because it is excluded;
+- a path this worker does not synchronize is no opinion: ours holds there
+  what the base does, so no deletion of it is ever published because it is
+  excluded;
+- nor is what this worker took in there before and has not published yet
+  (`withoutLeftOut`). A stop keeps such changes back, for hours maybe, and
+  meanwhile a private file is left out on purpose: in `info/exclude`, in a
+  `.gitignore`, by taking it from the index. It leaves the disk tree then and
+  stays on the disk. Whatever brings a path back into scope starts a scan
+  there (a change of its rules or of the index, rules that can be read
+  again), which takes it in like a new one;
 - the apply step never writes or deletes such a path (a directory is passed
   over whole); it keeps its older base and ours, and the publication carries
   the snapshot's version there;
@@ -337,8 +345,11 @@ every disk (one kind of gitfile excepted).
   base and the snapshot:
   - A file its index tracks becomes an `ignored_tracked` conflict that keeps
     its file and stops the worker for review. Confirming synchronizes the
-    file again; deleting it first lets it go.
+    file again; deleting it or taking it from the index first lets it go.
   - Any other such file leaves its base and disk tree, and stays on disk.
+  - So does a new file that the change excludes and the receiver has not
+    published yet: a rule that arrives while a stop keeps it back means it
+    too.
   - Every other removal is a deletion, as always.
 - **Removals are idempotent.** Two workers making the same change publish
   the same result.
@@ -1431,7 +1442,9 @@ read.
   poll would keep a large workspace's computer busy for as long as its
   connection is bad (897,000 files: 80 s at 1.5 cores each time).
 - The checkouts' Git directories (index, `HEAD`, reflog, `info/exclude`)
-  are watched as external directories.
+  are watched as external directories. A repository that the worker made has
+  no `info/`, and one that isn't there can't be watched: the engine makes it,
+  so that an `info/exclude` counts from the moment it is written.
 
 ## Durability
 

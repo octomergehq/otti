@@ -8,7 +8,7 @@ import { POINTER_BYTES } from "./oversized";
 import { foldName } from "./case-collisions";
 import { passing, vanished } from "./looks";
 import type { StatRow } from "./state";
-import { editTree, entryAt, isDirectoryMode, listFiles, parentOf, sameEntry, within, type FileEntry } from "./tree";
+import { diffTrees, editTree, entryAt, isDirectoryMode, listFiles, parentOf, sameEntry, within, type FileEntry } from "./tree";
 
 /** What the walk reports of one synchronized entry on disk; `tracked`: its
  * checkout's index tracks it (when known). */
@@ -45,6 +45,10 @@ export type OursInput = {
   workspaceRoot: string;
   /** Ours as the stat cache knows it: the disk tree the last cycle saved. */
   previous: string;
+  /** What this worker last had in common with the snapshot. Where it leaves
+   * a path out, ours holds what this does (`withoutLeftOut`); without it, what
+   * `previous` does. */
+  base?: string;
   stat: (path: string) => StatRow | null;
   source: DiskSource;
   /** Settled dirty paths, and directories to scan whole (`""`: everything). */
@@ -101,6 +105,40 @@ function outermost(directories: Iterable<string>): string[] {
 const unreadableRule = (code: string) => `cannot be read by the worker's account (${code === "EACCES" || code === "EPERM" ? "permission denied" : code})`;
 /** Ends the look at a path that is reported already (`look`). */
 class Unseen extends Error {}
+
+/**
+ * The disk tree `root` without what this worker took in before and leaves out
+ * now: there it holds what the base does. A stop keeps changes that are not
+ * published, for hours maybe, and meanwhile a private file is left out on
+ * purpose. This worker has no opinion on it any more, so nothing of it is
+ * published, also not that it changed or was deleted: what the snapshot has
+ * there stays, and the file stays on the disk. Once the path is synchronized
+ * again, the scan that follows takes it in like a new one.
+ */
+async function withoutLeftOut(input: OursInput, root: string): Promise<{ root: string; left: string[] }> {
+  const { store, base, keepEmpty } = input;
+  const left: Array<[string, FileEntry | null]> = [];
+  const deleted: Array<[string, FileEntry | null]> = [];
+  if (base !== undefined)
+    await diffTrees(store, base, root, async (file, before, after) => {
+      if (!input.excluded(file) && (await input.source.decide(file, false)) === "excluded") (after ? left : deleted).push([file, before]);
+    });
+  let ours = await editTree(store, root, left, keepEmpty);
+  // A file deleted before it was left out is back in ours, unless something
+  // that is synchronized took its place: a directory, or a file where its
+  // directory was.
+  const isFree = async (file: string) => {
+    for (let at = file; at; at = parentOf(at)) {
+      const there = await entryAt(store, ours, at);
+      if (there) return at !== file && isDirectoryMode(there.mode);
+    }
+    return true;
+  };
+  const back: typeof deleted = [];
+  for (const change of deleted) if (await isFree(change[0])) back.push(change);
+  ours = await editTree(store, ours, back, keepEmpty);
+  return { root: ours, left: [...left, ...back].map(([file]) => file) };
+}
 
 /**
  * Builds ours: the previous disk tree with the settled dirty paths read from
@@ -468,6 +506,9 @@ export async function buildOurs(input: OursInput): Promise<OursResult> {
       for (const file of [...files.keys()]) if (within(file, directory)) files.delete(file);
     }
   }
+  // Last, because the scans have read the ignore rules and the indexes again.
+  const ours = await withoutLeftOut(input, root);
+  for (const file of ours.left) stats.set(file, null);
   const before = new Map<string, FileEntry | null>();
   for (const [file] of ordered) {
     const entry = await entryAt(store, previous, file);
@@ -483,7 +524,7 @@ export async function buildOurs(input: OursInput): Promise<OursResult> {
     return true;
   });
   return {
-    root,
+    root: ours.root,
     changes: ordered.map(([file, after]) => ({ path: file, before: before.get(file) ?? null, after })).filter((change) => !sameEntry(change.before, change.after)),
     stats, files, problems: unique, unsettled: [...unsettled].sort(byPath), oversized: [...oversized].sort(byPath), lfsPointers: [...lfsPointers].sort(byPath),
   };

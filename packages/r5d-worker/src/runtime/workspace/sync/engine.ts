@@ -1,5 +1,5 @@
 import fs from "node:fs/promises";
-import { constants, statSync, writeFileSync, type BigIntStats } from "node:fs";
+import { constants, mkdirSync, statSync, writeFileSync, type BigIntStats } from "node:fs";
 import path from "node:path";
 import { AsyncResource } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
@@ -890,7 +890,10 @@ export class WorkspaceSync {
     return false;
   }
   /** The checkouts' Git directories, watched for their index and info/exclude,
-   * and the directories holding copies of kept checkouts moved aside. */
+   * and the directories holding copies of kept checkouts moved aside. A
+   * repository made by the worker has no `info` directory. It is made here:
+   * one that isn't there can't be watched, so an `info/exclude` somebody
+   * writes later would go unseen, and what it leaves out be published. */
   private watchCheckouts() {
     const external = new Set<string>();
     for (const checkout of this.installed) {
@@ -898,7 +901,14 @@ export class WorkspaceSync {
         external.add(checkout.gitDir);
         external.add(path.join(checkout.gitDir, "logs"));
       }
-      if (checkout.commonDir) external.add(path.join(checkout.commonDir, "info"));
+      const info = checkout.commonDir && path.join(checkout.commonDir, "info");
+      if (!info || external.has(info)) continue;
+      external.add(info);
+      try {
+        mkdirSync(info);
+      } catch {
+        // It is there already, or the repository isn't (yet).
+      }
     }
     for (const directory of this.keptAsideParents()) external.add(directory);
     this.watcher?.setExternal([...external]);
@@ -1700,6 +1710,7 @@ export class WorkspaceSync {
       store: this.objects,
       workspaceRoot: this.options.workspaceRoot,
       previous: structure.ours,
+      base: structure.base,
       stat: (file) => this.state.stat(file),
       source: this.disk(input.measure),
       paths: input.paths,
@@ -2149,11 +2160,12 @@ export class WorkspaceSync {
     return { root, conflicts, ours: kept.length ? await editTree(this.objects, ours, kept, keepEmpty) : ours };
   }
   private logScopeChanges(scope: ScopeChanges) {
-    const { keptTracked, acceptedForRules, gitfiles, beneathGitlinks } = scope.counts;
+    const { keptTracked, acceptedForRules, neverPublished, gitfiles, beneathGitlinks } = scope.counts;
     const files = (count: number, one: string, many: string) => `${count} file${count === 1 ? "" : "s"} ${count === 1 ? one : many}`;
     const parts = [
       keptTracked ? `${files(keptTracked, "a .gitignore change newly excludes stays", "a .gitignore change newly excludes stay")} synchronized: this worker's index tracks them, or is not read` : null,
       acceptedForRules ? `${files(acceptedForRules, "another worker's .gitignore change took out of the snapshot stays", "another worker's .gitignore change took out of the snapshot stay")} on disk` : null,
+      neverPublished ? `${files(neverPublished, "another worker's .gitignore change excludes was not published and stays", "another worker's .gitignore change excludes were not published and stay")} on disk` : null,
       scope.guarded.length ? `${files(scope.guarded.length, "another worker's .gitignore change took out of the snapshot is", "another worker's .gitignore change took out of the snapshot are")} tracked here and kept for review` : null,
       gitfiles ? `${gitfiles} gitfile${gitfiles === 1 ? "" : "s"} left the snapshot${scope.remove.size ? ` (${scope.remove.size} of another worker deleted here)` : ""}` : null,
       beneathGitlinks ? `${files(beneathGitlinks, "beneath a new submodule leaves", "beneath new submodules leave")} the snapshot (kept on disk)` : null,
@@ -3892,7 +3904,7 @@ export class WorkspaceSync {
       const keep = (file: string) => !!S.checkouts[file];
       const ours = await buildOurs({
         caseInsensitive: this.options.caseInsensitive,
-        store: this.objects, workspaceRoot: this.options.workspaceRoot, previous: this.state.meta("oursRoot") ?? base.root,
+        store: this.objects, workspaceRoot: this.options.workspaceRoot, previous: this.state.meta("oursRoot") ?? base.root, base: base.root,
         stat: (file) => this.state.stat(file), source: this.disk(), paths: [], scans: [directory],
         // The directory is frozen for the reset: its own mask keeps nothing out here.
         excluded: (file) => this.isMasked(file, directory) || shadowedBy(this.caseShadowed, file), keepEmpty: keep,
@@ -4035,7 +4047,7 @@ export class WorkspaceSync {
       const keep = (path: string) => !!S.checkouts[path];
       const ours = await buildOurs({
       caseInsensitive: this.options.caseInsensitive,
-        store: this.objects, workspaceRoot: this.options.workspaceRoot, previous: this.state.meta("oursRoot") ?? base.root,
+        store: this.objects, workspaceRoot: this.options.workspaceRoot, previous: this.state.meta("oursRoot") ?? base.root, base: base.root,
         stat: (file) => this.state.stat(file), source: this.disk(), paths: [], scans: [directory],
         excluded: (file) => this.isMasked(file) || shadowedBy(this.caseShadowed, file), keepEmpty: keep,
       });
@@ -4134,6 +4146,7 @@ export class WorkspaceSync {
       const started = performance.now();
       const previous = this.state.meta("oursRoot") ?? base.root;
       const ours = await buildOurs({
+        base: base.root,
       caseInsensitive: this.options.caseInsensitive,
         store: this.objects, workspaceRoot: this.options.workspaceRoot, previous,
         stat: (file) => this.state.stat(file), source: this.disk(), paths: waiting.paths, scans, excluded: (file) => this.isMasked(file) || this.isLocalKept(file) || shadowedBy(this.caseShadowed, file), keepEmpty: keep,

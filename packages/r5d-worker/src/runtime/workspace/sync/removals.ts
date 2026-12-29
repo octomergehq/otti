@@ -14,8 +14,9 @@
  *   path its index tracks becomes an `ignored_tracked` conflict, which keeps
  *   its file; any other is dropped from its base and disk tree, and its file
  *   stays on disk. Only a rule change removes; a path that arrives already
- *   excluded stays as it is. A reverted rule brings the files back as
- *   additions.
+ *   excluded stays as it is. A new file the receiver has not published yet
+ *   is dropped too: a rule that arrives while a stop keeps it back means it
+ *   as well. A reverted rule brings the files back as additions.
  * - **Gitfiles**: a file or link named `.git` inside a checkout is Git data
  *   (a submodule's or a worktree's `gitdir:` pointer, of this worker only),
  *   never synchronized (`scope.ts`). One the snapshot or the disk tree holds
@@ -36,7 +37,7 @@ import path from "node:path";
 import { isCheckoutGitEntry } from "./format";
 import { changedIgnoreDirectories, newlyIgnored } from "./ignore-changes";
 import type { LocalObjectStore } from "./objects";
-import { diffTrees, entryAt, isDirectoryMode, joinPath, listFiles, parentOf, type FileEntry, type PathEntry } from "./tree";
+import { diffTrees, editTree, entryAt, isDirectoryMode, joinPath, listFiles, parentOf, type FileEntry, type PathEntry } from "./tree";
 
 /** Whether this worker's index of the path's checkout tracks it; `unknown`
  * while that index is not read (no Git metadata yet, or unreadable). A path
@@ -87,7 +88,7 @@ export type ScopeChanges = {
    * result keeps ours, as an `ignored_tracked` conflict. */
   guarded: Array<{ path: string; base: PathEntry | null; ours: FileEntry }>;
   /** For the log (`kept`: of the removed files, those this worker's disk holds). */
-  counts: { removedForRules: number; keptForRules: number; keptTracked: number; acceptedForRules: number; gitfiles: number; beneathGitlinks: number };
+  counts: { removedForRules: number; keptForRules: number; keptTracked: number; acceptedForRules: number; neverPublished: number; gitfiles: number; beneathGitlinks: number };
 };
 
 const GITIGNORE = ".gitignore";
@@ -98,7 +99,7 @@ export async function scopeChanges(input: ScopeChangeInput): Promise<ScopeChange
   const forRules = new Set<string>();
   const remove = new Map<string, FileEntry>();
   const guarded: ScopeChanges["guarded"] = [];
-  const counts = { removedForRules: 0, keptForRules: 0, keptTracked: 0, acceptedForRules: 0, gitfiles: 0, beneathGitlinks: 0 };
+  const counts = { removedForRules: 0, keptForRules: 0, keptTracked: 0, acceptedForRules: 0, neverPublished: 0, gitfiles: 0, beneathGitlinks: 0 };
   const handled = (file: string) => drop.has(file) || remove.has(file);
   const leaf = async (root: string, file: string): Promise<FileEntry | null> => {
     const entry = await entryAt(store, root, file);
@@ -185,6 +186,19 @@ export async function scopeChanges(input: ScopeChangeInput): Promise<ScopeChange
       // the file is published again once it loads.
       drop.add(file);
       counts.acceptedForRules++;
+    }
+    // New files this worker has not published yet (a stop keeps them back,
+    // for hours maybe): in no snapshot, so nobody removed them.
+    const added: Array<[string, FileEntry]> = [];
+    await diffTrees(store, input.theirs, input.result, (file, before, after) => {
+      if (after && !before) added.push([file, after]);
+    });
+    const files = [await editTree(store, null, added)];
+    const excluded = await newlyIgnored({ store, before: input.base, after: input.result, files, isHolder: input.isHolder, changed: [...receivedRules] });
+    for (const file of excluded.paths) {
+      if (handled(file) || (await input.tracking(file)) !== "untracked") continue;
+      drop.add(file);
+      counts.neverPublished++;
     }
   }
 
