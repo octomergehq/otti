@@ -1455,6 +1455,16 @@ read.
   watch refused for any reason but the limit) falls back to scanning the
   whole workspace, and the watcher is started again 5 minutes later,
   doubling to an hour while it keeps failing.
+- **A directory this account may not read (Linux)**, as a database container
+  makes one in a checkout, can't be watched, listed or entered. What is in it is
+  unknown, never gone: what is watched there stays watched, and the engine is
+  told of what couldn't be looked at, finds out why, and stops the worker if it
+  is synchronized (`unsafe_file`). The watcher keeps the directory's stats
+  (`unreadable`). Once its rights change or something else takes its place, it is
+  watched and looked at again with all that is in it.
+- **During a stop** changes start a cycle at most every five seconds
+  (`STOPPED_CYCLE_MS`). It takes none of them, asks storage for the snapshot, and
+  lets the history steps send the commits made meanwhile.
 - **The watch limit (Linux):** `OTTI_WORKSPACE_WATCH_LIMIT`, else half of
   `fs.inotify.max_user_watches` (the other half stays for the user's other
   programs), else 4,096 where that cannot be read; read again every 5

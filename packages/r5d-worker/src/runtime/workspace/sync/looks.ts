@@ -13,3 +13,7 @@ const PASSING = new Set(["EMFILE", "ENFILE", "ENOMEM", "EAGAIN", "EINTR"]);
 /** Nothing at all: the process or the system lacked something for a moment.
  * What meets this ends with the error, and is started again. */
 export const passing = (error: unknown) => PASSING.has(codeOf(error));
+
+/** The rule that a path breaks which can't be looked at, `why` a failure's code
+ * or its message. */
+export const unreadableRule = (how: "read" | "listed", why: string) => `cannot be ${how} by the worker's account (${why === "EACCES" || why === "EPERM" ? "permission denied" : why})`;

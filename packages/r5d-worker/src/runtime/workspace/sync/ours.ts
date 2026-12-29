@@ -6,7 +6,7 @@ import { DirectoryEntriesError, STREAM_BYTES, type LocalObjectStore } from "./ob
 import { directoryEntriesProblem, fileRuleProblem, type RuleProblem } from "./checks";
 import { POINTER_BYTES } from "./oversized";
 import { foldName } from "./case-collisions";
-import { passing, vanished } from "./looks";
+import { passing, unreadableRule, vanished } from "./looks";
 import type { StatRow } from "./state";
 import { diffTrees, editTree, entryAt, isDirectoryMode, listFiles, parentOf, sameEntry, within, type FileEntry } from "./tree";
 
@@ -101,8 +101,6 @@ function outermost(directories: Iterable<string>): string[] {
   return [...kept];
 }
 
-/** The rule that a path breaks which can't be read, or looked at. */
-const unreadableRule = (code: string) => `cannot be read by the worker's account (${code === "EACCES" || code === "EPERM" ? "permission denied" : code})`;
 /** Ends the look at a path that is reported already (`look`). */
 class Unseen extends Error {}
 
@@ -184,7 +182,7 @@ export async function buildOurs(input: OursInput): Promise<OursResult> {
       if (vanished(error)) return null;
       if (passing(error)) throw error;
       unseen.add(file);
-      problems.push({ code: "unsafe_file", path: file, rule: unreadableRule((error as NodeJS.ErrnoException).code ?? "unknown"), ...checkout(file) });
+      problems.push({ code: "unsafe_file", path: file, rule: unreadableRule("read", (error as NodeJS.ErrnoException).code ?? "unknown"), ...checkout(file) });
       throw new Unseen();
     }
   };
@@ -331,7 +329,7 @@ export async function buildOurs(input: OursInput): Promise<OursResult> {
       const read = await readEntry(input.workspaceRoot, entry, store);
       if (read === "changed") return void unsettled.add(entry.path);
       if (read === "gone") return remove(entry.path);
-      if ("unreadable" in read) return void problems.push({ code: "unsafe_file", path: entry.path, rule: unreadableRule(read.unreadable), ...checkout(entry.path) });
+      if ("unreadable" in read) return void problems.push({ code: "unsafe_file", path: entry.path, rule: unreadableRule("read", read.unreadable), ...checkout(entry.path) });
       const problem = fileRuleProblem({ path: entry.path, kind: entry.kind, size: read.size, target: entry.kind === "link" ? read.data : undefined }, source.checkoutOf(entry.path));
       if (problem) return void problems.push(problem);
       id = read.id ?? (await store.putBlob(read.data!));

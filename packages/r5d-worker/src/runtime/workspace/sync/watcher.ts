@@ -184,6 +184,8 @@ const PROBE_TIMEOUT_MS = 10_000;
 const PROBE_FALLBACK_MS = 500;
 /** Failures that mean the directory is gone or cannot be read: it is not watched, and the walk reports it. */
 const SKIPPED_CODES = new Set(["ENOENT", "ENOTDIR", "EACCES", "EPERM", "ELOOP", "ENAMETOOLONG"]);
+/** Of these, the ones that say nothing about what is there: its own rights, or those of a directory above it. */
+const UNREADABLE_CODES = new Set(["EACCES", "EPERM"]);
 /** inotify failures that mean the user's watches ran out: the directory stays unwatched. */
 const EXHAUSTED_CODES = new Set(["ENOSPC", "ENOMEM"]);
 /** What a workspace directory's watch reports: its entries created, deleted, moved, written, closed after writing or
@@ -207,12 +209,18 @@ const describe = (error: unknown) => (error instanceof Error ? error.message : S
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const yieldToEventLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
 function lstatOrNull(file: string): fs.Stats | null {
+  return look(file) ?? null;
+}
+/** Null: nothing is there. Undefined: a directory above it can't be entered, so nobody can say. */
+function look(file: string): fs.Stats | null | undefined {
   try {
     return fs.lstatSync(file);
-  } catch {
-    return null;
+  } catch (error) {
+    return UNREADABLE_CODES.has(errorCode(error) ?? "") ? undefined : null;
   }
 }
+/** Whether it is the same directory with the same rights: more than its ctime, which two changes can share. */
+const unchanged = (left: fs.Stats, right: fs.Stats) => (["dev", "ino", "mode", "uid", "gid", "ctimeMs"] as const).every((key) => left[key] === right[key]);
 function drain<T>(set: Set<T>): T[] {
   const values = [...set];
   set.clear();
@@ -269,6 +277,9 @@ export class WorkspaceWatcher {
   /** Unwatched subtrees whose directory is watched under another path (a bind mount), with that path: adopting
    * them cannot work while that path keeps the watch, so they stay unwatched (the engine scans them). */
   private readonly duplicates = new Map<string, string>();
+  /** Directories that this account may not watch, list or enter, as they were before that was refused: what is in one
+   * is unknown, not gone. Looked at again once its rights change or something else takes its place. */
+  private readonly unreadable = new Map<string, fs.Stats>();
   private unwatchedNotice = false;
   /** Directories whose subtree is being watched; their event is delivered when that is done. */
   private readonly registering = new Map<string, Promise<void>>();
@@ -469,18 +480,20 @@ export class WorkspaceWatcher {
    * added to `added`.
    */
   private async reconcile(top: string, added?: string[], adoption?: Adoption): Promise<void> {
+    if (!top) this.unreadable.clear();
     const stack = [top];
     let slice = performance.now();
     while (stack.length) {
       if (this.closed || this.mode !== "directories") return;
       const directory = stack.pop()!;
+      this.unreadable.delete(directory);
       const outcome = await this.watchDirectory(directory, adoption);
       if (outcome === "skip" || outcome === "deferred") continue;
       if (outcome === "added") added?.push(directory);
       const watch = this.watches.get(directory);
       if (!watch) continue;
       // Read the directory and compare in one step, so no event is processed in between.
-      const children = this.childDirectories(directory);
+      const children = this.read(directory, () => this.childDirectories(directory));
       if (!children) continue;
       if (watch.children) for (const child of [...watch.children]) if (!children.has(child)) this.unwatchTree(child);
       if (watch.refused) for (const child of [...watch.refused]) if (!children.has(child)) watch.refused.delete(child);
@@ -492,6 +505,27 @@ export class WorkspaceWatcher {
         slice = performance.now();
       }
     }
+  }
+
+  /** What `attempt` reads in or of `directory`, or undefined where that is refused. The directory that refuses it is
+   * noted then: the first one, going up, that can be looked at itself. Its stats are taken between two attempts, so a
+   * change of its rights shows in the second one or in them. */
+  private read<T>(directory: string, attempt: () => T | undefined): T | undefined {
+    const first = attempt();
+    if (first !== undefined) return first;
+    let stats = look(this.absolute(directory));
+    while (stats === undefined && directory) stats = look(this.absolute((directory = parentOf(directory))));
+    const second = attempt();
+    if (second !== undefined) return second;
+    if (stats) this.unreadable.set(directory, stats);
+    // No event says when a directory above the root can be entered again.
+    else if (stats === undefined) this.fail("the workspace root cannot be reached");
+    return undefined;
+  }
+
+  /** An entry's stats: null where nothing is there, undefined where nobody can say. */
+  private lookAt(entry: string): fs.Stats | null | undefined {
+    return entry ? this.read(parentOf(entry), () => look(this.absolute(entry))) : lstatOrNull(this.root);
   }
 
   /** Sibling directories, lowest rank first. */
@@ -534,8 +568,9 @@ export class WorkspaceWatcher {
       return "skip";
     }
     parent?.refused?.delete(directory);
-    const absolute = this.absolute(directory);
-    const stats = lstatOrNull(absolute);
+    const stats = this.lookAt(directory);
+    // What is watched there stays so.
+    if (stats === undefined) return "skip";
     if (!stats?.isDirectory()) {
       this.unwatchTree(directory);
       if (parent) this.undefer(parent, directory);
@@ -558,9 +593,12 @@ export class WorkspaceWatcher {
       if (!victim || within(directory, victim) || within(adoption!.target, victim) || within(victim, adoption!.target) || !this.release(victim))
         return this.defer(parent, directory);
     }
-    const wd = this.inotify!.add(absolute, DIRECTORY_MASK);
-    if (typeof wd === "string") {
-      if (SKIPPED_CODES.has(wd)) {
+    const wd = this.read(directory, () => {
+      const answer = this.inotify!.add(this.absolute(directory), DIRECTORY_MASK);
+      return typeof answer === "string" && UNREADABLE_CODES.has(answer) ? undefined : answer;
+    });
+    if (wd === undefined || typeof wd === "string") {
+      if (wd === undefined || SKIPPED_CODES.has(wd)) {
         if (parent) this.undefer(parent, directory);
         return "skip";
       }
@@ -617,21 +655,25 @@ export class WorkspaceWatcher {
     return this.unwatched.size - this.duplicates.size;
   }
 
-  /** The child directories of a watched directory (never symbolic links), or null when it cannot be read. */
-  private childDirectories(directory: string): Set<string> | null {
+  /** The child directories of a watched directory (never symbolic links): undefined where this account may not read
+   * it, null where it fails otherwise (it is gone). */
+  private childDirectories(directory: string): Set<string> | null | undefined {
     const absolute = this.absolute(directory);
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(absolute, { withFileTypes: true });
-    } catch {
-      return null;
+    } catch (error) {
+      return UNREADABLE_CODES.has(errorCode(error) ?? "") ? undefined : null;
     }
     const children = new Set<string>();
     for (const entry of entries) {
       const name = entry.name;
-      if (!entry.isDirectory() && !(untyped(entry) && lstatOrNull(path.join(absolute, name))?.isDirectory())) continue;
       // Bun decodes a name that is not UTF-8 with U+FFFD; such a directory has no workspace path (the walk refuses it).
-      if (name.includes("\uFFFD") && !lstatOrNull(path.join(absolute, name))?.isDirectory()) continue;
+      if (untyped(entry) || (entry.isDirectory() && name.includes("\uFFFD"))) {
+        const stats = look(path.join(absolute, name));
+        if (stats === undefined) return undefined;
+        if (!stats?.isDirectory()) continue;
+      } else if (!entry.isDirectory()) continue;
       if (!directory && isPlatformRootEntry(name)) continue;
       children.add(joinPath(directory, name));
     }
@@ -658,7 +700,11 @@ export class WorkspaceWatcher {
           this.selfChecks.add(directory);
           continue;
         }
-        if (!event.name) continue;
+        if (!event.name) {
+          // Its own metadata.
+          if (this.unreadable.has(directory)) this.checks.add(directory);
+          continue;
+        }
         let name: string;
         try {
           name = utf8.decode(event.name);
@@ -672,9 +718,11 @@ export class WorkspaceWatcher {
         const entry = joinPath(directory, name);
         // Created, deleted or moved: `inspect` knows whether it names a directory to watch.
         if (event.mask & STRUCTURE) this.checks.add(entry);
-        // A child directory's own metadata: a watched one reports its content itself, an unwatched one is scanned.
-        else if (event.mask & IN.ISDIR) continue;
-        else this.queued.add(entry);
+        // A child directory's own metadata: a watched one reports its content itself, an unwatched one is scanned. One
+        // that couldn't be read may be readable now.
+        else if (event.mask & IN.ISDIR) {
+          if (this.unreadable.has(entry)) this.checks.add(entry);
+        } else this.queued.add(entry);
       }
       this.scheduleFlush();
     } catch (error) {
@@ -690,18 +738,37 @@ export class WorkspaceWatcher {
    * the disk and the watches is acted on and reported.
    */
   private inspect(entry: string, mode: "event" | "self" | "recheck") {
-    // Its registration reads the disk, delivers its event and rechecks it.
-    if (this.registering.has(entry)) return;
+    // Its registration reads the disk, delivers its event and rechecks it. A watch that ended meanwhile is none any
+    // more: a directory made anew in its place can have its inode, and would count as watched.
+    if (this.registering.has(entry)) {
+      if (mode === "self") this.unwatchTree(entry);
+      return;
+    }
     const watch = this.watches.get(entry);
-    const stats = lstatOrNull(this.absolute(entry));
+    const stats = this.lookAt(entry);
+    if (stats === undefined) {
+      // The engine's look at it says why. A watch that ended is none any more, else what is watched there stays so.
+      if (mode === "self") this.unwatchTree(entry);
+      if (mode !== "recheck") this.queued.add(entry);
+      return;
+    }
     const isDirectory = !!stats?.isDirectory();
     const same = !!watch && isDirectory && stats!.dev === watch.dev && stats!.ino === watch.ino;
+    const unreadable = this.unreadable.get(entry);
     if (!entry) {
       // The root's own watch reported its deletion or move, or the root is not the directory watched.
       if (!same || mode === "self") this.fail("the workspace root was removed or replaced");
+      else if (unreadable && !unchanged(stats!, unreadable)) this.resync("the rights of the workspace root changed");
       return;
     }
     if (mode !== "recheck" && (isDirectory || watch)) this.recheckLater(entry);
+    if (unreadable && mode !== "self") {
+      // Its event was delivered when it was found so.
+      if (isDirectory && unchanged(stats!, unreadable)) return;
+      this.unreadable.delete(entry);
+      // Watched with all that is in it, and its event delivered then.
+      if (same) return this.register(entry);
+    }
     // Unchanged; its content is reported by its own watch. Its own watch's end means it is watched no more, even
     // where its inode matches (a directory deleted and its inode reused at once, as ext4 does): it is watched again,
     // and its event makes the engine scan it.
@@ -745,6 +812,7 @@ export class WorkspaceWatcher {
   /** Stops watching `directory` and everything beneath it (an inotify watch `keep` excepted: it moved to another
    * path), and forgets the unwatched subtrees beneath it. */
   private unwatchTree(directory: string, keep?: number) {
+    for (const entry of this.unreadable.keys()) if (within(entry, directory)) this.unreadable.delete(entry);
     if (!this.watches.has(directory)) return;
     let unwatchedGone = false;
     const stack = [directory];
@@ -1151,6 +1219,7 @@ export class WorkspaceWatcher {
     this.watchedAt.clear();
     this.unwatched.clear();
     this.duplicates.clear();
+    this.unreadable.clear();
     for (const watch of this.externals.values()) if (watch.handle) this.closeHandle(watch.handle);
     this.externals.clear();
     this.externalsAt.clear();

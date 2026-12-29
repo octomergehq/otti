@@ -39,7 +39,7 @@
 import fs from "node:fs/promises";
 import type { BigIntStats } from "node:fs";
 import { WORKSPACE_LIMITS, workspaceNameViolation, workspacePathViolation, type TreeMode } from "./format";
-import { passing, vanished } from "./looks";
+import { passing, unreadableRule, vanished } from "./looks";
 import { childRef, type ChildDecision, type ChildRef, type DirectoryState, type Inclusion, type UnreadRules } from "./scope";
 import { joinPath, parentOf } from "./tree";
 
@@ -228,7 +228,7 @@ async function prepare(walk: Walk, parent: DirectoryState | null, child: ChildRe
     if (!child || passing(error)) throw error;
     if (vanished(error)) return [];
     const scope = inclusion.isCheckoutRoot(child.path) ? child.path : (parent?.checkout?.root ?? "");
-    return [problem("unsafe_file", child, `cannot be listed by the worker's account (${code ?? (error as Error).message})`, scope)];
+    return [problem("unsafe_file", child, unreadableRule("listed", code ?? (error as Error).message), scope)];
   }
   if (signal?.aborted) return [];
 
@@ -271,7 +271,7 @@ async function prepare(walk: Walk, parent: DirectoryState | null, child: ChildRe
   for (const { ref, name, stat, error, duplicate } of listed) {
     if (error) {
       // What it is cannot be known: a problem unless it is excluded either way.
-      if (inclusion.mayInclude(state, ref)) slots.push({ name, directory: false, item: problem("unsafe_file", ref, `cannot be read by the worker's account (${error})`, scope) });
+      if (inclusion.mayInclude(state, ref)) slots.push({ name, directory: false, item: problem("unsafe_file", ref, unreadableRule("read", error), scope) });
       continue;
     }
     const kind = stat && kindOf(stat);
@@ -298,7 +298,7 @@ async function prepare(walk: Walk, parent: DirectoryState | null, child: ChildRe
         if (passing(error)) throw error;
         // Gone, or no longer a link: the watcher reports what replaced it.
         if (vanished(error) || code === "EINVAL") slot.gone = true;
-        else slot.item = problem("unsafe_file", ref, `cannot be read by the worker's account (${code ?? (error as Error).message})`, scope);
+        else slot.item = problem("unsafe_file", ref, unreadableRule("read", code ?? (error as Error).message), scope);
       }
     }),
   );
@@ -397,7 +397,7 @@ export async function* walkIncluded(inclusion: Inclusion, start = "", options: W
     const code = (error as NodeJS.ErrnoException).code;
     if (passing(error)) throw error;
     if (vanished(error)) return;
-    if (inclusion.mayInclude(parent, ref)) yield problem("unsafe_file", ref, `cannot be read by the worker's account (${code ?? (error as Error).message})`, scope);
+    if (inclusion.mayInclude(parent, ref)) yield problem("unsafe_file", ref, unreadableRule("read", code ?? (error as Error).message), scope);
     return;
   }
   const kind = kindOf(st);
@@ -412,7 +412,7 @@ export async function* walkIncluded(inclusion: Inclusion, start = "", options: W
       const code = (error as NodeJS.ErrnoException).code;
       if (passing(error)) throw error;
       if (vanished(error) || code === "EINVAL") return;
-      yield problem("unsafe_file", ref, `cannot be read by the worker's account (${code ?? (error as Error).message})`, scope);
+      yield problem("unsafe_file", ref, unreadableRule("read", code ?? (error as Error).message), scope);
       return;
     }
   }

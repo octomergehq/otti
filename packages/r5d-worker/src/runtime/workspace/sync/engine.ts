@@ -148,6 +148,9 @@ const RETRY_MAX_MS = 60_000;
 /** The first retry of a cycle storage refused `busy` (past the store
  * client's own retries, `BUSY_RETRY_MS`). */
 const BUSY_RETRY_FIRST_MS = 5000;
+/** While the worker is stopped, changes start a cycle at most this often: each
+ * one asks storage for the snapshot. */
+const STOPPED_CYCLE_MS = 5_000;
 /** The release's sweep for gitfiles the snapshot or the disk tree hold
  * (`removals.ts`): once per worker, then only where theirs changes. */
 const GITFILE_SWEEP = "1";
@@ -1111,12 +1114,17 @@ export class WorkspaceSync {
       void this.watcher?.recheck(parent).catch(() => undefined);
     }
   }
+  /** When the last cycle ended. */
+  private cycledAt = -Infinity;
   /** Sets the timer for the next dirty path that settles; after a failed
-   * cycle, for its retry, no sooner than its backoff. */
+   * cycle, for its retry, no sooner than its backoff. A stopped worker takes
+   * no dirty paths, so they stay ripe: changes start a cycle there now and
+   * then only, for the commits made meanwhile. */
   private schedule() {
     if (this.closed) return;
     const ripe = this.dirty.nextRipeAt();
-    const at = this.failures ? Math.max(ripe ?? this.retryAt, this.retryAt) : ripe;
+    let at = this.failures ? Math.max(ripe ?? this.retryAt, this.retryAt) : ripe;
+    if (at !== null && this.state.stop()) at = Math.max(at, this.cycledAt + STOPPED_CYCLE_MS);
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     if (at === null) return;
@@ -1223,6 +1231,7 @@ export class WorkspaceSync {
       // Alone with the cycles, carries, resets and rechecks: what it keeps is
       // counted from the roots as they are, and none is written meanwhile.
       await this.exclusive(() => this.collectIfDue()).catch((error) => this.log(`local object collection deferred: ${error instanceof Error ? error.message : String(error)}`));
+      this.cycledAt = performance.now();
       // A stopped worker takes no dirty paths, so it sets no timer for them.
       if (!this.state.stop()) this.schedule();
       this.scheduleStandInScan("outcome" in cycle ? cycle.outcome : null);
