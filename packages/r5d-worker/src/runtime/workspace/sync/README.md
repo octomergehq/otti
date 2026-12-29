@@ -1070,12 +1070,19 @@ iMac, whose clones hold no content of their own. 844,590 files (31 GiB) in
   watcher, the paths marked since the last cycle (`DirtyPaths.peekAll`:
   looked at, not taken), the subtrees the watcher leaves unwatched and the
   checkouts the snapshot newly lists; the whole workspace without a watcher,
-  or once events were lost (`fullScan`). Its answer says which (`scan`). It
-  also answers what the workspace would hold with the publication
-  (`publication`: the snapshot's totals plus what the merge changes in them,
-  files and links, bytes by path, as storage counts them for the account's
-  limits) and the stop's storage measurements (`blocked.storageDetail`),
-  which the server checks against the account's limits.
+  or once events were lost (`fullScan`). Its answer says which (`scan`). Then
+  it takes the cycle's own steps (`mergeInScope`: the merge and the scope
+  changes), so it says what the confirmation does: a file that a new ignore
+  rule excludes is not counted, refused or listed. It also answers what the
+  workspace would hold with the publication (`publication`: the snapshot's
+  totals plus what the merge changes in them, files and links, bytes by path,
+  as storage counts them for the account's limits), which paths the
+  confirmation would publish (`changes { total, paths }`: all counted, the
+  first 50 listed, each with the status `publishedChanges` gives it) and the
+  stop's storage measurements (`blocked.storageDetail`), which the server
+  checks against the account's limits. A named directory's `files` are those
+  this worker still synchronizes after the publication; where that is none,
+  `ignoredWithin` says that ignore rules leave out what is in it.
 - `confirm` (a remediation's publish) refuses while a conflicted text file
   still holds a conflict block as Git writes one (a `<<<<<<<` line with any
   label, later `=======`, later `>>>>>>>`; a lone marker-like line is no
@@ -1389,10 +1396,11 @@ read.
     (directories deleted) goes to the highest-ranked unwatched subtrees by
     itself, at most every 30 s. A subtree watched again is reported once
     its watches are in place, so the engine scans it.
-  - **What is scanned.** The unwatched subtrees on a schedule (below), and
-    those of a run's scope when the run ends. Every change elsewhere comes
-    from events, so it publishes in seconds; a change in an unwatched
-    subtree waits for the next scan unless a run or a file tool reports it.
+  - **What is scanned.** The unwatched subtrees on a schedule (below), those
+    of a run's scope when the run ends, and all of them by a remediation's
+    check and its confirmation. Every change elsewhere comes from events, so
+    it publishes in seconds; a change in an unwatched subtree waits for the
+    next scan unless a run or a file tool reports it.
   - **Status.** `r5dctl workspace status` names the directories watched,
     the limit and where it comes from, the unwatched subtrees, the last
     scan of them (how long it took, the directories and files it found) and

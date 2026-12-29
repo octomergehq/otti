@@ -153,6 +153,12 @@ const GITFILE_SWEEP = "1";
 /** Changes and ignore files a confirmation lists at most (it counts all). */
 const PUBLISHED_CHANGES_MAX = 200;
 const PUBLISHED_IGNORE_FILES_MAX = 50;
+/** Of the changes a confirmation would publish now, a recheck lists this many
+ * at most (it counts all): it may be asked often. */
+const PLANNED_CHANGES_MAX = 50;
+/** A recheck looks for ignored files in a named directory among this many
+ * entries at most. */
+const IGNORES_WITHIN_MAX = 1_000;
 /** A large-content stop of a worker that was synchronizing is reported (the
  * server then opens an incident, pauses the worker's sessions and starts a
  * remediation) only once its content stayed this long: a build's
@@ -1426,8 +1432,9 @@ export class WorkspaceSync {
       }
     const due = all ? this.dirty.takeAll(now) : this.dirty.take(now);
     // The subtrees the watcher leaves unwatched past its limit, when their
-    // scan is due (a full scan covers them too).
-    const unwatched = this.unwatchedScan && !this.fullScan ? (this.watcher?.unwatchedRoots() ?? []) : [];
+    // scan is due (a full scan covers them too). A confirmation always scans
+    // them, as the check it follows did: no event names what changed there.
+    const unwatched = (this.unwatchedScan || confirm) && !this.fullScan ? (this.watcher?.unwatchedRoots() ?? []) : [];
     this.unwatchedScan = false;
     const everything = all || this.fullScan || due.scans.includes("");
     const scans = [...due.scans, ...(everything ? this.madeWhole.keys() : []), ...(this.fullScan ? [""] : unwatched)];
@@ -1697,44 +1704,12 @@ export class WorkspaceSync {
         save: await savedBeforeMerge({ ...this.unmerged(base, ours, structure), base: { ...base, root: baseBeforeDrop }, stats }),
       });
     }
-    // The three-way merge, with checkout structure that follows the server:
-    // the masked directories (a removal waiting for a process) take no part.
-    const mask = (root: string) => this.maskTree(root, structure.masked);
-    const [maskedBase, maskedOurs, maskedTheirs] = [await mask(structure.base), await mask(ours.root), await mask(theirs)];
-    const merged = await mergeTrees({
-      store: this.objects,
-      base: maskedBase,
-      ours: maskedOurs,
-      theirs: maskedTheirs,
-      keepEmpty,
-      tempDirectory: path.join(this.options.stateDirectory, "merge"),
-      // A worker's first copy keeps an existing file that differs, as a
-      // conflict: also where the base it imported lacks the file (never a
-      // line merge against no base on a first copy). So does the first merge
-      // after a rebase onto no snapshot.
-      firstCopy: !this.state.hydrated() || this.rebasedOntoNothing(),
-    });
-    // What leaves the snapshot without a deletion (`removals.ts`): files a
-    // `.gitignore` change newly excludes, gitfiles, entries beneath new
-    // gitlinks. Their files stay on disk (a foreign gitfile excepted).
-    const gitlinks = await this.gitlinkChanges(structure.masked);
-    const sweepGitfiles = this.state.meta("gitfilesSwept") !== GITFILE_SWEEP;
-    const sweepRoots = [...this.gitfileSweeps].filter((root) => !this.isMasked(root));
-    const scope = await scopeChanges({
-      store: this.objects, workspaceRoot: this.options.workspaceRoot,
-      base: maskedBase, ours: maskedOurs, theirs: maskedTheirs, result: merged.root,
-      isHolder: this.holderTest(S), checkoutOf: (file) => this.options.inclusion.checkoutOf(file), tracking: (file) => this.tracking(file),
-      ownGitDirectories: (root) => {
-        const installed = this.installed.find((checkout) => checkout.root === root);
-        return installed?.gitDir ? [installed.gitDir, ...(installed.commonDir ? [installed.commonDir] : [])] : null;
-      },
-      newGitlinks: gitlinks.fresh, fold: (file) => this.options.inclusion.pathKey(file), sweepGitfiles, sweepRoots,
-    });
-    const merge = await this.withScopeChanges(merged, scope, maskedOurs, keepEmpty);
+    const merge = await this.mergeInScope({ S, base: structure.base, ours: ours.root, theirs, masked: structure.masked, keepEmpty });
+    const { scope, sweepGitfiles, sweepRoots } = merge;
     this.logScopeChanges(scope);
     // A rebase onto the restored head is this merge's: the save that
     // records its result ends it.
-    const meta: Record<string, string | null> = { gitlinks: gitlinks.save, ...(sweepGitfiles ? { gitfilesSwept: GITFILE_SWEEP } : {}), restoreRebase: null };
+    const meta: Record<string, string | null> = { gitlinks: merge.gitlinks, ...(sweepGitfiles ? { gitfilesSwept: GITFILE_SWEEP } : {}), restoreRebase: null };
     // A remediation's confirmation of large content carries what its stop
     // named, and nothing else.
     const measure = await this.measure(structure.base, ours, merge.root, theirs, input.confirm?.largeContent ? this.confirmedContent() : null, true);
@@ -2070,6 +2045,48 @@ export class WorkspaceSync {
       for (const link of list) if (!had.has(link)) fresh.push(link);
     }
     return { fresh, save: JSON.stringify(next) };
+  }
+  /** What a publication of the disk tree `ours` onto the snapshot `S` would
+   * hold: the three-way merge, then the changes of scope. A cycle publishes
+   * it and a recheck says what it is, so the two never disagree. The checkout
+   * structure follows the server: the masked directories (a removal waiting
+   * for a process) take no part. Nothing is recorded here: `gitlinks`,
+   * `sweepGitfiles` and `sweepRoots` are for the cycle that saves it.
+   * `against`: the snapshot's tree it was merged with, without the masked
+   * directories. */
+  private async mergeInScope({ S, masked, keepEmpty, ...trees }: { S: WorkspaceSnapshot; base: string; ours: string; theirs: string; masked: readonly string[]; keepEmpty: (directory: string) => boolean }) {
+    const mask = (root: string) => this.maskTree(root, masked);
+    const [base, ours, theirs] = [await mask(trees.base), await mask(trees.ours), await mask(trees.theirs)];
+    const merged = await mergeTrees({
+      store: this.objects,
+      base,
+      ours,
+      theirs,
+      keepEmpty,
+      tempDirectory: path.join(this.options.stateDirectory, "merge"),
+      // A worker's first copy keeps an existing file that differs, as a
+      // conflict: also where the base it imported lacks the file (never a
+      // line merge against no base on a first copy). So does the first merge
+      // after a rebase onto no snapshot.
+      firstCopy: !this.state.hydrated() || this.rebasedOntoNothing(),
+    });
+    // What leaves the snapshot without a deletion (`removals.ts`): files a
+    // `.gitignore` change newly excludes, gitfiles, entries beneath new
+    // gitlinks. Their files stay on disk (a foreign gitfile excepted).
+    const gitlinks = await this.gitlinkChanges(masked);
+    const sweepGitfiles = this.state.meta("gitfilesSwept") !== GITFILE_SWEEP;
+    const sweepRoots = [...this.gitfileSweeps].filter((root) => !this.isMasked(root));
+    const scope = await scopeChanges({
+      store: this.objects, workspaceRoot: this.options.workspaceRoot,
+      base, ours, theirs, result: merged.root,
+      isHolder: this.holderTest(S), checkoutOf: (file) => this.options.inclusion.checkoutOf(file), tracking: (file) => this.tracking(file),
+      ownGitDirectories: (root) => {
+        const installed = this.installed.find((checkout) => checkout.root === root);
+        return installed?.gitDir ? [installed.gitDir, ...(installed.commonDir ? [installed.commonDir] : [])] : null;
+      },
+      newGitlinks: gitlinks.fresh, fold: (file) => this.options.inclusion.pathKey(file), sweepGitfiles, sweepRoots,
+    });
+    return { ...(await this.withScopeChanges(merged, scope, ours, keepEmpty)), against: theirs, scope, gitlinks: gitlinks.save, sweepGitfiles, sweepRoots };
   }
   /** The merge's result with the scope changes: dropped paths gone from it
    * and from the disk tree the apply step compares against (so their files
@@ -3235,11 +3252,11 @@ export class WorkspaceSync {
    * the publication leaves as the snapshot holds them (masked directories,
    * names left to other workers, paths left alone) are no change.
    */
-  private async publishedChanges(theirs: string, published: string): Promise<PublishedChanges> {
+  private async publishedChanges(theirs: string, published: string, most = PUBLISHED_CHANGES_MAX): Promise<PublishedChanges> {
     const result: PublishedChanges = { total: 0, changes: [], ignoreFiles: [] };
     await diffTrees(this.objects, theirs, published, async (file, before, after) => {
       result.total++;
-      const listed = result.changes.length < PUBLISHED_CHANGES_MAX;
+      const listed = result.changes.length < most;
       const ignoreFile = (file === ".gitignore" || file.endsWith("/.gitignore")) && result.ignoreFiles.length < PUBLISHED_IGNORE_FILES_MAX;
       if (!listed && !ignoreFile) return;
       let status: PublishedChange["status"] = !before ? "added" : after ? "modified" : "deleted";
@@ -4049,14 +4066,17 @@ export class WorkspaceSync {
    * watcher, the paths it marked since the last cycle (looked at, not taken:
    * the confirmation takes them) and the subtrees it leaves unwatched; the
    * whole workspace only without one, or once events were lost. A full scan
-   * of a large workspace took minutes, past the check's deadline. It also
-   * answers what the workspace would hold with the publication
+   * of a large workspace took minutes, past the check's deadline. And it
+   * makes of that what the cycle would (`mergeInScope`): what a new ignore
+   * rule excludes is not counted, refused or listed. It also answers what
+   * the workspace would hold with the publication
    * (`publication`: the snapshot's totals and what the merge changes in
-   * them, files and links, bytes by path, as storage counts them; and
-   * `unchanged`, whether this worker's files are as its last cycle took them,
-   * which for a stopped worker is the publication storage refused), and the
-   * stop's storage measurements, so a capacity refusal is checked against
-   * the account's limits.
+   * them, files and links, bytes by path, as storage counts them; `changes`,
+   * the paths the confirmation would publish, as it then answers them
+   * (`publishedChanges`); and `unchanged`, whether this worker's files are as
+   * its last cycle took them, which for a stopped worker is the publication
+   * storage refused), and the stop's storage measurements, so a capacity
+   * refusal is checked against the account's limits.
    */
   async recheck(input: { sessionId: string; paths: ReadonlyArray<{ path: string; hex?: string }> }) {
     return this.exclusive(async () => {
@@ -4079,16 +4099,10 @@ export class WorkspaceSync {
       const ours = await buildOurs({
       caseInsensitive: this.options.caseInsensitive,
         store: this.objects, workspaceRoot: this.options.workspaceRoot, previous,
-        stat: (file) => this.state.stat(file), source: this.disk(), paths: waiting.paths, scans, excluded: (file) => this.isMasked(file) || shadowedBy(this.caseShadowed, file), keepEmpty: keep,
+        stat: (file) => this.state.stat(file), source: this.disk(), paths: waiting.paths, scans, excluded: (file) => this.isMasked(file) || this.isLocalKept(file) || shadowedBy(this.caseShadowed, file), keepEmpty: keep,
       });
       const scanned = performance.now() - started;
-      const mask = (root: string) => this.maskTree(root, masked);
-      const theirsMasked = await mask(theirs);
-      const merge = await mergeTrees({
-        store: this.objects, base: await mask(base.root), ours: await mask(ours.root), theirs: theirsMasked, keepEmpty: keep, tempDirectory: path.join(this.options.stateDirectory, "merge"),
-        // As the cycle merges: a first copy keeps a differing file as a conflict.
-        firstCopy: !this.state.hydrated() || this.rebasedOntoNothing(),
-      });
+      const merge = await this.mergeInScope({ S, base: base.root, ours: ours.root, theirs, masked, keepEmpty: keep });
       const measure = await this.measure(base.root, ours, merge.root, theirs, null);
       // A directory renamed by case only onto another worker's directory
       // stops the confirmation again until it is renamed back.
@@ -4107,6 +4121,7 @@ export class WorkspaceSync {
         if (bytes && hasConflictMarkers(bytes)) withMarkers.push(conflict.path);
       }
       const artifacts = conflicts.length ? await this.conflictArtifacts(input.sessionId, conflicts) : null;
+      const changes = await this.publishedChanges(merge.against, merge.root, PLANNED_CHANGES_MAX);
       const stop = this.state.stop();
       const storageDetail = stop?.evidence?.refusals.find((refusal) => refusal.storageDetail)?.storageDetail;
       return {
@@ -4120,11 +4135,11 @@ export class WorkspaceSync {
         blocked: stop ? { code: stop.code, message: stop.message.slice(0, 600), ...(storageDetail ? { storageDetail } : {}) } : null,
         refusals,
         size: { ...measure.size, largest: measure.groups.slice(0, 20).map(groupEvidence) },
-        publication: { ...(await this.publicationTotals(S, theirsMasked, merge.root)), unchanged: ours.root === previous },
+        publication: { ...(await this.publicationTotals(S, merge.against, merge.root)), unchanged: ours.root === previous, changes: { total: changes.total, paths: changes.changes } },
         scan: { scope: full ? ("workspace" as const) : ("changes" as const), seconds: Math.round(scanned / 100) / 10, ...(full ? {} : { paths: waiting.paths.length, directories: scans.length }) },
         conflict: conflicts.length ? { total: conflicts.length, paths: conflicts.slice(0, 50).map((conflict) => conflict.path), withMarkers: withMarkers.slice(0, 50) } : null,
         ...(artifacts ? { conflictArtifacts: artifacts } : {}),
-        paths: await this.pathStates(input.paths, ours.root, theirs),
+        paths: await this.pathStates(input.paths, ours.root, theirs, new Set([...merge.scope.drop, ...merge.scope.remove.keys()])),
       };
     });
   }
@@ -4168,8 +4183,11 @@ export class WorkspaceSync {
   /** What the workspace holds at each named path, for a remediation. A
    * directory group of the evidence comes back as it was recorded, with its
    * trailing slash ("build/"): it names the directory; "./" names the
-   * workspace root (a directory-limit stop there). */
-  private async pathStates(entries: ReadonlyArray<{ path: string; hex?: string }>, oursRoot: string, theirs: string) {
+   * workspace root (a directory-limit stop there). `files`: how many of a
+   * directory this worker synchronizes after a publication, so without what
+   * the publication takes out of its scope (`leaving`); when that is none,
+   * `ignoredWithin` says that ignore rules leave out what is in it. */
+  private async pathStates(entries: ReadonlyArray<{ path: string; hex?: string }>, oursRoot: string, theirs: string, leaving: ReadonlySet<string>) {
     const states = [];
     for (const { path: named } of entries.slice(0, 50)) {
       const file = named === "./" ? "" : named.length > 1 && named.endsWith("/") ? named.slice(0, -1) : named;
@@ -4184,17 +4202,18 @@ export class WorkspaceSync {
         if (!entry) return 0;
         if (!isDirectoryMode(entry.mode)) return 1;
         let total = 0;
-        for await (const _ of listFiles(this.objects, entry.id, file)) total++;
+        for await (const inner of listFiles(this.objects, entry.id, file)) if (entry !== held || !leaving.has(inner.path)) total++;
         return total;
       };
       const exclusion = stat && file ? await this.options.inclusion.excludedBy(file, stat.isDirectory()) : null;
+      const files = stat?.isDirectory() ? await count(held) : null;
       const checkout = file ? this.options.inclusion.checkoutOf(file) : null;
       states.push({
         path: named,
         exists: !!stat,
         ...(stat ? { type: stat.isSymbolicLink() ? "symlink" : stat.isDirectory() ? "directory" : stat.isFile() ? "file" : "other" } : {}),
         ...(stat?.isFile() ? { bytes: stat.size } : {}),
-        ...(stat?.isDirectory() ? { files: await count(held) } : {}),
+        ...(files !== null ? { files, ...(!files && file && !exclusion && (await this.ignoresWithin(file)) ? { ignoredWithin: true } : {}) } : {}),
         ignoredBy: exclusion?.kind === "ignored" ? { source: exclusion.rule.source, line: exclusion.rule.line, pattern: exclusion.rule.pattern } : null,
         ...(exclusion && exclusion.kind !== "ignored" ? { excluded: exclusion.kind } : {}),
         publishedEntries: await count(published),
@@ -4202,6 +4221,24 @@ export class WorkspaceSync {
       });
     }
     return states;
+  }
+
+  /** Whether ignore rules leave out something in `directory`, which they do
+   * not name itself: the first such entry found. */
+  private async ignoresWithin(directory: string): Promise<boolean> {
+    const pending = [directory];
+    for (let seen = 0; pending.length; ) {
+      const current = pending.shift()!;
+      for (const entry of await fs.readdir(path.join(this.options.workspaceRoot, current), { withFileTypes: true }).catch(() => [])) {
+        if (++seen > IGNORES_WITHIN_MAX) return false;
+        const file = `${current}/${entry.name}`;
+        if (workspacePathViolation(file)) continue;
+        const reason = await this.options.inclusion.excludedBy(file, entry.isDirectory());
+        if (reason?.kind === "ignored") return true;
+        if (!reason && entry.isDirectory()) pending.push(file);
+      }
+    }
+    return false;
   }
 
   // ---- Names that differ only in case (case-collisions.ts) -------------------
