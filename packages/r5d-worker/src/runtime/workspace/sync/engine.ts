@@ -266,7 +266,7 @@ export type WorkspaceSyncOptions = {
   /** `<authority root>/workspace-sync`: objects/ and state.sqlite. */
   stateDirectory: string;
   /** The directory that holds every checkout's Git directory (the authority's
-   * repositories), which Windows watches as one. */
+   * repositories), which Windows and macOS watch as one. */
   gitRoot?: string;
   store: WorkspaceStore;
   host: SyncCheckoutHost;

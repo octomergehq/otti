@@ -75,7 +75,7 @@ Project history is separate: each checkout mirrors its branch through the
 | `looks.ts` | What a failed look at the disk says: nothing is there, or nothing at all |
 | `inotify.ts` | Linux's inotify through `bun:ffi`: one descriptor, its watches, and the reader thread that drains it |
 | `windows-watch.ts` | Windows' `ReadDirectoryChangesExW` through `bun:ffi`: a recursive watch and the reader thread that drains it |
-| `watcher.ts` | Change events: per-directory inotify watches on Linux (up to its watch limit, past which subtrees stay unwatched and are scanned), one recursive watch on macOS (FSEvents) and on Windows, overflow and fallback |
+| `watcher.ts` | Change events: per-directory inotify watches on Linux (up to its watch limit, past which subtrees stay unwatched and are scanned), on macOS (FSEvents) and Windows one recursive watch of the workspace and one of the checkouts' Git directories, overflow and fallback |
 | `dirty.ts` | Dirty paths and settling |
 | `state.ts` | `state.sqlite`: `meta`, `stat`, `conflicts`, `stop`, `checkouts`, `pending` |
 | `store-client.ts` | The workspace methods over the relay's `account` scope |
@@ -1781,14 +1781,17 @@ read.
   finding nothing, up to 10 minutes; never sooner than nine times as long as
   the last one took, so they take at most a tenth of the time. Cycles that
   other workers' publications start never put them off.
-- **macOS:** one recursive FSEvents watch. Bun rebuilds its stream on every
-  watch added or closed, losing events meanwhile, so a change of the
-  checkouts' Git directories is followed by a probe and a full scan. When
+- **macOS:** two recursive FSEvents watches from the start on, of the
+  workspace and of the directory that holds the checkouts' Git directories
+  (`externalHolder`). Bun rebuilds its stream on every watch added or closed,
+  losing events meanwhile: a watch for each checkout would need a probe and a
+  full scan after every branch that is created, archived or set up (1.14
+  million files: two and a half minutes at 1.5 cores on an Intel iMac). When
   macOS drops events (the worker's process stood still while more than a few
-  hundred files changed), it says so with an event for the root, which starts
-  a full scan too. So a reconnection needs none: scanning after each failed
-  poll would keep a large workspace's computer busy for as long as its
-  connection is bad (897,000 files: 80 s at 1.5 cores each time).
+  hundred files changed), it says so with an event for each watched directory
+  itself, which starts a full scan. So a reconnection needs none: scanning
+  after each failed poll would keep a large workspace's computer busy for as
+  long as its connection is bad (897,000 files: 80 s at 1.5 cores each time).
 - **Windows:** one recursive watch of the workspace, and one of the directory
   that holds the checkouts' Git directories (`externalHolder`), since a watch
   of each would keep Windows from deleting or renaming it. Each is

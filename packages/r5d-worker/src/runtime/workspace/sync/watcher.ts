@@ -36,9 +36,10 @@ import { WindowsWatch, type WindowsWatchEvent } from "./windows-watch";
  *   unwatched the limit is read again every 5 minutes (a raised
  *   `fs.inotify.max_user_watches` is put to use).
  * - **macOS, mode `"recursive"`.** One recursive watch of the root (Bun's
- *   `fs.watch` over FSEvents: one stream, no per-directory cost). Events
- *   beneath directories `shouldWatch` refuses still arrive and are passed on;
- *   the root's platform directories are dropped here.
+ *   `fs.watch` over FSEvents: one stream, no per-directory cost), and one of
+ *   the directory that holds the external directories. Events beneath
+ *   directories `shouldWatch` refuses still arrive and are passed on; the
+ *   root's platform directories are dropped here.
  * - **Windows, mode `"recursive"`.** One recursive watch of the root, and one
  *   of the directory that holds the external directories (`windows-watch.ts`),
  *   each read by a thread of its own. As on macOS, events of ignored
@@ -82,8 +83,8 @@ import { WindowsWatch, type WindowsWatchEvent } from "./windows-watch";
  * - macOS: all watches of the process share one FSEvents stream, which Bun
  *   recreates "since now" whenever a watch is added or closed; events in
  *   between are lost. The watcher writes a probe file into a platform
- *   directory until its event arrives (at start, and after the external
- *   directories change, followed by `onRescan`).
+ *   directory until its event arrives (at start, and after an external
+ *   directory outside `externalHolder` came or went, followed by `onRescan`).
  */
 
 /** One change: `path` is workspace-relative ("/"-separated, NFC on macOS);
@@ -140,8 +141,9 @@ export type WorkspaceWatcherOptions = {
   /** Absolute directories outside the root, watched without their subdirectories: each checkout's Git directory
    * (its `index`) and its repository's `info/` (`info/exclude`). Changed later with `setExternal`. */
   external?: readonly string[];
-  /** Windows: an absolute directory that holds the external directories. One watch of it serves them all: a watch of
-   * each would keep Windows from deleting or renaming it. One outside it is watched on its own. */
+  /** Windows, macOS: an absolute directory that holds the external directories. One watch of it serves them all: a
+   * watch of each would keep Windows from deleting or renaming it, and would restart macOS's stream whenever one comes
+   * or goes. One outside it is watched on its own. */
   externalHolder?: string;
   /** Linux: watching more directories than this leaves the rest unwatched. Default: `OTTI_WORKSPACE_WATCH_LIMIT`, else
    * half of `fs.inotify.max_user_watches`, else 4,096. */
@@ -313,10 +315,12 @@ export class WorkspaceWatcher {
   private probe: { name: string; seen: () => void } | null = null;
   private probing = false;
   private reprobe = false;
+  /** The watch of `externalHolder`. */
+  private holder: { directory: string; handle: fs.FSWatcher } | null = null;
   // Windows
   /** The recursive watches, by their directory: the root's, and those that serve the external directories. */
   private readonly windows = new Map<string, WindowsWatch>();
-  /** The external directories by their lower-case path: Windows' own spelling of one may differ from the caller's. */
+  /** Windows, macOS: the external directories by their lower-case path: the system's own spelling may differ from the caller's. */
   private readonly externalKeys = new Map<string, string>();
   // External directories
   private readonly externalWanted = new Set<string>();
@@ -361,8 +365,8 @@ export class WorkspaceWatcher {
     if (this.mode !== "none") this.setExternal([...this.externalWanted]);
   }
 
-  /** Replaces the external directories. On macOS a change restarts the FSEvents stream, which is followed by
-   * `onRescan`; set them once per change of the checkouts. */
+  /** Replaces the external directories. On macOS one that comes or goes outside `externalHolder` restarts the FSEvents
+   * stream, which is followed by `onRescan`; set them once per change of the checkouts. */
   setExternal(directories: readonly string[]): void {
     try {
       const wanted = new Set(directories.map((directory) => path.resolve(directory)));
@@ -980,8 +984,33 @@ export class WorkspaceWatcher {
     handle.on("close", () => this.onHandleClose(handle));
     this.recursive = handle;
     this.enter("recursive");
+    const holder = this.options.externalHolder && path.resolve(this.options.externalHolder);
+    if (holder && lstatOrNull(holder)?.isDirectory()) this.watchHolder(holder);
     for (const directory of this.externalWanted) this.watchExternal(directory);
     await this.confirmStream();
+  }
+
+  /** The external directories beneath `holder`, by one watch from the start on. Without it, each is watched on its own. */
+  private watchHolder(holder: string) {
+    const name = path.basename(fs.realpathSync(holder));
+    let handle: fs.FSWatcher;
+    try {
+      handle = fs.watch(holder, { persistent: false, recursive: true }, (_type, entry) => {
+        try {
+          if (this.closed || this.holder?.handle !== handle) return;
+          // As for the root: after it dropped events, FSEvents names the watched directory itself.
+          if (typeof entry !== "string" || !entry || entry === name) this.rescan("FSEvents asked for the checkouts' Git directories to be looked at again");
+          else this.onHeldEvents(holder, [entry]);
+        } catch (error) {
+          this.internalError(error);
+        }
+      });
+    } catch {
+      return;
+    }
+    handle.on("error", (error) => this.onHandleError(handle, error));
+    handle.on("close", () => this.onHandleClose(handle));
+    this.holder = { directory: holder, handle };
   }
 
   private onRecursiveEvent(handle: fs.FSWatcher, type: string, name: string | null | undefined) {
@@ -1071,7 +1100,7 @@ export class WorkspaceWatcher {
     if (!(await this.watchWindows(this.root, (events) => this.onWindowsEvents(events)))) return;
     this.enter("recursive");
     const holder = this.options.externalHolder && path.resolve(this.options.externalHolder);
-    if (holder && lstatOrNull(holder)?.isDirectory() && !(await this.watchWindows(holder, (events) => this.onExternalWindows(holder, events)))) return;
+    if (holder && lstatOrNull(holder)?.isDirectory() && !(await this.watchWindows(holder, (events) => this.onHeldEvents(holder, events.map((event) => event.path))))) return;
     for (const directory of this.externalWanted) this.watchExternal(directory);
   }
 
@@ -1115,9 +1144,9 @@ export class WorkspaceWatcher {
     this.scheduleFlush();
   }
 
-  /** Events beneath `base`, passed on where they are about an external directory or an entry of one. */
-  private onExternalWindows(base: string, events: WindowsWatchEvent[]) {
-    for (const { path: entry } of events) {
+  /** Windows, macOS: changed entries beneath `base`, passed on where they are about an external directory or an entry of one. */
+  private onHeldEvents(base: string, entries: Iterable<string>) {
+    for (const entry of entries) {
       const changed = path.join(base, entry).toLowerCase();
       const own = this.externalKeys.get(changed);
       const holder = this.externalKeys.get(path.dirname(changed));
@@ -1132,13 +1161,20 @@ export class WorkspaceWatcher {
     this.externals.set(directory, { wd: null, handle: null, dev: stats.dev, ino: stats.ino });
     this.externalKeys.set(directory.toLowerCase(), directory);
     const held = [...this.windows.keys()].some((base) => base !== this.root && directory.toLowerCase().startsWith(`${base.toLowerCase()}${path.sep}`));
-    if (!held && !this.windows.has(directory)) void this.watchWindows(directory, (events) => this.onExternalWindows(directory, events));
+    if (!held && !this.windows.has(directory)) void this.watchWindows(directory, (events) => this.onHeldEvents(directory, events.map((event) => event.path)));
     return true;
   }
 
   // ── External directories ───────────────────────────────────────────────────
 
+  /** Watches an external directory; answers whether that takes a new watch. */
   private watchExternal(directory: string): boolean {
+    if (this.holder && directory.startsWith(`${this.holder.directory}${path.sep}`)) {
+      // Known before it is there: `holder` reports what comes.
+      this.externals.set(directory, { wd: null, handle: null, dev: 0, ino: 0 });
+      this.externalKeys.set(directory.toLowerCase(), directory);
+      return false;
+    }
     const stats = lstatOrNull(directory);
     // Not there (yet): the next `setExternal` or rescan watches it.
     if (!stats?.isDirectory()) return false;
@@ -1171,7 +1207,7 @@ export class WorkspaceWatcher {
     return true;
   }
 
-  /** Stops an external directory's watch; answers whether it had one. */
+  /** Stops an external directory's watch; answers whether it had one of its own. */
   private unwatchExternal(directory: string): boolean {
     const watch = this.externals.get(directory);
     if (!watch) return false;
@@ -1189,7 +1225,7 @@ export class WorkspaceWatcher {
         this.inotify?.remove(watch.wd);
       }
     }
-    return true;
+    return watch.handle !== null || watch.wd !== null;
   }
 
   /** Linux: an event of an external directory's watch. */
@@ -1323,6 +1359,8 @@ export class WorkspaceWatcher {
     this.windows.clear();
     if (this.recursive) this.closeHandle(this.recursive);
     this.recursive = null;
+    if (this.holder) this.closeHandle(this.holder.handle);
+    this.holder = null;
     if (this.recheckTimer) clearTimeout(this.recheckTimer);
     this.recheckTimer = null;
     if (this.adoptTimer) clearTimeout(this.adoptTimer);
