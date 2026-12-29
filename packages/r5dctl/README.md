@@ -106,6 +106,9 @@ branch or another session than the agent's own. The command says where the owner
 once they approved it. An approval counts for that one request, once. Ctrl-C stops waiting, and the request stays for a
 day: run the same command again after the approval, within an hour. With `--json`, these notes go to stderr.
 
+An agent's command doesn't wait: it says where the owner decides and exits with 1. The agent's session hears of the
+decision by itself, and the agent runs the same command again.
+
 ### Where the credential is saved
 
 Credentials are saved, each as the sign-in for the server it was issued for, in `~/.config/otti/config.json`, or in the

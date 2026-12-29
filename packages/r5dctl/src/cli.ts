@@ -209,7 +209,7 @@ import { executeGitIdentityCommand, formatGitIdentity, GIT_IDENTITY_HELP_NOTES, 
 import { executeProjectInstructionsCommand, parseProjectInstructionsCommand, PROJECT_INSTRUCTIONS_HELP_ENTRIES, PROJECT_INSTRUCTIONS_HELP_NOTES, type ProjectInstructionsCommand } from "./project-instructions";
 import { executeQueueCommand, parseQueueCommand, parseQueueDuration, parseQueuePlacement, QUEUE_HELP_ENTRIES, QUEUE_HELP_NOTES, renderQueueJobAdded, type QueueCommand } from "./queue";
 import type { ApprovalReference, R5dctlQueuePlacement } from "@ricsam/r5d-api";
-import { waitForApproval } from "./approval";
+import { waitForApproval, waitsWithOwner } from "./approval";
 import { executeFolderCommand, FOLDER_HELP_ENTRIES, FOLDER_HELP_TEXT, parseFolderCommand, RECENT_SESSIONS_DEFAULT, RECENT_SESSIONS_MAX, type FolderCommand } from "./folder";
 import { executeSidebarCommand, parseSidebarCommand, SIDEBAR_HELP_ENTRIES, SIDEBAR_HELP_TEXT, type SidebarCommand } from "./sidebar";
 import { commandHelp } from "./help-text";
@@ -611,7 +611,7 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
     section: "auth",
     usage: "auth api-key create --name <name> [--access <list>] [--save]",
     description:
-      "Create an API key for automation or local scripts. It allows r5dctl (read and write) unless --access names what it allows instead (browser, remote, remote:secrets, r5dctl, otti:read, full; comma-separated or repeated). Creating one takes a sign-in with Full access, which an agent shell's credential has, and the approval of the account's owner: the command says where they give it and waits. --save saves it to the --config file in place of the credential saved there.",
+      "Create an API key for automation or local scripts. It allows r5dctl (read and write) unless --access names what it allows instead (browser, remote, remote:secrets, r5dctl, otti:read, full; comma-separated or repeated). Creating one takes a sign-in with Full access, which an agent shell's credential has, and the approval of the account's owner: the command says where they give it and waits, but in an agent's shell it ends there, and the agent hears of their decision and runs it again. --save saves it to the --config file in place of the credential saved there.",
   },
   { section: "auth", usage: "auth api-key list", description: "List API keys for the current account, with what each allows and the browsers, workers and remotes using it." },
   { section: "auth", usage: "auth api-key revoke <key-id>", description: "Revoke an API key." },
@@ -10876,8 +10876,10 @@ async function runCommand(argv: string[], diagnostic: CliInvocationDiagnostic, c
     connection = swap.connection;
   }
   context.connection = connection;
-  // What gives lasting access waits for the account's owner: the command waits with it, then goes on (approval.ts).
-  const clientOptions = { ...clientOptionsFor(connection), onApprovalRequired: (approval: ApprovalReference) => waitForApproval(client, approval) };
+  // What gives lasting access waits for the account's owner: the command waits with it, then goes on, unless an agent runs
+  // it (approval.ts).
+  const waits = waitsWithOwner(operationReaderOf(connection), !!process.stdin.isTTY || !!process.stderr.isTTY);
+  const clientOptions = { ...clientOptionsFor(connection), ...(waits ? { onApprovalRequired: (approval: ApprovalReference) => waitForApproval(client, approval) } : {}) };
   const client: R5dctlClient = new R5dctlClient(clientOptions);
   diagnostic.failure_phase = "command_parsing";
   const execution = resolveCommandExecution(options, rest);

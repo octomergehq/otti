@@ -1,13 +1,23 @@
 /**
  * A request that waits for the account's owner: what gives lasting access (a new key, a new computer, a new person) the
  * server lets a command do once the owner approved it in the app. The command says where, waits until they decide and
- * then goes on by itself. Its notes go to stderr, so `--json` output stays whole.
+ * then goes on by itself. Its notes go to stderr, so `--json` output stays whole. An agent's command doesn't wait
+ * (`waitsWithOwner`).
  */
 import { R5dctlApiError, type ApprovalReference, type R5dctlClient } from "@ricsam/r5d-api";
 
 const POLL_MS = 2_000;
 /** After this many failed checks in a row the command gives up waiting; the request itself keeps waiting. */
 const MAX_FAILURES = 30;
+
+/**
+ * Whether the command waits until the owner decides: at a terminal, and in a script that has a sign-in or an API key of its
+ * own. An agent's command ends with the server's words instead. The owner may decide in an hour, when the agent's shell
+ * call has long returned and its turn is over: nobody would read what the command says then, and until then it would hold
+ * one of the worker's command slots. The server tells the agent's session once they decided, and the agent runs the command
+ * again. A shell that a person opened in the app has a session's credential as well, and a terminal.
+ */
+export const waitsWithOwner = (reader: "person" | "agent", atTerminal: boolean): boolean => reader === "person" || atTerminal;
 
 const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
