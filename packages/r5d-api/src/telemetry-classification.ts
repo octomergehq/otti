@@ -21,9 +21,17 @@ export const TELEMETRY_ERROR_CODES = [
   "transport_outcome_unknown", "input_outcome_unknown", "manager_delivery_unknown", "reconciliation_unproven", "reconciliation_unavailable",
   "ENOENT", "ECONNRESET", "ECONNREFUSED", "ENOTFOUND", "ETIMEDOUT", "EAI_AGAIN", "EPIPE", "EACCES", "EPERM",
 ] as const;
+/** Faults of the browser tools that say their own reason, beside the categories an exception gets. Each is a kind of
+ * error of its own. A failed action whose code isn't here got an ordinary answer, such as an element that is gone. */
+export const TELEMETRY_BROWSER_FAULTS = [
+  "browser_admission_timeout", "browser_read_timeout",
+  "browser_upload_invalid", "browser_upload_missing", "browser_upload_id_expired", "browser_upload_id_reused", "browser_upload_already_attached",
+  "browser_upload_chunk_conflict", "browser_upload_incomplete", "browser_upload_staging_changed", "browser_upload_write_failed", "browser_upload_target_replaced",
+  "browser_session_start_failed", "browser_session_end_failed",
+] as const;
 export const TELEMETRY_CATEGORIES = [
   "validation", "cancellation", "api", "runtime", "runtime_exception", "execution_error", "operation_timeout", "database_timeout", "database_error", "network_error", "operation_aborted",
-  "browser_timeout", "browser_stale_ref", "browser_navigation_interrupted", "browser_disconnected", "browser_element_detached",
+  "browser_timeout", "browser_stale_ref", "browser_navigation_interrupted", "browser_disconnected", "browser_element_detached", ...TELEMETRY_BROWSER_FAULTS,
   "recovery_pending", "recovery_unresolved", ...TELEMETRY_ERROR_CODES,
 ] as const;
 export function telemetryToken(value: unknown, allowed: readonly string[], fallback: string): string {
