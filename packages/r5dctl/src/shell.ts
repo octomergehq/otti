@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:os";
 import { StringDecoder } from "node:string_decoder";
+import { setTimeout as sleep } from "node:timers/promises";
 import type { Readable, Writable } from "node:stream";
 import { formatTerminalExit, terminalExitStatus as exitStatus, terminalSignal } from "@ricsam/r5d-api/terminal-exit";
 import type { ShellName } from "@ricsam/r5d-api/client-identity";
@@ -65,8 +66,18 @@ const WORKER_AWAY = new Set([
   "personal_worker_authority_rotating",
   "maintenance_paused",
 ]);
+/** Those that say it isn't connected at all. */
+const WORKER_DISCONNECTED = new Set(["selected_worker_unavailable", "personal_resource_disconnected"]);
 /** How long such an outage, or the network, may last before r5dctl gives up. */
 const OUTAGE_WINDOW_MS = 3 * 60_000;
+/** A terminal's person is told once the worker hasn't answered for this many
+ * seconds: its update only pauses a shell for a few. */
+const AWAY_NOTICE_SECONDS = 10;
+/** Longer than the server holds a request that waits for a worker's answer. An
+ * attempt nobody answers ends then, as a lost network leaves one. */
+const ATTEMPT_MS = 35_000;
+/** How long leaving a shell whose worker is away tries to close it. */
+const LEAVE_WINDOW_MS = 2_000;
 /** A stopping r5dctl tries this long to close its shell; one it could not
  * close is hung up anyway, 10 minutes after r5dctl left. */
 const CLOSE_WINDOW_MS = 10_000;
@@ -132,15 +143,25 @@ export async function runR5dctlShell(options: RunR5dctlShellOptions): Promise<nu
   };
   const performFetch = options.fetch ?? fetch;
   let stoppedBy: StopSignal | undefined;
+  /** The shell is over for r5dctl: what `interruptible` requests still wait
+   * for is given up, so that nothing keeps the process alive. */
+  const over = new AbortController();
+  /** The seconds since the worker last answered, counted while this machine is
+   * awake, the code of the last refusal since, and whether the person at the
+   * terminal was told. */
+  let quietSeconds = 0,
+    awayCode: string | undefined,
+    awayTold = false;
   /** One terminal request. A network failure, a server error or an answer
    * that the worker is away is repeated with the same body, whose identity
    * the server and the keeper deduplicate, for at most `windowMs`.
    * `interruptible` requests give up as soon as r5dctl is stopping. */
-  async function request<T>(body?: unknown, query?: Record<string, string>, retry: { windowMs?: number; interruptible?: boolean } = {}): Promise<T> {
+  async function request<T>(body?: unknown, query?: Record<string, string>, retry: { windowMs?: number; attemptMs?: number; interruptible?: boolean } = {}): Promise<T> {
     const serialized = body === undefined ? undefined : JSON.stringify(body);
     const deadline = Date.now() + (retry.windowMs ?? OUTAGE_WINDOW_MS);
+    const attemptMs = retry.attemptMs ?? (retry.interruptible ? ATTEMPT_MS : undefined);
     for (let attempt = 0; ; attempt++) {
-      let problem: unknown, response: Response | undefined;
+      let problem: unknown, response: Response | undefined, answer = "";
       try {
         response = await performFetch(endpoint(query), {
           method: body === undefined ? "GET" : "POST",
@@ -152,23 +173,33 @@ export async function runR5dctlShell(options: RunR5dctlShellOptions): Promise<nu
             ...(options.sessionId ? { "x-r5d-session-id": options.sessionId } : {}),
           },
           body: serialized,
+          ...(attemptMs ? { signal: AbortSignal.any([AbortSignal.timeout(attemptMs), ...(retry.interruptible ? [over.signal] : [])]) } : {}),
         });
+        answer = await response.text();
       } catch (error) {
         problem = error;
+        response = undefined;
       }
-      if (response && response.status >= 500) {
-        await response.body?.cancel();
-        problem = new TerminalRequestError(undefined, `Terminal request failed (${response.status})`);
-      } else if (response) {
-        const result = await response.json();
-        if (response.ok) return result as T;
+      if (response && response.status >= 500) problem = new TerminalRequestError(undefined, `Terminal request failed (${response.status})`);
+      else if (response) {
+        const result = JSON.parse(answer);
+        if (response.ok) {
+          quietSeconds = 0;
+          awayCode = undefined;
+          if (awayTold) {
+            awayTold = false;
+            redraw();
+          }
+          return result as T;
+        }
         const code = typeof result?.error === "string" ? result.error : undefined;
         problem = new TerminalRequestError(code, typeof result?.message === "string" ? result.message : code ?? `Terminal request failed (${response.status})`);
         if (!WORKER_AWAY.has(code ?? "")) throw problem;
+        awayCode = code;
       }
-      if (retry.interruptible && stoppedBy) throw new Interrupted();
+      if (retry.interruptible && (stoppedBy || over.signal.aborted)) throw new Interrupted();
       if (Date.now() >= deadline) throw problem;
-      await new Promise((resolve) => setTimeout(resolve, Math.min(2_000, 100 * (attempt + 1))));
+      await sleep(Math.min(2_000, 100 * (attempt + 1)), undefined, retry.interruptible ? { signal: over.signal } : undefined).catch(() => {});
     }
   }
   let ptyId: string | undefined,
@@ -181,7 +212,7 @@ export async function runR5dctlShell(options: RunR5dctlShellOptions): Promise<nu
   const send = (command: Record<string, unknown>, retry: { windowMs?: number; interruptible?: boolean } = { interruptible: true }) => {
     const body = { ...command, id: randomUUID(), ptyId };
     pending = pending
-      .then(() => (exited && command.method === "input" ? undefined : request(body, undefined, retry)))
+      .then(() => ((exited && command.method === "input") || (retry.interruptible && over.signal.aborted) ? undefined : request(body, undefined, retry)))
       .catch((error) => {
         // Input still waiting out an outage gives way to a stop's close.
         if (error instanceof Interrupted) return;
@@ -216,9 +247,33 @@ export async function runR5dctlShell(options: RunR5dctlShellOptions): Promise<nu
     if (!chunks.length) chunks.push("");
     chunks.forEach((chunk, index) => send({ method: "input", data: chunk, ...(eof && index === chunks.length - 1 ? { eof: true } : {}) }));
   };
+  let workerLabel: string | undefined;
+  const tellAway = () => {
+    if (++quietSeconds < AWAY_NOTICE_SECONDS || awayTold) return;
+    awayTold = true;
+    // Without a refusal that says so, it may as well be the network here, or the server that restarts.
+    const what = WORKER_DISCONNECTED.has(awayCode ?? "") ? `${workerLabel ?? "The worker"} is disconnected. Waiting for it` : `No answer from ${workerLabel ?? "the worker"}. Waiting for one`;
+    stderr.write(`\r\n${what} (Ctrl+C to leave).\r\n`);
+  };
+  /** That line went over the shell's own screen. Once the worker answers
+   * again, a change of the size has a shell show its prompt and a program that
+   * fills the screen draw it again. */
+  const redraw = () => {
+    const cols = terminalSize(stdout.columns, 80), rows = terminalSize(stdout.rows, 24);
+    for (const size of [rows > 1 ? rows - 1 : rows + 1, rows]) send({ method: "resize", cols, rows: size });
+  };
+  /** Ctrl-C while the worker is away can't reach the shell: it leaves it. The
+   * worker hangs a shell up by itself 10 minutes after r5dctl is gone. */
+  const leave = () => {
+    if (stoppedBy) return;
+    stoppedBy = "SIGINT";
+    over.abort();
+    pending = request({ method: "close", id: randomUUID(), ptyId }, undefined, { windowMs: 0, attemptMs: LEAVE_WINDOW_MS }).catch(() => {});
+  };
   const input = (chunk: string | Buffer) => {
     if (chunk.length) inputSeen = true;
     const data = typeof chunk === "string" ? chunk : decoder.write(chunk);
+    if (awayTold && data.includes("\u0003")) return leave();
     // Keystrokes travel with NUL apart; piped input stays whole, since a
     // refusal of any of it ends r5dctl anyway.
     if (stdin.isTTY) for (const part of nulApart(data)) forward(part, false);
@@ -243,7 +298,8 @@ export async function runR5dctlShell(options: RunR5dctlShellOptions): Promise<nu
   const hangup = () => stop("SIGHUP");
   const stopInterrupted = () => stop("SIGINT");
   const outputLost = (error: NodeJS.ErrnoException) => stop(error.code === "EPIPE" ? "SIGPIPE" : "SIGHUP");
-  let pty = askPty;
+  let pty = askPty,
+    watch: ReturnType<typeof setInterval> | undefined;
   try {
     // Input that is no terminal is read from the start: a command without a
     // PTY whose input has already ended then starts with its stdin closed,
@@ -275,6 +331,7 @@ export async function runR5dctlShell(options: RunR5dctlShellOptions): Promise<nu
     });
     if (!opened.ptyId) throw new Error("Terminal did not acknowledge its durable run identity");
     ptyId = opened.ptyId;
+    workerLabel = opened.workerLabel || workerLabel;
     // What the worker opened: one that predates commands without a PTY opens
     // a PTY with its input open however it was asked.
     pty = opened.pty !== false;
@@ -300,6 +357,7 @@ export async function runR5dctlShell(options: RunR5dctlShellOptions): Promise<nu
     // signal to r5dctl, which a PTY gets as Ctrl-C and a command without one
     // as a stop.
     if (!raw) signals.on("SIGINT", pty ? interrupt : stopInterrupted);
+    if (raw) watch = setInterval(tellAway, 1_000);
     let cursor = 0,
       stderrCursor = 0;
     while (!stoppedBy) {
@@ -339,6 +397,8 @@ export async function runR5dctlShell(options: RunR5dctlShellOptions): Promise<nu
     if (failure) throw failure;
     return 128 + constants.signals[stoppedBy!];
   } finally {
+    clearInterval(watch);
+    over.abort();
     stdin.off("data", input);
     stdin.off("end", inputEnd);
     // A flowing stdin keeps the process alive after the shell ended.

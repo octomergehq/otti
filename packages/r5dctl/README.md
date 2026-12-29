@@ -1394,7 +1394,9 @@ lacks falls back within its family (zsh to bash to sh, pwsh to powershell), and 
   already ended as it starts (`</dev/null`, an agent's closed stdin), the command starts with its stdin closed.
 - When the worker ended the shell (a stop, a limit, a hangup) it prints why on stderr and never exits 0. SIGTERM or
   SIGHUP stops `otti shell` and the remote shell with it. It rides out a worker update or a server deployment by
-  repeating its requests for up to three minutes, and a shell whose `otti shell` is gone is hung up 10 minutes later.
+  repeating its requests for up to three minutes, then it says why and exits 1. In a terminal it says after 10 seconds
+  without an answer that it waits, and Ctrl-C then leaves it (exit 130). A shell whose `otti shell` is gone is hung up 10
+  minutes later.
 
 ```bash
 otti -p my-project -b main shell --worker WORKER_LABEL
