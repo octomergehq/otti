@@ -197,8 +197,16 @@ function labelWaitDelay(retryAfterMs: number | undefined, waitedMs: number): num
   // An older server says nothing: try again within the maximum.
   return Math.min(LABEL_WAIT_MAX_MS, Math.max(LABEL_WAIT_MIN_MS, (retryAfterMs ?? LABEL_WAIT_MAX_MS) + 250));
 }
-/** How long a stopping worker waits for the server to take its stop report. */
+/** How long a stop waits for one answer of the server before it goes on without
+ * the server (`serverSilent`). What stops the worker gives it a limited time,
+ * such as 20 s, then ends it by force: the commands it runs would go on, and
+ * the server would not hear of the stop. A command that outlives its stop
+ * signal needs up to PROCESS_STOP_GRACE_MS (10 s) of that time. */
+const STOP_ANSWER_MS = 5000;
+/** How long a stopping worker waits for the server to take its stop report,
+ * and how long once the server didn't answer the stop. */
 const STOP_REPORT_TIMEOUT_MS = 5000;
+const STOP_REPORT_SILENT_TIMEOUT_MS = 2000;
 /** On Windows a console that closes (its window's X, a sign-out) ends every
  * process attached to it about 5 s later (measured 5.06 s), while the keeper
  * gives a command that outlives Ctrl+Break PROCESS_STOP_GRACE_MS (10 s). A
@@ -741,7 +749,7 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     const files = await deleteWorkerData(root);
     const report: WorkerRemovalReport = { removalId: marker.removalId, files: files.files, directory: root, leftover: files.leftover, ...(files.files === "partial" ? { detail: files.detail } : {}) };
     try {
-      await request(`/api/personal/resources/worker/${encodeURIComponent(marker.resourceId)}/stopped`, { instanceId: marker.instanceId, bootId: randomUUID(), removal: report }, STOP_REPORT_TIMEOUT_MS);
+      await send(`/api/personal/resources/worker/${encodeURIComponent(marker.resourceId)}/stopped`, { instanceId: marker.instanceId, bootId: randomUUID(), removal: report }, AbortSignal.timeout(STOP_REPORT_TIMEOUT_MS));
       log("removal: reported to the server");
     } catch (error) {
       // Signed out or forgotten already, or no answer: the server finished, or finishes, the removal without it.
@@ -787,9 +795,42 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     createPrivateJson(identityFile, identity, { durable: true });
   }
   const endpoint = `/api/personal/resources/worker/${encodeURIComponent(identity.resourceId)}`;
+  /** The requests on their way that a stop waits for. */
+  const awaited = new Set<AbortController>();
+  /** A stop found that the server doesn't answer: one request of the stop, or
+   * one on its way when it began, got no answer for STOP_ANSWER_MS. The stop
+   * then goes on without the server: every request on its way ends and any
+   * further one fails at once, both as when their time runs out. What they
+   * were for waits for the next start, as after a connection that broke: an
+   * acknowledgement in the ledger, a publication in the sync engine's state. */
+  let serverSilent = false;
+  const unansweredStop = () => new DOMException("The server did not answer while the worker stopped", "TimeoutError");
+  const limitAnswer = (answer: AbortController) => {
+    setTimeout(() => {
+      if (serverSilent || !awaited.has(answer)) return;
+      serverSilent = true;
+      process.stderr.write(`${WORKER_LOG} stopping without the server, which didn't answer for ${duration(STOP_ANSWER_MS)}: what it didn't take yet is sent again at the next start\n`);
+      for (const each of awaited) each.abort(unansweredStop());
+    }, STOP_ANSWER_MS).unref?.();
+  };
+  halt.signal.addEventListener("abort", () => awaited.forEach(limitAnswer), { once: true });
   /** `signal` (the stop) may cancel the request: it then throws
-   * `PersonalWorkerStopped`, whatever the server had answered. */
+   * `PersonalWorkerStopped`, whatever the server had answered. A stop waits
+   * for any other request only while the server answers (`serverSilent`). */
   async function request<T extends PersonalResponseBody = PersonalResponseBody>(pathname: string, body: unknown, timeoutMs = 30000, signal?: AbortSignal): Promise<T> {
+    if (serverSilent) throw transportFailure(unansweredStop());
+    const answer = new AbortController();
+    awaited.add(answer);
+    if (halted()) limitAnswer(answer);
+    try {
+      return await send<T>(pathname, body, AbortSignal.any([answer.signal, AbortSignal.timeout(timeoutMs)]), signal);
+    } finally {
+      awaited.delete(answer);
+    }
+  }
+  /** One request, answered before `limit` ends it. The reports of a stop go
+   * out this way: they are sent whether the server answered the stop or not. */
+  async function send<T extends PersonalResponseBody = PersonalResponseBody>(pathname: string, body: unknown, limit: AbortSignal, signal?: AbortSignal): Promise<T> {
     let response: Response;
     try {
       response = await fetch(options.baseUrl + pathname, {
@@ -797,7 +838,7 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
         headers: { authorization: `Bearer ${options.credential}`, "content-type": "application/json" },
         redirect: "error",
         body: JSON.stringify(body),
-        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
+        signal: signal ? AbortSignal.any([signal, limit]) : limit,
       });
     } catch (error) {
       if (signal?.aborted) throw new PersonalWorkerStopped();
@@ -807,6 +848,8 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
       return await readPersonalResponse<T>(response);
     } catch (error) {
       if (signal?.aborted) throw new PersonalWorkerStopped();
+      // It began to answer and didn't finish in time.
+      if (limit.aborted) throw transportFailure(limit.reason);
       throw error;
     }
   }
@@ -1028,9 +1071,9 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
    * without it the lease ends 45 s after the last check-in, as after a crash.
    * It names the boot id the server holds for this process, not that of
    * a rotation still pending. */
-  async function reportStop(timeoutMs = STOP_REPORT_TIMEOUT_MS) {
+  async function reportStop(timeoutMs = serverSilent ? STOP_REPORT_SILENT_TIMEOUT_MS : STOP_REPORT_TIMEOUT_MS) {
     try {
-      await request(`${endpoint}/stopped`, { instanceId: identity.instanceId, bootId: registeredBootId }, timeoutMs);
+      await send(`${endpoint}/stopped`, { instanceId: identity.instanceId, bootId: registeredBootId }, AbortSignal.timeout(timeoutMs));
       process.stderr.write(`${WORKER_LOG} stopped: the label ${options.label} is free for a worker that replaces this one\n`);
     } catch (error) {
       // Nothing of this process to give up: it never registered, a newer
@@ -1630,7 +1673,7 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
   async function reportRemovalStop(report: WorkerRemovalReport, shutdown: boolean) {
     for (let attempt = 1; ; attempt++) {
       try {
-        await request(`${endpoint}/stopped`, { instanceId: identity.instanceId, bootId: registeredBootId, removal: report }, STOP_REPORT_TIMEOUT_MS);
+        await send(`${endpoint}/stopped`, { instanceId: identity.instanceId, bootId: registeredBootId, removal: report }, AbortSignal.timeout(STOP_REPORT_TIMEOUT_MS));
         // The server changes its sign-in as its owner chose, which this worker isn't told: it may keep it.
         log(shutdown ? "shutdown: reported to the server" : "removal: reported to the server, which takes this worker off your lists");
         return;
@@ -2134,6 +2177,9 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
         try {
           await terminalStream.close();
           await forwardStream?.close();
+          // The commands and terminals end first, whatever the stop still
+          // waits for. A remote's end with its keeper.
+          if (orderly && activeRuntime.remote === null) void activeRuntime.endRuns().catch((error: unknown) => log(`stopping: ${safeError(error)}`));
           await loop;
           await stateCollection;
           // A handover never waits on a read that the successor can answer:
@@ -2174,7 +2220,7 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
       if (orderly && removing) return finishRemoval(removing, failure);
       if (failure) throw failure.error;
       // Last, once nothing of this process runs any more (or its console closed).
-      if (orderly) await reportStop(closedAt === null ? STOP_REPORT_TIMEOUT_MS : Math.max(500, closedAt + CONSOLE_CLOSE_REPORT_BY_MS - Date.now()));
+      if (orderly) await reportStop(closedAt === null ? undefined : Math.max(500, closedAt + CONSOLE_CLOSE_REPORT_BY_MS - Date.now()));
       return null;
     },
   };

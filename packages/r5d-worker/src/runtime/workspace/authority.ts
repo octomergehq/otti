@@ -4540,7 +4540,7 @@ export class WorkspaceAuthority {
     return task;
   }
   /** An orderly stop. Live runs are cancelled and waited for
-   * (`drainLiveRuns`); then the lock is released as at a handover:
+   * (`endLiveRuns`); then the lock is released as at a handover:
    * whatever is not settled (a run whose outcome stayed unknown, a blocked
    * checkout) stays recorded and carries over to the next start, which reads
    * it again. A stop that kept the lock for it would keep it at every later
@@ -4550,7 +4550,7 @@ export class WorkspaceAuthority {
     await Promise.allSettled([...this.actions, ...this.uses]);
     await Promise.allSettled([...this.queues.values()]);
     for (const b of this.benches.values()) await this.refresh(b);
-    await this.drainLiveRuns();
+    await this.endLiveRuns();
     const left = this.carriedOver();
     if (left.runs || left.blocked.length)
       this.options.log?.(
@@ -4561,36 +4561,50 @@ export class WorkspaceAuthority {
     this.closed = true;
     this.store.close();
   }
-  /** A stop ends what the keeper tracks. Live runs (an open shell, an agent
-   * command) are cancelled through the executor and waited for, the way a
-   * supervisor drain would, so that an orderly stop leaves cancelled receipts
-   * behind. Each run gets its full shutdown grace period before it is
-   * killed. Outcomes that stay unknown after the drain carry over to the
-   * next start. */
+  private endingRuns: Promise<void> | null = null;
+  /** Ends what the keeper tracks because this worker stops. Live runs (an open
+   * shell, an agent command) are cancelled through the executor and waited
+   * for, the way a supervisor drain would, so that an orderly stop leaves
+   * cancelled receipts behind. Each run gets its full shutdown grace period
+   * before it is killed. Outcomes that stay unknown after the drain carry over
+   * to the next start. A stop begins with it, so that nothing else it waits
+   * for, such as the server's answer, keeps the runs going, and `close` does
+   * it again for those that started since. */
+  endLiveRuns(): Promise<void> {
+    const before = this.endingRuns;
+    return (this.endingRuns = (async () => {
+      await before?.catch(() => undefined);
+      await this.drainLiveRuns();
+    })());
+  }
   private async drainLiveRuns() {
     const live = (b: Bench) => this.store.unsettledRuns(b.config.id).filter(([, run]) => run.state !== "unknown");
-    const ending = [...this.benches.values()].flatMap((b) => live(b).map(([, run]) => run.sessionId ?? b.config.sessionId));
-    if (!ending.length) return;
-    // Whose processes this stop ends, for the log: the server tells
-    // their agents once this worker reports them ended again.
-    const conversations = new Set(ending).size;
-    this.options.log?.(
-      `stopping: ending ${ending.length} running process${ending.length === 1 ? "" : "es"} (agents' commands and terminals of ${conversations} conversation${conversations === 1 ? "" : "s"}), as worker_stopped`,
-    );
-    for (const b of this.benches.values()) {
-      for (const [operationId, run] of live(b)) {
+    const told = new Set<string>();
+    let deadline = 0;
+    for (;;) {
+      const ending = [...this.benches.values()].flatMap((b) =>
+        live(b).filter(([operationId]) => !told.has(operationId)).map(([operationId, run]) => ({ b, operationId, sessionId: run.sessionId ?? b.config.sessionId })),
+      );
+      if (ending.length) {
+        // Whose processes this stop ends, for the log: the server tells
+        // their agents once this worker reports them ended again.
+        const conversations = new Set(ending.map(({ sessionId }) => sessionId)).size;
+        this.options.log?.(
+          `stopping: ending ${ending.length} running process${ending.length === 1 ? "" : "es"} (agents' commands and terminals of ${conversations} conversation${conversations === 1 ? "" : "s"}), as worker_stopped`,
+        );
+        // The grace period, SIGKILL and the final receipt, with room to spare.
+        deadline = Date.now() + PROCESS_STOP_GRACE_MS + 10_000;
+      }
+      for (const { b, operationId, sessionId } of ending) {
+        told.add(operationId);
         try {
-          const identity = { userId: b.config.userId, sessionId: run.sessionId ?? b.config.sessionId };
+          const identity = { userId: b.config.userId, sessionId };
           const route = await this.route(b, identity);
           await route.client.cancel({ ...identity, operationId, fence: route.workerFence }, `drain-${this.lockId.slice(0, 8)}-${sha256(operationId).slice(0, 16)}`, "worker_stopped");
         } catch {
           // The executor may already be gone; the refresh below records what it can prove.
         }
       }
-    }
-    // The grace period, SIGKILL and the final receipt, with room to spare.
-    const deadline = Date.now() + PROCESS_STOP_GRACE_MS + 10_000;
-    for (;;) {
       let running = false;
       for (const b of this.benches.values()) {
         // A run its keeper says ended is waited for no longer, whether or not

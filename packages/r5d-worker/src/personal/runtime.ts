@@ -1788,6 +1788,11 @@ export async function openPersonalWorkerRuntime(options: {
         workspaceSync?.halt();
         return true;
       },
+      /** The first step of a stop: the commands and terminals end, while the
+       * stop goes on. `close` waits for them, and ends those that started since. */
+      endRuns(): Promise<void> {
+        return authority.endLiveRuns();
+      },
       /** `handover: true` cancels nothing: TCP streams close (they become
        * unknown and their peers reconnect), the workspace lock is released
        * with every run, blocked and unknown state carried over, and the keeper
