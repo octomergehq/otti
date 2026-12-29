@@ -4818,8 +4818,8 @@ export class WorkspaceSync {
    * repository in SHA-1, `format`), or for a file it has from its own Git
    * (over the file limit) its record of the index blob it wrote
    * or found there, while the file is as the record saw it (the
-   * repository's own hash). Null otherwise. The Git page's commit check
-   * builds the checkout's tree from these.
+   * repository's own hash). Null otherwise. An inspection of the checkout
+   * (its status or diff) builds its tree from these.
    */
   knownBlob(file: string, st: BigIntStats, format: "sha1" | "sha256"): string | null {
     if (this.lookFirst) return null;

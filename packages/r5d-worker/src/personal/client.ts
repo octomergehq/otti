@@ -48,7 +48,7 @@ import { parseShellOption, resolveWorkerShell, shellFallbackNotice, WindowsShell
 import { startWorkerToolsCheck } from "./tools";
 import { bunStartupRefusal, runningBun } from "./bun-version";
 import { prepareHostLoad, sampleHostLoad } from "./host-load";
-import { CLIENT_CUTOVER_CAPABILITY, CLIENT_REGISTRY_CAPABILITY, clientPackageRegistry, GIT_BRANCH_NAMES_CAPABILITY, GIT_REMOTES_CAPABILITY, HTTPS_REMOTES_CAPABILITY, PROJECT_RENAMES_CAPABILITY, PROJECT_SLUGS_CAPABILITY, SSH_HOST_ALIASES_CAPABILITY, type ClientUpdater } from "@ricsam/r5d-api/client-update";
+import { CLIENT_CUTOVER_CAPABILITY, CLIENT_REGISTRY_CAPABILITY, clientPackageRegistry, GIT_BRANCH_NAMES_CAPABILITY, GIT_REMOTES_CAPABILITY, PROJECT_RENAMES_CAPABILITY, PROJECT_SLUGS_CAPABILITY, type ClientUpdater } from "@ricsam/r5d-api/client-update";
 import { createPrivateJson } from "@ricsam/r5d-api/private-access";
 import { credentialSwapNotice, swapEarlierFormatCredential } from "@ricsam/r5d-api/client-login";
 import { ClientConnectionError, ClientCredentialError, PERSONAL_LABEL_HELD, PERSONAL_RESOURCE_ALREADY_LIVE, clientConfigUsesNewName, clientConfigValues, defaultClientConfigPath, missingClientCredentialMessage, refusedClientCredentialMessage, resolveClientConnection, type ClientCredential } from "@ricsam/r5d-api/client-connection";
@@ -929,7 +929,7 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     // and streams them to the web app.
     [COMPUTER_USE_CAPABILITY]: true,
     [COMPUTER_TAKEOVER_CAPABILITY]: true,
-  } as Record<string, boolean> : { [ARTIFACT_TRANSFER_FAST_CHUNKS_CAPABILITY]: true, [ARTIFACT_TRANSFER_LARGE_CHUNKS_CAPABILITY]: true, transientReads: true, workerState: true, updateClis: true, durableWorkspace: true, fileWalk: true, fileSearch: true, agentFileReads: true, gitReceipts: true, publishReceipts: true, workerDrain: true, [CLIENT_CUTOVER_CAPABILITY]: true, [CLIENT_REGISTRY_CAPABILITY]: true, [TERMINAL_STREAM_CAPABILITY]: true, artifactTransfers: true, ownedArtifacts: true, artifactSource: true, artifactSync: true, artifactZstd: ARTIFACT_ZSTD_SUPPORTED,
+  } as Record<string, boolean> : { [ARTIFACT_TRANSFER_FAST_CHUNKS_CAPABILITY]: true, [ARTIFACT_TRANSFER_LARGE_CHUNKS_CAPABILITY]: true, transientReads: true, workerState: true, updateClis: true, durableWorkspace: true, fileWalk: true, fileSearch: true, agentFileReads: true, publishReceipts: true, workerDrain: true, [CLIENT_CUTOVER_CAPABILITY]: true, [CLIENT_REGISTRY_CAPABILITY]: true, [TERMINAL_STREAM_CAPABILITY]: true, artifactTransfers: true, ownedArtifacts: true, artifactSource: true, artifactSync: true, artifactZstd: ARTIFACT_ZSTD_SUPPORTED,
     // Applies the command slots its owner chooses and reports its load.
     [WORKER_COMMAND_SLOTS_CAPABILITY]: true,
     // Reports whether it takes work: its keeper renews the executor authority.
@@ -954,12 +954,8 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     [PROJECT_RENAMES_CAPABILITY]: true,
     // Branches by any name the server accepts.
     [GIT_BRANCH_NAMES_CAPABILITY]: true,
-    // Projects without a remote and SSH remotes: checkout configuration and SSH Pull and Push.
+    // Projects without a remote and SSH remotes: their checkouts' configuration.
     [GIT_REMOTES_CAPABILITY]: true,
-    // Pull and Push of HTTPS remotes with the project's username and access token.
-    [HTTPS_REMOTES_CAPABILITY]: true,
-    // Pull and Push of an SSH remote at the address of its host's alias.
-    [SSH_HOST_ALIASES_CAPABILITY]: true,
     // `reconcileAction`: an `action_unknown` block settled from its run's receipts.
     controlActionReconciliation: true,
     // `inspect raw` reads a byte range of a file of any size: the chat's previews and downloads.

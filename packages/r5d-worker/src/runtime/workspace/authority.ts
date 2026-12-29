@@ -1,5 +1,4 @@
 import { z } from "zod";
-import { inspectPullCheckout, checkPullAncestry, integratePull } from "./pull";
 import { storageCompatibilityErrors, STORAGE_GIT_PROTOCOL_CAPABILITY } from "./storage-requirements";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -11,7 +10,7 @@ import { canonicalJson, OperationEnvelope, operationPayloadHash, RuntimeId } fro
 import { HISTORY_DIVERGED_AFTER_RESTORE_CODE, HISTORY_RESTORE_UNKNOWN_CODE, RESET_UNFINISHED_CODE, UNHELD_NAMES_CODE } from "@ricsam/r5d-api/worker-state";
 import { RUN_UNREADABLE_CODE } from "@ricsam/r5d-api/worker-execution";
 import { foldedPathRelation } from "@ricsam/r5d-api/branch-names";
-import { STORAGE_LIMITS, GitOid, BranchName, safeTreePath, StorageId } from "./storage-wire";
+import { STORAGE_LIMITS, GitOid, safeTreePath, StorageId } from "./storage-wire";
 import { DISCARD_UNSUPPORTED_MESSAGE, ExecutorError, isDefiniteStartRejection, NUL_INPUT_UNSUPPORTED_MESSAGE, PROCESS_STOP_GRACE_MS, recordedEnd, RELEASE_UNSUPPORTED_MESSAGE, ShellPayload, type DiscardResult, type PollResult, type ReleaseResult, type RunAnswer, type RunIdentity, type RunReceipt, type StopReason, type StreamFrame } from "../protocol";
 import type { ExecutorSubscription } from "../client";
 import type { SqliteCompaction, SqliteCompactionLimits } from "../sqlite-compaction";
@@ -31,7 +30,7 @@ import { WorkspaceStateStore, WORKSPACE_STATE_DATABASE, type EndedRunPosition, t
 import { resolveWorkbenchRecord } from "./state-conversion";
 import { lockBusyMessage, workspaceLockOwner, WORKSPACE_LOCK } from "./lock";
 import { SessionArtifactStore, SessionArtifactChunk, RESERVED_ARTIFACT_ENV, sessionArtifactMetrics } from "./artifacts";
-import { FILE_IN_USE_CODE, fileWriteOutcome, WorkspaceFileWrite, WorkspaceFileWriteLookup, writeFileOnce } from "./file-write";
+import { fileWriteOutcome, WorkspaceFileWrite, WorkspaceFileWriteLookup, writeFileOnce } from "./file-write";
 import { CheckoutGate } from "./checkout-gate";
 import { readRegularRange, WorkerFileRange } from "./file-range";
 import { isPortablePath, PORTABLE_ROOT, portablePath, refuseRetiredPortableRoot } from "./portable-paths";
@@ -64,17 +63,13 @@ import {
   publicationExclusions,
   repackAfterUnbundle,
 } from "./git-history";
-import { GitIdentity, gitIdentityEnvironment, appendGitCoAuthor } from "./git-identity";
-import { refuseGitLfsCommit } from "./git-lfs";
-import { classifyPushOutcome } from "./push-outcome";
-import { CHECKOUT_SSH_COMMAND, hostKeyChanged, isSshRemoteUrl, validateSshTransport, withSshTransport, type SshTransport } from "./ssh-remote";
-import { httpsTransportEnvironment, tlsFailed, validateHttpsTransport, type HttpsTransport } from "./https-remote";
+import { GitIdentity } from "./git-identity";
+import { CHECKOUT_SSH_COMMAND, isSshRemoteUrl } from "./ssh-remote";
 import {
   durableJson,
   ensureAuthorityGitRepositoryLayout,
   git,
   gitResult,
-  gitTransportResult,
   inBatches,
   materializeTree,
   noSymlinkAncestors,
@@ -83,7 +78,6 @@ import {
   reachedPlainly,
   readHostRegular,
   readRegular,
-  regularBlobId,
   removeTree,
   selectedTree,
   sha256,
@@ -153,15 +147,6 @@ export type EndedRunInfo = {
  * says the repository is a shallow, blobless partial clone fetched over Git's
  * protocol rather than through whole-project bundles. */
 type History = { storage: WorkspaceStorageClient; scoped: boolean; gitProtocol: boolean };
-/** A Pull's or Push's remote and its one credential: the user's GitHub token,
- * an SSH remote's r5d key and pinned host keys, or an HTTPS remote's
- * username and access token (null: a public repository, no credential).
- * Carried only in the action, never in a receipt or fingerprint. */
-type RemoteTransport = { url: string; branch: string; token?: string; ssh?: SshTransport; https?: HttpsTransport };
-/** An SSH transfer ends on its own after 60 seconds without an answer (ServerAlive). */
-const SSH_TRANSFER_TIMEOUT_MS = 5 * 60_000;
-/** An HTTPS transfer's deadline, as an SSH transfer's. */
-const HTTPS_TRANSFER_TIMEOUT_MS = 5 * 60_000;
 /** Attempts at preparing a checkout while its history download keeps
  * changing (`mirror_advanced`, refused before anything changed). */
 const HYDRATION_ATTEMPTS = 3;
@@ -414,8 +399,6 @@ function installationInterrupted(config: unknown, state: WorkspaceState) {
   return !state.initialized && state.blocked?.code === HYDRATION_INCOMPLETE_CODE && !!config && typeof config === "object" &&
     linkedCheckoutConfig(config as { slug?: string; namespace?: string; projectName?: string });
 }
-/** Git on a checkout and one of its index files. */
-type RunGit = (args: string[], input?: string) => Promise<Buffer>;
 /** A read of the checkout's remotes as the user's own Git sees them, with
  * the user's global and system configuration (where `url.<base>.insteadOf`
  * rewrites usually live; also where `GIT_CONFIG_GLOBAL` or
@@ -511,8 +494,6 @@ export interface WorkspaceAuthorityOptions {
   /** Trusted author and committer of a project's commits (`repositoryId`): its
    * own, else the account's. GitHub origin and synchronization identities are separate. */
   resolveGitIdentity?: (userId: string, repositoryId: string) => Promise<GitIdentity>;
-  /** Optional attribution of a project's commits, applied only to an explicit new commit. */
-  resolveGitCoAuthor?: (userId: string, repositoryId: string) => Promise<GitIdentity | null>;
   /** Storage for the account's project history in the `history` scope,
    * for the checkout `workbenchId` names; null while the server does
    * not offer that scope. */
@@ -710,9 +691,6 @@ export class WorkspaceAuthority {
     if (b.config.remoteUrl) return b.config.remoteUrl;
     if (b.config.namespace && b.config.projectName) return `https://github.com/${b.config.namespace}/${b.config.projectName}.git`;
     return null;
-  }
-  private canonicalRef(b: Bench) {
-    return `refs/r5d/canonical/${b.config.branch}`;
   }
   /** A host path as an agent's file tool names it: `$OTTI_ROOT/…`, `~/…` or
    * absolute. One starting with `$R5D_ROOT` is refused (`portable-paths.ts`). */
@@ -1860,15 +1838,13 @@ export class WorkspaceAuthority {
    * and must never be exposed as the checkout's origin.
    *
    * The branch tracks `origin/<branch>` so a plain `git push` targets it
-   * (`configurePushPolicy`), but
-   * that remote-tracking ref only ever holds a head seen on the remote: what
-   * a Pull fetched or a push wrote (`recordOriginHead`). The branch's
-   * recorded base is not one; a branch
-   * created here has never been pushed. Without an observation the checkout
-   * gets no ref, so `git status` reports the upstream as gone and
-   * `git branch -a` lists no `origin/<branch>` until a fetch, Pull or push
-   * finds the branch on the remote. A ref an earlier fetch left in this shared
-   * repository is kept. A project without a remote has no origin. */
+   * (`configurePushPolicy`), but that remote-tracking ref only ever holds a
+   * head that Git saw on the remote, in a shell's fetch or push. The branch's
+   * recorded base is not one; a branch created here has never been pushed.
+   * Until then the checkout has no ref, so `git status` reports the upstream
+   * as gone and `git branch -a` lists no `origin/<branch>`. A ref an earlier
+   * fetch left in this shared repository is kept. A project without a remote
+   * has no origin. */
   private async configureLinkedRemote(b: Bench) {
       const origin = this.origin(b);
       const localConfig = (await readRegular(path.join(b.repo, "config"), 128 * 1024)).toString("utf8");
@@ -1962,26 +1938,6 @@ export class WorkspaceAuthority {
       await config(["--unset-all", "ssh.variant"], [5]);
     }
   }
-  /** Whether `url` names this project checkout's `origin`. GitHub URLs compare
-   * without case or `.git`; an SSH URL compares exactly but for `.git`. */
-  private isOrigin(b: Bench, url: string) {
-    const origin = this.origin(b);
-    if (!origin || !this.linkedWorkbench(b)) return false;
-    const normalized = (value: string) => (isSshRemoteUrl(value) ? value.trim().replace(/\.git$/, "") : value.replace(/\.git$/, "").toLowerCase());
-    return normalized(url) === normalized(origin);
-  }
-  /** Record a head this worker has just seen the remote hold for a branch of
-   * the checkout's `origin` (fetched by a Pull, written by a push) as that
-   * branch's remote-tracking ref, as a shell `git fetch` or `git push` would.
-   * Git does not do it for these operations because they name the repository
-   * by URL rather than as `origin`. Best effort: the ref is only a local view
-   * of the remote, a shell's concurrent Git command may hold its lock, and the
-   * fetch or push it reflects has already happened, so failing to record it
-   * must never change that operation's outcome. */
-  private async recordOriginHead(b: Bench, url: string, branch: string, head: string) {
-    if (!this.isOrigin(b, url)) return;
-    await git(b.repo, ["update-ref", `refs/remotes/origin/${branch}`, head]).catch(() => undefined);
-  }
   /** Windows: how a checkout's files are, in the project's own Git
    * configuration, which wins over the user's and the install's. The
    * workspace's synchronization copies files byte for byte, so Git must not
@@ -2011,10 +1967,6 @@ export class WorkspaceAuthority {
     await git(b.repo, ["config", "--local", "--replace-all", "push.default", "simple"]);
   }
   private readonly configuredGitIdentities = new Map<string, string>();
-  private async projectGitEnvironment(b: Bench) {
-    if (!this.options.resolveGitIdentity) throw new WorkspaceError("git_identity_unavailable", "Configure the authenticated user's Git identity before committing", true);
-    return gitIdentityEnvironment(await this.options.resolveGitIdentity(b.config.userId, b.config.repositoryId));
-  }
   /** Configure only the project's Git metadata, never the host user's global
    * config. Also repairs retained
    * checkouts when a keeper restarts after an upgrade. Call on the repo queue. */
@@ -2263,14 +2215,6 @@ export class WorkspaceAuthority {
    * again instead of being reported as unknown. */
   private async productAction<T>(b: Bench, id: string, input: unknown, action: () => Promise<T>, prepare?:()=>Promise<void>, options: { repeatable?: boolean } = {}): Promise<T> {
     if (!/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/.test(id)) throw new WorkspaceError("invalid_input", "Invalid product action ID");
-    const binding = (input as { method?: string; sessionId?: string });
-    // Pull, commit and push keep definite refusals in their receipt. Pull and
-    // session-bound (durable Git page) commit/push also bind the receipt to
-    // the conversation and record preflight refusals, so inspection can prove
-    // what happened without executing anything.
-    const recordsOutcome = binding.method === "pull" || binding.method === "commit" || binding.method === "push";
-    const bound = binding.method === "pull" || (recordsOutcome && typeof binding.sessionId === "string");
-    const receiptBinding = bound ? { method: binding.method, sessionId: binding.sessionId } : {};
     const hash = sha256(canonicalJson(input));
     const file = path.join(b.directory, `product-${sha256(id)}.json`);
     const previous = await readRegular(file, 1024*1024).catch(error => { if (error.code === "ENOENT") return null; throw error; });
@@ -2278,258 +2222,19 @@ export class WorkspaceAuthority {
       const receipt = JSON.parse(previous.toString());
       if (receipt.hash !== hash) throw new WorkspaceError("operation_payload_mismatch", "Action ID already bound to different input");
       if (receipt.state === "completed") return receipt.result;
-      if (receipt.state === "failed" && recordsOutcome) throw new WorkspaceError(receipt.error.code, receipt.error.message, true);
       if (!(receipt.state === "pending" && options.repeatable))
         throw new WorkspaceError("product_action_unknown", "Inspect the original product action; its outcome is not yet proven");
     }
     // Read-only preconditions precede admission, so a busy request can safely
     // reuse its public request ID when no effect has been admitted.
     try { await prepare?.(); } catch(error) {
-      if (bound) {
-        const failure = error instanceof WorkspaceError
-          ? { code: error.code, message: error.message }
-          : binding.method === "pull"
-            ? { code: "pull_preflight_failed", message: "Pull preflight failed; inspect worker availability and retry with a new request" }
-            : { code: `${binding.method}_preflight_failed`, message: "Preflight failed; inspect worker availability and retry with a new request" };
-        await durableJson(file, { id, hash, state: "failed", error: failure, ...receiptBinding });
-        throw new WorkspaceError(failure.code, failure.message, true);
-      }
       if(error instanceof WorkspaceError)throw new WorkspaceError(error.code,error.message,true);
       throw error;
     }
-    await durableJson(file, { id, hash, state: "pending", ...receiptBinding });
-    let result: T;
-    try {
-      result = await action();
-    } catch (error) {
-      // A commit or push refused before its effect (files differed from the
-      // review, GitHub rejected the push) is as definite as a preflight
-      // refusal. Anything else may have half-happened and stays unknown.
-      if ((binding.method === "commit" || binding.method === "push") && error instanceof WorkspaceError && error.rejectedBeforeAdmission)
-        await durableJson(file, { id, hash, state: "failed", error: { code: error.code, message: error.message }, ...receiptBinding });
-      throw error;
-    }
-    await durableJson(file, { id, hash, state: "completed", result, ...receiptBinding });
+    await durableJson(file, { id, hash, state: "pending" });
+    const result = await action();
+    await durableJson(file, { id, hash, state: "completed", result });
     return result;
-  }
-  private validateGithubRemote(remote: { url: string; token: string; branch: string }) {
-    const url = new URL(remote.url);
-    if (url.protocol !== "https:" || url.hostname !== "github.com" || url.port || url.username || url.password || url.search || url.hash || !/^\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\.git)?$/.test(url.pathname) || !remote.token || remote.token.length > 8192)
-      throw new WorkspaceError("invalid_remote", "Expected an authorized GitHub repository");
-    BranchName.parse(remote.branch);
-  }
-  /** A Pull's or Push's remote: a GitHub repository with the user's
-   * token, an SSH remote with its r5d key and pinned host keys, or an HTTPS
-   * remote with the project's username and token (or none). */
-  private validateRemote(remote: RemoteTransport) {
-    if (remote.https !== undefined) {
-      if (remote.token !== undefined || remote.ssh !== undefined) throw new WorkspaceError("invalid_remote", "A remote has one credential");
-      validateHttpsTransport(remote.url, remote.https);
-      BranchName.parse(remote.branch);
-      return;
-    }
-    if (remote.ssh !== undefined) {
-      if (remote.token !== undefined) throw new WorkspaceError("invalid_remote", "A remote has one credential");
-      validateSshTransport(remote.url, remote.ssh);
-      BranchName.parse(remote.branch);
-      return;
-    }
-    this.validateGithubRemote({ url: remote.url, token: remote.token ?? "", branch: remote.branch });
-  }
-  /** One transfer against a Pull's or Push's remote with its credential: the
-   * GitHub token in a private header, the SSH key in a private file for
-   * this command only, or the HTTPS remote's credential in a private header
-   * for its origin only. */
-  private remoteTransfer(b: Bench, remote: RemoteTransport, args: string[]) {
-    if (remote.https !== undefined)
-      return gitTransportResult(b.repo, ["-c", "protocol.https.allow=always", ...args], null, { env: httpsTransportEnvironment(remote.url, remote.https), timeoutMs: HTTPS_TRANSFER_TIMEOUT_MS });
-    if (remote.ssh)
-      return withSshTransport(b.directory, remote.url, remote.ssh, (env) =>
-        gitTransportResult(b.repo, ["-c", "protocol.ssh.allow=always", ...args], null, { env, timeoutMs: SSH_TRANSFER_TIMEOUT_MS }));
-    return gitTransportResult(b.repo, ["-c", "protocol.https.allow=always", ...args], { token: remote.token! });
-  }
-  async commit(identity: WorkspaceIdentity, input: { id: string; expectedHead?: string; expectedTreeHash?: string; message: string; sessionId?: string }) {
-    const b = await this.bench(identity);
-    if (input.sessionId !== undefined && input.sessionId !== identity.sessionId) throw new WorkspaceError("invalid_input", "The commit belongs to another conversation", true);
-    if (!input.message.trim() || input.message.length>10000) throw new WorkspaceError("invalid_input", "Commit message is required", true);
-    const fingerprint = { method: "commit", message: input.message,
-      ...(input.expectedHead !== undefined ? { expectedHead: input.expectedHead } : {}),
-      ...(input.expectedTreeHash !== undefined ? { expectedTreeHash: input.expectedTreeHash } : {}),
-      // Durable Git page commits bind their receipt to the conversation.
-      ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
-    };
-    let message = input.message;
-    return this.changing(b, () => this.productAction(b,input.id,fingerprint,async()=>{
-      if (this.inWorkspace(b)) {
-        const result = await this.commitInnerIdle(b, identity, message, input.expectedTreeHash);
-        return {...result,treeHash:(await git(b.repo,["rev-parse",`${result.head}^{tree}`])).toString().trim()};
-      }
-      // A workbench of the layout before linked checkouts publishes its
-      // canonical branch with the commit.
-      const result = await this.publishIdle(b, identity, message, false, true);
-      // Explicit Commit all updates terminal Git too; ordinary publication
-      // preserves the user's staging. Retain the complete previous metadata.
-      const metadata=path.join(b.config.cwd,".git");
-      await noSymlinkAncestors(metadata);
-      const retained=path.join(b.directory,`commit-retained-${randomUUID()}`);
-      await fs.mkdir(retained,{mode:0o700});
-      await fs.rename(metadata,path.join(retained,"git"));
-      await this.installGitPolicy(b,result.head);
-      return {...result,treeHash:(await git(b.repo,["rev-parse",`${result.head}^{tree}`])).toString().trim()};
-    },async()=>{
-      await this.assertAvailable(b);
-      await this.projectGitEnvironment(b);
-      // Resolve only before a fresh admission. Receipt replay keeps its original
-      // fingerprint and result even if the account preference has since changed.
-      message = appendGitCoAuthor(input.message, await this.options.resolveGitCoAuthor?.(b.config.userId, b.config.repositoryId) ?? null);
-      if(input.expectedHead!==undefined && (input.expectedTreeHash ? (await this.innerHead(b)) !== input.expectedHead : !(await this.headMatches(b,input.expectedHead)))) throw new WorkspaceError("conflict","Workbench head changed",true);
-      const gitDirectory = this.inWorkspace(b) && b.state.initialized ? await this.linkedGitDirectory(b) : null;
-      if (gitDirectory) await refuseGitLfsCommit(b.config.cwd, gitDirectory);
-      if(input.expectedTreeHash && !(await this.asReviewed(b, input.expectedTreeHash)))
-        throw new WorkspaceError("conflict","Worker files differ from the reviewed server snapshot; synchronize and refresh before committing",true);
-    }));
-  }
-  /** Inspect only durable evidence. Never fetch, merge, or publish on lookup. */
-  async pullResult(identity: WorkspaceIdentity, input: { id: string }) {
-    const b = await this.bench(identity, new Set(), true);
-    if (!/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/.test(input.id)) throw new WorkspaceError("invalid_input", "Invalid product action ID");
-    return this.serial(b, async () => {
-      const bytes = await readRegular(path.join(b.directory, `product-${sha256(input.id)}.json`), 1024*1024).catch(error => {
-        if (error.code === "ENOENT") throw new WorkspaceError("not_found", "No Pull receipt exists on this worker");
-        throw error;
-      });
-      const receipt = JSON.parse(bytes.toString());
-      // Pull admission records this binding before it can touch the checkout.
-      if (receipt.method !== "pull" || receipt.sessionId !== identity.sessionId)
-        throw new WorkspaceError("operation_payload_mismatch", "Pull belongs to another operation or conversation");
-      if (receipt.state === "failed") return { state: "failed" as const, result: null, error: receipt.error as { code: string; message: string } };
-      return receipt.state === "completed" ? { state: "completed" as const, result: receipt.result as { head: string; previousHead: string; unchanged: boolean } } : { state: "unknown" as const, result: null };
-    });
-  }
-  /** Inspect a durable commit/push receipt without executing anything. Commit
-   * inspections also report the checkout's HEAD, its parent and tree, so an
-   * interrupted commit can be proven created or not created. */
-  async gitReceipt(identity: WorkspaceIdentity, input: { receiptId: string; operation: string }) {
-    const b = await this.bench(identity, new Set(), true);
-    if (!/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/.test(input.receiptId) || (input.operation !== "commit" && input.operation !== "push"))
-      throw new WorkspaceError("invalid_input", "Invalid Git receipt lookup");
-    return this.serial(b, async () => {
-      const evidence = input.operation === "commit" ? await this.commitEvidence(b) : null;
-      const bytes = await readRegular(path.join(b.directory, `product-${sha256(input.receiptId)}.json`), 1024*1024).catch(error => {
-        if (error.code === "ENOENT") return null;
-        throw error;
-      });
-      if (!bytes) return { state: "missing" as const, result: null, error: null, evidence };
-      const receipt = JSON.parse(bytes.toString());
-      if (receipt.method !== input.operation || receipt.sessionId !== identity.sessionId)
-        throw new WorkspaceError("operation_payload_mismatch", "The receipt belongs to another operation or conversation");
-      if (receipt.state === "completed") return { state: "completed" as const, result: receipt.result as { head: string }, error: null, evidence };
-      if (receipt.state === "failed") return { state: "failed" as const, result: null, error: receipt.error as { code: string; message: string }, evidence };
-      return { state: "unknown" as const, result: null, error: null, evidence };
-    });
-  }
-  private async commitEvidence(b: Bench) {
-    if (!this.inWorkspace(b) || !b.state.initialized) return null;
-    try {
-      const head = await this.innerHead(b);
-      if (!head) return { head: null, parent: null, tree: null };
-      const parent = await gitResult(b.config.cwd, ["rev-parse", "--verify", "--quiet", `${head}^`]);
-      const tree = (await git(b.config.cwd, ["rev-parse", `${head}^{tree}`])).toString("utf8").trim();
-      return { head, parent: parent.code === 0 ? parent.stdout.toString("utf8").trim() : null, tree };
-    } catch {
-      return null;
-    }
-  }
-  async pull(identity: WorkspaceIdentity, input: { id: string; expectedHead?: string; remote: RemoteTransport }) {
-    const b = await this.bench(identity);
-    try { this.validateRemote(input.remote); }
-    catch { throw new WorkspaceError("invalid_remote", "Configure the project's remote and branch before pulling", true); }
-    if (!this.isOrigin(b, input.remote.url) || !this.inWorkspace(b) || b.config.rootProfile === "account" || input.remote.branch !== b.config.branch)
-      throw new WorkspaceError("invalid_remote", "Pull requires the project's remote and selected project branch", true);
-    const fingerprint = { method: "pull", sessionId: identity.sessionId, expectedHead: input.expectedHead ?? null, url: input.remote.url, branch: input.remote.branch };
-    let previousHead = "", target = "";
-    // The shared project repository's queue is held throughout preflight,
-    // integration and the history publication.
-    return this.changing(b, () => this.productAction(b, input.id, fingerprint, async () => {
-      const head = await integratePull(b.config.cwd, b.config.branch, previousHead, target);
-      // Local HEAD is authoritative for this explicit action, including no-op
-      // pulls: do not let background mirror adoption substitute another head.
-      b.state.mirroredHead = null;
-      await this.save(b);
-      // The history goes out through the history scope; the engine takes the
-      // files the merge wrote, as after any Git write in a checkout.
-      await this.mirrorInnerIdle(b, identity, undefined, { alone: true });
-      if ((await this.innerHead(b)) !== head) throw new WorkspaceError("product_action_unknown", "Project HEAD changed during Pull publication; inspect the original action");
-      // Do not claim a clean completed Pull if the checkout changed meanwhile.
-      await inspectPullCheckout(b.config.cwd, b.config.branch, head);
-      return { head, previousHead, unchanged: head === previousHead };
-    }, async () => {
-      await this.assertAvailable(b);
-      if (!b.state.initialized) throw new WorkspaceError("not_initialized", "Hydrate this project before pulling");
-      for (const sibling of this.benches.values()) {
-        if (sibling.repo !== b.repo) continue;
-        // Open terminals do not hold a Pull: like a fast-forward in
-        // a terminal of your own, their shells see the new files. Commands
-        // and agents still running in the project do.
-        if (this.store.hasUnsettledRun(sibling.config.id) && (await this.liveRuns(sibling)).others.length)
-          throw new WorkspaceError("pull_busy", "Wait for this project's running commands and agents on this worker to finish, or stop them, before pulling; open Shell terminals do not block a Pull");
-      }
-      previousHead = await inspectPullCheckout(b.config.cwd, b.config.branch, input.expectedHead);
-      let fetched: { code: number; stderr: Buffer };
-      try {
-        fetched = await this.remoteTransfer(b, input.remote, ["fetch", "--no-tags", "--no-recurse-submodules", "--", input.remote.url, `refs/heads/${input.remote.branch}`]);
-      } catch { throw new WorkspaceError("pull_remote_failed", "Could not fetch the selected branch from the remote; check that it exists and the remote is reachable"); }
-      if (fetched.code !== 0) {
-        // The SSH host presented another key than the pinned one.
-        if (input.remote.ssh && hostKeyChanged(fetched.stderr.toString("utf8")))
-          throw new WorkspaceError("pull_host_key_changed", "The remote host's SSH key does not match the pinned one");
-        // The HTTPS host's certificate could not be verified.
-        if (input.remote.https !== undefined && tlsFailed(fetched.stderr.toString("utf8")))
-          throw new WorkspaceError("pull_tls_failed", "The remote host's TLS certificate could not be verified");
-        throw new WorkspaceError("pull_remote_failed", "Could not fetch the selected branch from the remote; check that it exists and the remote is reachable");
-      }
-      target = GitOid.parse((await git(b.repo, ["rev-parse", "FETCH_HEAD"])).toString().trim());
-      // The remote holds this head whether or not it integrates, as after `git pull`.
-      await this.recordOriginHead(b, input.remote.url, input.remote.branch, target);
-      await inspectPullCheckout(b.config.cwd, b.config.branch, previousHead);
-      await checkPullAncestry(b.config.cwd, previousHead, target);
-    }));
-  }
-  async push(identity: WorkspaceIdentity, input: { id: string; expectedHead?: string; sessionId?: string; remote: RemoteTransport & { expectedHead?: string|null } }) {
-    const b = await this.bench(identity);
-    if (input.sessionId !== undefined && input.sessionId !== identity.sessionId) throw new WorkspaceError("invalid_input", "The push belongs to another conversation", true);
-    // Absent optional fields are omitted (canonical JSON has no undefined), so
-    // fingerprints of receipts written by earlier versions stay identical.
-    const fingerprint = { method: "push", url: input.remote.url, branch: input.remote.branch,
-      ...(input.expectedHead !== undefined ? { expectedHead: input.expectedHead } : {}),
-      ...(input.remote.expectedHead !== undefined ? { expectedRemoteHead: input.remote.expectedHead } : {}),
-      ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}) };
-    return this.serial(b,()=>this.productAction(b,input.id,fingerprint,async()=>{
-      // A project checkout pushes its own history; a legacy workbench pushes its canonical head.
-      const head = this.inWorkspace(b) ? await this.innerHead(b) : b.state.head;
-      if (!head) throw new WorkspaceError("conflict", "The checkout has no commit to push", true);
-      if(input.remote.expectedHead) {
-        if (!GitOid.safeParse(input.remote.expectedHead).success) throw new WorkspaceError("invalid_input", "Invalid expected remote head", true);
-        // A lease alone can force a rewind. Require ancestry before using its atomic remote CAS.
-        if ((await gitResult(b.repo, ["merge-base", "--is-ancestor", input.remote.expectedHead, head])).code !== 0)
-          throw new WorkspaceError("push_diverged", "The remote branch has commits this checkout does not have", true);
-      }
-      const ref = `refs/heads/${input.remote.branch}`;
-      const pushed = await this.remoteTransfer(b, input.remote, ["push","--porcelain",...(input.remote.expectedHead!==undefined?[`--force-with-lease=${ref}:${input.remote.expectedHead??""}`]:[]),"--",input.remote.url,`${head}:${ref}`]);
-      // Only proven refusals are definite; an interrupted transfer stays unknown
-      // so its outcome is reconciled from the remote ref, never pushed again blindly.
-      const outcome = classifyPushOutcome({ code: pushed.code, stdout: pushed.stdout.toString("utf8"), stderr: pushed.stderr.toString("utf8") }, ref);
-      if (outcome.kind === "failed") throw new WorkspaceError(outcome.code, outcome.message, true);
-      if (outcome.kind === "uncertain") throw new WorkspaceError("push_unconfirmed", "The push outcome is not proven; inspect the remote branch before retrying");
-      // The remote now holds `head` for this branch; show it as a shell push would.
-      await this.recordOriginHead(b, input.remote.url, input.remote.branch, head);
-      return {head,pushed:true};
-    },async()=>{
-      try { this.validateRemote(input.remote); }
-      catch { throw new WorkspaceError("invalid_remote", "Configure the project's remote before pushing", true); }
-      await this.assertAvailable(b);
-      if(input.expectedHead!==undefined&&(this.inWorkspace(b) ? (await this.innerHead(b)) !== input.expectedHead : !(await this.headMatches(b,input.expectedHead)))) throw new WorkspaceError("conflict","Workbench head changed");
-    }));
   }
   /** Resets a project checkout to the server's published state. Both kinds
    * hold the checkout's queue; on the account workspace the engine leaves
@@ -3323,12 +3028,6 @@ export class WorkspaceAuthority {
     if (code !== 0) throw new WorkspaceError("unsafe_git", "Project checkout HEAD is unreadable");
     return GitOid.parse(stdout.toString("utf8").trim());
   }
-  private async headMatches(b: Bench, expected: string) {
-    if (!this.inWorkspace(b)) return expected === b.state.head;
-    // The web view reports the mirrored head; a commit the agent made since is
-    // equally the checkout's current state.
-    return expected === b.state.mirroredHead || expected === (await this.innerHead(b));
-  }
   /** The engine's view of a checkout for its snapshot tree: blob
    * ids and modes the engine knows, and the engine's limits (files up to the
    * file limit, the workspace's bytes). Undefined before the engine opens. */
@@ -3343,80 +3042,6 @@ export class WorkspaceAuthority {
       fileBytes: WORKSPACE_LIMITS.fileBytes,
       totalBytes: WORKSPACE_LIMITS.bytes,
     };
-  }
-  /** The tree of a checkout's files as they are, byte for byte, which the
-   * server's snapshot of it holds (`snapshotTree`). */
-  private async checkoutTree(b: Bench) {
-    return snapshotTree(b.repo, b.config.cwd, await this.innerHead(b), undefined, { accepted: () => this.acceptedPaths(b), engine: await this.snapshotEngine(b) });
-  }
-  /** Whether the checkout holds what was reviewed, tree `expected`, before
-   * anything is staged: byte for byte, or as `git add` stores it where a
-   * line-ending rule in .gitattributes has it store other bytes (CRLF in the
-   * file, LF in the commit). The checkout's own index stays as it is. */
-  private async asReviewed(b: Bench, expected: string): Promise<boolean> {
-    const whole = await this.checkoutTree(b).catch((error: NodeJS.ErrnoException) => {
-      // Windows: a program may keep a file to itself, so that nobody can read it.
-      if (!heldByProgram(error) || error.code !== "EBUSY") throw error;
-      throw new WorkspaceError(FILE_IN_USE_CODE, `${typeof error.path === "string" ? JSON.stringify(path.relative(b.config.cwd, error.path)) : "A file"} is open in another program on this computer that lets nobody read it. Nothing was committed.`, true);
-    });
-    if (whole === expected) return true;
-    const directory = await this.linkedGitDirectory(b);
-    if (!directory) return false;
-    return withGitScratch(b.repo, async (scratch) => {
-      const index = path.join(scratch.directory, "index");
-      await fs.copyFile(path.join(directory, "index"), index);
-      return (await this.stageAll(b, (args, input) => git(b.repo, [`--work-tree=${b.config.cwd}`, ...args], input, index, undefined, { env: scratch.env }), expected)) === expected;
-    });
-  }
-  /** Stages the checkout's files as the Git page shows them, and answers the
-   * index's tree. */
-  private async stageAll(b: Bench, run: RunGit, expected?: string): Promise<string> {
-    const tree = async () => (await run(["write-tree"])).toString().trim();
-    await this.addAll(run);
-    await this.settleIndexModes(b, run);
-    const staged = await tree();
-    if (expected === undefined || staged === expected || !(await this.keepCommitted(b, run))) return staged;
-    return tree();
-  }
-  /** Takes back what `git add` staged of files that hold the commit's own
-   * bytes, and are unchanged on the page: today's rules in .gitattributes would
-   * store such a file otherwise (a script committed with CRLF under `text`).
-   * Whether there were any. */
-  private async keepCommitted(b: Bench, run: RunGit): Promise<boolean> {
-    const head = await this.innerHead(b);
-    if (!head) return false;
-    const records: string[] = [];
-    // `:<mode> <mode> <id> <id> <status>`, then the path.
-    const fields = (await run(["diff-index", "--cached", "--raw", "-z", "--no-renames", "--no-abbrev", head, "--"])).toString("utf8").split("\0");
-    for (let at = 0; at + 1 < fields.length; at += 2) {
-      const changed = /^:(100644|100755) (100644|100755) ([0-9a-f]{40}) [0-9a-f]{40} M$/.exec(fields[at]!), file = fields[at + 1]!;
-      if (changed && (await regularBlobId(path.join(b.config.cwd, file), WORKSPACE_LIMITS.fileBytes).catch(() => null)) === changed[3]) records.push(`${changed[2]} ${changed[3]} 0\t${file}\0`);
-    }
-    if (records.length) await run(["update-index", "-z", "--index-info"], records.join(""));
-    return records.length > 0;
-  }
-  /** `git add -A`, without the names this disk can't hold: Git for Windows
-   * can't read a file `nul`, which `echo x > nul` in Git Bash makes, and adds
-   * nothing at all when there is one, in a new folder too. */
-  private async addAll(run: RunGit) {
-    const rules = diskRules();
-    const stray = rules.holdsName ? (await run(["ls-files", "--others", "--exclude-standard", "-z"])).toString("utf8").split("\0").filter((file) => file && unheldPath(rules, file)) : [];
-    if (!stray.length) await run(["add", "-A"]);
-    else await run(["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"], [".", ...stray.map((file) => `:(exclude,literal)${file}`)].join("\0"));
-  }
-  /** Where the disk keeps no modes (Windows), `git add` takes every new file
-   * as an ordinary one: one that another worker made executable, or a link
-   * made there, gets in the index the mode the workspace has for it. */
-  private async settleIndexModes(b: Bench, run: RunGit) {
-    const engine = diskRules().executableBit ? undefined : await this.snapshotEngine(b);
-    if (!engine) return;
-    const records: string[] = [];
-    for (const record of (await run(["ls-files", "--stage", "-z"])).toString("utf8").split("\0")) {
-      const listed = /^(100644|100755|120000) ([0-9a-f]+) 0\t(.+)$/s.exec(record);
-      const mode = listed && (await engine.mode(listed[3]!));
-      if (mode && mode !== listed[1]) records.push(`${mode} ${listed[2]} 0\t${listed[3]}\0`);
-    }
-    if (records.length) await run(["update-index", "-z", "--index-info"], records.join(""));
   }
   /** What the account workspace's sync holds of a linked checkout, which its
    * snapshot does not measure again; none before the engine opens.
@@ -4030,20 +3655,6 @@ export class WorkspaceAuthority {
     const { config, state } = record;
     return state.initialized || (!!state.blocked && !installationInterrupted(config, state));
   }
-  /** Commit the checkout's working tree to its own history on the user's behalf. The caller has the checkout alone. */
-  private async commitInnerIdle(b: Bench, identity: WorkspaceIdentity, message: string, expectedTreeHash?: string): Promise<{ head: string; unchanged?: boolean }> {
-    if (!b.state.initialized) throw new WorkspaceError("not_initialized", "Hydrate first", true);
-    // What is committed is the index: it must hold what was reviewed.
-    const staged = await this.stageAll(b, (args, input) => git(b.config.cwd, args, input), expectedTreeHash);
-    if (expectedTreeHash && staged !== expectedTreeHash)
-      throw new WorkspaceError("conflict", "Worker files differ from the reviewed server snapshot; synchronize and refresh before committing", true);
-    const before = await this.innerHead(b);
-    if (before && staged === (await git(b.config.cwd, ["rev-parse", `${before}^{tree}`])).toString().trim()) return { head: before, unchanged: true };
-    await git(b.config.cwd, ["commit", "--quiet", "--allow-empty", "-m", message], undefined, undefined, undefined, { env: await this.projectGitEnvironment(b) });
-    const head = (await this.innerHead(b))!;
-    await this.mirrorInnerIdle(b, identity, undefined, { alone: true });
-    return { head };
-  }
   /** Installs a project checkout of the account workspace from its mirror,
    * around the files the engine delivered from the snapshot: never with the
    * branch head's files, so what differs from the head shows as ordinary
@@ -4340,96 +3951,6 @@ export class WorkspaceAuthority {
         ? { state: "completed" as const, result: receipt.result as { head: string | null; unchanged?: boolean } }
         : { state: "unknown" as const, result: null };
     });
-  }
-  private async publishIdle(b: Bench, identity: WorkspaceIdentity, message = "Destination workspace snapshot", allowLargeDiff = false, projectIdentity = false): Promise<{ head: string; unchanged?: boolean }> {
-    if (!b.state.initialized) throw new WorkspaceError("not_initialized", "Hydrate or explicitly seed first");
-    const storage = await this.storage(b, identity);
-    const latest = await storage.read<{ head: string | null }>({
-      method: "repository.get",
-      repositoryId: b.config.repositoryId,
-      branch: b.config.branch,
-    });
-    if (latest.head !== b.state.head) {
-      b.state.blocked = {
-        code: "conflict",
-        message: `Canonical head differs from workbench base ${b.state.head ?? "empty"}; dirty files/index retained. Review and reconcile manually.`,
-      };
-      await this.save(b);
-      throw new WorkspaceError("conflict", b.state.blocked.message);
-    }
-    // A confirmed large publication carries what the size rule would refuse.
-    const tree = await snapshotTree(b.repo, b.config.cwd, b.state.head, undefined, allowLargeDiff ? { unexplainedLimitBytes: Number.POSITIVE_INFINITY } : {});
-    if (b.state.head && tree === (await git(b.repo, ["rev-parse", `${b.state.head}^{tree}`])).toString().trim())
-      return { head: b.state.head, unchanged: true };
-    if (!allowLargeDiff) {
-      const base = b.state.head ?? (await git(b.repo, ["hash-object", "-t", "tree", "--stdin"], "")).toString().trim();
-      let diff: Buffer;
-      try {
-        diff = await git(b.repo, ["diff", "--binary", "--no-ext-diff", "--no-textconv", base, tree]);
-      } catch (error) {
-        if (error instanceof WorkspaceError && error.code === "git_failed")
-          throw new WorkspaceError("too_large", "Source diff exceeds the 5242880-byte automatic publication limit");
-        throw error;
-      }
-      if (diff.length > 5 * 1024 * 1024)
-        throw new WorkspaceError("too_large", "Source diff exceeds the 5242880-byte automatic publication limit");
-    }
-    const commit = (
-      await git(b.repo, ["commit-tree", tree, ...(b.state.head ? ["-p", b.state.head] : [])], `${message}\n`, undefined, undefined, projectIdentity ? { env: await this.projectGitEnvironment(b) } : {})
-    )
-      .toString()
-      .trim();
-    await git(b.repo, ["update-ref", this.canonicalRef(b), commit]);
-    const bundleFile = path.join(b.directory, `${randomUUID()}.bundle`);
-    await git(b.repo, ["bundle", "create", bundleFile, this.canonicalRef(b)]);
-    const bytes = await readRegular(bundleFile, STORAGE_LIMITS.blobBytes);
-    const operationId = `ws-${randomUUID()}`,
-      blobId = `ws-${randomUUID()}`;
-    // Automatic publication deliberately leaves the user's checkout metadata
-    // alone. Record proof of an unchanged clean index so a later worker transfer
-    // may refresh it, while refusing any staged/ref edits after publication.
-    try {
-      if (this.linkedWorkbench(b)) {
-        delete b.state.publishedMetadata;
-        throw new Error("linked_worktree_metadata_is_owned_by_git");
-      }
-      const metadata = path.join(b.config.cwd, ".git"), ref = `refs/heads/${b.config.branch}`;
-      const localHead = (await readRegular(path.join(metadata, ref), 1024)).toString().trim();
-      const index = await readRegular(path.join(metadata, "index"), 8 * 1024 * 1024);
-      if ((await readRegular(path.join(metadata, "HEAD"), 1024)).toString() !== `ref: ${ref}\n`) throw new Error("modified_head");
-      const previous = b.state.publishedMetadata;
-      if (!previous || previous.head !== localHead || previous.indexHash !== sha256(index)) {
-        if (!b.state.head || localHead !== b.state.head) throw new Error("modified_ref");
-        const inspect = path.join(b.repo, "publication-inspection-index");
-        await fs.writeFile(inspect, index, {mode:0o600});
-        if ((await git(b.repo,["write-tree"],undefined,inspect)).toString().trim() !== (await git(b.repo,["rev-parse",`${localHead}^{tree}`])).toString().trim()) throw new Error("staged_changes");
-        b.state.publishedMetadata = {head:localHead,indexHash:sha256(index)};
-      }
-    } catch { delete b.state.publishedMetadata; }
-    b.state.blocked = {
-      code: "publication_unknown",
-      operationId,
-      commit,
-      message:
-        "Publication attempt is in progress/unknown. Inspect original storage operation; NEVER retry under a new ID. Workbench and prepared commit retained.",
-    };
-    await this.save(b);
-    await this.uploadBundle(storage, bytes, blobId, operationId);
-    const result = await storage.mutate<{ head: string }>({
-      method: "repository.publish",
-      operationId,
-      repositoryId: b.config.repositoryId,
-      branch: b.config.branch,
-      expectedHead: b.state.head,
-      commit,
-      bundleId: blobId,
-    });
-    if (result.head !== commit)
-      throw new WorkspaceError("invalid_response", "Publication receipt head mismatch; inspect original operation");
-    b.state.head = commit;
-    b.state.blocked = null;
-    await this.save(b);
-    return { head: commit };
   }
   /** Session artifacts live beside the checkouts, never in them, so their
    * transfer does not queue behind a checkout's synchronization: the store

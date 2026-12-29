@@ -15,8 +15,8 @@
  * - `stream`: bytes of an open TCP forward. Forwards do not survive the worker
  *   process; their peers reconnect after a switch.
  * - `mutation`: everything that starts new work — a shell, a terminal, a
- *   workspace operation (hydration, publication, commit, push, file writes,
- *   imports), a new TCP connection or a CLI installation. A switch waits for
+ *   workspace operation (hydration, publication, file writes, imports), a
+ *   new TCP connection or a CLI installation. A switch waits for
  *   admitted mutations to settle and admits no new ones until it completes.
  *
  * Unknown requests are mutations: holding an unknown read back costs a few

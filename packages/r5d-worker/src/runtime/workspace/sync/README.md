@@ -750,16 +750,16 @@ test of an index blob of a pointer's size is made once per blob id
 (`PointerCache`). `r5dctl workspace status` lists the files over the limit
 per checkout (`oversized`), with those missing on this worker.
 
-The Git page's commit check on the worker (the authority's `snapshotTree`
-with `snapshotEngine`) builds the checkout's tree from this
+An inspection of a checkout on the worker (`inspectGit`: its status or diff,
+through `snapshotTree` with `snapshotEngine`) builds the checkout's tree from this
 engine's knowledge (`knownBlob`): a file's blob id from the stat cache
 where its stat is unchanged (SHA-1 repositories), a file over the limit's
 index blob from its record while the file is as the record saw it. Every
 other file is hashed as a stream, up to the file limit each and the
 workspace's bytes in all, instead of whole reads (32 MiB a file, 128 MiB in
 all: `snapshotTree` without the engine, for a legacy workbench). A file over
-the limit its Git did not write as it is now refuses the commit: the
-server's reviewed tree holds the head's entry.
+the limit its Git did not write as it is now refuses the inspection
+(`too_large`).
 
 **Git LFS pointers** (`keptLfsPointer`):
 - Any valid Git LFS pointer at a path whose `filter` attribute is `lfs`

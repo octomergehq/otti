@@ -450,7 +450,7 @@ export const NUL_INPUT_CAPABILITY = "nulInput";
 /** Capability flags only a worker with a workspace can report. A declared
  * minimum client contract never requires them of a remote. */
 export const WORKSPACE_CAPABILITIES: readonly string[] = Object.freeze([
-  "durableWorkspace", "outerWorkspace", "outerCheckpoints", "fileWalk", "fileSearch", "agentFileReads", "gitReceipts",
+  "durableWorkspace", "outerWorkspace", "outerCheckpoints", "fileWalk", "fileSearch", "agentFileReads",
   "publishReceipts", "artifactSource", "artifactSync",
 ]);
 /** Whether a reported identity is a remote's: a worker that says it holds no workspace. */

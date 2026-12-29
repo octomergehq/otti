@@ -41,19 +41,10 @@ export const PROJECT_SLUGS_CAPABILITY = "projectSlugs";
  * without rejecting the relocated slug/cwd binding. */
 export const PROJECT_RENAMES_CAPABILITY = "projectRenames";
 /** The capability a worker reports when it checks out projects without a
- * remote and SSH remotes (`core.sshCommand`, `protocol.ssh.allow`), and pulls
- * from and pushes to SSH remotes with an r5d-generated key carried in the
- * action. The server refuses those to older workers with an update step. */
+ * remote and projects with an SSH remote (`core.sshCommand`,
+ * `protocol.ssh.allow`). The server refuses a project without a remote to
+ * older workers with an update step. */
 export const GIT_REMOTES_CAPABILITY = "gitRemotes";
-/** The capability a worker reports when it pulls from and pushes to HTTPS
- * remotes on any host with the project's username and access token carried in
- * the action. The server refuses those to older workers with an update step. */
-export const HTTPS_REMOTES_CAPABILITY = "httpsRemotes";
-/** The capability a worker reports when it reaches an SSH host at the address
- * of its alias (`HostName` and `Port`) that a Pull or Push carries. The
- * server refuses an aliased host's Pull and Push to older workers with an
- * update step. */
-export const SSH_HOST_ALIASES_CAPABILITY = "sshHostAliases";
 /** The capability a worker reports when it holds branches by any name the
  * server accepts (any name GitHub takes but for r5d's few exceptions): its
  * storage wire and workbench descriptors use the shared rule of

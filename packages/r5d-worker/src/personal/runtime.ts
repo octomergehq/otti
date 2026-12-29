@@ -347,11 +347,6 @@ export async function openPersonalWorkerRuntime(options: {
         if (userId !== grant.userId) throw new Error("Wrong personal worker principal");
         return host.current.projectGit?.[repositoryId]?.identity ?? host.current.gitIdentity;
       },
-      resolveGitCoAuthor: async (userId, repositoryId) => {
-        if (userId !== grant.userId) throw new Error("Wrong personal worker principal");
-        const project = host.current.projectGit?.[repositoryId];
-        return project ? project.coAuthor : host.current.gitCoAuthor;
-      },
       // A step of the worker's own names its checkout; a request's is the one its conversation uses now.
       resolveWorkbench: async (identity) => (identity.userId === grant.userId ? (manifests.get(identity.workbenchId ?? routes.get(identity.sessionId) ?? "") ?? null) : null),
       storage: async (identity) => scopedClient({ sessionId: identity.sessionId }),
@@ -1307,8 +1302,6 @@ export async function openPersonalWorkerRuntime(options: {
         command = request.command as any,
         run = (operationId: string) => ({ ...identity, operationId: RuntimeId.parse(operationId), fence: host.current.workerFence });
       if (request.kind === "inspect") {
-        if (command.method === "pullResult") return authority.pullResult(identity, { id: command.id });
-        if (command.method === "gitReceipt") return authority.gitReceipt(identity, { receiptId: command.receiptId, operation: command.operation });
         if (command.method === "publishResult")
           return authority.publishResult(identity, {
             id: command.id,
@@ -1444,7 +1437,7 @@ export async function openPersonalWorkerRuntime(options: {
       // this worker is paused, including one another session asks for, such
       // as the `sync` of a worker switch into this worker. Only the
       // remediation itself may synchronize (its confirmation ends the stop).
-      if (pausedFor() && request.remediation !== true && ["publish", "pull", "sync", "prepareBranch"].includes(String(command.method)))
+      if (pausedFor() && request.remediation !== true && ["publish", "sync", "prepareBranch"].includes(String(command.method)))
         throw new WorkspaceError("remediation_paused", "This worker's workspace is under remediation; synchronization resumes when it is confirmed", true);
       if (request.kind === "product") {
         // The server's own workspace actions.
@@ -1472,9 +1465,6 @@ export async function openPersonalWorkerRuntime(options: {
         if (command.method === "releaseCarry") return { released: requireWorkspaceSync().releaseCarry(ReleaseCarryCommand.parse(command).sourceDirectory) };
         if (command.method === "fileWrite") { await prepareCheckout(identity); return authority.fileWrite(identity, command, request.remediation === true); }
         if (command.method === "materializeArtifact") return authority.materializeArtifact(identity, command);
-        if (command.method === "commit") return authority.commit(identity, command);
-        if (command.method === "push") return authority.push(identity, command);
-        if (command.method === "pull") return authority.pull(identity, command);
         if (command.method === "reset")
           return authority.reset(identity, command).catch((error) => {
             // What stopped it, such as a file that a program has open, is over sooner or later: the checkout's history

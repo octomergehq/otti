@@ -781,7 +781,7 @@ async function engineEntries(
     for (const { file, st, known } of part) {
       if (known || st.isSymbolicLink()) continue;
       if (st.isFile() && Number(st.size) > engine.fileBytes)
-        throw new WorkspaceError("too_large", `${JSON.stringify(file)} is ${formatBytes(Number(st.size))}, over the ${formatBytes(engine.fileBytes)} file limit, and not as this worker's Git last wrote it: the Git page commits a file over the limit only as the head holds it (commit it with Git in a terminal)`);
+        throw new WorkspaceError("too_large", `${JSON.stringify(file)} is ${formatBytes(Number(st.size))}, over the ${formatBytes(engine.fileBytes)} file limit, and not as this worker's Git last wrote it: commit it with Git in a terminal`);
       if ((hashed += Number(st.size)) > engine.totalBytes)
         throw new WorkspaceError("too_large", `The checkout's files this worker hashes again total more than ${formatBytes(engine.totalBytes)}, the workspace's limit`);
     }
