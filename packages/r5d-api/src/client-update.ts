@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import { z } from "zod";
 import type { ClientUpdatePolicy } from "./client-identity";
 import { CLIENT_UPDATE_CHILD_VARIABLE, clientCommandName, clientPackageRegistry, findExecutable, launchVariableValues, readLaunchVariable, searchPathOf } from "./client-launch";
-import { createPrivateJson, othersMayChange, privateAccessProblem, syncDirectory } from "./private-access";
+import { createPrivateJson, makePrivateDirectories, othersMayChange, privateAccessProblem, syncDirectory } from "./private-access";
 import { loadWindowsNative, windowsBootId, windowsNativeLoaded, windowsProcess, windowsProcessIds } from "./windows-native";
 
 export { clientPackageRegistry };
@@ -152,7 +152,7 @@ function notPrivate(filename: string, stat: fs.Stats, kind: "directory" | "file"
   return kind === "file" && stat.nlink !== 1 ? `it has ${stat.nlink} hard links` : null;
 }
 function privateDirectory(directory: string) {
-  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  makePrivateDirectories(directory);
   assertPrivateDirectory(directory);
 }
 function assertPrivateDirectory(directory: string) {

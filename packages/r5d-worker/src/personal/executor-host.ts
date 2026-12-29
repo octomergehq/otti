@@ -10,6 +10,7 @@ import { tokenHash } from "../runtime/executor";
 import { EXECUTOR_CAPABILITY, EXECUTOR_CAPACITY_CAPABILITY, EXECUTOR_PIPE_TERMINAL_CAPABILITY, EXECUTOR_RELEASE_CAPABILITY, EXECUTOR_STORE_RECOVERY_CAPABILITY, ExecutorError, PRODUCT_CREDENTIAL_ID, type AdapterGrant, type ExecutorCredential, type ExecutorStatus } from "../runtime/protocol";
 import { privateDirectory, readPrivateJson, removePatiently, renamePatiently } from "../runtime/storage";
 import { lacksRoom, storeProblem, storeProblemMessage, storeProblemReason, type StoreProblem } from "../runtime/store-problem";
+import { msysPath } from "@ricsam/r5d-api/host-paths";
 import { createPrivateJson, othersMayChange } from "@ricsam/r5d-api/private-access";
 import { GitIdentity, ProjectGitAttribution } from "../runtime/workspace/git-identity";
 import { allStopped, KeeperStartError, openPersonalKeeper, type PersonalKeeper } from "./keeper";
@@ -279,13 +280,6 @@ export function agentOttiCmdWrapper(executable: string, cli: string, version: st
     "exit /b 0",
     "",
   ].join("\r\n");
-}
-
-/** A Windows path as Git Bash names it: `C:\Users\r` is `/c/Users/r`. */
-export function msysPath(windowsPath: string): string {
-  const drive = /^([A-Za-z]):[\\/]?(.*)$/.exec(windowsPath);
-  if (drive) return `/${drive[1]!.toLowerCase()}/${drive[2]!.replace(/\\/g, "/")}`;
-  return windowsPath.replace(/\\/g, "/");
 }
 
 /** Where a personal keeper listens: the first generation's socket

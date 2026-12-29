@@ -4,13 +4,13 @@ import { SHELL_NAMES, shellName, WINDOWS_SHELL_NAMES, type ShellName, type Worke
 import { isWindowsAbsolutePath } from "@ricsam/r5d-api/host-paths";
 import { executableFile, fallbackShell, findCmd, findGitBash, findOnPath, findPwsh, findWindowsPowerShell } from "../runtime/shell-command";
 
-/** The shells `--shell` names on Windows (a native remote): Git Bash, PowerShell 7, Windows PowerShell and cmd. */
+/** The shells `--shell` names on Windows: Git Bash, PowerShell 7, Windows PowerShell and cmd. */
 const WINDOWS_OPTION_SHELLS: readonly ShellName[] = ["bash", ...WINDOWS_SHELL_NAMES];
 
 /** `r5d-worker start --shell`: bash, zsh or sh, by name (found on the PATH)
  * or as an absolute path to one. Anything else is refused before the worker
  * connects; a valid choice that is not installed falls back when it starts.
- * On Windows (a native remote) bash (Git Bash), pwsh
+ * On Windows bash (Git Bash), pwsh
  * (PowerShell 7), powershell (Windows PowerShell) or cmd, by name or as the
  * path of its program (`bash.exe`, `pwsh.exe`, `powershell.exe`, `cmd.exe`). */
 export function parseShellOption(value: string, platform: NodeJS.Platform = process.platform): string {
@@ -68,7 +68,7 @@ export function resolveWindowsShell(input: { option?: string; environment?: Reco
   if (requested === "bash") {
     if (!bash)
       throw new WindowsShellMissing(
-        "Git Bash was not found: a remote on Windows runs agents' commands in Git Bash unless --shell names another shell. Install Git for Windows (https://git-scm.com/download/win), name a bash.exe with --shell, or start the remote with --shell pwsh (PowerShell 7) or --shell powershell (Windows PowerShell).",
+        "Git Bash was not found: on Windows agents' commands run in Git Bash unless --shell names another shell. Install Git for Windows (https://git-scm.com/download/win), name a bash.exe with --shell, or start with --shell pwsh (PowerShell 7) or --shell powershell (Windows PowerShell).",
       );
     return { name: "bash", path: bash, source, fallback: null, available };
   }

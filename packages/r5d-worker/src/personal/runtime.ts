@@ -2,7 +2,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ArtifactRequest } from "@ricsam/r5d-api/artifact-transfer";
 import { OwnedArtifactStore, ArtifactError } from "../runtime/workspace/owned-artifacts";
-import { WORKER_PUBLICATION_MAX_CHECKOUTS, WorkerCheckoutInventory, checkoutInventoryHeads, WorkerStateSnapshot, BRANCH_REPLACED_CODE, RESET_UNFINISHED_CODE, WorkerWorkspaceAnnouncement, type WorkerPublicationState } from "@ricsam/r5d-api/worker-state";
+import { CHECKOUT_LEAVING_CODE, WORKER_PUBLICATION_MAX_CHECKOUTS, WorkerCheckoutInventory, checkoutInventoryHeads, WorkerStateSnapshot, BRANCH_REPLACED_CODE, RESET_UNFINISHED_CODE, UNHELD_NAMES_CODE, WorkerWorkspaceAnnouncement, type WorkerPublicationState } from "@ricsam/r5d-api/worker-state";
 import { publicationFailureDetail, TRANSIENT_PUBLICATION_CODES } from "./publication-refusal";
 import { PersonalTcpManager } from "./tcp";
 import { randomBytes } from "node:crypto";
@@ -14,11 +14,13 @@ import type { AgentSearchPath } from "./search-path";
 import { resolveWorkerShell } from "./shell";
 import { ExecutorCredential, EXECUTOR_PTY_CAPABILITY, EXECUTOR_TERMINAL_CAPABILITY, isDefiniteStartRejection } from "../runtime/protocol";
 import { terminalsUnavailableReason } from "../runtime/pty-support";
+import { interactiveShellArgv } from "../runtime/shell-command";
+import { replaceFile, WINDOWS } from "../runtime/workspace/host-files";
 import { privateDirectory, readPrivateJson } from "../runtime/storage";
 import { commandLimitMessage, keeperRefusalMessage, openPersonalExecutorHost, PersonalWorkerGrant, TERMINAL_LANE, terminalLimitMessage, terminalOpenPayload } from "./executor-host";
-import { remoteProcessHolder } from "./remote";
+import { refuseUnrunnableShellCommand, remoteProcessHolder } from "./remote";
 import { PersonalRunRequest } from "./run-protocol";
-import { WorkspaceAuthority, checkoutRelocation, slugRenameTransition, CHECKOUT_NOT_IN_SNAPSHOT_CODE, WORKSPACE_SYNC_STARTING_CODE, WORKSPACE_SYNC_UNAVAILABLE_CODE, workspaceSyncStarting, workspaceSyncUnavailable, workspaceSyncUnavailableReason, type WorkspaceSyncFailure } from "../runtime/workspace/authority";
+import { WorkspaceAuthority, checkoutRelocation, slugRenameTransition, CHECKOUT_NOT_IN_SNAPSHOT_CODE, unheldCheckout, WORKSPACE_SYNC_STARTING_CODE, WORKSPACE_SYNC_UNAVAILABLE_CODE, workspaceSyncStarting, workspaceSyncUnavailable, workspaceSyncUnavailableReason, type WorkspaceSyncFailure } from "../runtime/workspace/authority";
 import { settleWorkspaceLock } from "../runtime/workspace/lock";
 import { ApprovedWorkbench, WorkspaceError, linkedCheckoutSegments } from "../runtime/workspace/contracts";
 import { WorkspaceSearch } from "../runtime/workspace/search";
@@ -26,17 +28,21 @@ import { WorkspaceStorageClient, type StorageTransport } from "../runtime/worksp
 import { SHORT_PLATFORM_FAILURES, StorageRefusalError } from "../runtime/workspace/storage-refusals";
 import { BranchName, GitOid, StorageId } from "../runtime/workspace/storage-wire";
 import { gitHistorySupport } from "../runtime/workspace/git-history";
+import { GIT_MISSING_CODE, gitDirectoriesTooLongBy } from "../runtime/workspace/git-program";
 import { gitVersion } from "../runtime/workspace/git-version";
-import { GIT_CHANNEL_SOCKET, openGitChannel, type GitChannel } from "./git-channel";
+import { openGitChannel, type GitChannel } from "./git-channel";
+import { gitChannelSocketPath, prepareKeeperSocketDirectory } from "./keeper-socket";
 import { CHECKOUT_KEPT_CODE, CHECKOUT_KEPT_DETAIL, SyncStoppedError, WorkspaceSync } from "../runtime/workspace/sync/engine";
+import { checkoutLeaving } from "../runtime/workspace/sync/leaving";
 import { Inclusion, probeCaseInsensitive } from "../runtime/workspace/sync/scope";
 import { relayWorkspaceStore } from "../runtime/workspace/sync/store-client";
 import { workspacePathViolation } from "../runtime/workspace/sync/format";
 import { isDiskFailure, unrecordedProblem, unrecordedRequestMessage } from "../runtime/store-problem";
+import { msysPath } from "@ricsam/r5d-api/host-paths";
 import { WORKER_COMMAND, WORKER_LOG, workerNamed } from "../log-prefix";
 import type { WorkerRemovalProblem } from "@ricsam/r5d-api/worker-removal";
 import { WORKER_CANNOT_SAVE_CODE } from "@ricsam/r5d-api/worker-execution";
-import { installationDirectory } from "./state-paths";
+import { installationDirectory, WorkerSettingError } from "./state-paths";
 import { repairMovedState } from "./state-repair";
 import { RUN_RECORD_COMPACTION, type CommandOutputSource } from "./command-output";
 import type { SessionFolders } from "./deleted-sessions";
@@ -107,6 +113,9 @@ const INSTALLS_PER_CYCLE = 20;
 /** A failed installation is tried again after this long, doubling, at most
  * an hour apart. */
 const INSTALL_RETRY_MS = 2 * 60_000;
+/** A checkout without its `.git` that can't get one yet (`reconnectCheckouts`)
+ * is looked at again after this long. */
+const RECONNECT_RETRY_MS = 65_000;
 /** Why a start's reset leaves a checkout as it is (`resetProjectCheckouts`):
  * its branch was deleted, or the server has no copy of it to install. Any
  * other failure may pass. */
@@ -187,6 +196,12 @@ export async function openPersonalWorkerRuntime(options: {
   const installation = installationDirectory(root, grant.installationId);
   const workspaceRoot = path.join(root, "workspace", installation),
     authorityRoot = path.join(root, "workspace-authority", installation);
+  // Refused before anything is made there, with exit code 78: starting again changes nothing.
+  const tooLong = gitDirectoriesTooLongBy(path.join(authorityRoot, "repositories"));
+  if (tooLong) {
+    const given = path.dirname(path.dirname(root));
+    throw new WorkerSettingError(`Git for Windows takes no checkout whose Git folder has so long a path: the worker's folder ${given} makes it ${tooLong} characters too long. Start the worker with a --root of at most ${Buffer.byteLength(given) - tooLong} characters, such as ${path.parse(root).root}otti.`);
+  }
   privateDirectory(workspaceRoot);
   privateDirectory(authorityRoot);
   const log = (line: string) => process.stderr.write(`${WORKER_LOG} ${line}\n`);
@@ -223,6 +238,7 @@ export async function openPersonalWorkerRuntime(options: {
       for (const row of rows) {
         if (row.userId !== grant.userId || (row.cwd !== workspaceRoot && !row.cwd.startsWith(workspaceRoot + path.sep)))
           throw new Error("Invalid retained workbench");
+        if (unheldCheckout(row)) continue;
         manifests.set(row.id, row);
         routes.set(row.sessionId,row.id);
         if (row.rootProfile === "project") publicationSessions.set(row.id, row.sessionId);
@@ -248,7 +264,7 @@ export async function openPersonalWorkerRuntime(options: {
           } finally {
             await handle.close();
           }
-          await fs.rename(tmp, manifestFile);
+          await replaceFile(tmp, manifestFile);
           manifestBehind = false;
         } catch (error) {
           manifestBehind = true;
@@ -372,15 +388,17 @@ export async function openPersonalWorkerRuntime(options: {
     // path, from any process of this user: `core.gitProxy` names it. It
     // leaves the caller's directory first, since Bun reads a project's
     // bunfig.toml from its working directory.
-    const socketPath = path.join(root, GIT_CHANNEL_SOCKET);
+    const socketPath = gitChannelSocketPath(root);
     let wrapperFailure: unknown = null;
     try {
       privateDirectory(path.dirname(gitProxy));
       const quote = (value: string) => "'" + value.replace(/'/g, "'\\''") + "'";
-      const wrapper = `#!/bin/sh\n# The worker's Git proxy: carries Git's fetches from a checkout's otti remote to storage.\ncd / || exit 1\nexport BUN_RUNTIME_TRANSPILER_CACHE_PATH=0\nexec ${quote(process.execPath)} ${quote(GIT_PROXY_ENTRYPOINT)} ${quote(socketPath)} "$@"\n`;
+      // Git for Windows runs it by its first line too, with its own sh.
+      const bun = WINDOWS ? msysPath(process.execPath) : process.execPath;
+      const wrapper = `#!/bin/sh\n# The worker's Git proxy: carries Git's fetches from a checkout's otti remote to storage.\ncd / || exit 1\nexport BUN_RUNTIME_TRANSPILER_CACHE_PATH=0\nexec ${quote(bun)} ${quote(GIT_PROXY_ENTRYPOINT)} ${quote(socketPath)} "$@"\n`;
       const temporary = `${gitProxy}.${randomBytes(8).toString("hex")}.next`;
       await fs.writeFile(temporary, wrapper, { mode: 0o700, flag: "wx" });
-      await fs.rename(temporary, gitProxy);
+      await replaceFile(temporary, gitProxy);
     } catch (error) {
       wrapperFailure = error;
     }
@@ -400,6 +418,7 @@ export async function openPersonalWorkerRuntime(options: {
     }
     try {
       if (wrapperFailure) throw wrapperFailure;
+      prepareKeeperSocketDirectory(socketPath);
       // Project history travels in the history scope.
       gitChannel = await openGitChannel({
         socketPath,
@@ -414,8 +433,11 @@ export async function openPersonalWorkerRuntime(options: {
     /** Records the workbench a request, or the checkout inventory,
      * names: its manifest row and its session's route. Every project
      * checkout on this worker publishes its history, whichever conversation
-     * used it last and wherever that conversation runs now. */
+     * used it last and wherever that conversation runs now. Refused for a
+     * branch that can't have a checkout here. */
     async function approve(input: z.infer<typeof Workbench>) {
+      const unheld = unheldCheckout(input);
+      if (unheld) throw unheld;
       const segments = input.rootProfile === "account" ? null : linkedCheckoutSegments(input);
       const cwd = input.rootProfile === "account"
         ? workspaceRoot
@@ -572,8 +594,10 @@ export async function openPersonalWorkerRuntime(options: {
     let inventoryFailed = false;
     /** The latest pass of `followRemotes`; each waits for the one before. */
     let remotesFollowing: Promise<void> = Promise.resolve();
-    /** When each checkout whose installation failed is tried again. */
-    const installRetries = new Map<string, { at: number; delayMs: number }>();
+    /** When each checkout whose installation failed is tried again; `unheld`:
+     * its branch can have none on this disk at commit `head` (Windows), why
+     * and since when. */
+    const installRetries = new Map<string, { at: number; delayMs: number; unheld?: { head: string | null; detail: string; since: string } }>();
     /** The branch heads storage holds for every project, current as of the
      * latest inventory read: the inventory is read again only when the
      * announced inventory revision moved since it was read, so a history run
@@ -719,13 +743,15 @@ export async function openPersonalWorkerRuntime(options: {
         // A descriptor this release cannot hold is no checkout here.
         if (!parsed.success) continue;
         const workbench = parsed.data;
-        if (authority.checkoutSettled(workbench.id)) continue;
+        if (authority.checkoutSettled(workbench.id) || unheldCheckout(workbench)) continue;
         const segments = workbench.rootProfile === "project" ? linkedCheckoutSegments(workbench) : null;
         if (segments && keptDirectories.has(segments.join("/"))) continue;
-        const retry = installRetries.get(workbench.id);
-        if (retry && Date.now() < retry.at) continue;
         const repositoryHeads = heads[workbench.repositoryId];
         if (!repositoryHeads || (!Object.hasOwn(repositoryHeads, workbench.branch) && !workbench.baseCommitHash)) continue;
+        const head = Object.hasOwn(repositoryHeads, workbench.branch) ? repositoryHeads[workbench.branch]! : null;
+        // Another commit may have none of the names this disk can't hold.
+        const retry = installRetries.get(workbench.id);
+        if (retry && Date.now() < retry.at && !(retry.unheld && retry.unheld.head !== head)) continue;
         hold(workbench.id);
         try {
           // A checkout a conversation already approved keeps its row; the
@@ -743,7 +769,8 @@ export async function openPersonalWorkerRuntime(options: {
           }
         } catch (error) {
           const delayMs = retry ? Math.min(retry.delayMs * 2, 60 * 60_000) : INSTALL_RETRY_MS;
-          installRetries.set(workbench.id, { at: Date.now() + delayMs, delayMs });
+          const unheld = error instanceof WorkspaceError && error.code === UNHELD_NAMES_CODE ? { head, detail: error.message.slice(0, 300), since: retry?.unheld?.since ?? new Date().toISOString() } : undefined;
+          installRetries.set(workbench.id, { at: Date.now() + delayMs, delayMs, ...(unheld ? { unheld } : {}) });
           const failure = publicationFailureDetail(error);
           log(`installing the checkout of ${describe(workbench.id)} deferred for ${Math.round(delayMs / 60_000)} min: ${failure.code}${failure.detail ? ` (${failure.detail})` : ""}`);
         } finally {
@@ -912,12 +939,20 @@ export async function openPersonalWorkerRuntime(options: {
             historyHeld = mergeHistory(historyHeld, next);
             continue;
           }
-          const { results, failed, heads, restoreChecked } = await checkoutHistorySteps((root) => next.history === "all" || next.history.has(root));
           let nextInstall = Infinity;
-          if (next.installs || next.history === "all") {
-            // A checkout whose directory went is installed again around the
-            // files the engine wrote back (checkout structure follows the server).
-            await authority.uninstallVanishedCheckouts(grant.userId).catch((error) => log(`checkout reinstallation deferred: ${publicationFailureDetail(error).code}`));
+          const setsUp = next.installs || next.history === "all";
+          if (setsUp) {
+            // A checkout whose directory went gets its Git again, around the
+            // files the engine wrote back (checkout structure follows the
+            // server), before its history step.
+            const waits = await authority.reconnectCheckouts(grant.userId).catch((error) => {
+              log(`setting up Git again in a checkout deferred: ${publicationFailureDetail(error).code}`);
+              return false;
+            });
+            if (waits) nextInstall = RECONNECT_RETRY_MS;
+          }
+          const { results, failed, heads, restoreChecked } = await checkoutHistorySteps((root) => next.history === "all" || next.history.has(root));
+          if (setsUp) {
             const installs = await installMissingCheckouts(heads).catch((error) => {
               log(`checkout installation deferred: ${publicationFailureDetail(error).code}`);
               return { more: false };
@@ -1012,7 +1047,7 @@ export async function openPersonalWorkerRuntime(options: {
         } finally {
           await handle.close();
         }
-        await fs.rename(tmp, historyRestoreFile);
+        await replaceFile(tmp, historyRestoreFile);
       };
       historyRestoreWrite = historyRestoreWrite.then(write, write);
       return historyRestoreWrite;
@@ -1046,6 +1081,7 @@ export async function openPersonalWorkerRuntime(options: {
           installationId: grant.installationId,
           workspaceRoot,
           stateDirectory,
+          gitRoot: path.join(authorityRoot, "repositories"),
           store: relayWorkspaceStore(scopedClient({ scope: "account" })),
           host: {
             checkouts: async () => {
@@ -1064,8 +1100,8 @@ export async function openPersonalWorkerRuntime(options: {
               }));
             },
             removeCheckout: (directory) => authority.removeSyncedCheckout(grant.userId, directory),
-            moveCheckout: async (from, to, recordOnly) => {
-              const result = await authority.moveSyncedCheckout(grant.userId, from, to, recordOnly);
+            moveCheckout: async (from, to, arrived) => {
+              const result = await authority.moveSyncedCheckout(grant.userId, from, to, arrived);
               if (result === "moved") {
                 const fromAbs = path.join(workspaceRoot, ...from.split("/"));
                 const toAbs = path.join(workspaceRoot, ...to.split("/"));
@@ -1084,6 +1120,7 @@ export async function openPersonalWorkerRuntime(options: {
               }
               return result;
             },
+            liesAt: (from, to, projectId) => authority.syncedCheckoutLiesAt(from, to, projectId),
             frozen: () => authority.syncFrozen(grant.userId),
             // A checkout kept for a restore whose branch was created again
             // under the same name moves aside; its workbench is
@@ -1109,11 +1146,11 @@ export async function openPersonalWorkerRuntime(options: {
                 return options.publicationReport!(parsed.data);
               }
             : undefined,
-          afterCycle: ({ history, delivered, outcome }) => {
+          afterCycle: ({ history, setUp, outcome }) => {
             // The workspace's own result, for the publication state.
             recordPublicationCycle([{ workbenchId: "workspace", ...(outcome.error ? { error: outcome.error, ...(outcome.detail ? { detail: outcome.detail } : {}) } : {}) }]);
             if (!outcome.error) resumeHistory();
-            requestHistory({ history, installs: delivered });
+            requestHistory({ history, installs: setUp });
           },
           log,
         });
@@ -1326,8 +1363,9 @@ export async function openPersonalWorkerRuntime(options: {
             // that stopped half way (it finishes by itself), files that have
             // not arrived from the snapshot, an engine not open yet or one
             // that could not open, the server writing the account's checkouts,
-            // a full disk, a read refused for a short failure inside the platform.
-            const explained = ["mirror_advanced", WORKER_CANNOT_SAVE_CODE, RESET_UNFINISHED_CODE, CHECKOUT_NOT_IN_SNAPSHOT_CODE, WORKSPACE_SYNC_STARTING_CODE, WORKSPACE_SYNC_UNAVAILABLE_CODE, "workspace_checkouts_pending"];
+            // a full disk, a read refused for a short failure inside the
+            // platform, and on Windows names it can't hold or no Git.
+            const explained = ["mirror_advanced", WORKER_CANNOT_SAVE_CODE, RESET_UNFINISHED_CODE, CHECKOUT_NOT_IN_SNAPSHOT_CODE, WORKSPACE_SYNC_STARTING_CODE, WORKSPACE_SYNC_UNAVAILABLE_CODE, "workspace_checkouts_pending", UNHELD_NAMES_CODE, GIT_MISSING_CODE];
             const detail = error instanceof WorkspaceError && (explained.includes(code) || SHORT_PLATFORM_FAILURES.has(code)) ? `: ${error.message}` : "";
             throw new WorkspaceError(code, `Shell not opened: checkout hydration failed (${code})${detail}`, true);
           }
@@ -1335,15 +1373,15 @@ export async function openPersonalWorkerRuntime(options: {
         if (command.method === "open" || command.method === "start") {
           // An interactive terminal is the user's shell as a terminal window
           // starts it, with their startup files; a command runs in it with
-          // `-c`. A request may name bash, zsh or sh; one of a family
-          // the worker lacks (PowerShell, cmd: a native Windows remote's) runs
-          // nowhere.
+          // `-c`. A request may name a shell; one of a family the worker
+          // lacks (PowerShell or cmd outside Windows) runs nowhere.
           const selected = selectWorkerShell(shell, command.method === "open" ? ShellName.safeParse(command.shell).data : undefined);
           if (!selected.ok) throw new WorkspaceError("shell_unavailable", selected.message, true);
           const argv =
             command.method === "open"
-              ? command.command ? [selected.path, "-c", command.command] : [selected.path, "-i"]
+              ? command.command ? [selected.path, "-c", command.command] : interactiveShellArgv(selected.path)
               : [shell.path, "-c", command.command];
+          refuseUnrunnableShellCommand(argv, keeper.capabilities);
           // A terminal has slots of its own, apart from agent commands.
           // A command opened without a PTY needs no node-pty.
           const terminal = command.method === "open" ? terminalOpenPayload(command, keeper.capabilities) : undefined;
@@ -1414,7 +1452,13 @@ export async function openPersonalWorkerRuntime(options: {
           const { atLeast } = SyncCommand.parse(command);
           // `{ sequence, published }`: what the base reached, and whether this
           // worker sent anything to get there.
-          const { sequence, published } = await requireWorkspaceSync().sync(atLeast === undefined ? {} : { atLeast });
+          const { sequence, published, leaving } = await requireWorkspaceSync().sync(atLeast === undefined ? { asked: true } : { atLeast });
+          // What the conversation's own checkout holds isn't in the snapshot then.
+          const own = manifests.get(routes.get(request.sessionId) ?? ""), directory = own?.rootProfile === "project" ? workspaceRelative(own.cwd) : null;
+          if (directory && leaving?.includes(directory)) throw checkoutLeaving(directory);
+          // Nor is what a checkout holds that has to move to its new place first.
+          const waits = directory && atLeast === undefined ? requireWorkspaceSync().waitsFor(directory) : null;
+          if (waits) throw new WorkspaceError("busy", `What this conversation did last isn't on the server yet: ${waits}`, true);
           // The conversation moves to another worker and commits there next: the worker it leaves publishes its checkout's
           // commits first, and the one it moves to takes them, instead of when a history run comes to the checkout. A
           // commit made on an earlier one would take what came after that off the branch. What keeps the history
@@ -1431,7 +1475,14 @@ export async function openPersonalWorkerRuntime(options: {
         if (command.method === "commit") return authority.commit(identity, command);
         if (command.method === "push") return authority.push(identity, command);
         if (command.method === "pull") return authority.pull(identity, command);
-        if (command.method === "reset") return authority.reset(identity, command);
+        if (command.method === "reset")
+          return authority.reset(identity, command).catch((error) => {
+            // What stopped it, such as a file that a program has open, is over sooner or later: the checkout's history
+            // step finishes it, also while nobody uses the checkout.
+            const own = manifests.get(routes.get(request.sessionId) ?? "");
+            if (own && error instanceof WorkspaceError && error.code === RESET_UNFINISHED_CODE) retryHistory(HISTORY_RETRY_MS, { history: new Set([workspaceRelative(own.cwd)]), installs: false });
+            throw error;
+          });
         // A remediation's publication is its confirmation (it may carry
         // conflicts and large content); one with an `id` is a backend sync's.
         if (command.method === "publish") {
@@ -1462,6 +1513,8 @@ export async function openPersonalWorkerRuntime(options: {
           const operation = OperationEnvelope.parse(command.operation);
           if (operation.userId !== grant.userId || operation.sessionId !== identity.sessionId)
             throw new Error("Wrong personal shell principal");
+          const { argv } = operation.payload as { argv?: unknown };
+          if (Array.isArray(argv)) refuseUnrunnableShellCommand(argv.map(String), keeper.capabilities);
           try {
             return await authority.start(identity, {
               ...operation,
@@ -1654,15 +1707,27 @@ export async function openPersonalWorkerRuntime(options: {
           ...(workspaceSync ? { workspace: workspaceSync.report() } : {})});
       },
       /** The latest workspace cycle's and checkout history steps' persisting
-       * refusals: what keeps failing to publish and since when. Null
-       * until a cycle or a history run completes. */
+       * refusals: what keeps failing to publish and since when, the branches
+       * that can have no checkout on this disk, and those whose folder
+       * somebody began to move or delete. Null until a cycle or a history run
+       * completes. */
       publicationState(): PublicationCycleState | null {
         if (!publicationCheckedAt) return null;
         const problem = (run: { code: string; detail?: string; since: string }) => ({ code: run.code, ...(run.detail ? { detail: run.detail } : {}), since: run.since });
-        const persisting = [...publicationRuns].filter(([, run]) => !TRANSIENT_PUBLICATION_CODES.has(run.code) || run.cycles >= TRANSIENT_REPORT_CYCLES);
+        // One that has to move and can't yet is in the engine's own list, with what it waits for (`waitingCheckouts`).
+        const waits = (workbenchId: string) => {
+          const cwd = manifests.get(workbenchId)?.cwd;
+          return !!cwd && !!workspaceSync?.waits(workspaceRelative(cwd));
+        };
+        const persisting = [...publicationRuns].filter(([workbenchId, run]) => (!TRANSIENT_PUBLICATION_CODES.has(run.code) || run.cycles >= TRANSIENT_REPORT_CYCLES) && !(run.code === "busy" && waits(workbenchId)));
         const workspace = persisting.find(([workbenchId]) => workbenchId === "workspace");
-        const checkouts = persisting
-          .filter(([workbenchId]) => workbenchId !== "workspace")
+        const unheld = [...installRetries].flatMap(([workbenchId, retry]) => (retry.unheld ? [[workbenchId, { code: UNHELD_NAMES_CODE, detail: retry.unheld.detail, since: retry.unheld.since }] as const] : []));
+        const leaving = (workspaceSync?.stillLeaving() ?? []).flatMap(({ directory, since }) => {
+          const row = [...manifests.values()].find((entry) => entry.rootProfile === "project" && workspaceRelative(entry.cwd) === directory);
+          return row ? [[row.id, { code: CHECKOUT_LEAVING_CODE, since }] as const] : [];
+        });
+        const named = new Set([...unheld, ...leaving].map(([workbenchId]) => workbenchId));
+        const checkouts = [...persisting.filter(([workbenchId]) => workbenchId !== "workspace" && !named.has(workbenchId)), ...unheld, ...leaving]
           .sort(([leftId, left], [rightId, right]) => left.since.localeCompare(right.since) || leftId.localeCompare(rightId));
         return {
           checkedAt: publicationCheckedAt,
@@ -1707,7 +1772,7 @@ export async function openPersonalWorkerRuntime(options: {
           if (stop) problem(null, new SyncStoppedError(stop).code, stop.message);
           else {
             try {
-              await engine.sync();
+              for (const directory of (await engine.sync()).leaving ?? []) problem(directory, CHECKOUT_LEAVING_CODE);
             } catch (error) {
               if (error instanceof SyncStoppedError) problem(null, error.code, error.stop.message);
               else {

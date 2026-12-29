@@ -20,8 +20,12 @@ import type { BigIntStats } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { spawnSync } from "node:child_process";
+import { executableFile } from "../../shell-command";
 import { git, gitStream, gitTransportResult } from "../files";
-import { WORKSPACE_LIMITS } from "./format";
+import { gitPathWith, gitProgram } from "../git-program";
+import { removeDirectory, WINDOWS } from "../host-files";
+import { diskRules, unheldPath } from "./disk-rules";
+import { WORKSPACE_LIMITS, type FileMode } from "./format";
 
 /** LFS pointer files are about 130 bytes. */
 export const POINTER_BYTES = { min: 100, max: 200 } as const;
@@ -38,8 +42,23 @@ export function lfsPointerOf(content: Uint8Array): { oid: string; size: number }
 export function lfsPointerSize(content: Uint8Array): number | null {
   return lfsPointerOf(content)?.size ?? null;
 }
-/** Paths per `git checkout`, `git check-attr` and `git diff-files`. */
+/** Paths per `git checkout`, `git check-attr` and `git diff-files`; on
+ * Windows, whose command lines hold 32,767 characters, fewer long ones. */
 const BATCH = 100;
+const BATCH_CHARACTERS = WINDOWS ? 20_000 : Infinity;
+function* batchesOf(paths: readonly string[]): Generator<string[]> {
+  let batch: string[] = [], characters = 0;
+  for (const file of paths) {
+    if (batch.length === BATCH || (batch.length && characters + file.length > BATCH_CHARACTERS)) {
+      yield batch;
+      batch = [];
+      characters = 0;
+    }
+    batch.push(file);
+    characters += file.length + 3;
+  }
+  if (batch.length) yield batch;
+}
 
 /** A pointer candidate's verdict by its blob id (blobs never change): the
  * content size a Git LFS pointer names, or null for no pointer. */
@@ -157,9 +176,9 @@ const LFS_SETUP_TTL_MS = 60_000;
 export function lfsSetup(): LfsSetup | null {
   if (lfsKnown && Date.now() - lfsKnown.at < LFS_SETUP_TTL_MS) return lfsKnown.value;
   let value: LfsSetup | null = null;
-  const binary = typeof Bun !== "undefined" ? Bun.which("git-lfs") : null;
+  const binary = lfsBinary();
   if (binary) {
-    const listed = spawnSync("git", ["config", "--get-regexp", "^filter\\.lfs\\."], { encoding: "utf8", timeout: 10_000, env: { ...process.env, HOME: process.env.HOME ?? os.homedir() } });
+    const listed = spawnSync(WINDOWS ? gitProgram().file : "git", ["config", "--get-regexp", "^filter\\.lfs\\."], { encoding: "utf8", timeout: 10_000, windowsHide: true, env: { ...process.env, HOME: process.env.HOME ?? os.homedir() } });
     const settings = new Map<string, string>();
     for (const line of (listed.status === 0 ? listed.stdout : "").split("\n")) {
       const space = line.indexOf(" ");
@@ -171,8 +190,22 @@ export function lfsSetup(): LfsSetup | null {
   lfsKnown = { at: Date.now(), value };
   return value;
 }
+/** The `git-lfs` that this user's Git runs. On Windows it is part of Git for
+ * Windows, beside its `git.exe`, which adds that directory to the search path
+ * of what it starts; the user's own Path need not name it. */
+function lfsBinary(): string | null {
+  if (typeof Bun === "undefined") return null;
+  const onPath = Bun.which("git-lfs");
+  if (onPath || !WINDOWS) return onPath;
+  try {
+    const own = path.join(path.dirname(gitProgram().file), "git-lfs.exe");
+    return executableFile(own) ? own : null;
+  } catch {
+    return null;
+  }
+}
 /** The private Git's environment for Git LFS: where `git-lfs` is found. */
-const lfsEnv = (lfs: LfsSetup | null) => (lfs ? { env: { PATH: `${path.dirname(lfs.binary)}:/usr/bin:/bin` } } : {});
+const lfsEnv = (lfs: LfsSetup | null) => (lfs ? { env: { PATH: gitPathWith(path.dirname(lfs.binary)) } } : {});
 
 /** Of `paths` (relative to the checkout at `cwd`), those whose `filter`
  * attribute is `lfs` (`git check-attr`: the checkout's `.gitattributes`
@@ -180,10 +213,10 @@ const lfsEnv = (lfs: LfsSetup | null) => (lfs ? { env: { PATH: `${path.dirname(l
  * global or system configuration); null when Git fails. */
 export async function lfsFiltered(cwd: string, gitDir: string, paths: readonly string[]): Promise<Set<string> | null> {
   const filtered = new Set<string>();
-  for (let index = 0; index < paths.length; index += BATCH) {
+  for (const batch of batchesOf(paths)) {
     let output: Buffer;
     try {
-      output = await git(cwd, ["--git-dir", gitDir, "--work-tree", cwd, "check-attr", "-z", "filter", "--", ...paths.slice(index, index + BATCH)], undefined, undefined, undefined, { timeoutMs: 60_000 });
+      output = await git(cwd, ["--git-dir", gitDir, "--work-tree", cwd, "check-attr", "-z", "filter", "--", ...batch], undefined, undefined, undefined, { timeoutMs: 60_000 });
     } catch {
       return null;
     }
@@ -238,6 +271,8 @@ export async function lfsFilteredByFiles(
       await fs.writeFile(path.join(repository, "info", "attributes"), options.info, { mode: 0o600 });
     }
     for (const file of attributes) {
+      // What this disk can't hold is never written, and so has no attributes.
+      if (unheldPath(diskRules(), file.path)) continue;
       await fs.mkdir(path.dirname(path.join(tree, file.path)), { recursive: true, mode: 0o700 });
       await fs.writeFile(path.join(tree, file.path), file.data, { mode: 0o600 });
     }
@@ -252,7 +287,7 @@ export async function lfsFilteredByFiles(
   } catch {
     return null;
   } finally {
-    await fs.rm(directory, { recursive: true, force: true }).catch(() => undefined);
+    await removeDirectory(directory, { force: true }).catch(() => undefined);
   }
 }
 
@@ -323,8 +358,8 @@ export async function downloadLfsContent(cwd: string, gitDir: string, files: rea
   const origin = await git(cwd, ["--git-dir", gitDir, "config", "--get", "remote.origin.url"], undefined, undefined, undefined, { timeoutMs: 30_000 }).then(() => true, () => false);
   let definite = false, transient = false;
   let reason: string | null = null;
-  for (let index = 0; index < absent.length; index += BATCH) {
-    const fetched = await gitTransportResult(cwd, ["--git-dir", gitDir, "--work-tree", cwd, "lfs", "fetch", `--include=${absent.slice(index, index + BATCH).map(lfsIncludePattern).join(",")}`, ...(origin ? ["origin"] : [])], null, {
+  for (const batch of batchesOf(absent)) {
+    const fetched = await gitTransportResult(cwd, ["--git-dir", gitDir, "--work-tree", cwd, "lfs", "fetch", `--include=${batch.map(lfsIncludePattern).join(",")}`, ...(origin ? ["origin"] : [])], null, {
       timeoutMs: RESTORE_LIMITS.fetchMs,
       ...lfsEnv(lfs),
     }).catch(() => null);
@@ -395,7 +430,7 @@ async function compareWithCheckout(cwd: string, gitDir: string, file: string, ta
   } catch {
     return null;
   } finally {
-    await fs.rm(directory, { recursive: true, force: true });
+    await removeDirectory(directory, { force: true });
   }
 }
 /** `file` against `expected`, both read a piece at a time. */
@@ -464,14 +499,14 @@ export async function checkoutFromIndex(cwd: string, gitDir: string, files: read
     const now = new Date();
     for (const file of content) if (lfsPaths.has(file) && (await holdsLfsPointer(path.join(cwd, file)))) await fs.utimes(path.join(cwd, file), now, now).catch(() => undefined);
   }
-  for (let index = 0; index < content.length; index += BATCH)
-    await git(cwd, [...(lfs ? [...lfs.config, "-c", "lfs.skipdownloaderrors=true"] : []), "--git-dir", gitDir, "--work-tree", cwd, "--literal-pathspecs", "checkout", "--", ...content.slice(index, index + BATCH)], undefined, undefined, undefined, {
+  for (const batch of batchesOf(content))
+    await git(cwd, [...(lfs ? [...lfs.config, "-c", "lfs.skipdownloaderrors=true"] : []), "--git-dir", gitDir, "--work-tree", cwd, "--literal-pathspecs", "checkout", "--", ...batch], undefined, undefined, undefined, {
       timeoutMs: RESTORE_LIMITS.checkoutMs,
       ...lfsEnv(lfs),
     });
-  for (let index = 0; index < pointered.length; index += BATCH) {
+  for (const batch of batchesOf(pointered)) {
     const setup = lfsEnv(lfs);
-    await git(cwd, [...(lfs?.config ?? []), "--git-dir", gitDir, "--work-tree", cwd, "--literal-pathspecs", "checkout", "--", ...pointered.slice(index, index + BATCH)], undefined, undefined, undefined, {
+    await git(cwd, [...(lfs?.config ?? []), "--git-dir", gitDir, "--work-tree", cwd, "--literal-pathspecs", "checkout", "--", ...batch], undefined, undefined, undefined, {
       timeoutMs: RESTORE_LIMITS.checkoutMs,
       env: { ...("env" in setup ? setup.env : {}), GIT_LFS_SKIP_SMUDGE: "1" },
     });
@@ -535,10 +570,10 @@ export async function holdsLfsPointer(file: string, st?: { size: number | bigint
  * worker's Git runs it); null when Git fails. */
 export async function modifiedOf(cwd: string, gitDir: string, paths: readonly string[], lfs: LfsSetup | null): Promise<Set<string> | null> {
   const modified = new Set<string>();
-  for (let index = 0; index < paths.length; index += BATCH) {
+  for (const batch of batchesOf(paths)) {
     let output: Buffer;
     try {
-      output = await git(cwd, [...(lfs?.config ?? []), "--git-dir", gitDir, "--work-tree", cwd, "--literal-pathspecs", "diff-files", "--name-only", "-z", "--", ...paths.slice(index, index + BATCH)], undefined, undefined, undefined, {
+      output = await git(cwd, [...(lfs?.config ?? []), "--git-dir", gitDir, "--work-tree", cwd, "--literal-pathspecs", "diff-files", "--name-only", "-z", "--", ...batch], undefined, undefined, undefined, {
         timeoutMs: 10 * 60_000,
         ...lfsEnv(lfs),
       });
@@ -555,10 +590,10 @@ export async function modifiedOf(cwd: string, gitDir: string, paths: readonly st
  * Git fails. */
 export async function indexBlobsOf(cwd: string, gitDir: string, paths: readonly string[]): Promise<Map<string, string> | null> {
   const blobs = new Map<string, string>();
-  for (let index = 0; index < paths.length; index += BATCH) {
+  for (const batch of batchesOf(paths)) {
     let output: Buffer;
     try {
-      output = await git(cwd, ["--git-dir", gitDir, "--work-tree", cwd, "--literal-pathspecs", "ls-files", "--stage", "-z", "--", ...paths.slice(index, index + BATCH)], undefined, undefined, undefined, { timeoutMs: 120_000 });
+      output = await git(cwd, ["--git-dir", gitDir, "--work-tree", cwd, "--literal-pathspecs", "ls-files", "--stage", "-z", "--", ...batch], undefined, undefined, undefined, { timeoutMs: 120_000 });
     } catch {
       return null;
     }
@@ -574,10 +609,10 @@ export async function indexBlobsOf(cwd: string, gitDir: string, paths: readonly 
  * Git fails. */
 export async function blobsAt(cwd: string, gitDir: string, rev: string, paths: readonly string[]): Promise<Map<string, string> | null> {
   const blobs = new Map<string, string>();
-  for (let index = 0; index < paths.length; index += BATCH) {
+  for (const batch of batchesOf(paths)) {
     let output: Buffer;
     try {
-      output = await git(cwd, ["--git-dir", gitDir, "--literal-pathspecs", "ls-tree", "-r", "-z", "--full-tree", rev, "--", ...paths.slice(index, index + BATCH)], undefined, undefined, undefined, { timeoutMs: 120_000 });
+      output = await git(cwd, ["--git-dir", gitDir, "--literal-pathspecs", "ls-tree", "-r", "-z", "--full-tree", rev, "--", ...batch], undefined, undefined, undefined, { timeoutMs: 120_000 });
     } catch {
       return null;
     }
@@ -589,14 +624,35 @@ export async function blobsAt(cwd: string, gitDir: string, rev: string, paths: r
   return blobs;
 }
 
+/** The files whose mode differs between commits `from` and `to` where one of
+ * them has it executable or as a link, with what `to` has: null for an
+ * ordinary file or none. Null when Git fails. */
+export async function modesBetween(cwd: string, gitDir: string, from: string, to: string): Promise<Map<string, FileMode | null> | null> {
+  const special = (mode: string | undefined): FileMode | null => (mode === "100755" || mode === "120000" ? mode : null);
+  let output: Buffer;
+  try {
+    output = await git(cwd, ["--git-dir", gitDir, "diff-tree", "-r", "-z", "--raw", "--no-renames", "--no-commit-id", from, to], undefined, undefined, undefined, { timeoutMs: 120_000 });
+  } catch {
+    return null;
+  }
+  const modes = new Map<string, FileMode | null>();
+  // `:<mode> <mode> <id> <id> <status>`, then the path.
+  const fields = output.toString("utf8").split("\0");
+  for (let at = 0; at + 1 < fields.length; at += 2) {
+    const [before, after] = fields[at]!.slice(1).split(" ");
+    if (before !== after && (special(before) || special(after))) modes.set(fields[at + 1]!, special(after));
+  }
+  return modes;
+}
+
 /** Of `paths`, those commit `to` adds, changes or deletes against commit
  * `from` (`git diff-tree`, without rename detection); null when Git fails. */
 export async function changedBetween(cwd: string, gitDir: string, from: string, to: string, paths: readonly string[]): Promise<Set<string> | null> {
   const changed = new Set<string>();
-  for (let index = 0; index < paths.length; index += BATCH) {
+  for (const batch of batchesOf(paths)) {
     let output: Buffer;
     try {
-      output = await git(cwd, ["--git-dir", gitDir, "--literal-pathspecs", "diff-tree", "-r", "-z", "--no-renames", "--no-commit-id", "--name-only", from, to, "--", ...paths.slice(index, index + BATCH)], undefined, undefined, undefined, { timeoutMs: 120_000 });
+      output = await git(cwd, ["--git-dir", gitDir, "--literal-pathspecs", "diff-tree", "-r", "-z", "--no-renames", "--no-commit-id", "--name-only", from, to, "--", ...batch], undefined, undefined, undefined, { timeoutMs: 120_000 });
     } catch {
       return null;
     }

@@ -139,6 +139,15 @@ export class SyncState {
     const row = this.db.query("SELECT * FROM stat WHERE path = ?").get(file) as RawStat | null;
     return row ? statRow(row) : null;
   }
+  /** For `specialFile`: an index of the files recorded as executable or as links. */
+  indexSpecialFiles() {
+    this.db.exec("CREATE INDEX IF NOT EXISTS stat_special ON stat (ino) WHERE mode <> '100644'");
+  }
+  /** The file recorded as executable or as a link that has the identity `ino` on disk. */
+  specialFile(ino: string): StatRow | null {
+    const row = this.db.query("SELECT * FROM stat WHERE ino = ? AND mode <> '100644' LIMIT 1").get(ino) as RawStat | null;
+    return row ? statRow(row) : null;
+  }
   hasStat(file: string): boolean {
     return this.db.query("SELECT 1 FROM stat WHERE path = ?").get(file) !== null;
   }

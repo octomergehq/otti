@@ -1,6 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { realpathSync, rmSync, writeFileSync, lstatSync, readFileSync, closeSync } from "node:fs";
+import { realpathSync, writeFileSync, lstatSync, readFileSync, closeSync } from "node:fs";
 import { basename, join } from "node:path";
 import { windowsCloseHandle, windowsExitCode, windowsOpenProcess, type WindowsHandle } from "@ricsam/r5d-api/windows-native";
 import { PtySession } from "./pty";
@@ -71,7 +71,7 @@ import {
   type StreamSink,
   type SubscribeResult,
 } from "./protocol";
-import { ExecutorStore, openPrivateFile, outputCounts, privateDirectory, storeFailureCode, type OutputChunk, type OutputCounts, type OutputWrite } from "./storage";
+import { ExecutorStore, openPrivateFile, outputCounts, privateDirectory, removeEntries, storeFailureCode, type OutputChunk, type OutputCounts, type OutputWrite } from "./storage";
 import { continueHeld, heldBytes, heldEnds, heldTail, type HeldOutput } from "./held-output";
 import { compactSqliteStore, describeSqliteCompaction, type SqliteCompactionLimits } from "./sqlite-compaction";
 import { AdapterGrantRegistry, digest } from "./releases/grants";
@@ -85,7 +85,7 @@ type ActiveRun = {
   child?: ChildProcessWithoutNullStreams;
   pty?: PtySession;
   process: KillableSubprocess;
-  /** On Windows (a native remote): the run's job, which holds every process
+  /** On Windows: the run's job, which holds every process
    * of the run (`windows-jobs.ts`), and a handle to its job host that reads
    * the host's exit code, all 32 bits of it. */
   job?: RunJob;
@@ -1117,8 +1117,8 @@ export class HostExecutor {
         } else if (job) {
           // The job host is the run's process: detached (no console, a process
           // group of its own, never the keeper's), it joins the job and starts
-          // the command hidden, with these pipes.
-          child = spawn(process.execPath, [JOB_HOST_ENTRYPOINT, jobHostArgument(job.name, spawned.argv, spawned.verbatim)], { cwd, env: spawned.env, detached: true, stdio: "pipe", windowsHide: true });
+          // the command hidden, in its directory, with these pipes.
+          child = spawn(process.execPath, [JOB_HOST_ENTRYPOINT, jobHostArgument(job.name, spawned.argv, { cwd, verbatim: spawned.verbatim })], { env: spawned.env, detached: true, stdio: "pipe", windowsHide: true });
           // Bun reports only the low 8 bits of a Windows exit code: this
           // handle, opened before Bun can let the process go, reads all of it.
           if (child.pid) exitHandle = windowsOpenProcess(child.pid) ?? undefined;
@@ -1243,7 +1243,7 @@ export class HostExecutor {
         const live = this.active.get(operation.operationId);
         if (live) this.record(live);
         else this.store.put(receipt, new Date().toISOString());
-        rmSync(secrets, { force: true, recursive: true });
+        removeEntries(secrets);
         return receipt;
       }
     }
@@ -1873,7 +1873,7 @@ export class HostExecutor {
   private saveEnd(run: ActiveRun): boolean {
     let cleared = true;
     try {
-      rmSync(run.secrets, { recursive: true, force: true });
+      removeEntries(run.secrets);
     } catch (error) {
       cleared = false;
       this.storeFailed(error);
@@ -1897,7 +1897,7 @@ export class HostExecutor {
     try {
       this.store.withdraw(receipt.operationId);
       this.withdrawn.delete(receipt.operationId);
-      rmSync(secrets, { force: true, recursive: true });
+      removeEntries(secrets);
     } catch {
       // `recoverStore` deletes the record, and the store's next start its files.
     }

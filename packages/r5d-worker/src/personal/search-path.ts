@@ -24,8 +24,8 @@
  *   never answered leaves them the worker's own search path and the folders
  *   the usual installers use (`usualDirectories`).
  *
- * On Windows (a native remote) every program has the computer's own search
- * path, `Path`, and agents' commands keep the one the remote started with.
+ * On Windows every program has the computer's own search path, `Path`, and
+ * agents' commands keep the one the worker or remote started with.
  */
 import os from "node:os";
 import path from "node:path";

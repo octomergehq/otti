@@ -217,7 +217,7 @@ otti auth login
   `$OutputEncoding = [System.Text.UTF8Encoding]::new()` first, use PowerShell 7, or pass `--prompt-file <path>`.
 - Text typed at a terminal for stdin ends with Ctrl-Z and Enter.
 - `conversation file` replaces the characters Windows doesn't allow in a file name with `-`.
-- `shell --shell pwsh|powershell|cmd` asks for those shells on a Windows remote.
+- `shell --shell pwsh|powershell|cmd` asks for those shells on a worker or remote that runs in Windows itself.
 
 ## Updates
 
@@ -1392,8 +1392,9 @@ otti -p <project> -b <branch> [-s <session-id>] shell [--worker <label>] [-c <co
 
 `shell` connects to the same live worker terminal as the web app's Shell tab. `--worker` names the worker, or `-s` a
 conversation whose worker and checkout to use; an agent shell that names neither uses its own worker. It opens the
-worker's shell unless `--shell` names another (`pwsh`, `powershell` and `cmd` on a Windows remote): a shell the worker
-lacks falls back within its family (zsh to bash to sh, pwsh to powershell), and one whose family it lacks is refused.
+worker's shell unless `--shell` names another (`pwsh`, `powershell` and `cmd` on one that runs in Windows itself): a
+shell the worker lacks falls back within its family (zsh to bash to sh, pwsh to powershell), and one whose family it
+lacks is refused.
 
 - Without `-c` it attaches your terminal interactively.
 - With `-c` (`--command`) it runs one command and exits with its status, or with 128 plus the signal number when a signal

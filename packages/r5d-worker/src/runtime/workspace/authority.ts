@@ -8,7 +8,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { canonicalJson, OperationEnvelope, operationPayloadHash, RuntimeId } from "@ricsam/r5d-api/runtime-protocol";
-import { HISTORY_DIVERGED_AFTER_RESTORE_CODE, HISTORY_RESTORE_UNKNOWN_CODE, RESET_UNFINISHED_CODE } from "@ricsam/r5d-api/worker-state";
+import { HISTORY_DIVERGED_AFTER_RESTORE_CODE, HISTORY_RESTORE_UNKNOWN_CODE, RESET_UNFINISHED_CODE, UNHELD_NAMES_CODE } from "@ricsam/r5d-api/worker-state";
 import { RUN_UNREADABLE_CODE } from "@ricsam/r5d-api/worker-execution";
 import { foldedPathRelation } from "@ricsam/r5d-api/branch-names";
 import { STORAGE_LIMITS, GitOid, BranchName, safeTreePath, StorageId } from "./storage-wire";
@@ -31,11 +31,14 @@ import { WorkspaceStateStore, WORKSPACE_STATE_DATABASE, type EndedRunPosition, t
 import { resolveWorkbenchRecord } from "./state-conversion";
 import { lockBusyMessage, workspaceLockOwner, WORKSPACE_LOCK } from "./lock";
 import { SessionArtifactStore, SessionArtifactChunk, RESERVED_ARTIFACT_ENV, sessionArtifactMetrics } from "./artifacts";
-import { fileWriteOutcome, WorkspaceFileWrite, WorkspaceFileWriteLookup, writeFileOnce } from "./file-write";
+import { FILE_IN_USE_CODE, fileWriteOutcome, WorkspaceFileWrite, WorkspaceFileWriteLookup, writeFileOnce } from "./file-write";
 import { CheckoutGate } from "./checkout-gate";
 import { readRegularRange, WorkerFileRange } from "./file-range";
 import { isPortablePath, PORTABLE_ROOT, portablePath, refuseRetiredPortableRoot } from "./portable-paths";
 import { GITHUB_CREDENTIAL_HELPER, migrateRepositoryNames } from "./repository-names";
+import { gitProgram, worktreeName } from "./git-program";
+import { directlyInside, gitBashPath, gitPath, heldByProgram, insideDirectory, removeDirectory, renameDirectory, WINDOWS } from "./host-files";
+import { diskRules, unheldPath } from "./sync/disk-rules";
 import { walkDirectoryTree, type WorkspaceWalk, type WorkspaceWalkResult } from "./walk";
 import { searchDirectoryTree, type WorkspaceSearch, type WorkspaceSearchResult } from "./search";
 import { AgentDirectoryList, AgentFileRead, agentFileError, agentTreePath, listAgentDirectory, readAgentFile } from "./agent-files";
@@ -43,6 +46,7 @@ import { WorkspaceStorageClient } from "./storage-client";
 import { refusedBeforeAdmission, SHORT_PLATFORM_FAILURES, shortFailureRetryDelay } from "./storage-refusals";
 import type { KeepAsideOutcome, KeptAsideTarget, ResetLosses, SyncCheckout, WorkspaceSync } from "./sync/engine";
 import { isKeptAsideEntry, KEPT_AFTER_RESTORE_DIRECTORY } from "./sync/format";
+import { checkoutLeaving } from "./sync/leaving";
 import {
   checkoutFilesAt,
   completeTree,
@@ -79,6 +83,7 @@ import {
   reachedPlainly,
   readHostRegular,
   readRegular,
+  regularBlobId,
   removeTree,
   selectedTree,
   sha256,
@@ -195,7 +200,7 @@ const INSTALLATION_INTERRUPTED_MESSAGE =
   "This checkout's installation stopped before it finished. It changes none of the checkout's files, and the worker carries it out again around them the next time the checkout is used.";
 /** The block a user's reset saves before it deletes anything (see `reset`). */
 const RESET_UNFINISHED_MESSAGE =
-  "A reset is deleting this checkout and copying it afresh from the server, or was interrupted doing so. The worker finishes it by itself: the next time the checkout is used, when its checkouts' history is next synchronized, and when it starts.";
+  "A reset is deleting this checkout and copying it afresh from the server, or was interrupted doing so. The worker finishes it by itself: it tries again every few minutes, when the checkout is next used, and when it starts.";
 /** Refusals the authenticated executor answers for a run control (input,
  * resize, cancel) before its action journal boundary: nothing was written,
  * resized or signalled, so the control had no effect and leaves nothing to
@@ -310,7 +315,25 @@ export function slugRenameTransition(previous: ApprovedWorkbenchInput, next: App
 export function checkoutRelocation(previous: ApprovedWorkbenchInput, next: ApprovedWorkbenchInput): boolean {
   return legacyLayoutTransition(previous, next) || slugRenameTransition(previous, next);
 }
+/** Why the branch `workbench` names has no checkout on this worker: its disk can't hold the checkout's directory
+ * (Windows, a branch `fix|x` or a project `con`). Nothing is registered or made for it, since every step for it would
+ * fail there. Null for any other. */
+export function unheldCheckout(workbench: Pick<ApprovedWorkbenchInput, "slug" | "namespace" | "projectName" | "branch" | "rootProfile">): WorkspaceError | null {
+  const segments = workbench.rootProfile === "project" ? linkedCheckoutSegments(workbench) : null;
+  if (!segments || !unheldPath(diskRules(), segments.join("/"))) return null;
+  const branch = unheldPath(diskRules(), workbench.branch);
+  return new WorkspaceError(
+    UNHELD_NAMES_CODE,
+    `Windows can't hold this ${branch ? `branch's name (${workbench.branch})` : `project's name (${workbench.slug ?? `${workbench.namespace}/${workbench.projectName}`})`} as a directory, so the branch has no checkout on this worker. Use a worker on Linux, macOS or in WSL for it.`,
+    true,
+  );
+}
 const fileExists = (file: string) => fs.lstat(file).then(() => true, (error) => { if (error.code === "ENOENT") return false; throw error; });
+/** Whether a folder is there, and no link is on the way to it. */
+const isPlainFolder = async (directory: string) => {
+  const stat = await fs.lstat(directory).catch((error) => { if (error.code === "ENOENT" || error.code === "ENOTDIR") return null; throw error; });
+  return !!stat?.isDirectory() && (await reachedPlainly(directory, new Map()));
+};
 /** The empty directory `git checkout` makes for each submodule it does not
  * initialize. A checkout installed around files already there
  * (`--no-checkout`, then `reset --mixed`) has none, and Git then counts each
@@ -324,6 +347,7 @@ async function createSubmoduleDirectories(cwd: string) {
     if (!match) continue;
     const parts = match[1]!.split("/");
     if (parts.some((part) => !part || part === "." || part === ".." || part.toLowerCase() === ".git")) continue;
+    if (unheldPath(diskRules(), match[1]!)) continue;
     let current = cwd;
     for (const part of parts) {
       current = path.join(current, part);
@@ -334,6 +358,45 @@ async function createSubmoduleDirectories(cwd: string) {
       await fs.mkdir(current);
     }
   }
+}
+/** Windows won't move or delete a directory that a process works in, or that
+ * holds a file someone has open. Nothing was changed: it is tried again. */
+const heldDirectory = () => new WorkspaceError("busy", "A program on this computer has the checkout's directory, or a file in it, open; it is moved or deleted once that program closes it", true);
+async function renameUnlessHeld(from: string, to: string) {
+  try {
+    await renameDirectory(from, to);
+  } catch (error) {
+    throw heldByProgram(error) ? heldDirectory() : error;
+  }
+}
+/** Whether anything but directories is left in `directory`. */
+async function holdsFiles(directory: string): Promise<boolean> {
+  const entries = await fs.readdir(directory, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) if (!entry.isDirectory() || (await holdsFiles(path.join(directory, entry.name)))) return true;
+  return false;
+}
+/** Deletes `directory` and the directories in it, as long as there is nothing else: never a file. Whether it is gone. */
+async function removeEmptyDirectories(directory: string): Promise<boolean> {
+  for (const entry of await fs.readdir(directory, { withFileTypes: true }).catch(() => [])) if (entry.isDirectory()) await removeEmptyDirectories(path.join(directory, entry.name));
+  return fs.rmdir(directory).then(() => true, (error: NodeJS.ErrnoException) => error.code === "ENOENT");
+}
+/** Windows: how often the empty folder of a deleted checkout that a program works in is tried again. */
+const EMPTIED_RETRY_MS = 30_000;
+/** Refuses, before anything is installed, a checkout of `commit` on a disk that
+ * can't hold a name in it: Git refuses such an index (`core.protectNTFS`), and
+ * one it took would count those files as deleted, which the next commit of
+ * everything would then delete for good. */
+async function refuseUnheldNames(b: Bench, commit: string) {
+  const rules = diskRules();
+  if (!rules.holdsName) return;
+  const listing = await git(b.repo, ["ls-tree", "-r", "-z", "--name-only", "--full-tree", commit], undefined, undefined, undefined, { timeoutMs: 60_000 });
+  const unheld = listing.toString("utf8").split("\0").filter((file) => unheldPath(rules, file));
+  if (unheld.length)
+    throw new WorkspaceError(
+      UNHELD_NAMES_CODE,
+      `Windows can't hold ${unheld.length === 1 ? "a file name" : `${unheld.length} file names`} of this branch (${unheld.slice(0, 3).map((file) => JSON.stringify(file)).join(", ")}${unheld.length > 3 ? ", …" : ""}), so Git can't check it out on this worker. Use a worker on Linux, macOS or in WSL for it.`,
+      true,
+    );
 }
 const initialWorkspaceState = (config: { rootProfile: "account" | "project" }): WorkspaceState => ({
   initialized: config.rootProfile === "account",
@@ -351,6 +414,8 @@ function installationInterrupted(config: unknown, state: WorkspaceState) {
   return !state.initialized && state.blocked?.code === HYDRATION_INCOMPLETE_CODE && !!config && typeof config === "object" &&
     linkedCheckoutConfig(config as { slug?: string; namespace?: string; projectName?: string });
 }
+/** Git on a checkout and one of its index files. */
+type RunGit = (args: string[], input?: string) => Promise<Buffer>;
 /** A read of the checkout's remotes as the user's own Git sees them, with
  * the user's global and system configuration (where `url.<base>.insteadOf`
  * rewrites usually live; also where `GIT_CONFIG_GLOBAL` or
@@ -363,13 +428,15 @@ function userGitRead(repo: string, args: string[]): Promise<string | null> {
   const moved = Object.fromEntries(
     ["XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"].flatMap((name) => (process.env[name] ? [[name, process.env[name]!]] : [])),
   );
+  const program = gitProgram();
   return new Promise((resolve) =>
     execFile(
-      "/usr/bin/git",
+      program.file,
       ["-C", repo, ...args],
       {
+        windowsHide: true,
         env: {
-          PATH: "/usr/bin:/bin",
+          ...program.env,
           HOME: process.env.HOME || os.homedir(),
           ...moved,
           LANG: "C",
@@ -659,7 +726,8 @@ export class WorkspaceAuthority {
       if (portablePath(root, target) === null) throw new WorkspaceError("unsafe_path", "Portable path escapes OTTI_ROOT");
       return target;
     }
-    const expanded = value === "~" ? os.homedir() : value.startsWith("~/") ? path.join(os.homedir(), value.slice(2)) : value;
+    // On Windows also as Git Bash writes it: `/c/…` for `C:\…`, `/tmp/…`.
+    const expanded = value === "~" ? os.homedir() : value.startsWith("~/") ? path.join(os.homedir(), value.slice(2)) : (gitBashPath(value) ?? value);
     if (!path.isAbsolute(expanded) || expanded.includes("\0")) throw new WorkspaceError("unsafe_path", "Host path must be absolute or home-relative");
     return path.normalize(expanded);
   }
@@ -706,7 +774,7 @@ export class WorkspaceAuthority {
     } catch (error) {
       // A full disk, say: a lock that names no process would keep every later
       // start waiting for a person to say that none holds it.
-      await fs.rm(lock, { recursive: true, force: true });
+      await removeDirectory(lock, { force: true });
       throw error;
     }
     try {
@@ -814,19 +882,14 @@ export class WorkspaceAuthority {
         // without it, as an archived one does, with its runs.
         const legacyLayout = b.rootProfile === "project" && !linkedCheckoutConfig(b);
         const linkedProject = b.rootProfile === "project" && linkedCheckoutConfig(b);
-        await noSymlinkAncestors(b.cwd).catch(async (error) => {
-          // A reset interrupted after deleting the checkout installs it again,
-          // and a linked checkout whose move was interrupted between fs.rename
-          // and saveManifest is rebound once WorkspaceSync reconciles it.
+        await noSymlinkAncestors(b.cwd).catch((error) => {
+          // A linked checkout's folder may be gone, at another place already
+          // (its move was interrupted before it was recorded), or somewhere
+          // else, with a link or a file that somebody left in its place. The
+          // engine finds that out and says it: it is no reason not to start.
+          if (linkedProject && (["ENOENT", "ENOTDIR"].includes(error.code) || error instanceof WorkspaceError)) return;
+          // A reset interrupted after deleting the checkout installs it again.
           if (error.code !== "ENOENT") throw error;
-          if (linkedProject) {
-            let ancestor = path.dirname(b.cwd);
-            while (ancestor && ancestor !== path.dirname(ancestor)) {
-              if (await fileExists(ancestor)) { await noSymlinkAncestors(ancestor); break; }
-              ancestor = path.dirname(ancestor);
-            }
-            return;
-          }
           if (state.blocked?.code !== "archived" && state.blocked?.code !== RESET_UNFINISHED_CODE && !unusedLinkedCheckout && !legacyLayout) throw error;
           if (legacyLayout && state.blocked?.code !== "archived") missingLegacy.push(id);
         });
@@ -907,6 +970,8 @@ export class WorkspaceAuthority {
       await this.adoptRemoteUrl(registeredWhileSynchronizing, config.remoteUrl);
       return registeredWhileSynchronizing;
     }
+    const unheld = unheldCheckout(config);
+    if (unheld) throw unheld;
     this.assertNonOverlappingCheckout(config);
     let task = this.registrations.get(config.id);
     if (!task) {
@@ -1426,7 +1491,7 @@ export class WorkspaceAuthority {
     const lock = path.join(this.config.root, WORKSPACE_LOCK);
     const owner = JSON.parse((await readRegular(path.join(lock, "owner.json"), 4096)).toString());
     if (owner.lockId !== this.lockId) throw new WorkspaceError("authority_lost", "Never release a successor's lock");
-    await fs.rm(lock, { recursive: true });
+    await removeDirectory(lock);
   }
   /** Git work on a checkout, one after the other with that of its project's other checkouts: they share a repository.
    * `mutation` is false only for work that changes no checkout: inspection
@@ -1809,6 +1874,7 @@ export class WorkspaceAuthority {
       const localConfig = (await readRegular(path.join(b.repo, "config"), 128 * 1024)).toString("utf8");
       if (/^\[remote "canonical"\]\s*$/m.test(localConfig))
         await git(b.repo, ["config", "--local", "--remove-section", "remote.canonical"]);
+      await this.configureWindowsCheckout(b);
       await this.applyOriginConfig(b, origin);
       await this.configurePushPolicy(b);
       await git(b.repo, ["config", "--local", "--replace-all", "credential.helper", ""]);
@@ -1916,6 +1982,20 @@ export class WorkspaceAuthority {
     if (!this.isOrigin(b, url)) return;
     await git(b.repo, ["update-ref", `refs/remotes/origin/${branch}`, head]).catch(() => undefined);
   }
+  /** Windows: how a checkout's files are, in the project's own Git
+   * configuration, which wins over the user's and the install's. The
+   * workspace's synchronization copies files byte for byte, so Git must not
+   * rewrite their line endings at a checkout (Git for Windows' installer sets
+   * `core.autocrlf` for everyone), and keeps their modes and links as
+   * `core.fileMode` and `core.symlinks` false do (`sync/disk-rules.ts`). Paths
+   * past Windows' old limit of 260 characters need `core.longpaths`. */
+  private async configureWindowsCheckout(b: Bench) {
+    if (!WINDOWS || !this.linkedWorkbench(b) || this.configuredWindowsCheckouts.has(b.repo)) return;
+    for (const [key, value] of [["core.autocrlf", "false"], ["core.eol", "lf"], ["core.fileMode", "false"], ["core.symlinks", "false"], ["core.longpaths", "true"]] as const)
+      await git(b.repo, ["config", "--local", "--replace-all", key, value]);
+    this.configuredWindowsCheckouts.add(b.repo);
+  }
+  private readonly configuredWindowsCheckouts = new Set<string>();
   /** `push.default=simple`, Git's own default, set in the project's Git
    * metadata so that no host's global setting decides where a checkout's
    * push goes: a push publishes a branch under its own name. A plain
@@ -2041,9 +2121,11 @@ export class WorkspaceAuthority {
    * Moves a workspace directory (`from` → `to`, relative to the workspace
    * root) on this worker: the directory with everything in it, the linked
    * worktrees beneath it (`git worktree repair`) and their records. A worker
-   * that never held `from` only rebinds its records.
+   * that never held `from` only rebinds its records. So does one whose
+   * directory is at `to` already (`arrived`), whatever is left at `from`: the
+   * engine knows that. Whoever doesn't goes by the `.git` at `from`.
    */
-  private async applyDirectoryMove(userId: string, from: string, to: string, recordOnly?: boolean) {
+  private async applyDirectoryMove(userId: string, from: string, to: string, arrived?: boolean) {
     const workTree = path.resolve(this.config.workspaceRoot ?? this.config.root);
     const fromAbs = path.join(workTree, ...from.split("/")), toAbs = path.join(workTree, ...to.split("/"));
     const under = (cwd: string, root: string) => cwd === root || cwd.startsWith(`${root}${path.sep}`);
@@ -2053,33 +2135,44 @@ export class WorkspaceAuthority {
     // Terminals in the directory are hung up instead.
     const done = await this.clearForDirectoryChange(affected, "checkout_moved", `move:${from}:${to}`, "move");
     try {
-      await this.moveDirectory(workTree, fromAbs, toAbs, from, to, recordOnly);
-      for (const b of affected) await this.rebindCheckout(b, path.join(toAbs, path.relative(fromAbs, b.config.cwd)));
+      const moved = (b: Bench) => path.join(toAbs, path.relative(fromAbs, b.config.cwd)), hasPointer = async (cwd: string) => (await isPlainFolder(cwd)) && (await fileExists(path.join(cwd, ".git")));
+      // Git finds a worktree at its new place by the pointer in it (`rebindCheckout`). One that is there already was moved
+      // by a worker that ended before it recorded that.
+      for (const b of affected) {
+        if (!b.state.initialized || b.state.blocked || !this.linkedWorkbench(b) || (await hasPointer(b.config.cwd)) || (await hasPointer(moved(b)))) continue;
+        const relative = (cwd: string) => path.relative(workTree, cwd).split(path.sep).join("/");
+        // Somebody moves or deletes the folder, or has: with a `.git` again, what is gone would count as deleted for everyone.
+        const from = relative(b.config.cwd), isThere = !arrived && (await isPlainFolder(b.config.cwd));
+        if (this.sync()?.movesWithoutGit(from, relative(moved(b))) === false) throw new WorkspaceError("busy", "The checkout has no .git at the moment, so somebody may be moving or deleting its folder", true);
+        await this.reconnectLinked(b, !isThere || !!this.sync()?.isWrittenAgain(from), isThere ? b.config.cwd : moved(b));
+      }
+      if (!arrived) await this.moveDirectory(workTree, fromAbs, toAbs, from, to, arrived === false);
+      for (const b of affected) await this.rebindCheckout(b, moved(b));
     } finally {
       done();
     }
   }
-  private async moveDirectory(workTree: string, fromAbs: string, toAbs: string, from: string, to: string, recordOnly?: boolean) {
+  private async moveDirectory(workTree: string, fromAbs: string, toAbs: string, from: string, to: string, joins: boolean) {
     if (await fileExists(fromAbs)) {
       await noSymlinkAncestors(fromAbs);
       await fs.mkdir(path.dirname(toAbs), { recursive: true, mode: 0o700 });
       if (await fileExists(toAbs)) {
         // Git isn't at the old place: an earlier release began to join the two
         // and had carried it over, so the checkout is at the new one. Only its
-        // record follows, and what is left at the old place stays there. The
-        // engine knows whether it is that, or somebody began to move it by hand.
-        if (recordOnly ?? !(await fileExists(path.join(fromAbs, ".git")))) return;
+        // record follows, and what is left at the old place stays there.
+        if (!joins && !(await fileExists(path.join(fromAbs, ".git")))) return;
         // The destination exists already (a checkout of the new layout was
         // created first): the old entries join it, nothing is replaced. All of
-        // them or none, else each place has half a checkout. Git goes last: it
-        // stays at the old place, as the record does, while another can't be moved.
+        // them or none, else each place has half a checkout.
         await noSymlinkAncestors(toAbs);
         const entries = await fs.readdir(fromAbs);
         for (const entry of entries)
           if (await fileExists(path.join(toAbs, entry))) throw new WorkspaceError("conflict", `Cannot move ${from} to ${to}: ${to}/${entry} already exists`, true);
-        for (const entry of [...entries.filter((name) => name !== ".git"), ...entries.filter((name) => name === ".git")]) await fs.rename(path.join(fromAbs, entry), path.join(toAbs, entry));
+        // Git goes last: until then the checkout is at the old place. On Windows an entry that a program has open stops
+        // the move there, and the next try takes the rest.
+        for (const entry of [...entries.filter((name) => name !== ".git"), ...entries.filter((name) => name === ".git")]) await renameUnlessHeld(path.join(fromAbs, entry), path.join(toAbs, entry));
         await fs.rmdir(fromAbs);
-      } else await fs.rename(fromAbs, toAbs);
+      } else await renameUnlessHeld(fromAbs, toAbs);
       // Remove empty parent directories under `projects/` (e.g. `projects/<old-slug>/feat` and `projects/<old-slug>`).
       const projectsRoot = path.join(workTree, "projects");
       for (
@@ -2122,7 +2215,9 @@ export class WorkspaceAuthority {
     const segments = path.relative(workTree, cwd).split(path.sep);
     if (segments[0] !== "projects" || segments.length < 3 || segments.slice(2).join("/") !== b.config.branch)
       throw new WorkspaceError("invalid_state", `Checkout ${cwd} does not follow the projects/<slug>/<branch> layout`);
-    if (b.state.initialized && b.state.blocked?.code !== "archived" && (await fileExists(path.join(cwd, ".git"))))
+    // Another repository there (`git clone`) is somebody's own, and Git would refuse to repair it.
+    const pointer = await fs.lstat(path.join(cwd, ".git")).catch((error) => { if (error.code === "ENOENT") return null; throw error; });
+    if (b.state.initialized && b.state.blocked?.code !== "archived" && pointer?.isFile())
       await git(b.repo, ["worktree", "repair", cwd]);
     const { namespace, projectName, ...rest } = b.config;
     const remoteUrl = rest.remoteUrl ?? (namespace && projectName ? `https://github.com/${namespace}/${projectName}.git` : undefined);
@@ -2290,7 +2385,7 @@ export class WorkspaceAuthority {
       if(input.expectedHead!==undefined && (input.expectedTreeHash ? (await this.innerHead(b)) !== input.expectedHead : !(await this.headMatches(b,input.expectedHead)))) throw new WorkspaceError("conflict","Workbench head changed",true);
       const gitDirectory = this.inWorkspace(b) && b.state.initialized ? await this.linkedGitDirectory(b) : null;
       if (gitDirectory) await refuseGitLfsCommit(b.config.cwd, gitDirectory);
-      if(input.expectedTreeHash && (await snapshotTree(b.repo,b.config.cwd,await this.innerHead(b),undefined,{ accepted: () => this.acceptedPaths(b), engine: await this.snapshotEngine(b) })) !== input.expectedTreeHash)
+      if(input.expectedTreeHash && !(await this.asReviewed(b, input.expectedTreeHash)))
         throw new WorkspaceError("conflict","Worker files differ from the reviewed server snapshot; synchronize and refresh before committing",true);
     }));
   }
@@ -2543,8 +2638,9 @@ export class WorkspaceAuthority {
         if (receipt?.state !== "completed" || (blocked.commit && receipt.result?.head !== blocked.commit))
           throw new WorkspaceError(blocked.code, `Settle this checkout's block before resetting it: ${blocked.message}`);
       }
-      // The fresh copy must exist before anything is deleted.
-      if (history) await this.linkedInstallSource(b, history);
+      // The fresh copy must exist before anything is deleted, and be one this
+      // disk can hold.
+      if (history) await refuseUnheldNames(b, (await this.linkedInstallSource(b, history)).visible);
       else {
         const canonical = await storage.read<{ head: string | null }>({ method: "repository.get", repositoryId: b.config.repositoryId, branch: b.config.branch });
         if (!canonical.head) throw new WorkspaceError("empty_repository", "No canonical source exists to restore");
@@ -2643,6 +2739,13 @@ export class WorkspaceAuthority {
       b.state.blocked = null;
       await this.save(b);
     } catch (error) {
+      // The files are back, and the branch can have no checkout here since a
+      // name in it changed: nothing is left to finish.
+      if (error instanceof WorkspaceError && error.code === UNHELD_NAMES_CODE) {
+        b.state.blocked = null;
+        await this.save(b);
+        throw error;
+      }
       const message = `${RESET_UNFINISHED_MESSAGE} Its last attempt stopped at ${this.resetFailure(b, error)}; once that is fixed, the next attempt finishes it.`;
       b.state.blocked = { code: RESET_UNFINISHED_CODE, message, ...(operationId ? { operationId } : {}) };
       await this.save(b).catch(() => undefined);
@@ -2679,12 +2782,15 @@ export class WorkspaceAuthority {
     if (receipt.id === id && receipt.state === "pending") await durableJson(file, { ...receipt, state: "completed", result });
   }
   /** What stopped a reset, for its block: a refusal's code and reason, or a
-   * file system error's code and the path it names inside the checkout. */
+   * file system error's code and the path it names inside the checkout; on
+   * Windows, the file that another program has open. */
   private resetFailure(b: Bench, error: unknown): string {
     if (error instanceof WorkspaceError) return `${error.code} (${error.message})`.slice(0, 600);
     const failure = error as NodeJS.ErrnoException | undefined;
     const relative = typeof failure?.path === "string" ? path.relative(b.config.cwd, failure.path) : null;
-    const where = relative === null || relative.startsWith("..") || path.isAbsolute(relative) ? "" : ` on ${relative || "the checkout directory"}`;
+    const inside = relative === null || relative.startsWith("..") || path.isAbsolute(relative) ? null : relative || "the checkout directory";
+    if (inside && failure?.code === "EBUSY" && heldByProgram(error)) return `${inside}, which another program on this computer has open`.slice(0, 600);
+    const where = inside ? ` on ${inside}` : "";
     return `${typeof failure?.code === "string" ? failure.code : "an unexpected error"}${where}`.slice(0, 600);
   }
   /** Deletes a project checkout's directory with everything in it, ignored
@@ -2697,7 +2803,11 @@ export class WorkspaceAuthority {
       if (error.code === "ENOENT" || error.code === "ENOTDIR") return false;
       throw error;
     });
-    if (present) await removeTree(b.config.cwd);
+    // Windows keeps a directory some process works in: an empty one is as good.
+    if (present)
+      await removeTree(b.config.cwd).catch(async (error: unknown) => {
+        if (!heldByProgram(error) || (await holdsFiles(b.config.cwd))) throw error;
+      });
     if (this.linkedWorkbench(b)) await this.forgetLinkedCheckout(b);
     await fs.mkdir(b.config.cwd, { recursive: true, mode: 0o700 });
   }
@@ -2708,12 +2818,7 @@ export class WorkspaceAuthority {
    * its upstream) go too; a reset keeps them for the branch it installs
    * again. Every step can be repeated. */
   private async forgetLinkedCheckout(b: Bench, deleted = false) {
-    const pointer = path.join(b.config.cwd, ".git");
-    const worktrees = path.join(b.repo, "worktrees");
-    for (const name of await fs.readdir(worktrees).catch((error) => { if (error.code === "ENOENT") return []; throw error; })) {
-      const gitdir = await readRegular(path.join(worktrees, name, "gitdir"), 4096).catch(() => null);
-      if (gitdir && path.normalize(gitdir.toString("utf8").trim()) === pointer) await fs.rm(path.join(worktrees, name), { recursive: true, force: true });
-    }
+    for (const registration of await this.linkedRegistrations(b)) await removeDirectory(registration, { force: true });
     for (const ref of [`refs/heads/${b.config.branch}`, `refs/r5d/mirror/${b.config.branch}`])
       if ((await gitResult(b.repo, ["show-ref", "--verify", "--quiet", ref])).code === 0) await git(b.repo, ["update-ref", "-d", ref]);
     // The branch's section, `branch.<name>`, header and all. Git can't name
@@ -2846,7 +2951,12 @@ export class WorkspaceAuthority {
       for (const b of live) b.state.blocked = { code: "archived", message: "The branch was deleted, and this worker deleted its checkout" };
       if (live.length) await this.saveAll(live);
       // A fresh entry each time: a later incarnation of the directory is another removal.
-      await this.discardDirectory(cwd, `sync-remove:${directory}:${randomUUID()}`);
+      try {
+        await this.discardDirectory(cwd, `sync-remove:${directory}:${randomUUID()}`);
+      } catch (error) {
+        if (error instanceof WorkspaceError && error.code === "busy") return "busy";
+        throw error;
+      }
       for (const b of affected) if (this.linkedWorkbench(b)) await this.forgetLinkedCheckout(b, true);
     } finally {
       done();
@@ -2857,18 +2967,35 @@ export class WorkspaceAuthority {
   /** Moves a checkout directory with its registrations (a project renamed:
    * the snapshot lists its branch at another directory). `busy` before
    * any change while a process started from it runs. A move an interruption
-   * left done (nothing at `from`, the directory at `to`) only rebinds, and so
-   * does one with `recordOnly`, where both are there. */
-  async moveSyncedCheckout(userId: string, from: string, to: string, recordOnly = false): Promise<"moved" | "busy"> {
+   * left done (nothing at `from`, the directory at `to`), or that somebody made
+   * (`arrived`), only rebinds. */
+  async moveSyncedCheckout(userId: string, from: string, to: string, arrived: boolean): Promise<"moved" | "busy"> {
     safeTreePath(from);
     safeTreePath(to);
     try {
-      await this.applyDirectoryMove(userId, from, to, recordOnly);
+      await this.applyDirectoryMove(userId, from, to, arrived);
     } catch (error) {
       if (error instanceof WorkspaceError && error.code === "busy") return "busy";
       throw error;
     }
     return "moved";
+  }
+  /** Whether the `.git` of the checkout that is recorded at `from` is at `to`:
+   * it names a worktree of its project that is registered for either place
+   * (`git worktree repair` comes after a move). */
+  async syncedCheckoutLiesAt(from: string, to: string, projectId: string): Promise<boolean> {
+    const at = (directory: string) => path.join(this.config.workspaceRoot!, ...directory.split("/"));
+    // Behind a link it isn't the workspace's folder.
+    const registration = await this.linkedRegistrationAt(at(to)).catch((error) => {
+      if (error instanceof WorkspaceError) return null;
+      throw error;
+    });
+    if (registration?.repositoryId !== projectId) return false;
+    const place = await readRegular(path.join(registration.gitDirectory, "gitdir"), 4096).catch((error) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    return !!place && [from, to].some((directory) => path.normalize(place.toString("utf8").trim()) === path.join(at(directory), ".git"));
   }
 
   // ---- Checkouts kept after a restore, moved aside ---------------------------
@@ -3031,8 +3158,8 @@ export class WorkspaceAuthority {
       if (fromThere && (await gitResult(registration.repo, ["show-ref", "--verify", "--quiet", mirror])).code === 0) await git(registration.repo, ["update-ref", "-d", mirror]);
     }
     // Archived before the directory moves: a workbench whose directory lost
-    // its Git pointer would otherwise be uninstalled, its registration
-    // removed (`uninstallVanishedCheckouts`). Only the kept checkout's: the
+    // its Git pointer would otherwise get one again
+    // (`reconnectCheckouts`). Only the kept checkout's: the
     // new branch's may have registered at the directory since an interrupted
     // attempt archived the old one.
     const archived = affected.filter((b) => b.config.rootProfile === "project" && b.config.cwd === fromAbs && b.state.blocked?.code !== "archived" && input.live?.(b.config.id) !== true
@@ -3042,7 +3169,7 @@ export class WorkspaceAuthority {
     if (fromThere) {
       await fs.mkdir(path.dirname(toAbs), { recursive: true, mode: 0o700 });
       await noSymlinkAncestors(path.dirname(toAbs));
-      await fs.rename(fromAbs, toAbs);
+      await renameUnlessHeld(fromAbs, toAbs);
     }
     if (registration) await git(registration.repo, ["worktree", "repair", toAbs]);
     return { outcome: "moved", commit, repositoryId: registration?.repositoryId ?? null, worktree: registration ? path.basename(registration.gitDirectory) : null };
@@ -3064,39 +3191,108 @@ export class WorkspaceAuthority {
       const administrative = path.join(repo, "worktrees", input.worktree!);
       const gitdir = await readRegular(path.join(administrative, "gitdir"), 4096).catch(() => null);
       const target = gitdir ? path.normalize(gitdir.toString("utf8").trim()) : null;
-      if (target && path.isAbsolute(target) && !(await fileExists(target))) await fs.rm(administrative, { recursive: true, force: true });
+      if (target && path.isAbsolute(target) && !(await fileExists(target))) await removeDirectory(administrative, { force: true });
     }
     if (input.ref?.startsWith(KEPT_REFS) && (await gitResult(repo, ["show-ref", "--verify", "--quiet", input.ref])).code === 0) await git(repo, ["update-ref", "-d", input.ref]);
   }
-  /** The project checkouts whose directory lost its Git pointer (the
-   * directory was deleted or moved away: the engine published its files as
-   * deleted and made the directory again) are recorded as not installed, so
-   * the next installation installs them around the files again; checkout
-   * structure follows the server. Their worktree registration and branch
-   * ref go, as a reset's do. The count of them. */
-  async uninstallVanishedCheckouts(userId: string): Promise<number> {
-    if (!this.sync()) return 0;
-    const pointer = (b: Bench) => fs.lstat(path.join(b.config.cwd, ".git")).then(() => true, (error) => {
-      if (error.code === "ENOENT" || error.code === "ENOTDIR") return false;
-      throw error;
-    });
-    let count = 0;
+  /** The project checkouts without their Git pointer, or with one to a worktree
+   * that is gone: the directory was moved away or deleted here, and the engine
+   * wrote it again; or the old copy was moved back over that. Each is connected
+   * with its worktree again, so its commits and its index are as they were.
+   * One whose worktree is gone, too, is recorded as not installed, and the next
+   * installation installs it around the files. Whoever moves a directory away
+   * takes the pointer among the first, so where it is missing, not before the
+   * engine says that the rest is there (`isWhole`). Answers whether one waits
+   * for that. */
+  async reconnectCheckouts(userId: string): Promise<boolean> {
+    const sync = this.sync();
+    if (!sync) return false;
+    const problemOf = async (b: Bench): Promise<"missing" | "stale" | null> => {
+      if (b.config.userId !== userId || !this.linkedWorkbench(b) || !b.state.initialized || b.state.blocked) return null;
+      // Another `.git` there is somebody's own.
+      const worktree = await this.linkedGitDirectory(b).catch(() => undefined);
+      return worktree === null ? "missing" : worktree !== undefined && !(await fileExists(worktree)) ? "stale" : null;
+    };
+    const now = Date.now();
+    let waits = false;
     for (const b of [...this.benches.values()]) {
-      if (b.config.userId !== userId || !this.linkedWorkbench(b) || !b.state.initialized || b.state.blocked || this.sync()?.waitsForCopy(this.workspaceRelative(b) ?? "") || (await pointer(b))) continue;
+      const problem = await problemOf(b);
+      if (!problem) {
+        this.withoutPointer.delete(b.config.id);
+        continue;
+      }
+      const root = this.workspaceRelative(b), since = this.withoutPointer.get(b.config.id) ?? now, ms = problem === "stale" ? Infinity : now - since;
+      this.withoutPointer.set(b.config.id, since);
+      if (!root || !sync.isWhole(root, ms)) {
+        waits = true;
+        continue;
+      }
       await this.changing(b, async () => {
-        if (!b.state.initialized || b.state.blocked || (await pointer(b))) return;
-        await this.forgetLinkedCheckout(b);
-        b.state.initialized = false;
-        b.state.head = null;
-        b.state.mirroredHead = null;
-        delete b.state.publishedMetadata;
-        delete b.state.mirrorAdoption;
-        await this.save(b);
-        count++;
-        this.log(`checkout ${b.config.id} lost its directory; it is installed again around the workspace's files`);
+        if ((await problemOf(b)) !== problem || !sync.isWhole(root, ms)) return;
+        const isAgain = await this.reconnectLinked(b, sync.isWrittenAgain(root));
+        if (!isAgain) await this.uninstallLinked(b);
+        this.withoutPointer.delete(b.config.id);
+        this.log(`checkout ${b.config.id} lost its .git; it is ${isAgain ? "connected with its worktree" : "installed"} again around the workspace's files`);
+      }).catch((error: unknown) => {
+        waits = true;
+        this.log(`checkout ${b.config.id} lost its .git and can't be connected with its worktree yet: ${error instanceof Error ? error.message : String(error)}`);
       });
     }
-    return count;
+    return waits;
+  }
+  /** Since when a checkout has no Git pointer, by workbench. */
+  private readonly withoutPointer = new Map<string, number>();
+  /** Connects a linked checkout with its worktree again, the one whose
+   * registration names this directory as its own. False when the repository has
+   * none. A pointer that is still there says what the registration is called:
+   * whoever moved the folder's old copy back has that one. Else it is written
+   * again, and the name stays, since the folder's submodules have it. `isNew`:
+   * all of the folder was written again. Then it gets a new one, so that a commit
+   * in a copy that somebody moved away doesn't move the branch. `place`: where
+   * the folder is, when it moves. */
+  private async reconnectLinked(b: Bench, isNew: boolean, place = b.config.cwd): Promise<boolean> {
+    const destination = path.join(place, ".git");
+    const registration = (await this.linkedRegistrations(b))[0];
+    if (!registration || !(await fileExists(path.join(registration, "HEAD")))) return false;
+    await fs.mkdir(place, { recursive: true, mode: 0o700 });
+    await noSymlinkAncestors(place);
+    const named = place === b.config.cwd ? await this.linkedGitDirectory(b) : null, gitDirectory = named ?? (isNew ? path.join(path.dirname(registration), worktreeName()) : registration);
+    if (gitDirectory !== registration) await renameDirectory(registration, gitDirectory);
+    if (!named) await fs.writeFile(destination, `gitdir: ${gitPath(gitDirectory)}\n`, { mode: 0o600, flag: "wx" });
+    // Git counts a submodule without its directory as deleted.
+    await createSubmoduleDirectories(place).catch(() => undefined);
+    this.syncCheckoutsChanged = true;
+    return true;
+  }
+  /** The worktrees of the checkout's repository that name its directory. */
+  private async linkedRegistrations(b: Bench): Promise<string[]> {
+    const pointer = path.join(b.config.cwd, ".git"), worktrees = path.join(b.repo, "worktrees"), found: string[] = [];
+    for (const name of await fs.readdir(worktrees).catch((error) => { if (error.code === "ENOENT") return []; throw error; })) {
+      const gitdir = await readRegular(path.join(worktrees, name, "gitdir"), 4096).catch(() => null);
+      if (gitdir && path.normalize(gitdir.toString("utf8").trim()) === pointer) found.push(path.join(worktrees, name));
+    }
+    return found;
+  }
+  /** Takes a linked checkout away from Git and leaves its files: it counts as
+   * not installed from here on. With `head`, only while its branch is there: a
+   * commit made meanwhile is nowhere else yet, so the checkout stays. */
+  private async uninstallLinked(b: Bench, head?: string) {
+    const installed = { ...b.state };
+    b.state.initialized = false;
+    b.state.head = null;
+    b.state.mirroredHead = null;
+    delete b.state.publishedMetadata;
+    delete b.state.mirrorAdoption;
+    // Saved first: an installation finishes what a crash leaves of the rest.
+    await this.save(b);
+    if (head && (await gitResult(b.repo, ["update-ref", "-d", `refs/heads/${b.config.branch}`, head])).code !== 0) {
+      Object.assign(b.state, installed);
+      await this.save(b);
+      throw new WorkspaceError("mirror_head_changed", "The checkout got a commit meanwhile; retry synchronization", true);
+    }
+    await this.forgetLinkedCheckout(b);
+    await fs.rm(path.join(b.config.cwd, ".git"), { force: true });
+    this.syncCheckoutsChanged = true;
   }
 
   // ---- Project history and storage -----------------------------------------
@@ -3134,14 +3330,93 @@ export class WorkspaceAuthority {
     return expected === b.state.mirroredHead || expected === (await this.innerHead(b));
   }
   /** The engine's view of a checkout for its snapshot tree: blob
-   * ids the engine knows, and the engine's limits (files up to the file
-   * limit, the workspace's bytes). Undefined before the engine opens. */
+   * ids and modes the engine knows, and the engine's limits (files up to the
+   * file limit, the workspace's bytes). Undefined before the engine opens. */
   private async snapshotEngine(b: Bench): Promise<SnapshotOptions["engine"]> {
     const sync = this.sync();
     const root = sync && this.linkedWorkbench(b) ? this.workspaceRelative(b) : null;
     if (!sync || !root) return undefined;
     const format = (await git(b.repo, ["rev-parse", "--show-object-format"])).toString().trim() === "sha256" ? "sha256" : "sha1";
-    return { blob: (file, st) => sync.knownBlob(`${root}/${file}`, st, format), fileBytes: WORKSPACE_LIMITS.fileBytes, totalBytes: WORKSPACE_LIMITS.bytes };
+    return {
+      blob: (file, st) => sync.knownBlob(`${root}/${file}`, st, format),
+      mode: (file) => sync.knownMode(`${root}/${file}`),
+      fileBytes: WORKSPACE_LIMITS.fileBytes,
+      totalBytes: WORKSPACE_LIMITS.bytes,
+    };
+  }
+  /** The tree of a checkout's files as they are, byte for byte, which the
+   * server's snapshot of it holds (`snapshotTree`). */
+  private async checkoutTree(b: Bench) {
+    return snapshotTree(b.repo, b.config.cwd, await this.innerHead(b), undefined, { accepted: () => this.acceptedPaths(b), engine: await this.snapshotEngine(b) });
+  }
+  /** Whether the checkout holds what was reviewed, tree `expected`, before
+   * anything is staged: byte for byte, or as `git add` stores it where a
+   * line-ending rule in .gitattributes has it store other bytes (CRLF in the
+   * file, LF in the commit). The checkout's own index stays as it is. */
+  private async asReviewed(b: Bench, expected: string): Promise<boolean> {
+    const whole = await this.checkoutTree(b).catch((error: NodeJS.ErrnoException) => {
+      // Windows: a program may keep a file to itself, so that nobody can read it.
+      if (!heldByProgram(error) || error.code !== "EBUSY") throw error;
+      throw new WorkspaceError(FILE_IN_USE_CODE, `${typeof error.path === "string" ? JSON.stringify(path.relative(b.config.cwd, error.path)) : "A file"} is open in another program on this computer that lets nobody read it. Nothing was committed.`, true);
+    });
+    if (whole === expected) return true;
+    const directory = await this.linkedGitDirectory(b);
+    if (!directory) return false;
+    return withGitScratch(b.repo, async (scratch) => {
+      const index = path.join(scratch.directory, "index");
+      await fs.copyFile(path.join(directory, "index"), index);
+      return (await this.stageAll(b, (args, input) => git(b.repo, [`--work-tree=${b.config.cwd}`, ...args], input, index, undefined, { env: scratch.env }), expected)) === expected;
+    });
+  }
+  /** Stages the checkout's files as the Git page shows them, and answers the
+   * index's tree. */
+  private async stageAll(b: Bench, run: RunGit, expected?: string): Promise<string> {
+    const tree = async () => (await run(["write-tree"])).toString().trim();
+    await this.addAll(run);
+    await this.settleIndexModes(b, run);
+    const staged = await tree();
+    if (expected === undefined || staged === expected || !(await this.keepCommitted(b, run))) return staged;
+    return tree();
+  }
+  /** Takes back what `git add` staged of files that hold the commit's own
+   * bytes, and are unchanged on the page: today's rules in .gitattributes would
+   * store such a file otherwise (a script committed with CRLF under `text`).
+   * Whether there were any. */
+  private async keepCommitted(b: Bench, run: RunGit): Promise<boolean> {
+    const head = await this.innerHead(b);
+    if (!head) return false;
+    const records: string[] = [];
+    // `:<mode> <mode> <id> <id> <status>`, then the path.
+    const fields = (await run(["diff-index", "--cached", "--raw", "-z", "--no-renames", "--no-abbrev", head, "--"])).toString("utf8").split("\0");
+    for (let at = 0; at + 1 < fields.length; at += 2) {
+      const changed = /^:(100644|100755) (100644|100755) ([0-9a-f]{40}) [0-9a-f]{40} M$/.exec(fields[at]!), file = fields[at + 1]!;
+      if (changed && (await regularBlobId(path.join(b.config.cwd, file), WORKSPACE_LIMITS.fileBytes).catch(() => null)) === changed[3]) records.push(`${changed[2]} ${changed[3]} 0\t${file}\0`);
+    }
+    if (records.length) await run(["update-index", "-z", "--index-info"], records.join(""));
+    return records.length > 0;
+  }
+  /** `git add -A`, without the names this disk can't hold: Git for Windows
+   * can't read a file `nul`, which `echo x > nul` in Git Bash makes, and adds
+   * nothing at all when there is one, in a new folder too. */
+  private async addAll(run: RunGit) {
+    const rules = diskRules();
+    const stray = rules.holdsName ? (await run(["ls-files", "--others", "--exclude-standard", "-z"])).toString("utf8").split("\0").filter((file) => file && unheldPath(rules, file)) : [];
+    if (!stray.length) await run(["add", "-A"]);
+    else await run(["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"], [".", ...stray.map((file) => `:(exclude,literal)${file}`)].join("\0"));
+  }
+  /** Where the disk keeps no modes (Windows), `git add` takes every new file
+   * as an ordinary one: one that another worker made executable, or a link
+   * made there, gets in the index the mode the workspace has for it. */
+  private async settleIndexModes(b: Bench, run: RunGit) {
+    const engine = diskRules().executableBit ? undefined : await this.snapshotEngine(b);
+    if (!engine) return;
+    const records: string[] = [];
+    for (const record of (await run(["ls-files", "--stage", "-z"])).toString("utf8").split("\0")) {
+      const listed = /^(100644|100755|120000) ([0-9a-f]+) 0\t(.+)$/s.exec(record);
+      const mode = listed && (await engine.mode(listed[3]!));
+      if (mode && mode !== listed[1]) records.push(`${mode} ${listed[2]} 0\t${listed[3]}\0`);
+    }
+    if (records.length) await run(["update-index", "-z", "--index-info"], records.join(""));
   }
   /** What the account workspace's sync holds of a linked checkout, which its
    * snapshot does not measure again; none before the engine opens.
@@ -3217,7 +3492,9 @@ export class WorkspaceAuthority {
    * a file this worker may not delete never stops synchronization. A
    * directory this removal already took there is not taken again: what
    * stands at the path now is a later incarnation. Across file systems the
-   * directory is deleted where it is. */
+   * directory is deleted where it is; so is one that Windows won't move,
+   * because some process works in it or has a file of it open: what can be
+   * deleted goes, and it is `busy` while anything but empty directories stays. */
   private async discardDirectory(cwd: string, operationId: string) {
     const entry = sha256(operationId);
     const deleting = path.join(this.config.root, DELETING_DIRECTORY), taken = path.join(deleting, entry);
@@ -3226,11 +3503,40 @@ export class WorkspaceAuthority {
     await fs.mkdir(deleting, { recursive: true, mode: 0o700 });
     await noSymlinkAncestors(deleting);
     try {
-      await fs.rename(cwd, taken);
+      await renameDirectory(cwd, taken);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error;
-      await removeTree(cwd);
+      if ((error as NodeJS.ErrnoException).code !== "EXDEV" && !heldByProgram(error)) throw error;
+      await removeTree(cwd).catch(async (failure: unknown) => {
+        if (!heldByProgram(failure)) throw failure;
+        if (await holdsFiles(cwd)) throw heldDirectory();
+        this.emptied.add(cwd);
+        this.sweepEmptied();
+      });
     }
+  }
+  /** Windows: the folders of deleted checkouts that are empty and stay only
+   * because a program works in them (a terminal, an editor). Nothing tells
+   * when it leaves, so they are tried again now and then. */
+  private readonly emptied = new Set<string>();
+  private emptiedTimer: ReturnType<typeof setTimeout> | null = null;
+  private sweepEmptied() {
+    if (this.emptiedTimer || this.closed || !this.emptied.size) return;
+    this.emptiedTimer = setTimeout(async () => {
+      for (const directory of this.closing ? [] : [...this.emptied]) {
+        // A checkout of a branch created again, or files someone put there.
+        const taken = [...this.benches.values()].some((b) => b.config.cwd === directory && b.state.blocked?.code !== "archived") || (await holdsFiles(directory));
+        if (!taken && !(await removeEmptyDirectories(directory))) continue;
+        this.emptied.delete(directory);
+        if (taken) continue;
+        // The folders above it that it leaves empty, below `projects/`.
+        const projects = path.join(this.config.workspaceRoot ?? this.config.root, "projects");
+        for (let parent = path.dirname(directory); parent !== projects && insideDirectory(parent, projects); parent = path.dirname(parent))
+          if (!(await fs.rmdir(parent).then(() => true, () => false))) break;
+      }
+      this.emptiedTimer = null;
+      this.sweepEmptied();
+    }, EMPTIED_RETRY_MS);
+    this.emptiedTimer.unref?.();
   }
   /** What is left to delete: the directories removals took into
    * `deleting/`, oldest first. */
@@ -3454,23 +3760,25 @@ export class WorkspaceAuthority {
    * checkout alone already (`changing`). */
   private async mirrorInnerIdle(b: Bench, identity: WorkspaceIdentity, heads?: Readonly<Record<string, string>>, options: { rewrites?: boolean; restore?: "republish" | "hold"; alone?: true } = {}): Promise<{ head: string | null; unchanged: boolean }> {
     if (!b.state.initialized || !this.linkedWorkbench(b) || b.state.blocked?.code === "archived" || b.state.blocked?.code === RESET_UNFINISHED_CODE) return { head: b.state.head, unchanged: true };
+    const root = this.workspaceRelative(b);
+    if (root && this.sync()?.isLeaving(root)) throw checkoutLeaving(root);
+    // Without its pointer, Git would look for a repository above the checkout.
+    const gitDirectory = await this.linkedGitDirectory(b);
+    if (!gitDirectory || !(await fileExists(gitDirectory))) throw new WorkspaceError("not_initialized", "The checkout has no .git at the moment", true);
     const known = heads && Object.hasOwn(heads, b.config.branch) ? heads[b.config.branch]! : null;
     this.assertInPlace(b);
     // Nothing moved on either side: no request at all, and no Git process
     // either where the checkout's files say so. Whenever a branch moves
     // anywhere in the account, every checkout comes here, and two processes
-    // for each took seconds where starting one is slow (macOS).
-    if (known && known === b.state.mirroredHead && !b.state.mirrorAdoption) {
-      const gitDirectory = await this.linkedGitDirectory(b).catch(() => null);
-      if (gitDirectory && (await checkoutFilesAt(b.repo, gitDirectory, b.config.branch, known))) return { head: known, unchanged: true };
-    }
+    // for each took seconds where starting one is slow (macOS, Windows).
+    if (known && known === b.state.mirroredHead && !b.state.mirrorAdoption && (await checkoutFilesAt(b.repo, gitDirectory, b.config.branch, known))) return { head: known, unchanged: true };
     const head = await this.innerHead(b);
     if (!head) return { head, unchanged: true };
     const branchRef = `refs/heads/${b.config.branch}`;
     const symbolic = await gitResult(b.config.cwd, ["symbolic-ref", "--quiet", "HEAD"]);
     if (symbolic.code !== 0 || symbolic.stdout.toString().trim() !== branchRef)
       throw new WorkspaceError("mirror_branch_changed", "Switch back to the platform branch to synchronize its history", true);
-    const adopt = async (from: string, to: string, why: string) => {
+    const noOperation = async () => {
       for (const marker of WORKBENCH_OPERATION_MARKERS) {
         const location = (await git(b.config.cwd, ["rev-parse", "--git-path", marker])).toString().trim();
         if (await fs.lstat(path.resolve(b.config.cwd, location)).then(() => true, (error) => {
@@ -3478,6 +3786,9 @@ export class WorkspaceAuthority {
           throw error;
         })) throw new WorkspaceError("mirror_git_busy", "Finish the local Git operation before adopting remote history", true);
       }
+    };
+    const adopt = async (from: string, to: string, why: string) => {
+      await noOperation();
       // Merge the index only. The workspace's files are the engine's:
       // checkout/reset --hard here would destroy the changes the checkout
       // holds. Git preserves unrelated staged edits and refuses overlapping ones.
@@ -3547,6 +3858,17 @@ export class WorkspaceAuthority {
       return comparable;
     };
     const take = async (commit: string, why: string) => {
+      // Git takes no index here with a name this disk can't hold (Windows). A
+      // checkout that stayed at its older commit would publish the next one
+      // made in it over the newer ones: it is taken away from Git, as if the
+      // branch had never been installed here. Its files stay.
+      await refuseUnheldNames(b, commit).catch(async (error: unknown) => {
+        if (!(error instanceof WorkspaceError && error.code === UNHELD_NAMES_CODE)) throw error;
+        await noOperation();
+        await this.uninstallLinked(b, head);
+        this.log(`${JSON.stringify(this.workspaceRelative(b) ?? b.config.branch)} is no checkout any more, its files stay: ${error.message}`);
+        throw error;
+      });
       // The file versions the new head changed: from the synced files where
       // they hold them, else from storage. The index-only merge and the
       // checkout's `git diff` then need nothing from the network.
@@ -3711,12 +4033,12 @@ export class WorkspaceAuthority {
   /** Commit the checkout's working tree to its own history on the user's behalf. The caller has the checkout alone. */
   private async commitInnerIdle(b: Bench, identity: WorkspaceIdentity, message: string, expectedTreeHash?: string): Promise<{ head: string; unchanged?: boolean }> {
     if (!b.state.initialized) throw new WorkspaceError("not_initialized", "Hydrate first", true);
-    await git(b.config.cwd, ["add", "-A"]);
-    if (expectedTreeHash && (await git(b.config.cwd, ["write-tree"])).toString().trim() !== expectedTreeHash)
+    // What is committed is the index: it must hold what was reviewed.
+    const staged = await this.stageAll(b, (args, input) => git(b.config.cwd, args, input), expectedTreeHash);
+    if (expectedTreeHash && staged !== expectedTreeHash)
       throw new WorkspaceError("conflict", "Worker files differ from the reviewed server snapshot; synchronize and refresh before committing", true);
-    const dirty = (await git(b.config.cwd, ["status", "--porcelain", "-z"])).length > 0;
     const before = await this.innerHead(b);
-    if (!dirty && before) return { head: before, unchanged: true };
+    if (before && staged === (await git(b.config.cwd, ["rev-parse", `${before}^{tree}`])).toString().trim()) return { head: before, unchanged: true };
     await git(b.config.cwd, ["commit", "--quiet", "--allow-empty", "-m", message], undefined, undefined, undefined, { env: await this.projectGitEnvironment(b) });
     const head = (await this.innerHead(b))!;
     await this.mirrorInnerIdle(b, identity, undefined, { alone: true });
@@ -3852,6 +4174,7 @@ export class WorkspaceAuthority {
       if (!leftover) return;
       await this.removeLinkedRegistration(b, leftover);
     }
+    await refuseUnheldNames(b, visible);
     await fs.mkdir(b.config.cwd, { recursive: true, mode: 0o700 });
     await noSymlinkAncestors(b.config.cwd);
     // A branch of this name that someone made in the project's repository
@@ -3864,15 +4187,15 @@ export class WorkspaceAuthority {
     // The sync engine learns of the checkout (its index, tracked paths and
     // Git directories) once the queue that installs it drains.
     this.syncCheckoutsChanged = true;
-    const staging = path.join(b.directory, `worktree-${randomUUID()}`);
+    const staging = path.join(b.directory, worktreeName());
     await git(b.repo, ["worktree", "add", "--no-checkout", "--force", staging, b.config.branch]);
     const pointer = /^gitdir: (.+?)\s*$/.exec((await readRegular(path.join(staging, ".git"), 4096)).toString("utf8"));
     if (!pointer || !path.isAbsolute(pointer[1]!)) throw new WorkspaceError("unsafe_git", "Invalid linked worktree pointer");
     const gitDirectory = path.normalize(pointer[1]!);
-    if (!gitDirectory.startsWith(path.join(b.repo, "worktrees") + path.sep)) throw new WorkspaceError("unsafe_git", "Linked worktree belongs to another repository");
-    await fs.writeFile(destination, `gitdir: ${gitDirectory}\n`, { mode: 0o600, flag: "wx" });
-    await fs.writeFile(path.join(gitDirectory, "gitdir"), `${destination}\n`, { mode: 0o600 });
-    await fs.rm(staging, { recursive: true });
+    if (!directlyInside(gitDirectory, path.join(b.repo, "worktrees"))) throw new WorkspaceError("unsafe_git", "Linked worktree belongs to another repository");
+    await fs.writeFile(destination, `gitdir: ${gitPath(gitDirectory)}\n`, { mode: 0o600, flag: "wx" });
+    await fs.writeFile(path.join(gitDirectory, "gitdir"), `${gitPath(destination)}\n`, { mode: 0o600 });
+    await removeDirectory(staging);
     // The index alone: `git reset --mixed` would also refresh its stat data,
     // comparing every file with its index version, and in a blobless
     // repository a file whose attributes ask for line-ending normalization
@@ -3897,7 +4220,7 @@ export class WorkspaceAuthority {
     if (!stat.isFile()) throw new WorkspaceError("unsafe_git", "The checkout's .git is not a linked worktree pointer", true);
     const pointer = /^gitdir: (.+?)\s*$/.exec((await readRegular(destination, 4096)).toString("utf8"));
     const gitDirectory = pointer && path.isAbsolute(pointer[1]!) ? path.normalize(pointer[1]!) : null;
-    if (!gitDirectory || !gitDirectory.startsWith(path.join(b.repo, "worktrees") + path.sep))
+    if (!gitDirectory || !directlyInside(gitDirectory, path.join(b.repo, "worktrees")))
       throw new WorkspaceError("unsafe_git", "The checkout's .git names another repository", true);
     return gitDirectory;
   }
@@ -3907,7 +4230,7 @@ export class WorkspaceAuthority {
    * the next. Only a checkout whose own pointer names `gitDirectory` is
    * passed here, so the branch ref removed with it is that checkout's. */
   private async removeLinkedRegistration(b: Bench, gitDirectory: string) {
-    await fs.rm(gitDirectory, { recursive: true, force: true });
+    await removeDirectory(gitDirectory, { force: true });
     for (const ref of [`refs/heads/${b.config.branch}`, `refs/r5d/mirror/${b.config.branch}`])
       if ((await gitResult(b.repo, ["show-ref", "--verify", "--quiet", ref])).code === 0) await git(b.repo, ["update-ref", "-d", ref]);
     await fs.rm(path.join(b.config.cwd, ".git"), { force: true });
@@ -3972,7 +4295,7 @@ export class WorkspaceAuthority {
       return this.serial(b, () => this.productAction(b, id, fingerprint, () => this.mirrorInnerIdle(b, identity)));
     // The checkout's queue is held for the receipt: the checkout's own
     // history step runs under it directly (`queueHeld`).
-    return this.serial(b, () => this.productAction(b, id, fingerprint, () => this.publishSnapshots(this.engine(), b, identity, options, true), async () => {
+    return this.serial(b, () => this.productAction(b, id, fingerprint, () => this.publishSnapshots(this.engine(), b, identity, { ...options, asked: true }, true), async () => {
       this.engine();
     }));
   }
@@ -3985,14 +4308,17 @@ export class WorkspaceAuthority {
    * the checkout's queue (a publication with a receipt), so its history step
    * must not queue behind it (it would wait for itself). Neither the cycle
    * nor the confirmation waits for a checkout queue: a removal or move the
-   * cycle meets for a busy queue is deferred until the queue drains. */
-  private async publishSnapshots(sync: WorkspaceSync, b: Bench, identity: WorkspaceIdentity, options: { allowLargeDiff?: boolean; allowBlockedConflict?: boolean }, queueHeld = false) {
+   * cycle meets for a busy queue is deferred until the queue drains. `asked`:
+   * a person asked for the synchronization. */
+  private async publishSnapshots(sync: WorkspaceSync, b: Bench, identity: WorkspaceIdentity, options: { allowLargeDiff?: boolean; allowBlockedConflict?: boolean; asked?: boolean }, queueHeld = false) {
     // A remediation's publication is its confirmation, from
     // whichever of its rows it comes. `unchanged` says whether the cycle it
     // ran sent nothing (`r5dctl workspace sync`'s `no_change`).
     const outcome = options.allowBlockedConflict === true
       ? await sync.confirm({ largeContent: options.allowLargeDiff === true })
-      : await sync.sync();
+      : await sync.sync({ asked: options.asked });
+    const root = this.linkedWorkbench(b) ? this.workspaceRelative(b) : null;
+    if (root && outcome.leaving?.includes(root)) throw checkoutLeaving(root);
     if (this.linkedWorkbench(b))
       await (queueHeld ? this.mirrorInnerIdle(b, identity) : this.serial(b, () => this.mirrorInnerIdle(b, identity)));
     return { head: null, unchanged: !outcome.published, sequence: outcome.sequence, ...(outcome.publishedChanges ? { publishedChanges: outcome.publishedChanges } : {}) };

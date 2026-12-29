@@ -2,7 +2,7 @@ import { ARTIFACT_DELETE_CAPABILITY, ARTIFACT_TRANSFER_CHUNK_BYTES, ARTIFACT_TRA
 import { PersonalActionLifecycle } from "@ricsam/r5d-api/personal-action-lifecycle";
 import { reportCliError, createWorkerTelemetryQueue, personalActionTelemetry } from "@ricsam/r5d-api/telemetry-node";
 import path from "node:path";
-import { RESET_UNFINISHED_CODE, WORKER_BOOT_REPLACED_CODE, WORKER_CHECKOUT_INVENTORY_CAPABILITY, WORKER_RESTORE_LABEL_CAPABILITY, WORKER_HISTORY_PUBLICATION_CAPABILITY, WORKER_PUBLICATION_CAPABILITY, WORKER_PUBLICATION_METADATA_KEY, WORKER_REMEDIATION_EVIDENCE_CAPABILITY, WORKER_REPLACES_BOOT_METADATA_KEY, WORKER_STATE_INTERVAL_MS, WORKER_WORKSPACE_SNAPSHOTS_CAPABILITY, WORKER_WORKSPACE_SNAPSHOTS_ONLY_CAPABILITY, WorkerWorkspaceAnnouncement, type WorkerPublicationState, type WorkerStateReport } from "@ricsam/r5d-api/worker-state";
+import { RESET_UNFINISHED_CODE, WORKER_BOOT_REPLACED_CODE, WORKER_CHECKOUT_INVENTORY_CAPABILITY, WORKER_REPORT_NEW_FIELDS, WORKER_RESTORE_LABEL_CAPABILITY, WORKER_HISTORY_PUBLICATION_CAPABILITY, WORKER_PUBLICATION_CAPABILITY, WORKER_PUBLICATION_METADATA_KEY, WORKER_REMEDIATION_EVIDENCE_CAPABILITY, WORKER_REPLACES_BOOT_METADATA_KEY, WORKER_STATE_INTERVAL_MS, WORKER_WORKSPACE_SNAPSHOTS_CAPABILITY, WORKER_WORKSPACE_SNAPSHOTS_ONLY_CAPABILITY, WorkerWorkspaceAnnouncement, type WorkerPublicationState, type WorkerStateReport } from "@ricsam/r5d-api/worker-state";
 import { WORKER_COMMAND_SLOTS_CAPABILITY, WORKER_LOAD_METADATA_KEY, type WorkerLoadReport } from "@ricsam/r5d-api/worker-capacity";
 import { WORKER_CANNOT_SAVE_CODE, WORKER_EXECUTION_METADATA_KEY, WORKER_EXECUTION_REPORT_CAPABILITY, WORKER_NOT_TAKING_WORK_AFTER_MS, type WorkerExecutionReport } from "@ricsam/r5d-api/worker-execution";
 import { WORKER_DATA_DIRECTORY_METADATA_KEY, WORKER_REMOVAL_CAPABILITY, WORKER_REMOVAL_PROBLEMS_SHOWN, WORKER_SHUTDOWN_CAPABILITY, WorkerRemovalRequest, WorkerRemovalResult, type WorkerRemovalReport } from "@ricsam/r5d-api/worker-removal";
@@ -28,6 +28,7 @@ import { deleteWorkerData, interruptedRemoval, REMOVAL_MARKER, writeRemovalMarke
 import { FRONT_DOOR_UPDATE_COMMANDS, installCliUpdate, R5D_UPDATE_COMMANDS } from "../cli-update";
 import { lacksRoom, recorded, storeProblem, storeProblemMessage, storeProblemReason, unrecordedProblem, unrecordedRequestMessage } from "../runtime/store-problem";
 import { WorkspaceError } from "../runtime/workspace/contracts";
+import { GIT_MISSING_CODE, gitProgram } from "../runtime/workspace/git-program";
 import { ARCHIVE_WORKSPACE_LOCK_OPTION } from "../runtime/workspace/lock";
 import { WORKER_FILE_RANGES_CAPABILITY } from "../runtime/workspace/file-range";
 import { askAboutWorkspaceLocks, canAskInTerminal } from "./lock-question";
@@ -179,6 +180,14 @@ export function stagedReleaseAdoptsKeeper(updates: ClientUpdater) {
  * 30-second executor lease: the request budget used to equal the lease, so one
  * stalled poll let the local keeper's authority lapse. */
 const POLL_TIMEOUT_MS = 10000;
+/** A state report without the fields a server of an earlier release refuses; null when it has none of them. */
+function withoutNewFields(report: z.infer<typeof WorkerStateReport>): z.infer<typeof WorkerStateReport> | null {
+  const workspace = report.snapshot.workspace;
+  if (!workspace || !WORKER_REPORT_NEW_FIELDS.some((field) => workspace[field] !== undefined)) return null;
+  const known = { ...workspace };
+  for (const field of WORKER_REPORT_NEW_FIELDS) delete known[field];
+  return { ...report, snapshot: { ...report.snapshot, workspace: known } };
+}
 /** While another live registration holds its label, a starting worker
  * tries again when the server says that registration's lease ends
  * (`retryAfterMs`), but at least LABEL_WAIT_MIN_MS and at most
@@ -365,14 +374,6 @@ export function parsePersonalWorkerOptions(
     values[key] = value;
   }
   const configPath = values.config ?? defaultClientConfigPath();
-  // On Windows the worker runs natively as a remote only: a worker with a
-  // workspace runs in WSL2 there.
-  if (process.platform === "win32" && !remote)
-    throw new WorkerSettingError(
-      workerNamed(
-        "On Windows r5d-worker runs as a remote, which runs agents' commands and file tools without a workspace: start it with --remote. A worker with a workspace runs in WSL2 on Windows: see Run a worker on Windows (https://docs.octomerge.dev/get-started/windows-worker).",
-      ),
-    );
   let saved: unknown = {};
   try {
     saved = readPrivateJson(configPath);
@@ -404,14 +405,16 @@ export function parsePersonalWorkerOptions(
   if (!remote && values.cwd !== undefined) throw new Error("--cwd applies to a remote: start it with --remote");
   const cwd = values.cwd === undefined ? undefined : path.resolve(values.cwd.startsWith("~/") ? path.join(os.homedir(), values.cwd.slice(2)) : values.cwd === "~" ? os.homedir() : values.cwd);
   const shell = values.shell === undefined ? undefined : parseShellOption(values.shell);
-  // A remote on Windows runs every command in Git Bash unless --shell names
-  // PowerShell or cmd: without the shell it needs it does not start, and
-  // says what to install before anything registers.
+  // On Windows every command runs in Git Bash unless --shell names PowerShell
+  // or cmd, and a worker with a workspace needs Git for Windows for its own
+  // Git: without what it needs it does not start, and says what to install
+  // before anything registers.
   if (process.platform === "win32") {
     try {
       resolveWorkerShell({ option: shell });
+      if (!remote) gitProgram();
     } catch (error) {
-      if (error instanceof WindowsShellMissing) throw new WorkerSettingError(error.message);
+      if (error instanceof WindowsShellMissing || (error instanceof WorkspaceError && error.code === GIT_MISSING_CODE)) throw new WorkerSettingError(error.message);
       throw error;
     }
   }
@@ -1255,7 +1258,7 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
         process.stderr.write(`${WORKER_LOG} initial sync reset: ${reset.length} checkout(s) deleted and copied afresh from the server${reset.length ? ` (${names(reset)}); what the server had came back, whatever its name, and their changes not published yet and what the project's ignore rules exclude were deleted, with no copy kept` : ""}\n`);
       if (finished.length) process.stderr.write(`${WORKER_LOG} finished ${finished.length} interrupted reset(s): ${names(finished)} deleted and copied afresh from the server\n`);
       for (const entry of results.filter((entry) => entry.error)) {
-        const again = "the worker tries again by itself (when the checkout is next used, at its history runs, and when it starts)";
+        const again = "the worker tries again by itself (every few minutes, when the checkout is next used, and when it starts)";
         const then = entry.error === RESET_UNFINISHED_CODE
           ? workerNamed(`; ${again}, and \`r5dctl workspace status\` names what stopped it`)
           : entry.deferred
@@ -1809,12 +1812,14 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     // registered boot id: a report of that key alone, which the server merges
     // like any report. So its boot check fences every poll, and a
     // process another one replaced receives nothing from it.
-    const response = await request<PollResponse>(
-      `${endpoint}/poll`,
-      { instanceId: identity.instanceId, telemetry: telemetry.take(), ...(workerState ? {workerState} : {}), metadata: sendMetadata ? metadata() : { bootId: registeredBootId }, ...(updates?.checkRequested() ? { checkForUpdates: true } : {}) },
-      options.pollTimeoutMs ?? POLL_TIMEOUT_MS,
-      halt.signal,
-    );
+    const body = { instanceId: identity.instanceId, telemetry: telemetry.take(), metadata: sendMetadata ? metadata() : { bootId: registeredBootId }, ...(updates?.checkRequested() ? { checkForUpdates: true } : {}) };
+    const send = (report: typeof workerState) =>
+      request<PollResponse>(`${endpoint}/poll`, { ...body, ...(report ? { workerState: report } : {}) }, options.pollTimeoutMs ?? POLL_TIMEOUT_MS, halt.signal);
+    const response = await send(workerState).catch((error: unknown) => {
+      const reduced = workerState && error instanceof PersonalResponseError && error.code === "invalid_personal_request" ? withoutNewFields(workerState) : null;
+      if (!reduced) throw error;
+      return send(reduced);
+    });
     if (workerState) stateSent=workerState.sequence;
     if (sendMetadata) {
       if (Date.now() - metadataAt > 60_000) {

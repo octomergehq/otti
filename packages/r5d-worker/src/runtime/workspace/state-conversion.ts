@@ -1,10 +1,10 @@
 import fs from "node:fs/promises";
-import { constants } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import { canonicalJson, RuntimeId } from "@ricsam/r5d-api/runtime-protocol";
 import { ApprovedWorkbench, WorkspaceError, type WorkspaceState } from "./contracts";
 import { readRegular, sha256 } from "./files";
+import { syncDirectory } from "./host-files";
 import { WorkspaceRunRecord, WorkspaceStateRecord, type ConversionEvidence, type WorkspaceStateStore } from "./state-store";
 
 /**
@@ -68,14 +68,6 @@ function parseJson(bytes: Buffer, label: string): unknown {
     return JSON.parse(bytes.toString("utf8"));
   } catch {
     refuse(`${label} is not valid JSON; preserve it for review`);
-  }
-}
-async function syncDirectory(directory: string) {
-  const handle = await fs.open(directory, constants.O_RDONLY | constants.O_DIRECTORY);
-  try {
-    await handle.sync();
-  } finally {
-    await handle.close();
   }
 }
 

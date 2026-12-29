@@ -2,7 +2,8 @@
  * The Git a worker runs, and the oldest one it supports.
  *
  * Every Git command of the worker runs `/usr/bin/git` (files.ts), whatever
- * else is on PATH, so a newer Git elsewhere on the machine does not count.
+ * else is on PATH, so a newer Git elsewhere on the machine does not count; on
+ * Windows, Git for Windows (`git-program.ts`).
  * The worker needs Git 2.42: the workspace sync engine lists each checkout's
  * index with `git ls-files --format=%(objectmode) %(objectsize) …`
  * (`sync/oversized.ts`, `listIndex`), and `%(objectsize)` is Git 2.42's. That
@@ -19,10 +20,10 @@
 import os from "node:os";
 import { WORKER_MINIMUM_GIT } from "@ricsam/r5d-api/worker-state";
 import { gitResult } from "./files";
+import { GIT_FOR_WINDOWS_ADVICE, gitProgramName } from "./git-program";
+import { WINDOWS } from "./host-files";
 
 export type GitVersion = { major: number; minor: number; patch: number };
-/** The Git every worker Git command runs. */
-export const WORKER_GIT = "/usr/bin/git";
 /** The oldest Git the worker supports: `ls-files --format=%(objectsize)` (Git
  * 2.42). r5d-api's WORKER_MINIMUM_GIT, which every requirement the product
  * states names too. */
@@ -70,7 +71,9 @@ export function gitBelowMinimum(): { version: string; minimum: string } | null {
 }
 
 const remedy = (minimum: GitVersion) =>
-  `Install Git ${shown(minimum)} or newer as ${WORKER_GIT} (on a Mac, update Xcode or its Command Line Tools), then restart r5d-worker`;
+  WINDOWS
+    ? `${GIT_FOR_WINDOWS_ADVICE}, version ${shown(minimum)} or newer, then restart r5d-worker`
+    : `Install Git ${shown(minimum)} or newer as ${gitProgramName()} (on a Mac, update Xcode or its Command Line Tools), then restart r5d-worker`;
 
 /** What a starting worker says about its Git; null when it will do. In
  * today's command names: the worker's start names them as its install has
@@ -78,7 +81,7 @@ const remedy = (minimum: GitVersion) =>
 export async function gitStartupWarning(): Promise<string | null> {
   const version = await gitVersion();
   if (!version)
-    return `${WORKER_GIT} did not report a Git version. The worker runs Git from there and needs Git ${shown(MINIMUM_GIT)} or newer; workspace synchronization fails without it. ${remedy(MINIMUM_GIT)}.`;
+    return `${gitProgramName()} did not report a Git version. The worker runs Git from there and needs Git ${shown(MINIMUM_GIT)} or newer; workspace synchronization fails without it. ${remedy(MINIMUM_GIT)}.`;
   if (gitAtLeast(version, MINIMUM_GIT)) return null;
-  return `${WORKER_GIT} is Git ${version.text}, and the worker needs Git ${shown(MINIMUM_GIT)} or newer: the workspace sync engine lists each checkout's index with \`git ls-files --format=%(objectsize)\`, which Git ${shown(MINIMUM_GIT)} introduced. Until it has one, this worker does not handle the files it takes from its own Git instead of the workspace snapshot, tracked files over 128 MiB and Git LFS pointers; \`r5dctl workspace status\` names this. ${remedy(MINIMUM_GIT)}.`;
+  return `${gitProgramName()} is Git ${version.text}, and the worker needs Git ${shown(MINIMUM_GIT)} or newer: the workspace sync engine lists each checkout's index with \`git ls-files --format=%(objectsize)\`, which Git ${shown(MINIMUM_GIT)} introduced. Until it has one, this worker does not handle the files it takes from its own Git instead of the workspace snapshot, tracked files over 128 MiB and Git LFS pointers; \`r5dctl workspace status\` names this. ${remedy(MINIMUM_GIT)}.`;
 }

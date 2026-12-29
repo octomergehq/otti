@@ -59,9 +59,10 @@ import { constants, type BigIntStats } from "node:fs";
 import nodePath from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { gitTransportResult } from "../files";
-import { APPLY_TEMPORARY, evidenceName, isCheckoutGitEntry, isKeptAsideEntry, isPlatformRootEntry, WORKSPACE_LIMITS, workspacePathViolation } from "./format";
+import { keptForNow } from "../host-files";
+import { APPLY_TEMPORARY, evidenceName, isCheckoutGitEntry, isKeptAsideEntry, isPlatformRootEntry, WORKSPACE_LIMITS, workspacePathViolation, type FileMode } from "./format";
 import { IgnoreFile, type IgnorePattern, type IgnoreRule } from "./ignore";
-import { passing } from "./looks";
+import { passing, unreadableWhy } from "./looks";
 import { joinPath, parentOf, within } from "./tree";
 
 /** A checkout as the engine knows it. Without `gitDir` (its files arrived,
@@ -102,8 +103,9 @@ export type Exclusion =
 /** Ignore rules that could not be read, and why: those of the directory
  * `path`. What they say of a path that is not tracked is not known, so it is
  * no opinion: taken for not ignored, it would be synchronized. `passes`: the
- * reason does (`passing`). */
-export type UnreadRules = { path: string; source: ".gitignore" | "info/exclude"; problem: string; passes?: boolean };
+ * reason does (`passing`). `held`: they are kept from everybody for now
+ * (`keptForNow`). */
+export type UnreadRules = { path: string; source: ".gitignore" | "info/exclude"; problem: string; passes?: boolean; held?: boolean };
 
 export type Explanation = {
   decision: Decision;
@@ -168,15 +170,15 @@ export type DirectoryState = {
 };
 
 /** What a walk's listing says about a directory's `.gitignore`: its name
- * and lstat data, or null when the directory has none. */
-export type IgnoreHint = { name: string; stat: BigIntStats | null } | null;
+ * and lstat data (or why there are none), or null when the directory has none. */
+export type IgnoreHint = { name: string; stat: BigIntStats | null; error?: unknown } | null;
 
 /** How many directories' states `Inclusion` keeps. */
 const STATES_KEPT = 1024;
-type IgnoreSlot = { key: string | null; file: IgnoreFile | null; problem?: string; passes?: boolean };
-const unreadSlot = (error: NodeJS.ErrnoException): IgnoreSlot => ({ key: null, file: null, problem: `could not be read (${error.code ?? error.message})`, passes: passing(error) });
+type IgnoreSlot = { key: string | null; file: IgnoreFile | null; problem?: string; passes?: boolean; held?: boolean };
+const unreadSlot = (error: NodeJS.ErrnoException): IgnoreSlot => ({ key: null, file: null, problem: `could not be read (${unreadableWhy(error.code ?? error.message)})`, passes: passing(error), held: keptForNow(error) });
 /** The rules of the directory `path` that `slot` could not read. */
-const unreadOf = (path: string, source: UnreadRules["source"], slot: IgnoreSlot): UnreadRules | undefined => (slot.problem ? { path, source, problem: slot.problem, passes: slot.passes } : undefined);
+const unreadOf = (path: string, source: UnreadRules["source"], slot: IgnoreSlot): UnreadRules | undefined => (slot.problem ? { path, source, problem: slot.problem, passes: slot.passes, held: slot.held } : undefined);
 const NO_IGNORE: IgnoreSlot = Object.freeze({ key: null, file: null });
 const statKey = (st: BigIntStats) => `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
 const encoder = new TextEncoder();
@@ -198,6 +200,9 @@ const rawKey = (bytes: Uint8Array) => `\0${Buffer.from(bytes.buffer, bytes.byteO
 const INCLUDED: ChildDecision = Object.freeze({ decision: "included", tracked: false });
 const INCLUDED_TRACKED: ChildDecision = Object.freeze({ decision: "included", tracked: true });
 
+/** A tracked file as its checkout's index lists it: its workspace path, its mode there, and a link's blob. */
+export type IndexMode = { path: string; mode: FileMode; link?: string };
+
 /** A checkout's index and `info/exclude`, as last read. */
 export class CheckoutState {
   /** Tracked files and links, by workspace path (ASCII-folded on a case-insensitive filesystem). */
@@ -206,12 +211,18 @@ export class CheckoutState {
   trackedDirs = new Set<string>();
   /** Gitlinks, by workspace path. */
   submodules = new Set<string>();
+  /** Each tracked file that is not an ordinary one (executable, or a link), by key. */
+  modes: ReadonlyMap<string, IndexMode> = new Map();
   status: IndexStatus;
   exclude: IgnoreSlot = NO_IGNORE;
   /** The index's stat at the last good read. */
   indexKey: string | null = null;
+  /** Which load of any checkout (`Inclusion.loadsBegun`) last found the index read or unchanged; 0: none. */
+  indexLoad = 0;
   /** Its index or `info/exclude` must be checked before the next use. */
   dirty = true;
+  /** Windows: its index can't be read for now (`keptForNow`): what it listed last stands. */
+  held = false;
   loading: Promise<void> | null = null;
   constructor(readonly spec: Readonly<{ root: string; gitDir: string | null; commonDir: string | null }>) {
     this.status = spec.gitDir ? { state: "unloaded" } : { state: "none" };
@@ -340,6 +351,42 @@ export class Inclusion {
     const checkout = this.checkouts.get(this.fold(root));
     if (!checkout || checkout.status.state === "none" || checkout.status.state === "unloaded" || checkout.status.state === "unreadable") return undefined;
     return checkout.submodules;
+  }
+
+  /** The files of the checkout at `root` that its index lists as executable
+   * or as a link, by key: undefined until the index was read. Where the disk
+   * keeps no modes, this is what says that one changed. */
+  modesOf(root: string): ReadonlyMap<string, IndexMode> | undefined {
+    const checkout = this.checkouts.get(this.fold(root));
+    if (!checkout || checkout.status.state === "none" || checkout.status.state === "unloaded" || checkout.status.state === "unreadable") return undefined;
+    return checkout.modes;
+  }
+
+  /** Loads of checkouts begun so far. An index whose `indexLoadOf` is higher
+   * was looked at after this moment. */
+  loadsBegun = 0;
+  indexLoadOf(root: string): number {
+    return this.checkouts.get(this.fold(root))?.indexLoad ?? 0;
+  }
+
+  /** The Git directory of the checkout at `root` (null: none given). */
+  gitDirOf(root: string): string | null {
+    return this.checkouts.get(this.fold(root))?.spec.gitDir ?? null;
+  }
+
+  /** The mode the index of the checkout holding `path` gives it, from what was
+   * read; undefined when it does not track the path as a file or link. */
+  indexModeLoaded(path: string): FileMode | undefined {
+    const checkout = this.checkoutStateOf(path);
+    const key = this.fold(path);
+    if (!checkout || checkout.root === path || !checkout.tracked.has(key)) return undefined;
+    return checkout.modes.get(key)?.mode ?? "100644";
+  }
+
+  /** The blob of the link the index of the checkout holding `path` lists
+   * there, from what was read. */
+  indexLinkLoaded(path: string): string | undefined {
+    return this.checkoutStateOf(path)?.modes.get(this.fold(path))?.link;
   }
 
   /** Whether `path` is a gitlink of the checkout holding it, from what was
@@ -636,8 +683,9 @@ export class Inclusion {
     let hint = options.ignore;
     if (hint === undefined) {
       if (!options.fresh) {
-        const known = this.ignores.get(directory) ?? this.ignoreLoads.get(directory);
-        if (known) return known;
+        const known = this.ignores.get(directory), loading = this.ignoreLoads.get(directory);
+        if (known && !known.problem) return known;
+        if (loading) return loading;
       }
       // No listing to go by: the file's stat decides whether what is cached still holds.
       const name = ".gitignore";
@@ -647,6 +695,7 @@ export class Inclusion {
         else return this.remember(directory, unreadSlot(stat));
       } else hint = { name, stat };
     }
+    if (hint?.error) return this.remember(directory, unreadSlot(hint.error as NodeJS.ErrnoException));
     if (hint === null || !hint.stat) return this.remember(directory, NO_IGNORE);
     const stat = hint.stat;
     // Git reads no patterns from a symbolic link or a directory named `.gitignore`.
@@ -701,7 +750,8 @@ export class Inclusion {
    * files changed since the last read. */
   async loadCheckout(checkout: CheckoutState): Promise<void> {
     // An invalidation while this runs marks the checkout dirty again.
-    checkout.dirty = false;
+    checkout.dirty = checkout.held = false;
+    const load = ++this.loadsBegun;
     const { gitDir, commonDir } = checkout.spec, exclude = checkout.exclude;
     if (commonDir) {
       const file = nodePath.join(commonDir, "info", "exclude");
@@ -719,18 +769,26 @@ export class Inclusion {
       checkout.tracked = new Set();
       checkout.trackedDirs = new Set();
       checkout.submodules = new Set();
+      checkout.modes = new Map();
       return;
     }
     const index = nodePath.join(gitDir, "index");
+    const unread = (error: NodeJS.ErrnoException) => {
+      if (keptForNow(error)) {
+        checkout.dirty = checkout.held = true;
+        this.forgetStates();
+      }
+      keepLastRead(checkout, error.code === "ENOENT" ? "the index does not exist" : `the index could not be read (${error.code})`);
+    };
     for (let attempt = 1; ; attempt++) {
       const st = await fs.stat(index, { bigint: true }).catch((error: NodeJS.ErrnoException) => error);
-      if (st instanceof Error) return keepLastRead(checkout, st.code === "ENOENT" ? "the index does not exist" : `the index could not be read (${st.code})`);
+      if (st instanceof Error) return unread(st);
       const key = statKey(st);
-      if (key === checkout.indexKey && checkout.status.state === "loaded") return;
+      if (key === checkout.indexKey && checkout.status.state === "loaded") return void (checkout.indexLoad = load);
       // Git does not verify an index's checksum when it reads one, so a
       // damaged index can list nonsense without failing: verify it here.
       const content = await fs.readFile(index).catch((error: NodeJS.ErrnoException) => error);
-      if (content instanceof Error) return keepLastRead(checkout, `the index could not be read (${content.code})`);
+      if (content instanceof Error) return unread(content);
       if (!indexChecksumHolds(content)) {
         if (attempt < 3 && (await sameStat(index, key)) === false) continue;
         return keepLastRead(checkout, "the index is damaged: its checksum does not match its content");
@@ -761,7 +819,9 @@ export class Inclusion {
       checkout.tracked = parsed.tracked;
       checkout.trackedDirs = parsed.trackedDirs;
       checkout.submodules = parsed.submodules;
+      checkout.modes = parsed.modes;
       checkout.indexKey = key;
+      checkout.indexLoad = load;
       checkout.status = { state: "loaded", paths: parsed.tracked.size, submodules: parsed.submodules.size };
       this.forgetStates();
       return;
@@ -813,6 +873,8 @@ function keepLastRead(checkout: CheckoutState, problem: string) {
 async function readIgnoreFile(file: string, directory: string, source: string, follow = false): Promise<IgnoreSlot> {
   let handle: fs.FileHandle;
   try {
+    // Windows has no O_NOFOLLOW: a link is told by its name's own stat.
+    if (!follow && process.platform === "win32" && (await fs.lstat(file)).isSymbolicLink()) return { key: "link", file: null };
     handle = await fs.open(file, constants.O_RDONLY | constants.O_NONBLOCK | (follow ? 0 : constants.O_NOFOLLOW));
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
@@ -843,11 +905,16 @@ function addParents(into: Set<string>, path: string, rootLength: number) {
   }
 }
 
+/** One entry of it that is no ordinary file: `<mode> <id> <stage>`. */
+const indexMode = (path: string, record: string): IndexMode => {
+  const [mode, id] = record.split(" ", 2) as [FileMode, string];
+  return { path, mode, ...(mode === "120000" ? { link: id } : {}) };
+};
 /** `git ls-files -z --stage` of the checkout at `root`: `<mode> <id>
  * <stage>\t<path>\0` per entry, keyed by workspace path. A conflicted path
  * appears once per stage; a gitlink at any stage makes it a submodule. */
-export function parseStageListing(output: Buffer, caseInsensitive: boolean, root: string): { tracked: Set<string>; trackedDirs: Set<string>; submodules: Set<string> } {
-  const tracked = new Set<string>(), trackedDirs = new Set<string>(), submodules = new Set<string>();
+export function parseStageListing(output: Buffer, caseInsensitive: boolean, root: string): { tracked: Set<string>; trackedDirs: Set<string>; submodules: Set<string>; modes: Map<string, IndexMode> } {
+  const tracked = new Set<string>(), trackedDirs = new Set<string>(), submodules = new Set<string>(), modes = new Map<string, IndexMode>();
   const prefix = caseInsensitive ? asciiFold(`${root}/`) : `${root}/`;
   let text: string | null = null;
   try {
@@ -861,9 +928,10 @@ export function parseStageListing(output: Buffer, caseInsensitive: boolean, root
       if (tab < 0) continue;
       const path = prefix + (caseInsensitive ? asciiFold(record.slice(tab + 1)) : record.slice(tab + 1));
       (record.startsWith("160000 ") ? submodules : tracked).add(path);
+      if (record.startsWith("100755 ") || record.startsWith("120000 ")) modes.set(path, indexMode(`${root}/${record.slice(tab + 1)}`, record));
       addParents(trackedDirs, path, root.length);
     }
-    return { tracked, trackedDirs, submodules };
+    return { tracked, trackedDirs, submodules, modes };
   }
   const head = Buffer.from(prefix);
   const keyOf = (bytes: Uint8Array) => {
@@ -882,10 +950,12 @@ export function parseStageListing(output: Buffer, caseInsensitive: boolean, root
     const tab = record.indexOf(0x09);
     if (tab < 0) continue;
     const name = caseInsensitive ? foldBytes(record.subarray(tab + 1)) : record.subarray(tab + 1);
-    (record.subarray(0, 7).toString("latin1") === "160000 " ? submodules : tracked).add(keyOf(name));
+    const mode = record.subarray(0, 7).toString("latin1"), key = keyOf(name);
+    (mode === "160000 " ? submodules : tracked).add(key);
+    if (mode === "100755 " || mode === "120000 ") modes.set(key, indexMode(`${root}/${record.subarray(tab + 1).toString("utf8")}`, record.subarray(0, tab).toString("latin1")));
     for (let slash = name.lastIndexOf(0x2f); slash > 0; slash = name.lastIndexOf(0x2f, slash - 1)) trackedDirs.add(keyOf(name.subarray(0, slash)));
   }
-  return { tracked, trackedDirs, submodules };
+  return { tracked, trackedDirs, submodules, modes };
 }
 
 /** Whether the filesystem holding `directory` ignores letter case: creates a

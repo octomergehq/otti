@@ -15,7 +15,6 @@ import { interactiveShellArgv } from "../runtime/shell-command";
 import { terminalsUnavailableReason } from "../runtime/pty-support";
 import { privateDirectory } from "../runtime/storage";
 import { recorded, refuseUnrecordedStart } from "../runtime/store-problem";
-import { msysDrivePath } from "@ricsam/r5d-api/host-paths";
 import type { ExecutorStreamHandlers, ExecutorSubscription } from "../runtime/client";
 import { WorkspaceError } from "../runtime/workspace/contracts";
 import { describeLockHolder, inspectWorkspaceLock } from "../runtime/workspace/lock";
@@ -26,6 +25,7 @@ import { searchDirectoryTree } from "../runtime/workspace/search";
 import { durableJson, readRegular } from "../runtime/workspace/files";
 import { definiteControlRefusal, definiteReleaseRefusal, unansweredRun } from "../runtime/workspace/authority";
 import { fileWriteOutcome, writeFileOnce } from "../runtime/workspace/file-write";
+import { gitBashPath } from "../runtime/workspace/host-files";
 import { RESERVED_ARTIFACT_ENV } from "../runtime/workspace/artifacts";
 import { isPortablePath, PORTABLE_ROOT, portablePath, refuseRetiredPortableRoot } from "../runtime/workspace/portable-paths";
 import { commandLimitMessage, keeperRefusalMessage, openPersonalExecutorHost, PersonalWorkerGrant, startDirectoryRefusalMessage, TERMINAL_LANE, terminalLimitMessage, terminalOpenPayload } from "./executor-host";
@@ -42,12 +42,12 @@ const sha256 = (value: Buffer | string) => createHash("sha256").update(value).di
 /** The states of a run that ended. One its keeper can't confirm (`unknown`) is not among them: its keeper goes on
  * trying, so it is read again until it says how the run ended. */
 const SETTLED_STATES = new Set(["completed", "cancelled"]);
-/** Refuses, before anything starts, a command in PowerShell or cmd (on a
- * native Windows remote) that the keeper or cmd cannot run as written: one
+/** Refuses, before anything starts, a command in PowerShell or cmd (on
+ * Windows) that the keeper or cmd cannot run as written: one
  * under an adopted keeper that predates running them (an interactive shell
  * it opens as any program), and one with a line longer than cmd reads. The
  * server refuses both first; this covers a request it did not check. */
-function refuseUnrunnableShellCommand(argv: readonly string[], capabilities: readonly string[]) {
+export function refuseUnrunnableShellCommand(argv: readonly string[], capabilities: readonly string[]) {
   const name = argv[0] ? shellName(argv[0]) : null;
   if (!name || !WINDOWS_SHELL_NAMES.includes(name) || argv.length !== 3 || argv[1] !== "-c") return;
   if (!capabilities.includes(EXECUTOR_WINDOWS_SHELLS_CAPABILITY)) throw new WorkspaceError("worker_update_required", WINDOWS_SHELLS_UNSUPPORTED_MESSAGE, true);
@@ -234,8 +234,8 @@ export async function openPersonalRemoteRuntime(options: {
   /** Paths as an agent writes them: `$OTTI_ROOT/…` (this remote's private
    * root), `~/…`, absolute, or relative to the working directory. One that
    * starts with `$R5D_ROOT` is refused (`portable-paths.ts`). On Windows
-   * also `~\…`, `$OTTI_ROOT\…`, and Git Bash's form of a drive path,
-   * `/c/…` for `C:\…`. */
+   * also `~\…`, `$OTTI_ROOT\…`, and Git Bash's paths, `/c/…` for `C:\…` and
+   * `/tmp/…` (`gitBashPath`). */
   function resolvePath(value: unknown) {
     if (typeof value !== "string" || value.length > 4096 || value.includes("\0")) throw new WorkspaceError("unsafe_path", "Invalid path", true);
     refuseRetiredPortableRoot(value);
@@ -247,11 +247,7 @@ export async function openPersonalRemoteRuntime(options: {
       return path.join(remoteRoot, text.slice(PORTABLE_ROOT.length));
     }
     if (text === "~" || text.startsWith("~/")) return path.join(home, text.slice(1));
-    if (windows) {
-      const drive = msysDrivePath(text);
-      if (drive) return path.resolve(drive);
-    }
-    return path.resolve(cwd, text || ".");
+    return path.resolve(cwd, gitBashPath(text) ?? (text || "."));
   }
   function displayPath(target: string) {
     return portablePath(remoteRoot, target) ?? target;

@@ -2474,6 +2474,19 @@ export type R5dctlWorkerWorkspaceSync = {
   /** On a case-insensitive file system: names of one directory that differ
    * only in case, the one this worker holds, the others left to the others. */
   caseCollisions?: Array<{ directory: string; names: string[]; held: string | null }>;
+  /** Windows: paths whose name Windows can't hold (`a:b`, `nul`), left to the
+   * other workers with everything beneath them: how many, and the first. */
+  unheldNames?: { count: number; paths: string[] };
+  /** Windows: files other programs have open, or a virus scanner blocks, that
+   * this worker could not read, replace or delete yet, and tries again: how
+   * many, and the first. */
+  heldFiles?: { count: number; paths: string[] };
+  /** Checkouts whose directory this worker can't move (`to`: where to) or
+   * delete (null) yet, since a command or another program uses it, or for
+   * another reason (`message`, the log's words), or can't move at all, since
+   * Windows can't hold the new name (`unheld`), or whose folder somebody moves
+   * or deletes there (`leaving`); not synchronized meanwhile. */
+  waitingCheckouts?: Array<{ directory: string; to: string | null; unheld?: true; leaving?: true; message?: string }>;
   /** Checkouts of branches a restore of the server's database lost that the
    * worker moved aside when their branch was created again under the same
    * name: where each is, the branch's directory it came from, the commit its

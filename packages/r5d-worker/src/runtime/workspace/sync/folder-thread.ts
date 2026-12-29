@@ -12,9 +12,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { isMainThread, parentPort, workerData } from "node:worker_threads";
 import { objectPath, storedObjectLength, verifyObject, type TreeMode } from "../workspace-objects";
+import { nameless } from "./looks";
 
-/** What a thread is started with: the local object store's directory. */
-export type FolderThreadData = { objects: string };
+/** What a thread is started with: the local object store's directory, whether
+ * a link is written as a file that holds its target (Windows, `disk-rules.ts`),
+ * and whether a virus scanner may refuse what it writes (`scanner.ts`). */
+export type FolderThreadData = { objects: string; linksAsFiles?: boolean; scanned?: boolean };
 
 /** One content and the files (or links) to make of it. `made`: the first one
  * is there already, made by the event loop (`FolderAnswer.large`). */
@@ -35,7 +38,8 @@ export type FolderJob =
   | { kind: "end" };
 
 /** Why a target was not made: `object` for a content the store does not hold
- * intact, else the system's error code. */
+ * intact, REFUSED for one that a virus scanner refuses, else the system's error
+ * code. */
 export type FolderFailure = { content: number; target: number; code: string; message: string };
 export type FolderAnswer = {
   /** For each target in order `STAT_FIELDS` numbers: its size, mtime and
@@ -51,6 +55,7 @@ export const STAT_FIELDS = 4;
  * the event loop: a thread holds what it writes whole, and files can be large. */
 const LARGE_STORED_BYTES = 1024 * 1024, LARGE_BYTES = 16 * 1024 * 1024;
 const { COPYFILE_EXCL, COPYFILE_FICLONE_FORCE } = fs.constants;
+export const REFUSED = "refused";
 /** Nothing more fits on the disk, whatever is tried next. */
 export const DISK_FULL: ReadonlySet<string> = new Set(["ENOSPC", "EDQUOT"]);
 
@@ -92,9 +97,32 @@ function copyFile(from: string, target: string, data: Buffer | null, mode: numbe
   else fs.copyFileSync(from, target, COPYFILE_EXCL);
 }
 
-function makeContents(objects: string, contents: readonly FolderContent[]): FolderAnswer {
+/** Whether a virus scanner is why the new file `file` could not be made or
+ * opened: it refuses it, or the one it is copied from, or took that one away. */
+const isRefused = (error: unknown, file: string) => nameless(error) || (codeOf(error) === "ENOENT" && fs.existsSync(path.dirname(file)));
+/** Opens the new file `file`, as whoever opens it next does. */
+function openOnce(file: string) {
+  const handle = fs.openSync(file, "r");
+  try {
+    fs.readSync(handle, ONE_BYTE, 0, 1, 0);
+  } finally {
+    fs.closeSync(handle);
+  }
+}
+const ONE_BYTE = Buffer.alloc(1);
+
+function makeContents({ objects, linksAsFiles = false, scanned = false }: FolderThreadData, contents: readonly FolderContent[]): FolderAnswer {
   const stats = new BigInt64Array(contents.reduce((sum, content) => sum + content.targets.length, 0) * STAT_FIELDS);
   const failures: FolderFailure[] = [], large: number[] = [];
+  /** A file that was made of each content. */
+  const written = new Map<number, string>();
+  /** None of a refused content's files stays: the first `count` were made. */
+  const refuse = (content: number, count: number, error: unknown) => {
+    for (const [target, file] of contents[content]!.targets.entries()) {
+      if (target < count) removeQuietly(file);
+      failures.push({ content, target, code: REFUSED, message: messageOf(error) });
+    }
+  };
   let next = 0;
   for (const [content, { id, mode, targets, made }] of contents.entries()) {
     const start = next;
@@ -118,17 +146,41 @@ function makeContents(objects: string, contents: readonly FolderContent[]): Fold
     const bits = mode === "100755" ? 0o777 : 0o666;
     for (const [target, file] of targets.entries())
       try {
-        if (mode === "120000") fs.symlinkSync(data!.toString("utf8"), file);
+        if (mode === "120000" && !linksAsFiles) fs.symlinkSync(data!.toString("utf8"), file);
         else if (from === null) writeFile(file, data!, bits);
         else if (from !== file) copyFile(from, file, data, bits);
         from ??= file;
         stats.set(statOf(file), start + target * STAT_FIELDS);
+        if (!made) written.set(content, from);
       } catch (error) {
+        if (scanned && isRefused(error, file)) {
+          // No other is made: each one is a warning on the screen.
+          refuse(content, target + 1, error);
+          written.delete(content);
+          break;
+        }
         failures.push({ content, target, code: codeOf(error), message: messageOf(error) });
         if (DISK_FULL.has(codeOf(error))) return { stats, failures, large };
       }
   }
+  // A scanner judges a file when it is closed, and whoever opens it next waits
+  // for that. By now it is through with most of them, so this waits for few.
+  if (scanned)
+    for (const [content, file] of written)
+      try {
+        openOnce(file);
+      } catch (error) {
+        if (isRefused(error, file)) refuse(content, Infinity, error);
+      }
   return { stats, failures, large };
+}
+
+function removeQuietly(file: string) {
+  try {
+    fs.rmSync(file, { force: true });
+  } catch {
+    // The scanner has it, or goes on refusing it.
+  }
 }
 
 const statOf = (file: string): readonly bigint[] => {
@@ -193,7 +245,14 @@ async function flushVolume(root: string): Promise<FolderAnswer> {
   }
 }
 
-function flushPaths(paths: readonly string[]): FolderAnswer {
+async function flushPaths(paths: readonly string[]): Promise<FolderAnswer> {
+  if (process.platform === "win32") {
+    // One that can't be opened is left to Windows' own flush.
+    const { loadWindowsNative, windowsWriteOut } = await import("@ricsam/r5d-api/windows-native");
+    if (!(await loadWindowsNative())) return nothing([failed(new Error("Windows' own functions can't be called"))]);
+    for (const file of paths) windowsWriteOut(file);
+    return nothing();
+  }
   for (const [target, file] of paths.entries()) {
     let handle: number;
     try {
@@ -214,9 +273,9 @@ function flushPaths(paths: readonly string[]): FolderAnswer {
 }
 
 if (!isMainThread && parentPort) {
-  const port = parentPort, { objects } = workerData as FolderThreadData;
+  const port = parentPort, data = workerData as FolderThreadData;
   const answer = (job: Exclude<FolderJob, { kind: "end" }>) => {
-    if (job.kind === "contents") return makeContents(objects, job.contents);
+    if (job.kind === "contents") return makeContents(data, job.contents);
     if (job.kind === "directories") return makeDirectories(job.directories);
     if (job.kind === "clone") return cloneFolder(job);
     return job.kind === "flush" ? flushPaths(job.paths) : flushVolume(job.root);

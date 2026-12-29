@@ -1,5 +1,5 @@
 import fs from "node:fs/promises";
-import { constants, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
@@ -7,6 +7,7 @@ import { z } from "zod";
 import { checkLockProcess, currentLockProcess, type LockProcess } from "@ricsam/r5d-api/client-update";
 import { WorkspaceError } from "./contracts";
 import { readRegular } from "./files";
+import { renameDirectory, syncDirectory } from "./host-files";
 
 /**
  * The workspace authority's lock: the directory `.sync-lock` in the
@@ -85,6 +86,7 @@ export function machineBootTime(): Date | null {
       const match = /sec = (\d+)/.exec(output);
       return match ? new Date(Number(match[1]) * 1000) : null;
     }
+    if (process.platform === "win32") return new Date(Date.now() - os.uptime() * 1000);
   } catch {
     // Unknown: no lock is proven stale by it.
   }
@@ -169,15 +171,6 @@ export async function inspectWorkspaceLock(authorityRoot: string): Promise<Works
   };
 }
 
-async function syncDirectory(directory: string) {
-  const handle = await fs.open(directory, constants.O_RDONLY);
-  try {
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
-}
-
 /** Moves the lock a start found aside, to `sync-lock-archived-<utc>` beside
  * it, where it stays for whoever wants to know what happened. Only that lock:
  * if another process took the lock meanwhile, nothing changes and the start
@@ -190,7 +183,7 @@ export async function archiveWorkspaceLock(lock: FoundWorkspaceLock): Promise<st
   const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
   let target = path.join(root, `sync-lock-archived-${stamp}`);
   for (let index = 1; await fs.lstat(target).then(() => true, () => false); index++) target = path.join(root, `sync-lock-archived-${stamp}.${index}`);
-  await fs.rename(lock.path, target);
+  await renameDirectory(lock.path, target);
   await syncDirectory(root);
   return target;
 }

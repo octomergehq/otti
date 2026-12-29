@@ -137,7 +137,8 @@ export async function deleteWorkerData(directory: string): Promise<DataDeletion>
     if (failure && !leftover) leftover = { path: target, detail: failureLine(failure) };
   }
   if (process.platform === "win32") {
-    // Every keeper generation's socket (`keeperSocketPath`): `<name>.sock`, `<name>-<n>.sock`.
+    // Every keeper generation's socket (`keeperSocketPath`), `<name>.sock` and
+    // `<name>-<n>.sock`, and the Git channel's (`gitChannelSocketPath`).
     const places = [{ folder: parent, name }];
     try {
       places.push(windowsKeeperFolderSockets(directory));
@@ -146,7 +147,7 @@ export async function deleteWorkerData(directory: string): Promise<DataDeletion>
     }
     for (const place of places) {
       const sockets = await fs.readdir(place.folder).catch(() => [] as string[]);
-      for (const socket of sockets.filter((entry) => entry.startsWith(place.name) && /^(?:-[1-9][0-9]{0,5})?\.sock$/.test(entry.slice(place.name.length))))
+      for (const socket of sockets.filter((entry) => entry.startsWith(place.name) && /^(?:-(?:[1-9][0-9]{0,5}|git))?\.sock$/.test(entry.slice(place.name.length))))
         await fs.rm(path.join(place.folder, socket), { force: true }).catch(() => undefined);
     }
     // The account's folder, when no other root's sockets are in it.

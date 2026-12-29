@@ -37,9 +37,12 @@
  * `target` for them.
  */
 import fs from "node:fs/promises";
+import nodePath from "node:path";
 import type { BigIntStats } from "node:fs";
+import { windowsNativeLoaded, windowsSpecialFile } from "@ricsam/r5d-api/windows-native";
+import { deletedSoon, keptForNow } from "../host-files";
 import { WORKSPACE_LIMITS, workspaceNameViolation, workspacePathViolation, type TreeMode } from "./format";
-import { passing, unreadableRule, vanished } from "./looks";
+import { nameless, passing, unreadableRule, vanished } from "./looks";
 import { childRef, type ChildDecision, type ChildRef, type DirectoryState, type Inclusion, type UnreadRules } from "./scope";
 import { joinPath, parentOf } from "./tree";
 
@@ -80,6 +83,9 @@ export type WalkProblem = {
   /** For ignore rules that could not be read: the directory they apply to,
    * whose untracked paths are not yielded. */
   directory?: string;
+  /** Windows: only for now, because another program keeps it to itself or a
+   * virus scanner blocks it. */
+  held?: true;
 };
 
 export type WalkItem = WalkEntry | WalkProblem;
@@ -90,9 +96,14 @@ export type WalkOptions = {
   concurrency?: number;
   /** Directories prepared ahead of the one being yielded, per level. Default 16. */
   readAhead?: number;
+  /** Whether the disk can hold an entry of this name (`DiskRules.holdsName`): one it can't is passed over with
+   * everything beneath it, unread. Something made it all the same: `echo x > nul` in Git Bash makes a file `nul`, which
+   * most programs on Windows can't open, and a directory of such a name can't even be listed. */
+  holds?: ((name: string) => boolean) | null;
 };
 
 const DARWIN = process.platform === "darwin";
+const WINDOWS = process.platform === "win32";
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const EMPTY = new Uint8Array(0);
 const ASCII_UPPER = /[A-Z]/g;
@@ -124,7 +135,7 @@ class Limiter {
   }
 }
 
-type Walk = { inclusion: Inclusion; limiter: Limiter; signal?: AbortSignal; readAhead: number };
+type Walk = { inclusion: Inclusion; limiter: Limiter; signal?: AbortSignal; readAhead: number; holds?: ((name: string) => boolean) | null; isDeleted: (file: string) => Promise<boolean> };
 /** A directory to enter once the walk reaches it. */
 type Descend = { descend: true; entry: WalkEntry; parent: DirectoryState; child: ChildRef; decided: ChildDecision };
 type Item = WalkItem | Descend;
@@ -143,12 +154,23 @@ function problem(code: WalkProblem["code"], ref: { path: string; bytes: Uint8Arr
   return found;
 }
 
-/** Ignore rules that could not be read. Of what they apply to, only tracked paths are yielded. */
-function unreadRules({ path, source, problem: why, passes }: UnreadRules, scope: string): WalkProblem {
+/** Ignore rules that could not be read. Of what they apply to, only tracked
+ * paths are yielded. Where that is only for now, all of the directory waits. */
+function unreadRules({ path, source, problem: why, passes, held }: UnreadRules, scope: string): WalkProblem {
   if (passes) throw new Error(`The ignore rules of ${JSON.stringify(path || ".")} (${source}) ${why}`);
-  const file = source === ".gitignore" ? joinPath(path, source) : path;
-  return { ...problem("unsafe_file", { path: file, bytes: Buffer.from(file) }, `${file === path ? `has an ${source} that ` : ""}${why}, so its ignore rules could not be applied`, scope), directory: path };
+  const file = source === ".gitignore" && !held ? joinPath(path, source) : path;
+  const rule = `${file === path ? `has ${source === ".gitignore" ? "a" : "an"} ${source} that ` : ""}${why}, so its ignore rules could not be applied`;
+  return { ...problem("unsafe_file", { path: file, bytes: Buffer.from(file) }, rule, scope), directory: path, ...(held ? { held } : {}) };
 }
+/** A path that a look at it failed for with `error`. */
+function unreadable(ref: { path: string; bytes: Uint8Array }, how: "read" | "listed", error: unknown, scope: string): WalkProblem {
+  const found = problem("unsafe_file", ref, unreadableRule(how, (error as NodeJS.ErrnoException).code ?? (error as Error).message), scope);
+  return keptForNow(error) ? { ...found, held: true } : found;
+}
+/** Whether that look says nothing is there. On Windows also when it is refused
+ * because someone deleted it and a program still has it open. */
+const gone = async (walk: Walk, error: unknown, file: string | Buffer) =>
+  vanished(error) || (["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "") && typeof file === "string" && (await walk.isDeleted(file)));
 
 function entryOf(path: string, kind: WalkEntry["kind"], st: BigIntStats, scope: string, decided: ChildDecision): WalkEntry {
   const entry: WalkEntry = {
@@ -208,7 +230,16 @@ function compareNames(a: Uint8Array, aDirectory: boolean, b: Uint8Array, bDirect
   return aLength - bLength;
 }
 
-type Listed = { ref: ChildRef; name: Uint8Array; stat: BigIntStats | null; error?: string; duplicate?: boolean };
+/** An entry that `lstat` failed for with `error`, although it is no file or
+ * link but something that is skipped, as a socket is elsewhere: Windows refuses
+ * to say anything about its AF_UNIX sockets. */
+function skippedSpecial(file: string | Buffer, error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  if (!WINDOWS || typeof file !== "string" || (code !== "EACCES" && code !== "EPERM" && !nameless(error)) || !windowsNativeLoaded()) return false;
+  return windowsSpecialFile(nodePath.normalize(file));
+}
+
+type Listed = { ref: ChildRef; name: Uint8Array; stat: BigIntStats | null; error?: unknown; duplicate?: boolean };
 type Slot = { name: Uint8Array; directory: boolean; item: Item; gone?: boolean };
 
 /** Reads, decides and orders one directory's entries. `child` is null for
@@ -224,11 +255,9 @@ async function prepare(walk: Walk, parent: DirectoryState | null, child: ChildRe
   try {
     names = await limiter.run(() => fs.readdir(absolute(walk, here), { encoding: "buffer" }));
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
     if (!child || passing(error)) throw error;
-    if (vanished(error)) return [];
-    const scope = inclusion.isCheckoutRoot(child.path) ? child.path : (parent?.checkout?.root ?? "");
-    return [problem("unsafe_file", child, unreadableRule("listed", code ?? (error as Error).message), scope)];
+    if (await gone(walk, error, absolute(walk, child))) return [];
+    return [unreadable(child, "listed", error, inclusion.isCheckoutRoot(child.path) ? child.path : (parent?.checkout?.root ?? ""))];
   }
   if (signal?.aborted) return [];
 
@@ -236,6 +265,7 @@ async function prepare(walk: Walk, parent: DirectoryState | null, child: ChildRe
   const seen = DARWIN ? new Set<string>() : null;
   for (const raw of names) {
     const text = decodeName(raw);
+    if (walk.holds && text !== null && !walk.holds(text)) continue;
     // On macOS the name's UTF-8 is that of its NFC form.
     const name = text !== null && DARWIN ? Buffer.from(text) : raw;
     const ref = childRef(here, text ?? raw, name);
@@ -253,25 +283,26 @@ async function prepare(walk: Walk, parent: DirectoryState | null, child: ChildRe
         item.stat = await limiter.run(() => fs.lstat(absolute(walk, item.ref), { bigint: true }));
       } catch (error) {
         if (passing(error)) throw error;
-        if (!vanished(error)) item.error = (error as NodeJS.ErrnoException).code ?? (error as Error).message;
+        if (!skippedSpecial(absolute(walk, item.ref), error) && !(await gone(walk, error, absolute(walk, item.ref)))) item.error = error;
       }
     }),
   );
   if (signal?.aborted) return [];
   if (!state) {
     const ignore = listed.find((item) => isIgnoreFileName(item.ref.name, inclusion.caseInsensitive));
-    const hint = ignore ? { name: ignore.ref.name!, stat: ignore.stat } : null;
+    const hint = ignore ? { name: ignore.ref.name!, stat: ignore.stat, error: ignore.error } : null;
     state = parent ? await inclusion.enter(parent, child!, decided!, { ignore: hint, fresh: true }) : await inclusion.rootDirectory({ ignore: hint, fresh: true });
   }
   const scope = state.checkout?.root ?? "";
 
   const slots: Slot[] = [];
   if (state.unread?.path === state.path) slots.push({ name: EMPTY, directory: false, item: unreadRules(state.unread, scope) });
+  if (state.isCheckoutRoot && state.checkout?.held) slots.push({ name: EMPTY, directory: false, item: { ...problem("unsafe_file", here, "has an index that can't be read for now", scope), held: true } });
   const links: Array<{ ref: ChildRef; entry: WalkEntry; slot: Slot }> = [];
   for (const { ref, name, stat, error, duplicate } of listed) {
     if (error) {
       // What it is cannot be known: a problem unless it is excluded either way.
-      if (inclusion.mayInclude(state, ref)) slots.push({ name, directory: false, item: problem("unsafe_file", ref, unreadableRule("read", error), scope) });
+      if (inclusion.mayInclude(state, ref)) slots.push({ name, directory: false, item: unreadable(ref, "read", error, scope) });
       continue;
     }
     const kind = stat && kindOf(stat);
@@ -294,11 +325,10 @@ async function prepare(walk: Walk, parent: DirectoryState | null, child: ChildRe
       try {
         entry.target = await limiter.run(() => fs.readlink(absolute(walk, ref), { encoding: "buffer" }));
       } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
         if (passing(error)) throw error;
         // Gone, or no longer a link: the watcher reports what replaced it.
-        if (vanished(error) || code === "EINVAL") slot.gone = true;
-        else slot.item = problem("unsafe_file", ref, unreadableRule("read", code ?? (error as Error).message), scope);
+        if (vanished(error) || (error as NodeJS.ErrnoException).code === "EINVAL") slot.gone = true;
+        else slot.item = unreadable(ref, "read", error, scope);
       }
     }),
   );
@@ -372,8 +402,9 @@ async function realAncestors(root: string, path: string): Promise<boolean> {
  * through real directories, or neither a directory, a file nor a link.
  */
 export async function* walkIncluded(inclusion: Inclusion, start = "", options: WalkOptions = {}): AsyncGenerator<WalkItem, void, undefined> {
-  const walk: Walk = { inclusion, limiter: new Limiter(Math.max(1, options.concurrency ?? 32)), signal: options.signal, readAhead: Math.max(1, options.readAhead ?? 16) };
+  const walk: Walk = { inclusion, limiter: new Limiter(Math.max(1, options.concurrency ?? 32)), signal: options.signal, readAhead: Math.max(1, options.readAhead ?? 16), holds: options.holds, isDeleted: deletedSoon() };
   walk.signal?.throwIfAborted();
+  if (start && walk.holds && !start.split("/").every(walk.holds)) return;
   if (!start) {
     const st = await fs.lstat(inclusion.root, { bigint: true });
     if (!st.isDirectory()) throw new Error(`The workspace root ${inclusion.root} is not a directory`);
@@ -394,10 +425,9 @@ export async function* walkIncluded(inclusion: Inclusion, start = "", options: W
   try {
     st = await fs.lstat(absolute(walk, ref), { bigint: true });
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
     if (passing(error)) throw error;
-    if (vanished(error)) return;
-    if (inclusion.mayInclude(parent, ref)) yield problem("unsafe_file", ref, unreadableRule("read", code ?? (error as Error).message), scope);
+    if (skippedSpecial(absolute(walk, ref), error) || (await gone(walk, error, absolute(walk, ref)))) return;
+    if (inclusion.mayInclude(parent, ref)) yield unreadable(ref, "read", error, scope);
     return;
   }
   const kind = kindOf(st);
@@ -409,10 +439,9 @@ export async function* walkIncluded(inclusion: Inclusion, start = "", options: W
     try {
       entry.target = await fs.readlink(absolute(walk, ref), { encoding: "buffer" });
     } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
       if (passing(error)) throw error;
-      if (vanished(error) || code === "EINVAL") return;
-      yield problem("unsafe_file", ref, unreadableRule("read", code ?? (error as Error).message), scope);
+      if (vanished(error) || (error as NodeJS.ErrnoException).code === "EINVAL") return;
+      yield unreadable(ref, "read", error, scope);
       return;
     }
   }

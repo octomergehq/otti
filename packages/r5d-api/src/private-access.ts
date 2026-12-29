@@ -15,7 +15,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { windowsFileAccess, windowsUserSid, type WindowsGrant } from "./windows-native";
+import { windowsCreatePrivateDirectory, windowsFileAccess, windowsUserSid, type WindowsGrant } from "./windows-native";
 
 export type PrivateKind = "directory" | "file";
 
@@ -93,6 +93,27 @@ export function windowsAccessProblem(filename: string, kind: PrivateKind, option
   if (!access.grants) return `everyone can access it, since it has no access list; ${fix}`;
   const others = [...new Set(access.grants.filter((grant) => grant.mask & ACCESS && otherAccount(grant)).map((grant) => accountName(grant.sid)))];
   return others.length ? `other accounts can access it (${others.join(", ")}); ${fix}` : null;
+}
+
+/** Makes `directory` and the parents of it that are missing, this user's alone:
+ * with mode 0700 on macOS and Linux. On Windows they inherit the access list
+ * of the directory they are made in, which in the user's profile lets nobody
+ * else in; where it does (a second disk lets every account in), the first one
+ * made gets an access list of its own, which the others inherit. One that is
+ * there already stays as it is. */
+export function makePrivateDirectories(directory: string): void {
+  if (process.platform === "win32" && !fs.existsSync(directory)) {
+    let first = path.resolve(directory);
+    while (path.dirname(first) !== first && !fs.existsSync(path.dirname(first))) first = path.dirname(first);
+    let open = false;
+    try {
+      open = windowsAccessProblem(path.dirname(first), "directory") !== null;
+    } catch {
+      // Windows can't say who may enter the parent: the caller looks at what it gets.
+    }
+    if (open) windowsCreatePrivateDirectory(first);
+  }
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
 }
 
 /** Whether someone other than this user owns `filename` or may change it, as

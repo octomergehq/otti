@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 import { ARCHIVE_WORKSPACE_LOCK_OPTION, archiveAnswered, unverifiedWorkspaceLocks, WorkspaceLockDeclined } from "../runtime/workspace/lock";
 import { WORKER_LOG } from "../log-prefix";
 import { procPids } from "../process-tree";
+import { windowsProcess, windowsProcessIds } from "@ricsam/r5d-api/windows-native";
 
 const run = promisify(execFile);
 
@@ -48,7 +49,17 @@ async function otherWorkerProcesses(): Promise<Array<{ pid: number; command: str
   const uid = process.getuid?.();
   const all = new Map<number, { pid: number; ppid: number; pgid: number; command: string }>();
   try {
-    if (process.platform === "linux") {
+    if (process.platform === "win32") {
+      for (const pid of windowsProcessIds()) {
+        try {
+          const found = windowsProcess(pid, { commandLine: true, parent: true });
+          // Windows has no process groups: each is its own.
+          if (found?.running) all.set(pid, { pid, ppid: found.parentPid ?? 0, pgid: pid, command: found.commandLine ?? "" });
+        } catch {
+          // Another user's, or the system's.
+        }
+      }
+    } else if (process.platform === "linux") {
       // Without PID 1 (`procPids`): it is this start's own launcher (an
       // ancestor, left out anyway), a Pod's pause process, or the launcher of
       // a worker whose life vest and worker are listed.

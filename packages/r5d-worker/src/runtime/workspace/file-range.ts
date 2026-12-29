@@ -1,7 +1,8 @@
 import fs from "node:fs/promises";
-import { constants, type Stats } from "node:fs";
+import type { Stats } from "node:fs";
 import { z } from "zod";
 import { WorkspaceError } from "./contracts";
+import { openWithoutFollowing } from "./host-files";
 
 /**
  * Byte ranges of a worker file. A worker that reports this capability
@@ -58,7 +59,7 @@ export function fileVersion(stat: Pick<Stats, "dev" | "ino" | "size" | "mtimeMs"
  * of one version.
  */
 export async function readRegularRange(file: string, range: WorkerFileRange): Promise<Omit<WorkerFileRangeResult, "path">> {
-  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const handle = await openWithoutFollowing(file);
   try {
     const before = await handle.stat();
     if (!before.isFile() || before.nlink !== 1) throw new WorkspaceError("unsafe_file", "Only single-link regular files accepted");

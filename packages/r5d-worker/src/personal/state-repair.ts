@@ -3,7 +3,9 @@ import { constants, promises as fs } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { Database } from "bun:sqlite";
 import { canonicalJson } from "@ricsam/r5d-api/runtime-protocol";
+import { privateAccessProblem } from "@ricsam/r5d-api/private-access";
 import { installationDirectoryNames } from "../runtime/workspace/files";
+import { gitPath, insideDirectory, replaceFile, syncDirectory, WINDOWS } from "../runtime/workspace/host-files";
 import { installationDirectory, realPathOrNull } from "./state-paths";
 
 /**
@@ -113,7 +115,9 @@ class StatePaths {
    * place of the state spelled it, is now. */
   map(recorded: string, kind: Kind): Mapped {
     const current = this.current(kind);
-    if (recorded === current || recorded.startsWith(current + path.sep)) return { state: "current" };
+    // Git writes its paths with `/` on Windows.
+    if (WINDOWS) recorded = path.normalize(recorded);
+    if (insideDirectory(recorded, current)) return { state: "current" };
     if (!path.isAbsolute(recorded) || path.normalize(recorded) !== recorded) return { state: "left", reason: "it is not a normalized absolute path", cause: "other" };
     const marker = `${path.sep}personal${path.sep}${this.key}${path.sep}${kind}${path.sep}`;
     const at = recorded.indexOf(marker);
@@ -147,30 +151,25 @@ const lstatOrNull = (target: string) =>
  * anything else is left to the reader, which refuses it as before. */
 async function privateFile(file: string) {
   const stat = await lstatOrNull(file);
-  return stat && stat.isFile() && stat.uid === process.getuid?.() && !(stat.mode & 0o077) ? stat : null;
-}
-
-async function syncDirectory(directory: string) {
-  const handle = await fs.open(directory, constants.O_RDONLY);
-  try {
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
+  if (!stat?.isFile()) return null;
+  return (WINDOWS ? privateAccessProblem(file, stat, "file") === null : stat.uid === process.getuid?.() && !(stat.mode & 0o077)) ? stat : null;
 }
 
 /** Replaces `file` with `text` atomically, through a temporary file named
  * `temporary` beside it, keeping the file's owner and mode. */
-async function replaceFile(file: string, text: string, temporary: string) {
+async function rewriteFile(file: string, text: string, temporary: string) {
   const before = await fs.lstat(file);
   if (!before.isFile()) throw new Error(`${file} is not a regular file`);
   const next = path.join(path.dirname(file), temporary);
   const handle = await fs.open(next, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, before.mode & 0o777);
   try {
     await handle.writeFile(text);
-    await handle.chmod(before.mode & 0o7777);
-    const written = await handle.stat();
-    if (written.uid !== before.uid || written.gid !== before.gid) await handle.chown(before.uid, before.gid);
+    // On Windows the directory's access list is the new file's too.
+    if (!WINDOWS) {
+      await handle.chmod(before.mode & 0o7777);
+      const written = await handle.stat();
+      if (written.uid !== before.uid || written.gid !== before.gid) await handle.chown(before.uid, before.gid);
+    }
     await handle.sync();
   } catch (error) {
     await handle.close().catch(() => undefined);
@@ -178,7 +177,7 @@ async function replaceFile(file: string, text: string, temporary: string) {
     throw error;
   }
   await handle.close();
-  await fs.rename(next, file);
+  await replaceFile(next, file);
   await syncDirectory(path.dirname(file));
 }
 /** A temporary file in a checkout bears the name the workspace sync engine
@@ -271,7 +270,7 @@ class StateRecords {
     if (!changed.length) return;
     if (this.write)
       try {
-        await replaceFile(file, canonicalJson(rows), stateTemporary(file));
+        await rewriteFile(file, canonicalJson(rows), stateTemporary(file));
       } catch (error) {
         for (const cwd of changed) this.leave("workbenches.json", file, cwd, { reason: `the file could not be rewritten (${failure(error)})`, cause: "other" });
         return;
@@ -343,7 +342,7 @@ class StateRecords {
         if (mapped.state === "rewrite") {
           if (this.write)
             try {
-              await replaceFile(file, `${mapped.path}\n`, stateTemporary(file));
+              await rewriteFile(file, `${gitPath(mapped.path)}\n`, stateTemporary(file));
             } catch (error) {
               this.leave("registrations", file, recorded, { reason: `it could not be rewritten (${failure(error)})`, cause: "other" });
               continue;
@@ -370,7 +369,7 @@ class StateRecords {
       if (mapped.state !== "rewrite") continue;
       if (this.write)
         try {
-          await replaceFile(file, `gitdir: ${mapped.path}\n`, workspaceTemporary());
+          await rewriteFile(file, `gitdir: ${gitPath(mapped.path)}\n`, workspaceTemporary());
         } catch (error) {
           this.leave("checkouts", file, pointer[1]!, { reason: `it could not be rewritten (${failure(error)})`, cause: "other" });
           continue;

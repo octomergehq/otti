@@ -8,7 +8,7 @@ import { ArtifactCommand, ArtifactReceipt, ArtifactSourceCommand, ARTIFACT_TRANS
 import { RuntimeId } from "@ricsam/r5d-api/runtime-protocol";
 import { noSymlinkAncestors, readRegular, removeTree } from "./files";
 import { isRetiredPortablePath, RETIRED_PORTABLE_ROOT_MESSAGE } from "./portable-paths";
-import { msysDrivePath } from "@ricsam/r5d-api/host-paths";
+import { msysDrivePath, windowsHoldsName } from "@ricsam/r5d-api/host-paths";
 
 const windows = process.platform === "win32";
 
@@ -307,6 +307,7 @@ export class OwnedArtifactStore {
             }
             return this.receipt(s);
           }
+          if (windows && !windowsHoldsName(c.filename)) fail("artifact_invalid_name", `Windows can't hold a file called ${JSON.stringify(c.filename)}: send it under another name`);
           await emptyPartial();
           s = { ...i, filename: c.filename, size: c.size, sha256: c.sha256, expectedSha256: c.sha256, modifiedAt: new Date().toISOString(), transferId: c.transferId, nextOffset: 0, state: "partial" };
           await save(journal, s); return this.receipt(s);

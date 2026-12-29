@@ -1,9 +1,14 @@
 /**
  * The job host of a native Windows remote's run (`windows-jobs.ts`): the
  * run's process, which the keeper starts detached (no console, a process
- * group of its own) with the run's environment, working directory and pipes.
+ * group of its own) with the run's environment and pipes.
  *
- *     <bun> job-host.<ext> <base64url of {"job": "<name>", "argv": ["<program>", …], "verbatim"?: true}>
+ *     <bun> job-host.<ext> <base64url of {"job": "<name>", "argv": ["<program>", …], "cwd"?: "<directory>", "verbatim"?: true}>
+ *
+ * The command runs in `cwd`. The host itself stays in the keeper's directory:
+ * Bun reads the `.env` files and the `bunfig.toml` of the directory it starts
+ * in, so a project's would reach each command's environment, and a broken
+ * one, or one that preloads what isn't installed yet, would let none start.
  *
  * It joins the run's job, then starts the command hidden, with its own stdio
  * (the keeper's pipes) inherited, so every process the command starts is in
@@ -37,8 +42,8 @@ export const JOB_HOST_NOT_EXECUTABLE = 126;
 export const JOB_HOST_NOT_FOUND = 127;
 
 /** The argument the keeper starts a host with. */
-export function jobHostArgument(job: string, argv: readonly string[], verbatim?: boolean): string {
-  return Buffer.from(JSON.stringify({ job, argv, ...(verbatim ? { verbatim: true } : {}) })).toString("base64url");
+export function jobHostArgument(job: string, argv: readonly string[], { cwd, verbatim }: { cwd?: string; verbatim?: boolean } = {}): string {
+  return Buffer.from(JSON.stringify({ job, argv, ...(cwd !== undefined ? { cwd } : {}), ...(verbatim ? { verbatim: true } : {}) })).toString("base64url");
 }
 
 function say(line: string) {
@@ -56,12 +61,12 @@ function end(code: number): never {
 }
 
 async function main() {
-  let spec: { job: string; argv: string[]; verbatim?: boolean };
+  let spec: { job: string; argv: string[]; cwd?: string; verbatim?: boolean };
   try {
     spec = JSON.parse(Buffer.from(process.argv[2] ?? "", "base64url").toString("utf8"));
-    if (typeof spec.job !== "string" || !Array.isArray(spec.argv) || !spec.argv.length || spec.argv.some((value) => typeof value !== "string") || (spec.verbatim !== undefined && spec.verbatim !== true)) throw new Error("bad");
+    if (typeof spec.job !== "string" || !Array.isArray(spec.argv) || !spec.argv.length || spec.argv.some((value) => typeof value !== "string") || (spec.cwd !== undefined && typeof spec.cwd !== "string") || (spec.verbatim !== undefined && spec.verbatim !== true)) throw new Error("bad");
   } catch {
-    say("usage: job-host <base64url of {job, argv, verbatim?}>");
+    say("usage: job-host <base64url of {job, argv, cwd?, verbatim?}>");
     end(2);
   }
   if (process.platform !== "win32" || !(await loadWindowsNative())) {
@@ -80,7 +85,7 @@ async function main() {
     end(JOB_HOST_JOIN_FAILED);
   }
   const [program, ...args] = spec.argv;
-  const child = spawn(program!, args, { stdio: "inherit", windowsHide: true, ...(spec.verbatim ? { windowsVerbatimArguments: true } : {}) });
+  const child = spawn(program!, args, { stdio: "inherit", windowsHide: true, ...(spec.cwd !== undefined ? { cwd: spec.cwd } : {}), ...(spec.verbatim ? { windowsVerbatimArguments: true } : {}) });
   // Opened before anything else runs: Bun holds the child's process until its
   // exit event, so this handle reads its exit code whenever it exits.
   let handle: WindowsHandle | null = null;

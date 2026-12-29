@@ -3,6 +3,7 @@ import path from "node:path";
 import { closeSync, constants, lstatSync, openSync } from "node:fs";
 import { Database, SQLiteError } from "bun:sqlite";
 import { z } from "zod";
+import { privateAccessProblem } from "@ricsam/r5d-api/private-access";
 import { RuntimeId } from "@ricsam/r5d-api/runtime-protocol";
 import {
   FORWARD_FRAME_MAX_BYTES,
@@ -195,8 +196,9 @@ export class PersonalTcpManager {
     for (const candidate of [file, `${file}-wal`, `${file}-shm`]) {
       try {
         const stat = lstatSync(candidate);
-        if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.uid !== process.getuid?.() || stat.mode & 0o077)
-          throw new PersonalTcpError("insecure_tcp_store");
+        // Modes and owners say nothing on Windows: its access lists do.
+        const open = process.platform === "win32" ? privateAccessProblem(candidate, stat, "file") : stat.uid !== process.getuid?.() || stat.mode & 0o077;
+        if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || open) throw new PersonalTcpError("insecure_tcp_store");
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }

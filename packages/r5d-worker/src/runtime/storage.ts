@@ -5,19 +5,21 @@ import {
   constants,
   fstatSync,
   lstatSync,
-  mkdirSync,
   openSync,
   promises as fsp,
+  readdirSync,
   readFileSync,
   readSync,
   renameSync,
+  rmdirSync,
   rmSync,
   statSync,
   truncateSync,
+  unlinkSync,
   writeSync,
 } from "node:fs";
 import { join } from "node:path";
-import { privateAccessProblem, sameFile } from "@ricsam/r5d-api/private-access";
+import { makePrivateDirectories, privateAccessProblem, sameFile } from "@ricsam/r5d-api/private-access";
 import { ExecutorError, type OutputOrder, type RunReceipt, type StreamRead } from "./protocol";
 
 const windows = process.platform === "win32";
@@ -25,10 +27,9 @@ const windows = process.platform === "win32";
 /** A private directory of this user, made when missing: mode 0700 and owned by
  * this user on macOS and Linux; on Windows, whose modes and owners say nothing,
  * owned by this account (or SYSTEM or Administrators) with an access list that
- * lets nobody else in (`privateAccessProblem`), as a directory in the user's
- * profile is by inheritance. */
+ * lets nobody else in (`privateAccessProblem`). */
 export function privateDirectory(path: string): void {
-  mkdirSync(path, { mode: 0o700, recursive: true });
+  makePrivateDirectories(path);
   const stat = lstatSync(path);
   if (!stat.isDirectory() || stat.isSymbolicLink()) throw new ExecutorError("insecure_directory");
   if (windows) {
@@ -89,6 +90,21 @@ export function renamePatiently(from: string, to: string): void {
   }
 }
 
+/** Deletes a file, or a directory with everything in it; one that is gone
+ * needs nothing. On Windows entry by entry: there a recursive `rmSync` of
+ * Bun's fails with EFAULT on a ReFS drive (a Dev Drive), and never returns
+ * while a deleted file is still open somewhere. */
+export function removeEntries(path: string): void {
+  if (!windows) return rmSync(path, { force: true, recursive: true });
+  try {
+    if (!lstatSync(path).isDirectory()) return unlinkSync(path);
+    for (const name of readdirSync(path)) removeEntries(join(path, name));
+    rmdirSync(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+}
+
 /** Deletes a file, or a directory with everything in it (`recursive`);
  * one that is gone needs nothing. Tried again for a moment on Windows while
  * another program holds a file open without letting it be deleted (EPERM,
@@ -96,7 +112,8 @@ export function renamePatiently(from: string, to: string): void {
 export function removePatiently(path: string, options: { recursive?: boolean } = {}): void {
   for (let attempt = 0; ; attempt++) {
     try {
-      rmSync(path, { force: true, recursive: options.recursive === true });
+      if (options.recursive) removeEntries(path);
+      else rmSync(path, { force: true });
       return;
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code ?? "";
@@ -280,7 +297,7 @@ export class ExecutorStore {
       }
       this.db.exec("UPDATE actions SET state='unknown' WHERE state='accepted'; UPDATE authority SET valid_until=0; DELETE FROM actions WHERE run_id IN (SELECT id FROM runs WHERE json_extract(receipt,'$.state') IN ('completed','cancelled'));");
       // Only this locked, private daemon-owned directory; never arbitrary credential paths.
-      rmSync(join(root, "secrets"), { recursive: true });
+      removeEntries(join(root, "secrets"));
       privateDirectory(join(root, "secrets"));
     } catch (error) {
       this.db?.close();
@@ -354,7 +371,7 @@ export class ExecutorStore {
     } finally {
       this.db.exec(`PRAGMA busy_timeout=${STORE_BUSY_TIMEOUT_MS}`);
       rmSync(file, { force: true });
-      rmSync(directory, { force: true, recursive: true });
+      removeEntries(directory);
     }
   }
   /** Deletes the record of a start that began nothing. */

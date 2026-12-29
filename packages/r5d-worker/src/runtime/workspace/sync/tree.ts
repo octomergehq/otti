@@ -31,6 +31,19 @@ export async function entryAt(store: LocalObjectStore, root: string | null, path
   return null;
 }
 
+/** Whether the tree `root` holds nothing at `path`, nor a file where one of its
+ * folders would be. */
+export async function isVacant(store: LocalObjectStore, root: string, path: string): Promise<boolean> {
+  let tree = root;
+  for (const part of path.split("/")) {
+    const entry = (await store.tree(tree)).find(({ name }) => name === part);
+    if (!entry) return true;
+    if (!isDirectoryMode(entry.mode)) return false;
+    tree = entry.id;
+  }
+  return false;
+}
+
 type EditNode = { set?: PathEntry | null; children: Map<string, EditNode> };
 
 /**

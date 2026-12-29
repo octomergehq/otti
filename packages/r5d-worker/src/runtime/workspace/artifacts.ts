@@ -6,6 +6,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
 import { RuntimeId } from "@ricsam/r5d-api/runtime-protocol";
 import { noSymlinkAncestors, durableJson, readRegular } from "./files";
+import { openWithoutFollowing, replaceFile, syncDirectory } from "./host-files";
 import { WorkspaceError, type WorkspaceIdentity } from "./contracts";
 
 export const MAX_ARTIFACT_BYTES = 100 * 1024 * 1024;
@@ -172,14 +173,6 @@ function trusted(record: { sha256: string; size: number; dev: number; ino: numbe
     record.mtimeMs === st.mtimeMs &&
     record.verifiedAt - st.mtimeMs >= ARTIFACT_RACY_WINDOW_MS
   );
-}
-async function syncDirectory(directory: string) {
-  const handle = await fs.open(directory, "r");
-  try {
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
 }
 /** Creates each level in turn, so a symlinked parent is refused before anything
  * is created beneath it. An existing directory is accepted unchanged. */
@@ -489,7 +482,7 @@ export class SessionArtifactStore {
         throw new WorkspaceError("artifact_digest_mismatch", "Artifact checksum is incomplete or invalid; the partial transfer was discarded", true);
       }
       await fs.chmod(partPath, 0o400);
-      await fs.rename(partPath, objectPath);
+      await replaceFile(partPath, objectPath);
       const st = await fs.lstat(objectPath);
       await durableJson(`${objectPath}.json`, { version: 1, sha256: chunk.sha256, size: chunk.size, dev: st.dev, ino: st.ino, mtimeMs: st.mtimeMs, verifiedAt: now, lastUsedAt: now } satisfies ObjectRecord);
       await syncDirectory(layout.objects);
@@ -563,7 +556,7 @@ export class SessionArtifactStore {
   }
 }
 async function digest(filename: string) {
-  const handle = await fs.open(filename, constants.O_RDONLY | constants.O_NOFOLLOW);
+  const handle = await openWithoutFollowing(filename);
   try {
     const hash = createHash("sha256");
     for await (const bytes of handle.createReadStream({ autoClose: false })) hash.update(bytes);

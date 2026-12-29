@@ -35,11 +35,20 @@ export function keeperSocketPath(stateRoot: string, generation: string = FIRST_K
   );
 }
 
+/** Where a worker with a workspace listens for the Git proxies of its checkouts (git-channel.ts): `git.sock` in its
+ * state directory, or on Windows, when that is longer than Windows takes, `<state>-git.sock` in this account's folder
+ * in `%ProgramData%`, as a keeper's socket goes. */
+export function gitChannelSocketPath(stateRoot: string): string {
+  const own = path.join(stateRoot, "git.sock");
+  if (process.platform !== "win32" || Buffer.byteLength(own) <= WINDOWS_SOCKET_PATH_MAX) return own;
+  return path.join(windowsKeeperFolder(), `${windowsStateKey(stateRoot)}-git.sock`);
+}
+
 /** How a message about the keeper's socket path begins, on Windows. */
 const KEEPER_SOCKET_LIMIT = `Windows takes at most ${WINDOWS_SOCKET_PATH_MAX} bytes for the path of the keeper's socket`;
 
-/** This account's folder in `%ProgramData%` for the keepers' sockets that don't fit beside their state
- * (`keeperSocketPath`): `otti-` and the first 16 hex digits of the SHA-256 of the account's SID, which no other
+/** This account's folder in `%ProgramData%` for the workers' sockets that don't fit beside their state
+ * (`keeperSocketPath`, `gitChannelSocketPath`): `otti-` and the first 16 hex digits of the SHA-256 of the account's SID, which no other
  * account's folder has. */
 export function windowsKeeperFolder(): string {
   const programData = process.env.ProgramData || process.env.ALLUSERSPROFILE || `${process.env.SystemDrive || "C:"}\\ProgramData`;
@@ -52,8 +61,8 @@ function windowsStateKey(stateRoot: string): string {
   return createHash("sha256").update(path.resolve(stateRoot).toLowerCase()).digest("hex").slice(0, 24);
 }
 
-/** The sockets of `stateRoot`'s keepers that went to this account's folder: the folder, and the name their files
- * start with (`<name>.sock`, `<name>-<n>.sock`). */
+/** The sockets of `stateRoot`'s worker that went to this account's folder: the folder, and the name their files
+ * start with (`<name>.sock` and `<name>-<n>.sock` for its keepers, `<name>-git.sock`). */
 export function windowsKeeperFolderSockets(stateRoot: string): { folder: string; name: string } {
   return { folder: windowsKeeperFolder(), name: windowsStateKey(stateRoot) };
 }
@@ -84,7 +93,7 @@ export function prepareKeeperSocketDirectory(socketPath: string): void {
  */
 export function prepareWindowsKeeperFolder(): void {
   const folder = windowsKeeperFolder();
-  const why = `The keeper's socket goes in ${folder}, since its path beside the worker's state would be longer than Windows takes (${WINDOWS_SOCKET_PATH_MAX} bytes)`;
+  const why = `The worker's sockets go in ${folder}, since their paths beside the worker's state would be longer than Windows takes (${WINDOWS_SOCKET_PATH_MAX} bytes)`;
   let made: boolean;
   try {
     made = windowsCreatePrivateDirectory(folder);

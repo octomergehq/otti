@@ -4,11 +4,14 @@ import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
+import { removeDirectory, renameDirectory, WINDOWS } from "../host-files";
+import type { DiskRules } from "./disk-rules";
 import { flushDrive, inBackground, syncFilesystem } from "./durable";
-import { DISK_FULL, STAT_FIELDS, type FolderAnswer, type FolderFailure, type FolderJob, type FolderThreadData } from "./folder-thread";
+import { DISK_FULL, REFUSED, STAT_FIELDS, type FolderAnswer, type FolderFailure, type FolderJob, type FolderThreadData } from "./folder-thread";
 import type { FileMode } from "./format";
 import { passesOn } from "./inherited";
 import type { LocalObjectStore } from "./objects";
+import { isRefusal, refusesFile, type VirusScanner } from "./scanner";
 import type { StatRow } from "./state";
 import { parentOf, type FileEntry } from "./tree";
 
@@ -43,6 +46,11 @@ const JOBS_WAITING = 2;
 const WORTH_THREADS = 64;
 /** For this many, a move from the staging directory is tried first. */
 const WORTH_A_TRY = 5_000;
+/** Windows: how long one call waits, in all, for programs that have a file of
+ * a folder open (a virus scanner, the indexer), which keeps the folder from
+ * being renamed, and for one folder. */
+const HELD_MS = 30_000;
+const HELD_FOLDER_MS = 1_000;
 /** How long ago a file has to have changed for its timestamps to tell any
  * later change: on a file system that keeps whole seconds, and on one that
  * keeps fractions, whose clock moves every few milliseconds. */
@@ -70,6 +78,9 @@ export type PlaceFolders = {
   /** Makes a directory with those above it, through real directories only: whether it is there. */
   makeDirectory: (directory: string) => Promise<boolean>;
   now: () => bigint;
+  rules: DiskRules;
+  /** What a virus scanner refused so far, and does now. */
+  scanner?: VirusScanner | null;
   /** Takes the folders and the stat rows of their files before any of them is
    * moved into place, and answers once both are durable. */
   record: (folders: Iterable<{ path: string; rows: StatRow[] }>) => Promise<void>;
@@ -84,12 +95,14 @@ export type PlaceFolders = {
 
 /**
  * Makes folders whole in the staging directory and renames them into place,
- * where still nothing is. Answers the folders placed, and the files left to
- * write one by one: those of folders that something kept from it, whatever it
- * was.
+ * where still nothing is. Answers the folders placed, with how many files that
+ * makes, and the files left to write one by one: those of folders that
+ * something kept from it, whatever it was, and those that a virus scanner
+ * refuses.
  */
-export async function placeFolders(input: PlaceFolders): Promise<{ placed: string[]; left: FolderFile[] }> {
+export async function placeFolders(input: PlaceFolders): Promise<{ placed: string[]; files: number; left: FolderFile[] }> {
   const placed: string[] = [], left: FolderFile[] = [], problems = new Map<string, string[]>();
+  let count = 0;
   type Folder = readonly [string, readonly FolderFile[]];
   const leave = ([folder, files]: Folder, problem?: string) => {
     for (const file of files) left.push(file);
@@ -97,8 +110,8 @@ export async function placeFolders(input: PlaceFolders): Promise<{ placed: strin
   };
   const absolute = (file: string) => path.join(input.workspaceRoot, file);
   const all: Folder[] = [...input.folders].filter(([, files]) => files.length), wanted: Folder[] = [];
-  const count = all.reduce((sum, [, files]) => sum + files.length, 0);
-  const staging = count >= WORTH_THREADS ? await fs.lstat(input.staging).catch(() => null) : null;
+  const wantedFiles = all.reduce((sum, [, files]) => sum + files.length, 0);
+  const staging = wantedFiles >= WORTH_THREADS ? await fs.lstat(input.staging).catch(() => null) : null;
   const like = staging && { device: staging.dev, passesOn: await passesOn(input.staging, staging) };
   for (const folder of all) {
     const problem = like && (await movesChanged(input, like, folder[0]));
@@ -107,33 +120,35 @@ export async function placeFolders(input: PlaceFolders): Promise<{ placed: strin
   }
   const into = path.join(input.staging, randomBytes(8).toString("hex"));
   try {
-    if (!wanted.length) return { placed, left };
+    if (!wanted.length) return { placed, files: count, left };
     await fs.mkdir(into, { mode: 0o700 });
-    if (count >= WORTH_A_TRY) {
+    if (wantedFiles >= WORTH_A_TRY) {
       const problem = await cannotMove(input, into, wanted[0]![0]);
       if (problem) {
         for (const folder of wanted) leave(folder, problem);
-        return { placed, left };
+        return { placed, files: count, left };
       }
     }
     const made = await makeFolders({
-      store: input.store, into, halted: input.halted,
+      store: input.store, into, linksAsFiles: !input.rules.symbolicLinks, scanner: input.scanner, halted: input.halted,
       folders: wanted.map(([folder, files]) => ({ files: files.map(({ path: file, to }) => ({ path: file.slice(folder.length + 1), mode: to.mode, id: to.id })) })),
     });
     const verified = await settled(made, input.now, input.firstCopy);
     await input.record((function* () {
       for (const [index, folder] of made.entries()) {
         if ("failed" in folder) continue;
-        const [target, files] = wanted[index]!, { stats } = folder;
+        const [target, files] = wanted[index]!, { stats, refused } = folder;
         yield {
           path: target,
-          rows: files.map(({ path: file, to }, position): StatRow => {
+          rows: files.flatMap(({ path: file, to }, position): StatRow[] => {
             const at = position * STAT_FIELDS;
-            return { path: file, size: Number(stats[at]!), mtime: String(stats[at + 1]!), ctime: String(stats[at + 2]!), ino: String(BigInt.asUintN(64, stats[at + 3]!)), mode: to.mode, id: to.id, verified };
+            if (refused?.has(position)) return [];
+            return [{ path: file, size: Number(stats[at]!), mtime: String(stats[at + 1]!), ctime: String(stats[at + 2]!), ino: String(BigInt.asUintN(64, stats[at + 3]!)), mode: to.mode, id: to.id, verified }];
           }),
         };
       }
     })());
+    let patience = HELD_MS;
     for (const [index, folder] of made.entries()) {
       const [target, files] = wanted[index]!;
       if ("failed" in folder) {
@@ -144,21 +159,25 @@ export async function placeFolders(input: PlaceFolders): Promise<{ placed: strin
         leave(wanted[index]!, "something is in its place");
         continue;
       }
-      const placing = { path: target, files: files.length, rules: files.flatMap((file) => (RULE_FILE.test(file.path) ? [file.path] : [])) };
+      const refused = [...(folder.refused ?? [])].map((position) => files[position]!), there = files.length - refused.length;
+      const placing = { path: target, files: there, rules: files.flatMap((file) => (RULE_FILE.test(file.path) ? [file.path] : [])) };
       input.onFolder(placing, false);
-      const problem = await moveInto(folder.directory, absolute(target)).then(() => null, messageOf);
+      const started = performance.now(), problem = await moveInto(folder.directory, absolute(target), Math.min(HELD_FOLDER_MS, patience)).then(() => null, messageOf);
+      patience = Math.max(0, patience - (performance.now() - started));
       if (problem !== null) {
         leave(wanted[index]!, problem);
         continue;
       }
       input.onFolder(placing, true);
       placed.push(target);
+      count += there;
+      for (const file of refused) left.push(file);
     }
-    return { placed, left };
+    return { placed, files: count, left };
   } finally {
     for (const [problem, targets] of [...problems].slice(0, 5)) input.log?.(`${JSON.stringify(targets[0])}${targets.length > 1 ? ` and ${targets.length - 1} other folder${targets.length === 2 ? "" : "s"}` : ""} written file by file: ${problem}`);
     // A worker that stops leaves them to its next start.
-    if (!input.halted?.()) await fs.rm(into, { recursive: true, force: true }).catch(() => undefined);
+    if (!input.halted?.()) await removeDirectory(into, { force: true }).catch(() => undefined);
   }
 }
 
@@ -174,11 +193,11 @@ export async function isFree(absolute: string, checkout: boolean): Promise<boole
 /** Renames the directory `from` to `to`, where nothing is or an empty
  * directory, whose mode it takes over. No system replaces one that holds
  * anything. */
-async function moveInto(from: string, to: string): Promise<void> {
+async function moveInto(from: string, to: string, patienceMs: number): Promise<void> {
   const there = await fs.lstat(to).catch(() => null);
-  if (there) await fs.chmod(from, there.mode & 0o7777);
-  if (there && process.platform === "win32") await fs.rmdir(to);
-  await fs.rename(from, to);
+  if (there && WINDOWS) await fs.rmdir(to);
+  else if (there) await fs.chmod(from, there.mode & 0o7777);
+  await renameDirectory(from, to, patienceMs);
 }
 
 /** Why a folder made in the staging directory and moved to `folder` is not
@@ -202,7 +221,7 @@ async function cannotMove(input: PlaceFolders, into: string, folder: string): Pr
   // The name of the apply step's temporary files: nobody synchronizes it.
   const from = path.join(into, "try"), to = path.join(above, `.r5d-sync-${randomBytes(8).toString("hex")}`);
   await fs.mkdir(from);
-  const problem = await fs.rename(from, to).then(() => null, messageOf);
+  const problem = await renameDirectory(from, to, HELD_FOLDER_MS).then(() => null, messageOf);
   await fs.rmdir(problem === null ? to : from).catch(() => undefined);
   return problem;
 }
@@ -234,8 +253,9 @@ export type NewFolder = {
   files: ReadonlyArray<{ path: string; mode: FileMode; id: string }>;
 };
 /** A folder made at `directory`, with the stat data of each of its files in
- * their order (`FolderAnswer.stats`); or why it was not made. */
-export type MadeFolder = { directory: string; stats: BigInt64Array } | { failed: string };
+ * their order (`FolderAnswer.stats`); or why it was not made. `refused`: the
+ * files (by their place in that order) that a virus scanner keeps from it. */
+export type MadeFolder = { directory: string; stats: BigInt64Array; refused?: Set<number> } | { failed: string };
 
 /** One content, and every file of the folders that holds it. */
 type Content = { id: string; mode: FileMode; places: Array<{ folder: number; file: number }>; made?: true };
@@ -246,18 +266,25 @@ type Content = { id: string; mode: FileMode; places: Array<{ folder: number; fil
  * content the store no longer holds (`MissingObjectError`) are thrown: they
  * keep the files from being written one by one, too. So is the worker's stop.
  */
-export async function makeFolders(input: { store: LocalObjectStore; into: string; folders: readonly NewFolder[]; halted?: () => boolean }): Promise<MadeFolder[]> {
-  const { store, into, folders } = input;
+export async function makeFolders(input: { store: LocalObjectStore; into: string; folders: readonly NewFolder[]; linksAsFiles?: boolean; scanner?: VirusScanner | null; halted?: () => boolean }): Promise<MadeFolder[]> {
+  const { store, into, folders, scanner } = input;
   const made: MadeFolder[] = folders.map((folder, index) => ({ directory: path.join(into, String(index)), stats: new BigInt64Array(folder.files.length * STAT_FIELDS) }));
   const fail = (index: number, why: string) => {
     if (!("failed" in made[index]!)) made[index] = { failed: why };
   };
   const target = ({ folder, file }: Content["places"][number]) => path.join(into, String(folder), folders[folder]!.files[file]!.path);
+  const refuse = (id: string, places: Iterable<Content["places"][number]>) => {
+    scanner!.refused(id);
+    for (const { folder, file } of places) {
+      const entry = made[folder]!;
+      if (!("failed" in entry)) (entry.refused ??= new Set()).add(file);
+    }
+  };
   const check = (failures: readonly FolderFailure[]) => {
     if (input.halted?.()) throw new Error("The worker is stopping");
     for (const { code, message } of failures) if (DISK_FULL.has(code)) throw Object.assign(new Error(message), { code });
   };
-  const threads = FolderThreads.start({ objects: store.directory }, folders.reduce((sum, folder) => sum + folder.files.length, 0));
+  const threads = FolderThreads.start({ objects: store.directory, linksAsFiles: input.linksAsFiles, scanned: !!scanner }, folders.reduce((sum, folder) => sum + folder.files.length, 0));
   const missing = new Set<string>();
   const makeDirectories = (wanted: readonly number[]) =>
     threads.run(wanted.map((folder) => ({ kind: "directories", directories: absolute(folder, ["", ...directoriesOf(folders[folder]!)]) })), ({ failures }, index) => {
@@ -296,8 +323,10 @@ export async function makeFolders(input: { store: LocalObjectStore; into: string
           at += STAT_FIELDS;
         }
       for (const { content, target, code, message } of answer.failures) {
-        if (code === "object") missing.add(job[content]!.id);
-        fail(job[content]!.places[target]!.folder, message);
+        const { id, places } = job[content]!, place = places[target]!;
+        if (code === "object") missing.add(id);
+        if (code === REFUSED) refuse(id, [place]);
+        else fail(place.folder, message);
       }
       for (const content of answer.large) large.push(job[content]!);
     });
@@ -307,11 +336,12 @@ export async function makeFolders(input: { store: LocalObjectStore; into: string
    * or the ones named. */
   const makeFiles = async (wanted: ReadonlyArray<{ folder: number; files?: readonly number[] }>) => {
     // In the order of their first files, so that threads at work at the same
-    // time write into different directories.
+    // time write into different directories. Not what is refused already.
     const contents = new Map<string, Content>();
     const add = (folder: number, file: number) => {
       const { id, mode } = folders[folder]!.files[file]!, known = contents.get(`${mode}${id}`);
-      if (known) known.places.push({ folder, file });
+      if (scanner?.refuses(id)) refuse(id, [{ folder, file }]);
+      else if (known) known.places.push({ folder, file });
       else contents.set(`${mode}${id}`, { id, mode, places: [{ folder, file }] });
     };
     for (const { folder, files } of wanted) {
@@ -324,10 +354,16 @@ export async function makeFolders(input: { store: LocalObjectStore; into: string
     const large = await write(contents.values());
     for (const content of large) {
       check([]);
+      const file = target(content.places[0]!);
       try {
-        await store.blobToFile(content.id, target(content.places[0]!), { mode: content.mode === "100755" ? 0o777 : 0o666 });
-        content.made = true;
+        await store.blobToFile(content.id, file, { mode: content.mode === "100755" ? 0o777 : 0o666 });
+        if (scanner && (await refusesFile(file))) refuse(content.id, content.places);
+        else content.made = true;
       } catch (error) {
+        if (scanner && (await isRefusal(error, file))) {
+          refuse(content.id, content.places);
+          continue;
+        }
         const { code = "" } = error as NodeJS.ErrnoException;
         if (DISK_FULL.has(code)) throw error;
         if (code === "object_missing") missing.add(content.id);
@@ -451,18 +487,35 @@ export async function flushWorkspace(input: { root: string; objects: string; fil
       if (failures.length) throw Object.assign(new Error(failures[0]!.message), { code: failures[0]!.code });
     };
     const directories = new Set<string>([input.root]);
+    let any = false;
     const messages = (function* (): Generator<FolderJob> {
       for (const paths of input.files()) {
+        any ||= paths.length > 0;
         for (const file of paths) for (let directory = path.dirname(file); directory.length > input.root.length && !directories.has(directory); directory = path.dirname(directory)) directories.add(directory);
         yield { kind: "flush", paths: [...paths] };
       }
     })();
     await threads.run(messages, check);
+    // The files are with the drive: one real flush makes them durable. NTFS
+    // journals its directories. It goes through a file of our own, since any
+    // other can be gone by now, or kept by a program, and then nothing is flushed.
+    if (WINDOWS) return any ? flushThroughFile(input.root) : undefined;
     await threads.run([{ kind: "flush", paths: [...directories] }], check);
     // On macOS the drive's own cache is left.
     if (process.platform === "darwin") await flushDrive(input.root);
   } finally {
     threads.end();
+  }
+}
+
+/** Flushes the drive that holds `directory`. */
+async function flushThroughFile(directory: string): Promise<void> {
+  // The name of the apply step's temporary files: nobody synchronizes it.
+  const file = path.join(directory, `.r5d-sync-${randomBytes(8).toString("hex")}`);
+  try {
+    await fs.writeFile(file, "flush", { flag: "wx", mode: 0o600, flush: true });
+  } finally {
+    await fs.rm(file, { force: true }).catch(() => undefined);
   }
 }
 

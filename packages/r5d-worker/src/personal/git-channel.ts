@@ -24,7 +24,6 @@ import { SHORT_PLATFORM_FAILURES, shortFailureRetryDelay } from "../runtime/work
 import type { WorkspaceStorageClient } from "../runtime/workspace/storage-client";
 import { recordHistoryChannelFailure } from "../runtime/workspace/history-channel-failures";
 
-export const GIT_CHANNEL_SOCKET = "git.sock";
 const HEADER_BYTES = 2 * 1024 * 1024;
 /** Requests forwarded at once; storage's own Git read budget is four. */
 const CONCURRENCY = 4;

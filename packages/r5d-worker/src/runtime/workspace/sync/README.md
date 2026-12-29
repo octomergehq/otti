@@ -74,7 +74,8 @@ Project history is separate: each checkout mirrors its branch through the
 | `walk.ts` | Walks a subtree, yielding included entries with their stat data in Git's order, and path problems |
 | `looks.ts` | What a failed look at the disk says: nothing is there, or nothing at all |
 | `inotify.ts` | Linux's inotify through `bun:ffi`: one descriptor, its watches, and the reader thread that drains it |
-| `watcher.ts` | Change events: per-directory inotify watches on Linux (up to its watch limit, past which subtrees stay unwatched and are scanned), one recursive FSEvents watch on macOS, overflow and fallback |
+| `windows-watch.ts` | Windows' `ReadDirectoryChangesExW` through `bun:ffi`: a recursive watch and the reader thread that drains it |
+| `watcher.ts` | Change events: per-directory inotify watches on Linux (up to its watch limit, past which subtrees stay unwatched and are scanned), one recursive watch on macOS (FSEvents) and on Windows, overflow and fallback |
 | `dirty.ts` | Dirty paths and settling |
 | `state.ts` | `state.sqlite`: `meta`, `stat`, `conflicts`, `stop`, `checkouts`, `pending` |
 | `store-client.ts` | The workspace methods over the relay's `account` scope |
@@ -84,6 +85,9 @@ Project history is separate: each checkout mirrors its branch through the
 | `merge.ts` | The per-path three-way merge (`git merge-file -q --diff3` for text, written over a private copy of ours) |
 | `removals.ts` | Scope changes a cycle carries into the snapshot after the merge: what a `.gitignore` change newly excludes, gitfiles, entries beneath new gitlinks |
 | `case-collisions.ts` | Names that differ only in case on a case-insensitive file system: which one of each group this worker holds |
+| `disk-rules.ts` | What Windows' file systems can't hold as the snapshot does: executable files, symbolic links, some names |
+| `scanner.ts` | What a virus scanner on Windows refused or took away, told from a person's deletion |
+| `leaving.ts` | Checkouts whose folder somebody moves or deletes here: until when they take no part, and which ones are written again |
 | `apply.ts` | Writes the merge result to disk under the safety rules |
 | `arrived.ts` | What an apply that was cut short had already written, and the look at the disk that tells |
 | `engine.ts` | `WorkspaceSync`: the cycle, its triggers, stops, hydration (a first copy), resets, carries, rechecks, status |
@@ -168,15 +172,95 @@ Project history is separate: each checkout mirrors its branch through the
   data would be published as ordinary files. Preparing it for a request runs
   a cycle first and, if the directory is still not there, refuses before
   anything changed, retryable (`checkout_not_in_snapshot`); a stopped engine
-  runs no cycle and delivers nothing. A checkout whose directory was deleted
-  on disk is published as an emptied checkout (the root kept as an empty
-  tree), made again by the next apply, and installed again
-  (`uninstallVanishedCheckouts`). An installed checkout the snapshot does not
+  runs no cycle and delivers nothing. A checkout without its `.git`, its
+  folder written again, is connected with its worktree registration again
+  (`reconnectCheckouts`), so commits not sent yet and the index are as they
+  were; without a registration it is installed anew. Where all of the folder
+  was written again, the registration gets a new name: a copy that somebody moved
+  away names the old one, and a commit made there would move the branch. Moved
+  back over the new folder, it gets its registration's name back. Where only the
+  `.git` was gone the name stays, since submodules in the folder have it, too. An
+  installed checkout the snapshot does not
   list, whose branch is not known yet (the inventory not read), takes no part
   until it is: a renamed checkout is moved, never removed. Once a checkout is
   installed (its Git directory known), the next cycle scans it: what its
   index tracks is synchronized from then on (the runtime starts that cycle
   after each installation).
+- **A checkout's folder that goes from the disk** (`leaving.ts`). Which branches
+  there are is the server's to say: a branch is deleted there, and its checkout
+  then goes on every worker. Whoever deletes or moves such a folder on one
+  computer deletes nothing for the others. The checkout takes no part (masked)
+  until that is over, and then this worker holds none there: its rows, its base
+  and its ours go, and the snapshot's files are delivered as to a new worker.
+  - It begins with the `.git`. Windows takes a folder to another drive file by
+    file, `.git` among the first. So an installed checkout without it takes no
+    part, and files that are missing there are no deletions (`wentWithCheckout`,
+    `ours.ts`). Nor could the worker tell what the index tracks and what
+    `info/exclude` keeps here. Where only the `.git` is gone, Git is set up again
+    after a minute (`isWhole`), not into a folder that somebody begins to move.
+  - It is over once nothing was at its place for 3 s, or all files are back.
+    With its own `.git` back and no other file for a minute, the missing ones
+    are written again. A repository of its own there (`git init`) means that
+    somebody began something new, and what is gone is deleted. A folder that
+    lost only some of its files, since somebody gave the move up, waits until no
+    more goes for an hour. Then only what is missing leaves the base and ours,
+    and is written again; the rest merges as ever. Whoever deletes the rest of
+    it doesn't wait for that.
+  - Until then a project's new name waits, too: the checkout moves afterwards.
+    One where only `.git` has been missing for a minute moves at once, and the
+    move sets Git up again.
+    `sync` names the checkouts it left out for this, and what is about one of
+    them is refused (`checkout_leaving`): a publication, a carry, a history step.
+    One from which nothing went for two minutes is reported as a problem of its
+    branch (`stillLeaving`), since somebody has to finish that.
+  - One that is at its branch's new place already isn't gone: a cycle moved it
+    and was ended before it saved that, or somebody moved it, so the next one
+    only records the move. Something at that place is no sign of it, since an
+    editor or a build makes a folder with the project's new name as well. The
+    checkout's `.git` has to be there, with something of its files, or all of
+    them where Git isn't set up (`hasMoved`): once the move is recorded, whatever
+    isn't there counts as deleted for everyone. Without that sign the checkout is
+    gone from the old place, and of what it had, all that isn't at the new one
+    either (`goneBut`; `mv old/* new/` leaves the hidden files). Where most of
+    what is there was moved there or is as it was, a file that differs is an
+    edit. Else it has no base, and a difference is a conflict: a tool makes a
+    `package-lock.json` of its own in an empty folder.
+    Until then Git isn't set up at the old place (`isWhole`), or both places
+    would have one, and at the new one only when the engine knows what became of
+    the folder (`movesWithoutGit`).
+    Nor does anybody move the copy away that an earlier release left of a
+    branch ([below](#a-checkout-that-cant-move-yet)), though it has no `.git`.
+  - `rm -rf` comes to `.git` at any time. What it deleted before that is
+    published, and comes back with the folder: the worker remembers each
+    deletion in a checkout for an hour, and for five minutes once something was
+    made or edited there since. (Not less: a dev server goes on writing in a
+    folder that goes.) So what somebody deleted or renamed on purpose right
+    before comes back too, but only where nothing is left of the file or folder
+    at the checkout's top, since those go one after the other. An ignored folder
+    that was synchronized for a moment, its `.gitignore` gone before it, leaves
+    the snapshot again.
+  - For the checkout's own `.gitignore` that would be too late: passed on, its
+    deletion brings the other workers' ignored folders to light, and they stop
+    for all that new content. So a checkout without its `.gitignore` takes no
+    part until nothing in it changed for ten seconds, two minutes at most
+    (`mayHaveBegun`), unless somebody asks for a synchronization or for a branch
+    with its changes.
+  - What isn't synchronized is only in that folder: ignored files, and what
+    changed in the last second. Whoever puts the old folder back over the new
+    one writes older versions over what others changed since. No worker can tell
+    that from an edit; the log advises against it.
+  - A folder renamed by case only (`Main` for `main`), on a disk that ignores
+    case, gets its name back (`respell`), unless another branch has that name.
+- **A folder of checkouts with something else in its place** (`displaced`,
+  `ours.ts`). Whoever moves `projects/shop` to a larger drive leaves a link
+  there: a junction on Windows, an alias, which is a file, on a Mac. The worker
+  can't write the folder again, so it stops and names it (`unsafe_file`,
+  `MOVED_FOLDER_REMEDY`), a checkout's own or any above it. Once the link is
+  gone, the folder comes back as above. The same for a file or a link that
+  somebody made where a new branch's folder goes (`placesTaken`, `engine.ts`):
+  the merge finds a conflict, but this worker's version would delete the branch's
+  files everywhere. A folder *inside* a checkout is Git's business: its files are
+  deleted, and the link is a new entry.
 
 ## Scope differences
 
@@ -310,6 +394,117 @@ before this rule) needs its checkout reset: its disk tree holds both names.
 
 On ext4's casefold, `rename(2)` between two spellings of one name does
 nothing (they are one link); APFS renames it.
+
+## What Windows' disk can't hold (`disk-rules.ts`)
+
+On Windows the engine does what Git for Windows does, so that `git status` in
+a checkout is clean there too. The rules are the engine's (`DiskRules`), which
+a caller may set, so they can be tried on any system.
+
+- **Executable files.** Windows keeps no such mark, so what the disk says is
+  no opinion: a file keeps the mode this worker's disk tree has for it, else
+  the snapshot's, else the one of the file that was renamed to it, else its
+  checkout's index's, else it is an ordinary file (`unseenModes`). A rename
+  without Git (a folder in Explorer, `mv`) keeps a file's identity on disk,
+  size and modification time, by which the stat cache knows it (`movedMode`),
+  also when its deletion under the old path was synchronized before. A copy is
+  a new, ordinary file. The mode changes from here only where a checkout's index
+  changes it (`git add --chmod=+x`, a checkout of another commit): each cycle
+  compares the executable files and links of every index with those it listed
+  the last time (`indexModeChanges`, `meta.indexModes`) and takes the files
+  whose mode moved, also when nothing else of them changed. One that the
+  cycle could not settle is compared again the next time. A history step of
+  the worker's own also moves the index, to a commit made elsewhere, and says
+  nothing of the files here: the snapshot brings their modes, as it brings
+  their content. What such a step makes of modes is recorded before it runs
+  (`noteModeStep`, `meta.indexModeSteps`) and counts as known wherever the
+  index has it: every mode that a step since the last saved cycle gave a file,
+  since a cycle may look between two steps. A record goes once an index was
+  looked at after its last step ended. The index of a checkout installed anew,
+  which lies in another Git folder, counts as known whole.
+- **Symbolic links** are small text files that hold their target
+  (`core.symlinks=false`). A file where the disk tree has a link is that link,
+  with what it holds as the target, as long as that can be one: one line that
+  the link rules take. Anything else someone wrote there is an ordinary file,
+  until it holds the text of the link in the checkout's index again (`git
+  checkout -- <file>`).
+  A real link made on Windows is published with `/`, and one that names a
+  place on this computer, as a junction always does, stays local.
+- **Names it can't hold**: `< > : " | ? *`, a dot or a space at the end, and
+  the names of devices with any extension (`nul`, `con.txt`). They are no
+  opinion with everything beneath them, as a shadowed name is
+  (`caseShadowed`), and `r5dctl workspace status` lists them (`unheldNames`).
+  Windows takes some of them without an error and stores something else
+  (`a:b` becomes a stream of the file `a`), so they are never tried. The walk
+  passes over an entry of such a name that is there all the same: `echo x >
+  nul` in Git Bash makes one, which most programs on Windows can't open. The
+  file tools refuse such a name before they write (`refuseUnheldFile`). A
+  branch or project of such a name has no checkout there: the authority
+  refuses it before anything is registered (`unheldCheckout`), and one whose
+  project is renamed to such a name stays as it is, unsynchronized. Neither
+  has a branch whose commit holds such a name, since Git takes no index with
+  it (`refuseUnheldNames`): its files are there without a checkout. A checkout
+  whose branch gets such a commit later is taken away from Git and keeps its
+  files (`uninstallLinked`); one that stayed at its older commit would publish
+  the next commit made in it over the newer ones. It is installed again once
+  the branch's head has no such name.
+- **Files and folders other programs keep to themselves** (`keptForNow`). One
+  that can't be read keeps what ours had, a folder with everything beneath it,
+  and so does a folder whose ignore rules can't be read, or a checkout's index;
+  one that can't be written, replaced or deleted is left as it is and carries
+  the snapshot's version (`ApplySkip`, `held`). None of them holds the rest
+  up, or stops the worker, as a folder it may not read would. Every cycle tries
+  them again, and one starts for them 2 s later, doubling to a minute while
+  some stay so (`waitForHeld`); status names them (`heldFiles`). In a reset,
+  which writes a directory anew, the base has none of such a file: it is
+  brought later, and never counts as deleted here. A branch isn't made from a
+  checkout with such a file, since nobody knows what is in it. An apply step
+  waits up to two seconds for programs to let go, but never again for a file
+  that was held the last time. A replacement goes through
+  `FILE_RENAME_FLAG_POSIX_SEMANTICS` where an ordinary rename is refused, which
+  replaces a file that its program opened for others to delete, as Node.js and
+  most editors do.
+- **Files a virus scanner refuses** (`scanner.ts`). It refuses to have a file
+  read, copied or renamed that it takes for a virus, and takes it away, soon or
+  long after, when it learnt more. (Microsoft Defender refuses within
+  milliseconds and takes the file away after about 15 seconds.) That must not
+  look like a person's deletion:
+  - It judges by content, so the engine keeps which *contents* it refused. No
+    other file with one is written meanwhile. A refused content is tried again
+    after ten minutes, then after an hour, six hours and a day, since each try
+    is a warning on that computer's screen, and at once when a person asks for
+    a synchronization (`sync` with `asked`).
+  - A new content is opened once before it gets its place: a scanner judges a
+    file when it is closed, and says so to whoever opens it next, a few
+    milliseconds later. So an earlier version stays when it refuses the new
+    one. That goes on for sixteen files beside each other, ahead of their turn
+    (`makeAhead`, `apply.ts`): one after the other, Microsoft Defender lets 190
+    files a second through instead of 1,080. In
+    [folders made whole](#folders-made-whole-foldersts) that shows otherwise.
+  - A file that is gone, while its folder is there, is looked into: its content
+    is written once more, aside. If the scanner refuses or takes that copy too,
+    it took the file; if the copy stays, somebody deleted it, and that is
+    remembered for ten minutes. A copy that some other program keeps to itself
+    says nothing, and the file waits. After 1,000 contents of which the last
+    200 were left alone, the rest counts as deleted: somebody cleared a folder.
+  - A file that some program *here* changed into one the scanner refuses is
+    blocked at first, and waits as if a program had it open (`blocked`). Gone
+    after that, while its folder is there, it was taken, although the content it
+    had before is harmless. The snapshot's version comes back with the next
+    cycle. Only a cycle that meets the file while it is refused knows that: a
+    worker that is busy or doesn't run in those seconds takes it for deleted.
+  - What it took or refused is in neither the base nor the disk tree
+    (`leaveRefused`), so nothing of it is published, and the snapshot's version
+    arrives as new once it may. A carry has the file, as the snapshot does.
+    Where something is at its path again, somebody put it there, and it counts
+    as a change of the version that was refused. The state keeps these files
+    (`meta.refusedFiles`), for the next start; status names them with the held
+    ones.
+- **Folders other programs use** (a terminal, an editor) can't be moved. A
+  renamed project's checkout waits where it is, out of synchronization, and
+  the new directory is not delivered beside it (`waitingCheckouts`); it is
+  tried again within a minute. A deleted branch's files go at once, and its
+  empty folder once the program leaves.
 
 ## Scope changes (`removals.ts`)
 
@@ -992,44 +1187,60 @@ that this worker's disk no longer holds where the base holds it.
 The checkouts of a renamed project move with it. One waits while a process or
 the worker's own Git work uses it, while another checkout that has to leave lies
 at its new place (or above or beneath it), or while anything else does. The log
-says once what it waits for, and when it has moved. Until then both places are
+says once what it waits for, and when it has moved, and the workspace's status
+lists it with that reason (`waitingCheckouts`). Until then both places are
 masked:
 
 - **The branch goes on in its old directory on this worker.** The engine holds
   no checkout at the new place (`delivered`), so a request for it goes to the
   old one (`relocateBench`). Nothing is written at the new place, and a
   publication leaves it as the snapshot has it.
+- **Its folder can go meanwhile,** as any other (`leaving.ts`), but on Linux
+  nobody watches a masked one. So each cycle looks at the checkouts that have to
+  move, and once more at the `.git` right before the move: what somebody has
+  begun to delete doesn't move. Where only `.git` has been missing for a minute,
+  Git is set up again in the old directory (`isWhole`).
+- **Somebody can move it by hand,** too, also while this worker is off. It has
+  arrived once its `.git` is at the new place and nothing at the old one. Where a
+  part of it is still at the old place, and no name is in both, the worker moves
+  the rest: a Mac doesn't show the hidden files, so whoever moves what he sees
+  leaves them behind, and Windows leaves a folder that a program uses.
+- **Where a name is in both,** the branch waits until somebody clears that up. To
+  go on beside a rest at the old place would publish it: its ignore rules went
+  with the folder, and they had kept out a `.env`, or thousands of files of a
+  `node_modules`. The log asks to take the new folder away only if it has nothing
+  of the branch that the old one lacks (`isSpread`): otherwise its files there
+  would go out as deleted.
+- **A link or a file in the old folder's place** (`inTheWay`) is waited for. The
+  worker writes the folder again at the new place once that is gone.
 - **Nothing of it is synchronized, so its history isn't either** (`waits`): a
   commit that came or went without its files would read as undone where it
-  arrives, and the next commit there would take it back.
+  arrives, and the next commit there would take it back. Nor does a conversation
+  leave this worker then (`waitsFor`), since what it did last would stay behind.
 - **Then it moves with everything in it.** The base moves along, so what
   changed on both sides meanwhile is merged as usual.
+- **A worker can be ended in between,** after the move and before the cycle saved
+  it. The host's own record names the place then. The next cycle takes it from
+  there first (`followRecords`), also where the project has yet another name.
 - **A place that another checkout leaves is free from the next cycle on,** when
   the state doesn't have that checkout there any more. Otherwise its removal
   would take what moved there.
-- **Somebody may have begun to move it by hand.** What is at both places goes
-  together (`moveDirectory`) unless a name is in both. Then nothing is touched,
-  and the log asks to take the new directory away only where it has nothing of
-  the branch that the old one lacks.
-- **Something else than its directory lies at the old place,** such as a link that
-  somebody left there. Nothing is moved then: a move would fail, and with it every
-  cycle. The log says what lies there.
-- **A worker that ended after a move and before its save** still has the old
-  place in its state. By then the project can have a third name, or the old one
-  again, with nothing at either. The checkout's record, written with the move,
-  names its directory, and it moves on from there.
 - **A new place that is the same folder keeps the checkout where it is:** a
   project renamed by letter case only, through a third name this worker never
   saw, on a disk that ignores case. It waits until the project gets another
-  name. The log says that, and never asks to take the folder away.
+  name. The log says that, and never asks to take the folder away. The same
+  goes for a new name that Windows can't hold.
 
 Earlier releases wrote the branch's files at the new place all the same, and
 held both directories. The one without Git is a copy. It stays on the disk, out
 of synchronization, and a checkout that has to move to its place waits until
-somebody takes the copy away. Nothing is published for that. The next request for
+somebody takes the copy away. Nothing is published for that, and the workspace's
+status names the copy, for what somebody wrote in it since. The next request for
 the branch made such a release join the two, until it met a file that both have.
 Where Git had gone over by then, the branch goes on at the new place: its record
-follows (`moveDirectory`), and the old directory is the copy.
+follows (`moveDirectory`), and the old directory is the copy. Where two
+directories still join, `.git` goes last. So one without it has nothing left to
+move, also when a program on Windows held a file and stopped the move part way.
 
 Somebody can also clear up otherwise: leave one of the two, at either place, or
 swap them. The state has a base for each, and they differ in what others changed
@@ -1082,6 +1293,16 @@ holds it: about 1.2 ms a file, 17 minutes for 843,000 files in 470 branches.
   entries, which a rename would not (`inherited.ts`). A full disk ends the
   apply; a content the local store lost or holds damaged is fetched again and
   the next cycle makes everything.
+- **On Windows** a link is a file that holds its target, here too. A content
+  that a virus scanner refuses is left out with all its files, and the folders
+  come without them. A thread hears of it when it opens the first file of each
+  content, after it wrote all of a job: the scanner is through with most by
+  then (0.8 ms a content, not 5.8 as right after writing each). A copy made at
+  once still works, so copying doesn't tell. A folder can't be renamed while a
+  program has one of its files open, as a virus scanner or the indexer does for
+  a moment.
+  The rename is tried again for a second, and for all folders together for half
+  a minute at most; then the files are written one by one.
 - **No second reading:** a stat entry is verified when any later change gives
   its file later timestamps. The worker waits 50 ms between the last write
   and the first rename for that (2 s in a first copy on a file system that
@@ -1514,7 +1735,9 @@ read.
   watched and looked at again with all that is in it.
 - **During a stop** changes start a cycle at most every five seconds
   (`STOPPED_CYCLE_MS`). It takes none of them, asks storage for the snapshot, and
-  lets the history steps send the commits made meanwhile.
+  lets the history steps send the commits made meanwhile. While an agent repairs
+  what the stop is about, the worker holds those steps back until it is done
+  (`pausedFor`, `personal/runtime.ts`).
 - **The watch limit (Linux):** `OTTI_WORKSPACE_WATCH_LIMIT`, else half of
   `fs.inotify.max_user_watches` (the other half stays for the user's other
   programs), else 4,096 where that cannot be read; read again every 5
@@ -1566,6 +1789,15 @@ read.
   a full scan too. So a reconnection needs none: scanning after each failed
   poll would keep a large workspace's computer busy for as long as its
   connection is bad (897,000 files: 80 s at 1.5 cores each time).
+- **Windows:** one recursive watch of the workspace, and one of the directory
+  that holds the checkouts' Git directories (`externalHolder`), since a watch
+  of each would keep Windows from deleting or renaming it. Each is
+  `ReadDirectoryChangesExW` with a buffer of 1 MB (`windows-watch.ts`), read
+  by a thread of its own: Bun's recursive `fs.watch` reads them into 4 KB on
+  the event loop and named 622 of 5,000 files another process wrote, this one
+  all of them. A buffer that runs over asks for a full scan. A failure falls
+  back to scanning as on Linux. An entry that Windows names by its short name
+  (`PROGRA~1`) is looked for in its directory.
 - **A packed repository is no change.** Git writes `info/refs` whenever it
   packs one, which the worker does itself every few hundred objects
   (`maintainPacks`). Whatever else changes in `info`, such as `info/exclude`,
@@ -1593,8 +1825,11 @@ for a first copy, and a `syncfs` waits for everything else that was written
 too. So the state names folders made whole (`unflushed`) with the boot of the
 system (`hostBootId`) and a stamp, the worker goes on, and `flushWorkspace`
 waits for the disk in the background: one `syncfs` on Linux, one
-`sync_volume_np` on macOS, in a process or a thread of its own. Then their
-names go. The name `""` stands for everything: a first copy, a large apply
+`sync_volume_np` on macOS, in a process or a thread of its own. Windows has
+neither for an account without administrator's rights: there each file is
+handed to the drive without waiting for it (`windowsWriteOut`, a tenth of a
+millisecond), and one real flush at the end makes all of them durable. Then
+their names go. The name `""` stands for everything: a first copy, a large apply
 while the disk still takes one, and what an apply wrote before it failed.
 Until the names are gone:
 
@@ -1645,7 +1880,8 @@ fsynced with their directories, more by one `syncfs` of the file system
 every file and directory is fsynced, then one `F_FULLFSYNC` (through
 `bun:ffi`) per file system flushes the drive once for the whole batch
 (through the first file seen on it, or its nearest directory still there
-when that file is gone meanwhile).
+when that file is gone meanwhile). On Windows a file is flushed through a
+handle that may write to it, and no directory is: NTFS journals its own.
 Measured on a Linux x64 server (ext4 on md RAID) for objects: 16 files 34 ms
 either way, 200 files 364 ms fsynced against 20 ms, 4,000 files 7 s against
 140 ms; for an apply's files: 1 file 8 ms, 16 files 54 ms, 200 files 22 ms,

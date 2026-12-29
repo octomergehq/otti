@@ -17,7 +17,7 @@ const run = promisify(execFile);
  *   two processes it runs under, such as needrestart and the package upgrade
  *   that ran it; a machine shutting down is named too.
  * - **A terminal.** SIGINT or SIGHUP of a process with a terminal: Ctrl+C,
- *   or the terminal closing.
+ *   or the terminal closing. On Windows both come from the console alone.
  * - Otherwise its sender is unknown: a person, a script or an agent's command
  *   (kill, pkill, killall), or in a container its runtime's stop.
  *
@@ -27,6 +27,7 @@ const run = promisify(execFile);
 export async function stopSignalOrigin(signal: NodeJS.Signals, options: { environment?: NodeJS.ProcessEnv; terminal?: boolean } = {}): Promise<string> {
   const environment = options.environment ?? process.env;
   const terminal = options.terminal ?? !!(process.stdin?.isTTY || process.stdout?.isTTY || process.stderr?.isTTY);
+  if (process.platform === "win32") return signal === "SIGHUP" ? "its window closed, or its user signed out" : "Ctrl+C in its window, or from a program that shares it";
   let systemd: { sent: boolean; text: string } | null = null;
   if (process.platform === "linux") {
     try {

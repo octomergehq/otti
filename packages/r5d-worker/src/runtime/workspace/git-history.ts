@@ -32,6 +32,7 @@ import os from "node:os";
 import path from "node:path";
 import { WorkspaceError } from "./contracts";
 import { git, gitResult, gitTransportResult, readHostRegular } from "./files";
+import { gitPath, replaceFile } from "./host-files";
 import { historyChannelFailureSince } from "./history-channel-failures";
 import { GitOid } from "./storage-wire";
 
@@ -197,6 +198,8 @@ export async function adoptHistoryRemoteName(repo: string): Promise<boolean> {
  * caller remembers which repositories it set. Answers whether the rename
  * changed anything. */
 export async function configureHistoryRemote(repo: string, repositoryId: string, proxy: string): Promise<boolean> {
+  // Git starts it itself, on Windows by a path with `/`.
+  proxy = gitPath(proxy);
   if (proxy.includes(" for ")) throw new WorkspaceError("history_unavailable", "The worker's Git proxy path cannot be named in core.gitProxy", true);
   const renamed = await adoptHistoryRemoteName(repo);
   const settings: Array<[string, string]> = [
@@ -334,7 +337,7 @@ async function keepHeldHistory(repo: string, before: ReadonlySet<string>) {
       await handle.close();
     }
     if (!unchanged) return;
-    if (kept.length) await fs.rename(lock, file);
+    if (kept.length) await replaceFile(lock, file);
     else await fs.rm(file, { force: true });
   } finally {
     await fs.rm(lock, { force: true }).catch(() => undefined);

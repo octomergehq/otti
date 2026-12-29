@@ -2,7 +2,9 @@ import fs from "node:fs/promises";
 import type { BigIntStats } from "node:fs";
 import path from "node:path";
 import { WorkspaceError } from "../contracts";
+import { keptForNow } from "../host-files";
 import { hashFile } from "./apply";
+import { diskRules, portableLinkTarget, type DiskRules } from "./disk-rules";
 import { objectId, type FileMode } from "./format";
 import { passing, vanished } from "./looks";
 import { STREAM_BYTES, type LocalObjectStore } from "./objects";
@@ -29,12 +31,16 @@ const LOOKS = 16;
 /** What the disk holds, path by path, as the trees name it: only beneath real
  * directories, never through a link, and only as the disk spells it (a
  * case-insensitive one finds `C/x` where it holds `c/x`, which is another
- * path). Each directory is read once. */
+ * path). Each directory is read once. Where the disk has no executable bit or
+ * no links (`disk-rules.ts`), a file stands for either. */
 export class DiskEntries {
   /** The names in a directory, true where the disk tells spellings apart
    * itself; null: no real directory is there. */
   private readonly directories = new Map<string, Promise<ReadonlySet<string> | true | null>>();
-  constructor(private readonly input: { workspaceRoot: string; caseInsensitive?: boolean; stat: (path: string) => StatRow | null }) {}
+  private readonly rules: DiskRules;
+  constructor(private readonly input: { workspaceRoot: string; caseInsensitive?: boolean; rules?: DiskRules; stat: (path: string) => StatRow | null }) {
+    this.rules = input.rules ?? diskRules();
+  }
 
   /** Whether the disk holds exactly `entry` at `file`: its kind, executable
    * bit and content; for null, that no file or link is there (a folder may
@@ -43,10 +49,10 @@ export class DiskEntries {
   async holds(file: string, entry: FileEntry | null): Promise<{ row: StatRow | null; known: boolean } | null> {
     const stat = await this.at(file), mode = stat && modeOf(stat);
     if (!stat || !mode || !entry) return mode || entry ? null : { row: null, known: false };
-    if (mode !== entry.mode) return null;
+    if (!this.standsFor(mode, entry.mode)) return null;
     const verified = BigInt(Date.now()) * 1_000_000n - (stat.mtimeNs > stat.ctimeNs ? stat.mtimeNs : stat.ctimeNs) >= RACY_NS;
     const cached = this.input.stat(file);
-    if (cached?.verified && cached.mode === mode && asRecorded(stat, cached)) return cached.id === entry.id ? { row: cached, known: true } : null;
+    if (cached?.verified && cached.mode === entry.mode && asRecorded(stat, cached)) return cached.id === entry.id ? { row: cached, known: true } : null;
     const large = stat.isFile() && stat.size >= BigInt(STREAM_BYTES);
     const id = large ? await hashFile(this.absolute(file), Number(stat.size)) : objectId("blob", await this.read(file, stat));
     return id === entry.id ? { row: rowOf(file, stat, entry, verified), known: false } : null;
@@ -58,7 +64,8 @@ export class DiskEntries {
    * the system started again (`startedAt`, in nanoseconds) is somebody's. */
   async remains(file: string, entry: FileEntry, startedAt: bigint, store: LocalObjectStore): Promise<StatRow | null> {
     const stat = await this.at(file), cached = this.input.stat(file);
-    if (!stat || modeOf(stat) !== entry.mode || stat.ctimeNs >= startedAt || (cached && asRecorded(stat, cached))) return null;
+    const mode = stat && modeOf(stat);
+    if (!stat || !mode || !this.standsFor(mode, entry.mode) || stat.ctimeNs >= startedAt || (cached && asRecorded(stat, cached))) return null;
     if (stat.size > BigInt(await store.size(entry.id))) return null;
     const held = await this.read(file, stat);
     return isPartOf(held, await store.blob(entry.id)) ? rowOf(file, stat, { mode: entry.mode, id: objectId("blob", held) }, true) : null;
@@ -73,11 +80,19 @@ export class DiskEntries {
       if (await this.directory(directory).catch(cannotSay)) await fs.rmdir(this.absolute(directory)).catch(() => undefined);
   }
 
+  /** Whether what the disk has as `mode` can be an entry with the mode `entry`. */
+  private standsFor(mode: FileMode, entry: FileMode): boolean {
+    if (mode === entry) return true;
+    if (mode === "120000") return false;
+    return entry === "120000" ? !this.rules.symbolicLinks : !this.rules.executableBit;
+  }
   private absolute(file: string) {
     return path.join(this.input.workspaceRoot, file);
   }
-  private read(file: string, stat: BigIntStats): Promise<Buffer> {
-    return stat.isSymbolicLink() ? fs.readlink(this.absolute(file), { encoding: "buffer" }) : fs.readFile(this.absolute(file));
+  private async read(file: string, stat: BigIntStats): Promise<Buffer> {
+    if (!stat.isSymbolicLink()) return fs.readFile(this.absolute(file));
+    const target = await fs.readlink(this.absolute(file), { encoding: "buffer" });
+    return portableLinkTarget(target) ?? target;
   }
   private async at(file: string): Promise<BigIntStats | null> {
     const names = await this.directory(parentOf(file));
@@ -113,6 +128,7 @@ export const isPartOf = (held: Uint8Array, whole: Uint8Array) => held.length <= 
 /** For a path the system can't look at: nobody can say what it holds. What
  * only fails for a moment, or fails elsewhere, ends the look. */
 const cannotSay = (error: unknown) => {
+  if (keptForNow(error)) return null;
   if (passing(error) || typeof (error as NodeJS.ErrnoException | null)?.errno !== "number") throw error;
   return null;
 };

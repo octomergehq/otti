@@ -2,7 +2,7 @@ import { z } from "zod";
 
 /** The oldest Git a worker supports: Git 2.42, whose `git ls-files
  * --format=%(objectsize)` the workspace sync engine lists each checkout's
- * index with. The worker checks its `/usr/bin/git` against it (r5d-worker's
+ * index with. The worker checks its Git against it (r5d-worker's
  * git-version.ts), and the web app's requirement texts name it
  * (`WORKER_MINIMUM_GIT_TEXT`: Settings → Workers, onboarding). */
 export const WORKER_MINIMUM_GIT: { readonly major: number; readonly minor: number; readonly patch: number } = { major: 2, minor: 42, patch: 0 };
@@ -68,6 +68,9 @@ const WatcherScans = z
 export const KeptAsideReport = z
   .object({ directory: z.string().max(4096), checkout: z.string().max(4096), commit: z.string().regex(/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/).nullable(), since: timestamp, otherProject: z.literal(true).optional() })
   .strict();
+/** Fields of `WorkerWorkspaceReport` that servers before them refuse, with the whole poll that brings them: a worker
+ * whose server went back to such a release sends its report again without them. */
+export const WORKER_REPORT_NEW_FIELDS = ["unheldNames", "heldFiles", "waitingCheckouts"] as const;
 export const WorkerWorkspaceReport = z
   .object({
     baseSequence: sequence,
@@ -117,6 +120,22 @@ export const WorkerWorkspaceReport = z
      * only in case (other workers hold them all), the one this worker holds
      * (null: none yet), the others never written, deleted or published here. */
     caseCollisions: z.array(z.object({ directory: z.string().max(4096), names: z.array(z.string().max(255)).max(10), held: z.string().max(255).nullable() }).strict()).max(50).optional(),
+    /** Windows: paths whose name its file systems can't hold (`a:b`, `nul`):
+     * never written, deleted or published by this worker, with everything
+     * beneath them. How many there are, and the first of them. Only when there
+     * are some, as `heldFiles`: an older server's strict schema knows neither. */
+    unheldNames: z.object({ count: z.number().int().nonnegative(), paths: z.array(z.string().max(4096)).max(20) }).strict().optional(),
+    /** Windows: files other programs have open, or a virus scanner blocks,
+     * that the last cycle could not read, replace or delete. They keep what
+     * they hold, and every cycle tries them again. */
+    heldFiles: z.object({ count: z.number().int().nonnegative(), paths: z.array(z.string().max(4096)).max(20) }).strict().optional(),
+    /** Checkouts whose directory this worker can't move (a renamed project's,
+     * `to`) or delete (a deleted branch's, null) yet, since a command or, on
+     * Windows, another program uses it, or for another reason, such as a
+     * folder in its place (`message`, the log's words), and those whose folder
+     * somebody moves or deletes there (`leaving`). They are not synchronized
+     * meanwhile. Only when there are some, as the two above. */
+    waitingCheckouts: z.array(z.object({ directory: z.string().max(4096), to: z.string().max(4096).nullable(), unheld: z.literal(true).optional(), leaving: z.literal(true).optional(), message: z.string().max(20_000).optional() }).strict()).max(50).optional(),
     /** Checkouts of branches a restore of the server's database lost
      * that this worker moved aside when their branch was created again under
      * the same name, never synchronized: where each is
@@ -375,6 +394,17 @@ export const WORKER_REMEDIATION_EVIDENCE_CAPABILITY = "remediationEvidence";
  * deletion removes the branch's directory from the workspace snapshot, and
  * the worker then deletes that checkout. */
 export const BRANCH_REPLACED_CODE = "personal_storage_branch_replaced";
+/** A branch, or its commit, has a name Windows can't hold, so a worker there has no checkout of it. */
+export const UNHELD_NAMES_CODE = "unheld_names";
+/** Somebody moved or deleted a branch's folder on a worker, or only a part of
+ * it, so nothing in it is synchronized for now. */
+export const CHECKOUT_LEAVING_CODE = "checkout_leaving";
+/** What helps a folder that is left like that. It never advises to delete the
+ * rest, which would be wrong once the folder is whole again: a message can stay
+ * on a screen for longer. `folder`: "its folder", for one; `worker`: its label,
+ * or "this worker" in its own words. */
+export const partMovedText = (folder: string, worker: string) =>
+  `Part of ${folder} on ${worker} was moved or deleted. Move only the missing files back. Otherwise ${worker} copies them from the server an hour after the last file was moved or deleted`;
 /** What a worker reports of a checkout's history after a restore of the
  * server's database, in its publication state:
  * - `checkout_kept_after_restore`: the branch was made after the restore
@@ -436,8 +466,8 @@ export function keptAsideText(input: { worker: string; directory: string; checko
 /** The block of a project checkout whose user-requested reset (`r5dctl
  * workspace reset`, `r5d-worker start --initial-sync reset`) started deleting
  * it and has not installed the fresh copy yet. The worker finishes such a
- * reset by itself: when the checkout is next used, at its history runs and
- * when it starts. Nothing of the old checkout is kept. */
+ * reset by itself: it tries again every few minutes, when the checkout is
+ * next used and when it starts. Nothing of the old checkout is kept. */
 export const RESET_UNFINISHED_CODE = "reset_unfinished";
 
 /** Every worker process registers with a boot id of its own, and the server

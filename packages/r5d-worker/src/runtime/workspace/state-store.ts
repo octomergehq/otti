@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { closeSync, constants, lstatSync, openSync } from "node:fs";
 import { z } from "zod";
+import { privateAccessProblem } from "@ricsam/r5d-api/private-access";
 import { canonicalJson, RuntimeId } from "@ricsam/r5d-api/runtime-protocol";
 import { WorkspaceError, type WorkspaceRun, type WorkspaceState } from "./contracts";
 import { GitOid } from "./storage-wire";
@@ -252,7 +253,8 @@ function privateDatabaseFiles(file: string, create: boolean, owner = process.get
       if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
       throw error;
     }
-    if (!stat.isFile() || stat.nlink !== 1 || stat.uid !== owner || stat.mode & 0o077)
+    // Modes and owners say nothing on Windows: its access lists do.
+    if (!stat.isFile() || stat.nlink !== 1 || (process.platform === "win32" ? privateAccessProblem(candidate, stat, "file") : stat.uid !== owner || stat.mode & 0o077))
       throw new WorkspaceError("unsafe_file", "Workspace state database files must be private single-link regular files");
   }
 }

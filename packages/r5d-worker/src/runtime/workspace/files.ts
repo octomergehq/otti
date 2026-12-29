@@ -1,11 +1,16 @@
 import fs from "node:fs/promises";
 import { constants, createReadStream, readFileSync, type BigIntStats } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { safeTreePath, STORAGE_LIMITS } from "./storage-wire";
 import { WorkspaceError } from "./contracts";
-import { sameFile } from "@ricsam/r5d-api/private-access";
+import { gitProgram } from "./git-program";
+import { deleteEntries, directlyInside, openWithoutFollowing, patiently, removeDirectory, replaceFile, syncDirectory, WINDOWS } from "./host-files";
+import { diskRules, unheldPath } from "./sync/disk-rules";
+import { privateAccessProblem, sameFile } from "@ricsam/r5d-api/private-access";
+import { windowsCloseHandle, windowsHearInterrupts, windowsHoldProcess, windowsNativeLoaded, windowsTerminateJob, type WindowsHandle } from "@ricsam/r5d-api/windows-native";
 import { objectHasher } from "./workspace-objects";
 
 export const sha256 = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
@@ -57,8 +62,8 @@ export async function privateRoot(root: string, installationId: string) {
     throw new WorkspaceError("unsafe_root", "Use an independently allocated private new-installation root, never a legacy worktree");
   await noSymlinkAncestors(root);
   const st = await fs.lstat(root);
-  if (!st.isDirectory() || st.uid !== process.getuid?.() || st.mode & 0o077)
-    throw new WorkspaceError("unsafe_root", "Root must already exist, be owned by current UID and mode 0700");
+  if (!st.isDirectory() || privateAccessProblem(root, st, "directory"))
+    throw new WorkspaceError("unsafe_root", "Root must already exist and be this user's alone (mode 0700; on Windows, an access list without other accounts)");
 }
 export async function noSymlinkAncestors(file: string) {
   let current = path.parse(file).root;
@@ -82,40 +87,20 @@ export function reachedPlainly(directory: string, looked: Map<string, Promise<bo
 /** `rm -rf target`: everything beneath it that this user may delete is
  * deleted, and a symlink is removed, never followed. Directories this user
  * owns but may not list or write (a read-only module cache) are made
- * writable first, as `chmod -R u+w` before `rm -rf` would. Whatever stays
- * fails the call with the error of the first path that could not be
- * deleted. A missing target is not an error. */
-export async function removeTree(target: string) {
+ * writable first, as `chmod -R u+w` before `rm -rf` would; on Windows, so are
+ * read-only files (a nested repository's objects), and what another program has
+ * open is tried again for a moment. Whatever stays fails the call with the
+ * error of the first path that could not be deleted. A missing target is not
+ * an error. */
+export const removeTree = (target: string): Promise<void> => patiently(() => removeTreeOnce(target));
+async function removeTreeOnce(target: string) {
   try {
-    await fs.rm(target, { recursive: true, force: true });
-    return;
+    if (!WINDOWS) return await fs.rm(target, { recursive: true, force: true });
   } catch {
     // `fs.rm` stops at its first error and names only `target`. The walk
     // below goes on past each failure and keeps the path that caused it.
   }
-  let failure: NodeJS.ErrnoException | null = null;
-  const fail = (error: NodeJS.ErrnoException, file: string) => {
-    if (error.code === "ENOENT") return;
-    failure ??= Object.assign(new Error(error.message), { code: error.code, path: file });
-  };
-  const remove = async (directory: string): Promise<void> => {
-    const stat = await fs.lstat(directory).catch((error) => (fail(error, directory), null));
-    if (!stat) return;
-    if (!stat.isDirectory()) return void (await fs.unlink(directory).catch((error) => fail(error, directory)));
-    if ((stat.mode & 0o700) !== 0o700 && stat.uid === process.getuid?.()) await fs.chmod(directory, (stat.mode & 0o7777) | 0o700).catch(() => undefined);
-    const entries = await fs.readdir(directory, { withFileTypes: true }).catch((error) => (fail(error, directory), null));
-    if (!entries) return;
-    // Files, links and sockets go a batch at a time; directories one by one,
-    // so the walk never holds more than one batch of open requests.
-    const leaves = entries.filter((entry) => !entry.isDirectory());
-    for (let index = 0; index < leaves.length; index += 64)
-      await Promise.all(leaves.slice(index, index + 64).map((entry) => fs.unlink(path.join(directory, entry.name)).catch((error) => fail(error, path.join(directory, entry.name)))));
-    for (const entry of entries) if (entry.isDirectory()) await remove(path.join(directory, entry.name));
-    // A directory left non-empty by a failure below it is not a second cause.
-    await fs.rmdir(directory).catch((error) => { if (!(failure && error.code === "ENOTEMPTY")) fail(error, directory); });
-  };
-  await remove(target);
-  if (failure) throw failure;
+  await deleteEntries(target, { force: true });
 }
 /** The mount points of Linux's mount table, sorted. */
 export function linuxMountPoints(): string[] {
@@ -148,7 +133,9 @@ export function symlinkTarget(bytes: Buffer): string {
 export async function readSourceEntry(file: string): Promise<Buffer> {
   await noSymlinkAncestors(path.dirname(file));
   if ((await fs.lstat(file)).isSymbolicLink()) {
-    const bytes = Buffer.from(await fs.readlink(file));
+    const target = await fs.readlink(file);
+    // As Git for Windows reads one.
+    const bytes = Buffer.from(WINDOWS ? target.replaceAll("\\", "/") : target);
     symlinkTarget(bytes);
     return bytes;
   }
@@ -197,14 +184,7 @@ export async function ensureAuthorityGitRepositoryLayout(repo: string) {
     }
     const entry = await fs.lstat(target);
     if (!entry.isDirectory() || entry.isSymbolicLink()) throw new WorkspaceError("unsafe_git", "Authority Git structure is invalid");
-    if (created) {
-      const parent = await fs.open(path.dirname(target), constants.O_RDONLY);
-      try {
-        await parent.sync();
-      } finally {
-        await parent.close();
-      }
-    }
+    if (created) await syncDirectory(path.dirname(target));
   }
 }
 /** Writes `value` atomically: a private temporary file, fsync, rename, directory
@@ -223,31 +203,13 @@ export async function durableJson(file: string, value: unknown) {
     throw error;
   }
   await handle.close();
-  if (process.platform === "win32") {
-    // A reader holding the file (another process of this worker, a scanner)
-    // keeps Windows from replacing it for that moment; NTFS journals its
-    // directories, and opens none for an fsync.
-    for (let attempt = 0; ; attempt++) {
-      try {
-        await fs.rename(temporary, file);
-        return;
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code ?? "";
-        if (attempt >= 20 || !["EPERM", "EBUSY", "EACCES"].includes(code)) {
-          await fs.rm(temporary, { force: true });
-          throw error;
-        }
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      }
-    }
-  }
-  await fs.rename(temporary, file);
-  const dir = await fs.open(path.dirname(file), constants.O_RDONLY);
-  try {
-    await dir.sync();
-  } finally {
-    await dir.close();
-  }
+  // A reader holding the file (another process of this worker, a scanner)
+  // keeps Windows from replacing it for that moment.
+  await replaceFile(temporary, file).catch(async (error: unknown) => {
+    await fs.rm(temporary, { force: true });
+    throw error;
+  });
+  await syncDirectory(path.dirname(file));
 }
 /** All Git operates in authority-created repos; NEVER workbench .git/config/index.
  * hash-object --no-filters and update-index --index-info replace git add/checkout.
@@ -406,9 +368,27 @@ export const GIT_TERM_GRACE_MS = 10_000;
  * ended with this process. */
 const runningGit = new Set<ChildProcess>();
 let exitHook = false;
+/** Windows: the job that holds each private Git process and what it started,
+ * which ends them when its handle closes, so with this process at the latest. */
+const gitJobs = new WeakMap<ChildProcess, WindowsHandle>();
+/** Whether what this process starts takes Windows' Ctrl+C. */
+let hearsInterrupts = false;
+/** Windows' Ctrl+C for a private Git process, sent by a process of its own (`git-interrupt.ts`). */
+const GIT_INTERRUPT_ENTRYPOINT = fileURLToPath(new URL(`./git-interrupt${path.extname(fileURLToPath(import.meta.url))}`, import.meta.url));
 /** Sends `signal` to the private Git process `child` and every process it
- * started: its process group (a Git LFS filter, `git-lfs fetch`, ssh). */
+ * started: its process group (a Git LFS filter, `git-lfs fetch`, ssh). Windows
+ * has neither: SIGTERM is a Ctrl+C there, and SIGKILL the end of its job. */
 function signalGit(child: ChildProcess, signal: NodeJS.Signals) {
+  if (WINDOWS) {
+    const job = gitJobs.get(child);
+    if (signal === "SIGTERM" && child.pid) {
+      const interrupt = spawn(process.execPath, [GIT_INTERRUPT_ENTRYPOINT, String(child.pid)], { stdio: "ignore", windowsHide: true });
+      interrupt.on("error", () => undefined);
+      interrupt.unref();
+    } else if (job) windowsTerminateJob(job, 1);
+    else child.kill();
+    return;
+  }
   try {
     if (child.pid) process.kill(-child.pid, signal);
   } catch {
@@ -443,10 +423,15 @@ function endGit(child: ChildProcess, abandon: () => void): () => void {
  * system or global configuration, nothing beneath a home directory, nor
  * network protocols (unless the transport boundary supplies them). Its own
  * process group (`detached`), so that ending it early ends the filters and
- * transports it started too (`endGit`). */
+ * transports it started too (`endGit`); on Windows, in a job of its own. */
 function spawnGit(cwd: string, args: string[], indexFile?: string, transport?: { token: string }, options: GitOptions = {}) {
+  const program = gitProgram();
+  if (WINDOWS && !hearsInterrupts && windowsNativeLoaded()) {
+    windowsHearInterrupts();
+    hearsInterrupts = true;
+  }
   const child = spawn(
-    "/usr/bin/git",
+    program.file,
     [
       "-c",
       "core.hooksPath=/dev/null",
@@ -464,12 +449,14 @@ function spawnGit(cwd: string, args: string[], indexFile?: string, transport?: {
       "pack.threads=1",
       "-c",
       "pack.windowMemory=16m",
+      // A pack's path can pass 260 characters before the repository says so itself.
+      ...(WINDOWS ? ["-c", "core.longpaths=true"] : []),
       ...args,
     ],
     {
       cwd,
       env: {
-        PATH: "/usr/bin:/bin",
+        ...program.env,
         // HOME holds nothing. Git takes its global excludes from
         // HOME (`core.excludesFile`'s default, `$HOME/.config/git/ignore`,
         // which GIT_CONFIG_GLOBAL leaves in place), libcurl and git-lfs a
@@ -495,18 +482,30 @@ function spawnGit(cwd: string, args: string[], indexFile?: string, transport?: {
         ...(options.env ?? {}),
       },
       stdio: ["pipe", "pipe", "pipe"],
-      detached: true,
+      ...(WINDOWS ? { windowsHide: true } : { detached: true }),
     },
   );
   runningGit.add(child);
+  if (WINDOWS && child.pid && windowsNativeLoaded()) {
+    const job = windowsHoldProcess(child.pid);
+    if (job) {
+      gitJobs.set(child, job);
+      child.once("exit", () => {
+        gitJobs.delete(child);
+        windowsCloseHandle(job);
+      });
+    }
+  }
   child.once("exit", () => runningGit.delete(child));
   child.once("error", () => runningGit.delete(child));
   if (!exitHook) {
     exitHook = true;
-    // A private Git outlives no worker: its group ends with this process.
-    process.once("exit", () => {
-      for (const running of runningGit) signalGit(running, "SIGTERM");
-    });
+    // A private Git outlives no worker: its group ends with this process, and
+    // on Windows its job does by itself.
+    if (!WINDOWS)
+      process.once("exit", () => {
+        for (const running of runningGit) signalGit(running, "SIGTERM");
+      });
   }
   return child;
 }
@@ -680,12 +679,13 @@ export async function materializeTree(repo: string, destination: string, entries
     if ((total += bytes.length) > limit) throw new WorkspaceError("too_large", message);
     await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
     await noSymlinkAncestors(path.dirname(target));
-    if (entry.mode === "120000") await fs.symlink(symlinkTarget(bytes), target);
+    if (entry.mode === "120000" && diskRules().symbolicLinks) await fs.symlink(symlinkTarget(bytes), target);
     else await fs.writeFile(target, bytes, { mode: entry.mode === "100755" ? 0o700 : 0o600, flag: "wx" });
   }
 }
 /** What a checkout snapshot counts as explained beyond what the checkout
  * tracks or ignores, and how much else it carries. */
+export type FileEntryMode = "100644" | "100755" | "120000";
 export type SnapshotOptions = {
   /** Paths, relative to the checkout, that the workspace's snapshot already
    * holds (the sync engine's base). Published content is not measured again:
@@ -703,8 +703,10 @@ export type SnapshotOptions = {
    * as the disk holds it now (its stat cache, or its record of a file over
    * the file limit its Git wrote), so it is not read again; every other file
    * is hashed as a stream, each at most `fileBytes`, `totalBytes` in all. The
-   * tree is only compared then (`write-tree --missing-ok`). */
-  engine?: { blob: (file: string, st: BigIntStats) => string | null; fileBytes: number; totalBytes: number };
+   * tree is only compared then (`write-tree --missing-ok`). `mode` answers the
+   * mode the workspace has for a file, which a disk without modes (Windows)
+   * can't tell: an untracked file may be another worker's executable. */
+  engine?: { blob: (file: string, st: BigIntStats) => string | null; mode: (file: string) => Promise<FileEntryMode | null>; fileBytes: number; totalBytes: number };
   /** Where the snapshot does its Git work, for a caller that goes on to diff
    * the tree (`withGitScratch`): the tree is written there, with every file
    * version that neither the checkout's HEAD nor its index has. Without it, a
@@ -727,7 +729,7 @@ export async function withGitScratch<T>(repo: string, work: (scratch: GitScratch
     await fs.mkdir(own, { mode: 0o700 });
     return await work({ directory, env: { GIT_OBJECT_DIRECTORY: own, GIT_ALTERNATE_OBJECT_DIRECTORIES: objects } });
   } finally {
-    await fs.rm(directory, { recursive: true, force: true });
+    await removeDirectory(directory, { force: true });
   }
 }
 /** `work` for every item, `size` at a time. Each turn waits for the file
@@ -738,9 +740,26 @@ export async function inBatches<T, R>(items: readonly T[], work: (item: T) => R 
   for (let index = 0; index < items.length; index += size) results.push(...(await Promise.all(items.slice(index, index + size).map((item) => work(item)))));
   return results;
 }
+/** Those of `files` (relative to `cwd`) that lie in no linked folder: Git for
+ * Windows lists what a junction leads to as if it were in the checkout. */
+async function outsideLinks(cwd: string, files: readonly string[]): Promise<string[]> {
+  const verdicts = new Map<string, boolean>([[".", false]]);
+  const linked = async (directory: string): Promise<boolean> => {
+    let verdict = verdicts.get(directory);
+    if (verdict === undefined) {
+      verdict = (await linked(path.posix.dirname(directory))) || (await fs.lstat(path.join(cwd, directory)).then((stat) => stat.isSymbolicLink(), () => false));
+      verdicts.set(directory, verdict);
+    }
+    return verdict;
+  };
+  const found: string[] = [];
+  for (const file of files) if (!(await linked(path.posix.dirname(file)))) found.push(file);
+  return found;
+}
 /** What `files` hold now, as index entries, for a snapshot with the sync
  * engine's view of the checkout (`SnapshotOptions.engine`). `held`: whether
- * the repository has this version of a file, as its HEAD's or its index's. */
+ * the repository has this version of a file, as its HEAD's or its index's;
+ * `modeOf`: a file's mode. */
 async function engineEntries(
   repo: string,
   cwd: string,
@@ -748,6 +767,7 @@ async function engineEntries(
   engine: NonNullable<SnapshotOptions["engine"]>,
   scratch: GitScratch | undefined,
   held: (file: string, oid: string) => boolean,
+  modeOf: (file: string, st: BigIntStats) => Promise<FileEntryMode>,
 ) {
   const entries: Array<{ file: string; value: string }> = [];
   let hashed = 0;
@@ -774,7 +794,7 @@ async function engineEntries(
         oid = (await git(repo, ["hash-object", ...(scratch ? ["-w"] : []), "--stdin", "--no-filters"], await readSourceEntry(absolute), undefined, undefined, scratch ? { env: scratch.env } : {})).toString().trim();
       // To be diffed, a version has to be in an object directory.
       else if (!oid || (scratch && !held(file, oid))) oid = await hashRegularStream(repo, absolute, engine.fileBytes, scratch);
-      entries.push({ file, value: `${st.isSymbolicLink() ? "120000" : Number(st.mode) & 0o111 ? "100755" : "100644"} ${oid}\t${file}\0` });
+      entries.push({ file, value: `${await modeOf(file, st)} ${oid}\t${file}\0` });
     }
   }
   return entries;
@@ -809,8 +829,7 @@ export async function snapshotTree(
       const match = /^gitdir: (.+)$/.exec(marker);
       if (!match || !path.isAbsolute(match[1]!)) throw new WorkspaceError("unsafe_git", "Invalid linked worktree metadata");
       gitDirectory = path.normalize(match[1]!);
-      const worktrees = path.join(repo, "worktrees") + path.sep;
-      if (!gitDirectory.startsWith(worktrees)) throw new WorkspaceError("unsafe_git", "Linked worktree belongs to another repository");
+      if (!directlyInside(gitDirectory, path.join(repo, "worktrees"))) throw new WorkspaceError("unsafe_git", "Linked worktree belongs to another repository");
       await noSymlinkAncestors(gitDirectory);
     } else if (!metadataStat.isDirectory()) throw new WorkspaceError("unsafe_git", "Invalid worktree metadata");
     // An operation marker only proves that a Git command is mid-flight, not that
@@ -854,6 +873,8 @@ export async function snapshotTree(
   const canonical = canonicalHead ? await selectedTree(repo, canonicalHead) : [];
   const indexedGitlinks = new Map<string, string>();
   const indexedFiles = new Map<string, string>();
+  const knownModes = new Map<string, FileEntryMode>();
+  for (const entry of canonical) if (entry.mode !== "160000") knownModes.set(entry.file, entry.mode);
   if (workbenchIndex) {
     const indexed = await git(repo, ["ls-files", "--stage", "-z"], undefined, workbenchIndex);
     if (!Buffer.from(indexed.toString()).equals(indexed)) throw new WorkspaceError("unsafe_path", "Non-UTF8 index names unsupported");
@@ -862,9 +883,20 @@ export async function snapshotTree(
       if (!match) throw new WorkspaceError("unsafe_tree", "Malformed workbench index entry");
       safeTreePath(match[3]!);
       if (match[1] === "160000") indexedGitlinks.set(match[3]!, match[2]!);
-      else indexedFiles.set(match[3]!, match[2]!);
+      else {
+        indexedFiles.set(match[3]!, match[2]!);
+        knownModes.set(match[3]!, match[1] as FileEntryMode);
+      }
     }
   }
+  // Where the disk keeps no modes (Windows), a file has the workspace's, else
+  // the index's, else the head's.
+  const rules = diskRules();
+  const modeOf = async (file: string, st: { mode: number | bigint; isSymbolicLink(): boolean }): Promise<FileEntryMode> => {
+    if (st.isSymbolicLink()) return "120000";
+    if (rules.executableBit) return Number(st.mode) & 0o111 ? "100755" : "100644";
+    return (await options.engine?.mode(file)) ?? knownModes.get(file) ?? "100644";
+  };
   const canonicalGitlinks = new Map(canonical.filter(entry => entry.mode === "160000").map(entry => [entry.file, entry.oid]));
   const gitlinks = new Map([...canonicalGitlinks, ...indexedGitlinks]);
   for (const file of [...gitlinks.keys()]) {
@@ -901,6 +933,7 @@ export async function snapshotTree(
     ...gitlinkRoots.map(file => `:(exclude,literal)${file}`),
   ], undefined, treeIndex);
   if (!Buffer.from(listing.toString()).equals(listing)) throw new WorkspaceError("unsafe_path", "Non-UTF8 names unsupported");
+  const listed = listing.toString().split("\0").filter(Boolean);
   const beneathGitlink = (file: string) => {
     let current = file;
     while (true) {
@@ -918,8 +951,9 @@ export async function snapshotTree(
     if (error.code === "ENOENT" || error.code === "ENOTDIR") return false;
     throw error;
   }));
-  const files = [...new Set([...listing.toString().split("\0").filter(Boolean), ...tracked.filter((_, index) => exists[index])])]
-    .filter(file => !beneathGitlink(file))
+  const files = [...new Set([...(WINDOWS ? await outsideLinks(cwd, listed) : listed), ...tracked.filter((_, index) => exists[index])])]
+    // A stray `nul` that Git Bash made (Windows) is no part of the workspace.
+    .filter(file => !beneathGitlink(file) && !unheldPath(rules, file))
     .sort();
   // What nobody tracks, ignores or already published is measured before
   // anything is read or hashed, whatever it is called. Until then a
@@ -942,14 +976,14 @@ export async function snapshotTree(
   }));
   const engine = options.engine;
   for (const file of files) safeTreePath(file);
-  if (engine) records.push(...(await engineEntries(repo, cwd, files, engine, scratch, (file, oid) => headFiles.get(file) === oid || indexedFiles.get(file) === oid)));
+  if (engine) records.push(...(await engineEntries(repo, cwd, files, engine, scratch, (file, oid) => headFiles.get(file) === oid || indexedFiles.get(file) === oid, modeOf)));
   else for (const file of files) {
     const bytes = await readSourceEntry(path.join(cwd, file));
     if ((size += bytes.length) > maxBytes)
       throw new WorkspaceError("too_large", `The checkout's files total more than ${formatBytes(maxBytes)}, the most a snapshot carries`);
     const st = await fs.lstat(path.join(cwd, file));
     const oid = (await git(repo, ["hash-object", "-w", "--stdin", "--no-filters"], bytes, undefined, undefined, written)).toString().trim();
-    records.push({ file, value: `${st.isSymbolicLink() ? "120000" : st.mode & 0o111 ? "100755" : "100644"} ${oid}\t${file}\0` });
+    records.push({ file, value: `${await modeOf(file, st)} ${oid}\t${file}\0` });
   }
   await git(repo, ["update-index", "-z", "--index-info"], records.sort((a, b) => a.file.localeCompare(b.file)).map(record => record.value).join(""), treeIndex);
   if (!engine) return (await git(repo, ["write-tree"], undefined, treeIndex, undefined, written)).toString().trim();
@@ -959,7 +993,7 @@ export async function snapshotTree(
 }
 /** A regular file opened to be hashed: without following a link, single-link, at most `limit` bytes. */
 async function openBounded(file: string, limit: number) {
-  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const handle = await openWithoutFollowing(file);
   const st = await handle.stat().catch(async (error) => { await handle.close(); throw error; });
   if (st.isFile() && st.nlink === 1 && st.size <= limit) return { handle, size: st.size };
   await handle.close();
@@ -967,7 +1001,7 @@ async function openBounded(file: string, limit: number) {
 }
 /** The id `git hash-object --no-filters` gives a regular file (`openBounded`),
  * read in this process; null when its size changed while it was read. */
-async function regularBlobId(file: string, limit: number): Promise<string | null> {
+export async function regularBlobId(file: string, limit: number): Promise<string | null> {
   const { handle, size } = await openBounded(file, limit);
   try {
     const hasher = objectHasher("blob", size), chunk = Buffer.allocUnsafe(Math.min(size, 1024 * 1024) + 1);

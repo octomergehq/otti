@@ -23,7 +23,7 @@ otti-worker start --label <label>
 
 ## Platforms
 
-Linux and macOS run workers with a workspace. On Windows a worker with a workspace runs in WSL2, and Windows itself runs a remote (`--remote`), whose commands run in Git Bash unless `--shell` names `pwsh`, `powershell` or `cmd`. The manual describes running the worker [as a service](https://docs.octomerge.dev/get-started/worker-service) and [in a container](https://docs.octomerge.dev/get-started/worker-container).
+Linux, macOS and Windows run workers with a workspace, and remotes. On Windows a worker needs [Git for Windows](https://gitforwindows.org): commands and terminals run in its Git Bash unless `--shell` names `pwsh`, `powershell` or `cmd`, and a worker with a workspace keeps its checkouts with its Git. The manual describes running the worker [as a service](https://docs.octomerge.dev/get-started/worker-service) and [in a container](https://docs.octomerge.dev/get-started/worker-container).
 
 ## Updates
 

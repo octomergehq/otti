@@ -13,6 +13,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { isIP } from "node:net";
 import { WorkspaceError } from "./contracts";
+import { gitPath, removeDirectory } from "./host-files";
 
 /** An SSH remote's key and pinned host keys and, when its host has an alias,
  * where ssh connects instead (`HostName` and `Port`). */
@@ -113,7 +114,8 @@ export async function withSshTransport<T>(stateDirectory: string, url: string, s
   const directory = path.join(stateDirectory, `ssh-${randomUUID()}`);
   await fs.mkdir(directory, { mode: 0o700 });
   try {
-    const keyFile = path.join(directory, "id"), knownHosts = path.join(directory, "known_hosts"), alias = knownHostsName(target);
+    // With `/` on Windows too: ssh takes `\` in an option for an escape.
+    const keyFile = gitPath(path.join(directory, "id")), knownHosts = gitPath(path.join(directory, "known_hosts")), alias = knownHostsName(target);
     await fs.writeFile(keyFile, ssh.privateKey.endsWith("\n") ? ssh.privateKey : `${ssh.privateKey}\n`, { mode: 0o600, flag: "wx" });
     await fs.writeFile(knownHosts, ssh.hostKeys.map((key) => `${alias} ${key}\n`).join(""), { mode: 0o600, flag: "wx" });
     const options = [
@@ -122,7 +124,8 @@ export async function withSshTransport<T>(stateDirectory: string, url: string, s
       "IdentityAgent=none",
       "BatchMode=yes",
       "StrictHostKeyChecking=yes",
-      `UserKnownHostsFile=${knownHosts}`,
+      // A list of files: one with a space in its path is quoted.
+      `UserKnownHostsFile=${/\s/.test(knownHosts) ? `"${knownHosts}"` : knownHosts}`,
       "GlobalKnownHostsFile=/dev/null",
       "UpdateHostKeys=no",
       "CheckHostIP=no",
@@ -136,7 +139,7 @@ export async function withSshTransport<T>(stateDirectory: string, url: string, s
       GIT_SSH_VARIANT: "ssh",
     });
   } finally {
-    await fs.rm(directory, { recursive: true, force: true });
+    await removeDirectory(directory, { force: true });
   }
 }
 

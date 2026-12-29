@@ -411,7 +411,7 @@ const CLI_ONLY_HELP_ENTRIES: readonly R5dctlExtraHelpEntry[] = [
     section: "shell",
     usage: "-p <project> -b <branch> [-s <session-id>] shell [--worker <label>] [-c <command>] [--tty] [--shell bash|zsh|sh|pwsh|powershell|cmd]",
     description:
-      "Open an interactive worker shell or run one command, in the worker's shell unless --shell names another (pwsh, powershell and cmd on a Windows remote; a shell the worker lacks falls back within its family, and one whose family it lacks is refused). A command gets a PTY when r5dctl's input and output are terminals, or with --tty; otherwise, as from a script or an agent, its stdout and stderr arrive apart and exactly as written. --worker names the worker; -s uses a conversation's worker and checkout; an agent shell that names neither uses its own worker. The command exits with the remote command's status, or 128 + the signal that ended it.",
+      "Open an interactive worker shell or run one command, in the worker's shell unless --shell names another (pwsh, powershell and cmd on Windows; a shell the worker lacks falls back within its family, and one whose family it lacks is refused). A command gets a PTY when r5dctl's input and output are terminals, or with --tty; otherwise, as from a script or an agent, its stdout and stderr arrive apart and exactly as written. --worker names the worker; -s uses a conversation's worker and checkout; an agent shell that names neither uses its own worker. The command exits with the remote command's status, or 128 + the signal that ended it.",
   },
 ] as const;
 
@@ -5215,7 +5215,7 @@ export function parseShellArgs(args: string[]): { command?: string; shell?: Shel
       const value = inlineShell ?? requireValue(args[index + 1], "Missing value for --shell");
       if (inlineShell === undefined) index += 1;
       const parsed = ShellName.safeParse(value);
-      if (!parsed.success) throw new Error("--shell must be bash, zsh or sh, or on a Windows remote pwsh, powershell or cmd");
+      if (!parsed.success) throw new Error("--shell must be bash, zsh or sh, or on Windows pwsh, powershell or cmd");
       shell = parsed.data;
       continue;
     }
@@ -6191,7 +6191,7 @@ function renderWorkerSnapshots(worker: R5dctlWorkspaceWorkerStatus, nowMs: numbe
   const published = sync.lastPublish ? `; last published snapshot ${sync.lastPublish.sequence} ${describeAge(sync.lastPublish.at, nowMs)}` : "";
   const lines = [`  Workspace sync: ${sync.hydrated ? at : `first copy in progress (${at})`}${waiting}${published}.`];
   if (sync.gitTooOld)
-    lines.push(`  Git ${sync.gitTooOld.version} is older than ${sync.gitTooOld.minimum}: this worker synchronizes, but does not handle tracked files over 128 MiB or Git LFS pointers. Install Git ${sync.gitTooOld.minimum} or newer as /usr/bin/git (on a Mac, update Xcode or its Command Line Tools), then restart r5d-worker.`);
+    lines.push(`  Git ${sync.gitTooOld.version} is older than ${sync.gitTooOld.minimum}: this worker synchronizes, but does not handle tracked files over 128 MiB or Git LFS pointers. Install Git ${sync.gitTooOld.minimum} or newer as /usr/bin/git (on a Mac, update Xcode or its Command Line Tools; on Windows, install Git for Windows), then restart r5d-worker.`);
   if (sync.stopped)
     lines.push(
       `  Stopped (${sync.stopped}${sync.stop ? `, ${describeAge(sync.stop.since, nowMs)}` : ""}): this worker neither publishes nor applies snapshots until a remediation confirms; its other conversations pause.`,
@@ -6218,6 +6218,29 @@ function renderWorkerSnapshots(worker: R5dctlWorkspaceWorkerStatus, nowMs: numbe
   for (const entry of sync.caseCollisions ?? [])
     lines.push(
       `  Names that differ only in case in ${entry.directory || "."}: ${entry.names.join(", ")} cannot coexist on this worker's file system; it holds ${entry.held ?? "none of them yet"}, the others are never written, deleted or published here.`,
+    );
+  if (sync.unheldNames?.count)
+    lines.push(
+      `  Names Windows can't hold: ${plural(sync.unheldNames.count, "path")} left to the other workers, never written, deleted or published here: ${sync.unheldNames.paths.join(", ")}${sync.unheldNames.count > sync.unheldNames.paths.length ? ", …" : ""}`,
+    );
+  if (sync.heldFiles?.count)
+    lines.push(
+      `  Held back on this computer: ${plural(sync.heldFiles.count, "path")} not synchronized yet, open in another program or blocked by a virus scanner, and ${sync.heldFiles.count === 1 ? "is" : "are"} tried again: ${sync.heldFiles.paths.join(", ")}${sync.heldFiles.count > sync.heldFiles.paths.length ? ", …" : ""}`,
+    );
+  // Those from which nothing goes any more are publication problems, above.
+  const reported = new Set((worker.publication?.checkouts ?? []).flatMap((entry) => (entry.code === "checkout_leaving" ? [`projects/${entry.projectPath}/${entry.branchName}`] : [])));
+  const leaving = (sync.waitingCheckouts ?? []).filter((entry) => entry.leaving && !reported.has(entry.directory)).map((entry) => entry.directory);
+  if (leaving.length)
+    lines.push(`  Somebody moves or deletes ${leaving.length === 1 ? "this folder" : "these folders"} on that computer: ${leaving.slice(0, 10).join(", ")}${leaving.length > 10 ? ", \u2026" : ""}. Nothing there is synchronized meanwhile, and what is gone then comes from the server again.`);
+  for (const entry of (sync.waitingCheckouts ?? []).filter((entry) => !entry.leaving))
+    lines.push(
+      entry.to === null
+        ? `  ${entry.directory}: its branch is gone, and its folder goes once no command or other program on that computer uses it.`
+        : entry.unheld
+        ? `  ${entry.directory}: its new name is ${entry.to}, which Windows can't hold. It stays as it is and is not synchronized until its project gets another name.`
+        : entry.message
+        ? `  ${entry.message.replace(/^checkout /, "Checkout ")}.`
+        : `  ${entry.directory}: moves to ${entry.to} once no command or other program on that computer uses it; what changes there until then is not synchronized.`,
     );
   // A checkout kept for a restore, moved aside when its branch was created again.
   for (const entry of sync.keptAside ?? []) lines.push(`  Kept after a restore of the server's database, moved aside ${describeAge(entry.since, nowMs)}: ${entry.message}`);

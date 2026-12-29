@@ -20,9 +20,9 @@ machine never pick up another server's CLI or credentials.
   ([`bun-version.ts`](src/personal/bun-version.ts)).
 - **Node.js 18 or newer, with npm.** Node runs the command's launcher, otti and the terminals; npm installs automatic
   updates.
-- **Git 2.42 or newer as `/usr/bin/git`.** An older Git still runs the worker, which then warns that it does not
-  handle tracked files over 128 MiB or Git LFS pointers
-  ([`git-version.ts`](src/runtime/workspace/git-version.ts)).
+- **Git 2.42 or newer as `/usr/bin/git`**, on Windows [Git for Windows](https://gitforwindows.org), wherever it is
+  installed. An older Git still runs the worker, which then warns that it does not handle tracked files over 128 MiB or
+  Git LFS pointers ([`git-version.ts`](src/runtime/workspace/git-version.ts)).
 - Optionally Docker: run the worker as a user who can use it (on Linux, a member of the `docker` group), so agents
   can build and run containers. That access amounts to root on the machine.
 
@@ -93,7 +93,7 @@ otti-worker start --remote --label <label> [--cwd <dir>] [the same options excep
   the server, so unpublished changes and ignored files such as `node_modules/` and `.env` are deleted, with no backup.
 - Terminals and agents' commands run in your login shell when it is bash or zsh (otherwise bash, then sh); `--shell`
   chooses another. On Windows they run in Git Bash; `--shell pwsh`, `powershell` or `cmd` runs them in PowerShell 7,
-  Windows PowerShell or cmd instead.
+  Windows PowerShell or cmd instead ([Windows](#windows)).
 - `--description` says what the machine is for, in one line of at most 200 characters; agents read it when they
   choose a worker. The server keeps it.
 - `--no-keep-awake` lets the computer go to sleep by itself while agents work on it, and `--keep-awake` turns that back
@@ -179,7 +179,28 @@ secrets (`auth --remote --secrets`), your account and project environment, secre
 identity, but not the agent credential; with Remote alone, none of them (restricted). Its start says which it is. On
 a machine you do not trust, sign in with `--remote` and approve Remote only.
 
-On Windows the worker runs natively as a remote only; a worker with a workspace runs in WSL2 there.
+## Windows
+
+Workers and remotes run natively on Windows 10 (1809 or newer) and 11, on x64. Install
+[Git for Windows](https://gitforwindows.org) first: commands and terminals run in its Git Bash unless `--shell` names
+`pwsh`, `powershell` or `cmd`, and a worker with a workspace keeps its checkouts with its Git
+([`git-program.ts`](src/runtime/workspace/git-program.ts)).
+
+Where Windows can't hold a file as the other workers have it, the worker does what Git for Windows does, so
+`git status` in its checkouts stays clean
+([`disk-rules.ts`](src/runtime/workspace/sync/disk-rules.ts)):
+
+- **Executable files.** Windows has no such mark. A file keeps the one the other workers know;
+  `git add --chmod=+x <file>` sets it. A new script that is committed from Git Bash is an ordinary file until then.
+- **Symbolic links** are small text files that hold their target.
+- **Line endings** stay as they are: each project's own Git configuration turns `core.autocrlf` off.
+- **Names Windows can't hold** (`a:b`, `nul`, a dot at the end) stay with your other workers: this one never writes,
+  deletes or publishes them. A branch or project of such a name has no checkout on it.
+- **A file that another program keeps open** is synchronized once that program closes it, and the folder of a renamed
+  project moves once no terminal or editor works in it. `otti workspace status` names what waits.
+
+Git for Windows takes at most 220 characters for the path of a checkout's Git folder, so a `--root` with a long path is
+refused at the start. The default root fits; on another disk choose a short one, such as `D:\otti`.
 
 ## Staying awake
 

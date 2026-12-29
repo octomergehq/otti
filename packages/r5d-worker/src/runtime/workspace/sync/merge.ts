@@ -49,6 +49,7 @@ import fs from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { WorkspaceError } from "../contracts";
 import { gitResult } from "../files";
+import { removeDirectory } from "../host-files";
 import { EMPTY_TREE_ID, WORKSPACE_LIMITS, type FileMode, type TreeEntry } from "./format";
 import type { LocalObjectStore } from "./objects";
 import { isDirectoryMode, joinPath, sameEntry, type FileEntry, type PathEntry } from "./tree";
@@ -251,7 +252,7 @@ class TreeMerge {
   /** Best effort: a scratch directory left behind holds only this call's
    * files, in the engine's private temporary directory. */
   async cleanup() {
-    if (this.scratch) await fs.rm(this.scratch, { recursive: true, force: true }).catch(() => {});
+    if (this.scratch) await removeDirectory(this.scratch, { force: true }).catch(() => {});
   }
 
   /** Merges three directories (null where a side has none) and writes the

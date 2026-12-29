@@ -6,8 +6,9 @@
  * memory; which boot this is; who owns a file
  * and who may access it, and a directory only this account may enter; which
  * process is in front, and letting another come to the front; whether anyone
- * sees this session's desktop; keeping the computer awake; and the job objects
- * and consoles a native Windows remote runs its commands in.
+ * sees this session's desktop; keeping the computer awake; the job objects
+ * and consoles a native Windows worker runs its commands and its own Git in;
+ * and replacing a file that another program has open.
  *
  * Elsewhere, and under Node, nothing here loads: `loadWindowsNative` answers
  * false and the other functions throw. The functions are synchronous, as the
@@ -19,6 +20,7 @@
  */
 import type * as BunFfi from "bun:ffi";
 import { spawn } from "node:child_process";
+import path from "node:path";
 
 type Ffi = typeof BunFfi;
 
@@ -38,16 +40,23 @@ const KERNEL32 = {
   OpenJobObjectW: { args: ["u32", "i32", "ptr"], returns: "ptr" },
   AssignProcessToJobObject: { args: ["ptr", "ptr"], returns: "i32" },
   QueryInformationJobObject: { args: ["ptr", "i32", "ptr", "u32", "ptr"], returns: "i32" },
+  SetInformationJobObject: { args: ["ptr", "i32", "ptr", "u32"], returns: "i32" },
   TerminateJobObject: { args: ["ptr", "u32"], returns: "i32" },
   AttachConsole: { args: ["u32"], returns: "i32" },
   FreeConsole: { args: [], returns: "i32" },
   GenerateConsoleCtrlEvent: { args: ["u32", "u32"], returns: "i32" },
+  SetConsoleCtrlHandler: { args: ["ptr", "i32"], returns: "i32" },
+  CreateFileW: { args: ["ptr", "u32", "u32", "ptr", "u32", "u32", "ptr"], returns: "i64" },
+  FindFirstFileW: { args: ["ptr", "ptr"], returns: "i64" },
+  FindClose: { args: ["i64"], returns: "i32" },
+  SetFileInformationByHandle: { args: ["i64", "i32", "ptr", "u32"], returns: "i32" },
   ExitProcess: { args: ["u32"], returns: "void" },
   PowerCreateRequest: { args: ["ptr"], returns: "ptr" },
   PowerSetRequest: { args: ["ptr", "i32"], returns: "i32" },
 } as const;
 const NTDLL = {
   NtQueryInformationProcess: { args: ["ptr", "i32", "ptr", "u32", "ptr"], returns: "i32" },
+  NtFlushBuffersFileEx: { args: ["ptr", "u32", "ptr", "u32", "ptr"], returns: "i32" },
 } as const;
 const ADVAPI32 = {
   GetNamedSecurityInfoW: { args: ["ptr", "i32", "u32", "ptr", "ptr", "ptr", "ptr", "ptr"], returns: "u32" },
@@ -292,6 +301,7 @@ const ERROR_INSUFFICIENT_BUFFER = 122;
 const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
 const STILL_ACTIVE = 259;
 /** NtQueryInformationProcess's class for a process's command line (Windows 8.1+). */
+const PROCESS_BASIC_INFORMATION = 0;
 const PROCESS_COMMAND_LINE_INFORMATION = 60;
 const STATUS_INFO_LENGTH_MISMATCH = 0xc0000004;
 const STATUS_BUFFER_OVERFLOW = 0x80000005;
@@ -314,17 +324,19 @@ export type WindowsProcess = {
   image?: string;
   /** Its command line as it was started, when asked for. */
   commandLine?: string;
+  /** The PID of the process that started it, when asked for. That process may be gone and its PID another's by now. */
+  parentPid?: number;
 };
 
 /**
  * The process with `pid`, or null when no process has that PID. Throws a
  * WindowsApiError when one has it that this user may not ask (another
  * user's, or a protected system process: `code` 5), and when the API is
- * not loaded. `details` asks for its executable and command line too.
+ * not loaded. `details` asks for its executable, command line and parent too.
  */
-export function windowsProcess(pid: number, details: { image?: boolean; commandLine?: boolean } = {}): WindowsProcess | null {
+export function windowsProcess(pid: number, details: { image?: boolean; commandLine?: boolean; parent?: boolean } = {}): WindowsProcess | null {
   if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0xffff_ffff) return null;
-  const { kernel32 } = loaded();
+  const { kernel32, ntdll } = loaded();
   const handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
   if (!handle) {
     const code = kernel32.GetLastError();
@@ -344,6 +356,12 @@ export function windowsProcess(pid: number, details: { image?: boolean; commandL
       if (kernel32.QueryFullProcessImageNameW(handle, 0, name, size)) process.image = Buffer.from(name.buffer, 0, size[0]! * 2).toString("utf16le");
     }
     if (details.commandLine) process.commandLine = commandLineOf(handle, pid);
+    if (details.parent) {
+      // PROCESS_BASIC_INFORMATION, 48 bytes on 64-bit Windows: InheritedFromUniqueProcessId at 40.
+      const basic = new BigUint64Array(6);
+      const status = ntdll.NtQueryInformationProcess(handle, PROCESS_BASIC_INFORMATION, basic, basic.byteLength, new Uint32Array(1)) >>> 0;
+      if (status === 0) process.parentPid = Number(basic[5]!);
+    }
     return process;
   } finally {
     kernel32.CloseHandle(handle);
@@ -559,6 +577,11 @@ export const JOB_OBJECT_ASSIGN_PROCESS = 0x1;
 export const JOB_OBJECT_QUERY = 0x4;
 export const JOB_OBJECT_TERMINATE = 0x8;
 const JOB_OBJECT_BASIC_PROCESS_ID_LIST = 3;
+const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9;
+const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000;
+const PROCESS_TERMINATE = 0x1;
+const PROCESS_SET_QUOTA = 0x100;
+const CTRL_C_EVENT = 0;
 const CTRL_BREAK_EVENT = 1;
 const SDDL_REVISION_1 = 1;
 
@@ -698,6 +721,140 @@ export function windowsProcessMemory(pid: number): number | null {
 export function windowsTerminateJob(job: WindowsHandle, exitCode: number): void {
   const { kernel32 } = loaded();
   if (!kernel32.TerminateJobObject(job, exitCode >>> 0)) throw new WindowsApiError("TerminateJobObject", kernel32.GetLastError());
+}
+
+/**
+ * Puts process `pid`, which this process just started, into a job of its own that ends with its last handle: every
+ * process it starts from then on is in the job too, and all of them end when the caller closes the handle it gets, or
+ * when this process ends. Null when the process is gone already. What it started before this call is not in the job,
+ * so call it right after the start.
+ */
+export function windowsHoldProcess(pid: number): WindowsHandle | null {
+  const { kernel32 } = loaded();
+  const target = kernel32.OpenProcess(PROCESS_TERMINATE | PROCESS_SET_QUOTA, 0, pid);
+  if (!target) {
+    const code = kernel32.GetLastError();
+    if (code === ERROR_INVALID_PARAMETER) return null;
+    throw new WindowsApiError(`OpenProcess(${pid})`, code);
+  }
+  try {
+    const job = kernel32.CreateJobObjectW(null, null);
+    if (!job) throw new WindowsApiError("CreateJobObject", kernel32.GetLastError());
+    try {
+      // JOBOBJECT_EXTENDED_LIMIT_INFORMATION, 144 bytes on 64-bit Windows, LimitFlags at 16.
+      const limits = new Uint8Array(144);
+      new DataView(limits.buffer).setUint32(16, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, true);
+      if (!kernel32.SetInformationJobObject(job, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, limits, limits.byteLength))
+        throw new WindowsApiError("SetInformationJobObject", kernel32.GetLastError());
+      if (kernel32.AssignProcessToJobObject(job, target)) return job;
+      const code = kernel32.GetLastError();
+      // Access denied: the process ended meanwhile.
+      if (code !== ERROR_ACCESS_DENIED) throw new WindowsApiError("AssignProcessToJobObject", code);
+      kernel32.CloseHandle(job);
+      return null;
+    } catch (error) {
+      kernel32.CloseHandle(job);
+      throw error;
+    }
+  } finally {
+    kernel32.CloseHandle(target);
+  }
+}
+
+/** Lets the processes this one starts from now on take Ctrl+C. One that was
+ * started in a process group of its own, or by a process that ignores Ctrl+C,
+ * ignores it itself and hands that on to everything it starts. */
+export function windowsHearInterrupts(): void {
+  loaded().kernel32.SetConsoleCtrlHandler(null, 0);
+}
+
+/**
+ * Sends Ctrl+C to every process of the console that process `pid` uses, as a person who presses it there: the polite
+ * stop of a console program, on which Git removes its lock files. This process gives up its own console for it, so it is
+ * for a process that does nothing else and then ends. False when `pid` is gone or has no console.
+ */
+export function windowsInterruptConsole(pid: number): boolean {
+  const { kernel32 } = loaded();
+  kernel32.FreeConsole();
+  if (!kernel32.AttachConsole(pid)) return false;
+  // This process is on that console now too, and ignores its own Ctrl+C.
+  kernel32.SetConsoleCtrlHandler(null, 1);
+  return !!kernel32.GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0);
+}
+
+const FILE_ATTRIBUTE_REPARSE_POINT = 0x400;
+const IO_REPARSE_TAG_SYMLINK = 0xa000_000c;
+const IO_REPARSE_TAG_MOUNT_POINT = 0xa000_0003;
+
+/**
+ * Whether `file` is something Windows keeps beside files and links, such as an AF_UNIX socket or a Store app's
+ * launcher: `lstat` fails for it (EACCES) as for a file this account may not look at. False when nothing is there.
+ */
+export function windowsSpecialFile(file: string): boolean {
+  const { kernel32 } = loaded();
+  // WIN32_FIND_DATAW, 592 bytes: dwFileAttributes at 0, and for a reparse point its tag at 36.
+  const found = new Uint8Array(592);
+  const search = kernel32.FindFirstFileW(wide(path.win32.toNamespacedPath(file)), found);
+  if (search === -1n) return false;
+  kernel32.FindClose(search);
+  const view = new DataView(found.buffer);
+  const tag = view.getUint32(36, true);
+  return (view.getUint32(0, true) & FILE_ATTRIBUTE_REPARSE_POINT) !== 0 && tag !== IO_REPARSE_TAG_SYMLINK && tag !== IO_REPARSE_TAG_MOUNT_POINT;
+}
+
+const DELETE_ACCESS = 0x0001_0000;
+const FILE_SHARE_ALL = 0x7;
+const OPEN_EXISTING = 3;
+const FILE_FLAG_BACKUP_SEMANTICS = 0x0200_0000;
+const FILE_FLAG_OPEN_REPARSE_POINT = 0x0020_0000;
+/** SetFileInformationByHandle's class for a rename with flags (Windows 10 1709+). */
+const FILE_RENAME_INFO_EX = 22;
+const FILE_RENAME_REPLACE_IF_EXISTS = 0x1;
+const FILE_RENAME_POSIX_SEMANTICS = 0x2;
+const FILE_RENAME_IGNORE_READONLY_ATTRIBUTE = 0x40;
+
+/**
+ * Renames the file `from` over `to` as macOS and Linux do: also while another program has `to` open, as long as it opened
+ * it for others to delete (as Node.js and most editors do), and also where `to` is read-only. A plain rename is refused
+ * then. Both are absolute paths on one volume. Throws a WindowsApiError otherwise: 32 when a program keeps `to` for
+ * itself, 5 when it may not be replaced.
+ */
+export function windowsReplaceFile(from: string, to: string): void {
+  const { kernel32 } = loaded();
+  const file = kernel32.CreateFileW(wide(path.win32.toNamespacedPath(from)), DELETE_ACCESS | SYNCHRONIZE, FILE_SHARE_ALL, null, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, null);
+  if (file === -1n) throw new WindowsApiError(`CreateFile(${from})`, kernel32.GetLastError());
+  try {
+    // FILE_RENAME_INFO: { DWORD Flags; HANDLE RootDirectory; DWORD FileNameLength; WCHAR FileName[]; }, the name at 20.
+    const name = Buffer.from(path.win32.toNamespacedPath(to), "utf16le");
+    const rename = new Uint8Array(20 + name.length + 2);
+    const view = new DataView(rename.buffer);
+    view.setUint32(0, FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS | FILE_RENAME_IGNORE_READONLY_ATTRIBUTE, true);
+    view.setUint32(16, name.length, true);
+    rename.set(name, 20);
+    if (!kernel32.SetFileInformationByHandle(file, FILE_RENAME_INFO_EX, rename, rename.byteLength)) throw new WindowsApiError(`Rename(${from}, ${to})`, kernel32.GetLastError());
+  } finally {
+    kernel32.CloseHandle(file);
+  }
+}
+
+/** NtFlushBuffersFileEx's flag to hand a file's data and metadata to the drive without waiting until it has them for good. */
+const FLUSH_FLAGS_NO_SYNC = 0x2;
+const GENERIC_WRITE = 0x4000_0000;
+
+/**
+ * Hands what Windows still holds of a file to its drive, whose own cache may keep it: for thousands of files, where an
+ * fsync would wait for the drive each time. An fsync of any file on that drive afterwards makes all of them durable.
+ * False where the file can't be opened to be written (gone, read-only, or a program keeps it to itself) or flushed.
+ */
+export function windowsWriteOut(file: string): boolean {
+  const { kernel32, ntdll } = loaded();
+  const handle = kernel32.CreateFileW(wide(path.win32.toNamespacedPath(file)), GENERIC_WRITE, FILE_SHARE_ALL, null, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, null);
+  if (handle === -1n) return false;
+  try {
+    return ntdll.NtFlushBuffersFileEx(handle, FLUSH_FLAGS_NO_SYNC, null, 0, new Uint8Array(16)) === 0;
+  } finally {
+    kernel32.CloseHandle(handle);
+  }
 }
 
 /**

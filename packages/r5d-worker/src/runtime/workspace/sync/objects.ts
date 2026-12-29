@@ -5,6 +5,7 @@ import zlib from "node:zlib";
 import { once } from "node:events";
 import { WorkspaceError } from "../contracts";
 import { objectHasher, objectHeader, parseObjectHeader } from "../workspace-objects";
+import { heldByProgram, replaceFile } from "../host-files";
 import { makeDurable } from "./durable";
 import { decodeTree, deflateObject, encodeTree, EMPTY_TREE_ID, OBJECT_ID, objectId, objectPath, verifyObject, WORKSPACE_LIMITS, type ObjectKind, type TreeEntry } from "./format";
 
@@ -128,6 +129,21 @@ export class LocalObjectStore {
     if (object.kind !== "blob") throw new WorkspaceError("invalid_state", `Object ${id} is a ${object.kind}, not a blob`);
     return object.data;
   }
+  /** Blob `id`'s content, or null for one of `STREAM_BYTES` or more, which is
+   * read as a stream (`blobToFile`). */
+  async smallBlob(id: string): Promise<Buffer | null> {
+    // Small in both forms, as nearly all are: inflated once, after two calls.
+    if (id !== EMPTY_TREE_ID && (await fs.stat(this.file(id)).then((stat) => stat.size < STREAM_BYTES, () => false))) {
+      try {
+        const { data } = verifyObject(id, await fs.readFile(this.file(id)), "blob", STREAM_BYTES - 1);
+        this.remembered(id);
+        return data;
+      } catch {
+        // Large, damaged or gone: found out below.
+      }
+    }
+    return (await this.size(id)) >= STREAM_BYTES ? null : this.blob(id);
+  }
   /** A tree's entries, in Git's order. The result is shared: never mutate
    * it. A walk of trees in memory waits for nothing and would hold the event
    * loop up for seconds in a large workspace, so it gets a turn here now and then. */
@@ -192,7 +208,8 @@ export class LocalObjectStore {
     return id;
   }
   /** Stores an object in its stored form as storage sent it, refusing one
-   * that is not object `id`; a damaged copy is replaced. */
+   * that is not object `id`. It takes the place of a copy nobody checked,
+   * which may be damaged. */
   async putStored(id: string, stored: Uint8Array): Promise<ObjectKind> {
     let object: ReturnType<typeof verifyObject>;
     try {
@@ -200,21 +217,21 @@ export class LocalObjectStore {
     } catch {
       throw new WorkspaceError("invalid_response", `Storage sent object ${id} with other content`);
     }
-    if (!(await this.intact(id))) await this.write(id, Buffer.from(stored));
+    if (!this.known.has(id)) await this.write(id, stored);
     if (object.entries) this.remember(id, object.entries);
     return object.kind;
   }
-  private async write(id: string, stored: Buffer) {
+  private async write(id: string, stored: Uint8Array) {
     if (id === EMPTY_TREE_ID) return;
     const target = this.file(id);
     const temporary = path.join(path.dirname(target), `.tmp-${randomBytes(8).toString("hex")}`);
-    const write = () => fs.writeFile(temporary, stored, { mode: 0o600, flag: "wx" });
-    await write().catch(async (error: NodeJS.ErrnoException) => {
+    const put = () => fs.writeFile(temporary, stored, { mode: 0o600, flag: "wx" });
+    await put().catch(async (error: NodeJS.ErrnoException) => {
       if (error.code !== "ENOENT") throw error;
       await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
-      await write();
+      await put();
     });
-    await fs.rename(temporary, target);
+    await replaceFile(temporary, target);
     this.remembered(id);
     this.unsynced.add(target);
   }
@@ -232,7 +249,7 @@ export class LocalObjectStore {
   private async adopt(id: string, temporary: string) {
     const target = this.file(id);
     await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
-    await fs.rename(temporary, target);
+    await replaceFile(temporary, target);
     this.forgetTree(id);
     this.remembered(id);
     this.unsynced.add(target);
@@ -466,7 +483,8 @@ export class LocalObjectStore {
       if (id === EMPTY_TREE_ID) continue;
       this.forgetTree(id);
       this.known.delete(id);
-      await fs.rm(this.file(id), { force: true }).then(() => { deleted++; });
+      // One a scanner has open stays for the next collection (Windows).
+      await fs.rm(this.file(id), { force: true }).then(() => { deleted++; }, (error: unknown) => { if (!heldByProgram(error)) throw error; });
     }
     return deleted;
   }

@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { heldByProgram, patiently, WINDOWS } from "../host-files";
 
 /**
  * Making written files durable before the state that names them commits:
@@ -17,7 +18,10 @@ import { spawn } from "node:child_process";
  * (through `bun:ffi`), and flushes everything the drive holds: every file
  * and directory is fsynced, then one `F_FULLFSYNC` per file system of the
  * batch makes all of it durable (one drive flush, not one per file).
- * Elsewhere a file is fsynced.
+ * Elsewhere a file is fsynced; on Windows through a handle that may write to
+ * it, without which Windows flushes nothing (EPERM), and no directory, which
+ * NTFS journals itself. A file that a program keeps to itself there for longer
+ * than a moment, or one that is read-only, is left to Windows' own flush.
  */
 export const FSYNC_BATCH = 16;
 
@@ -45,10 +49,10 @@ function fullFsync() {
 export async function syncPath(file: string): Promise<number | null> {
   let handle;
   try {
-    handle = await fs.open(file, "r");
+    handle = await (WINDOWS ? patiently(() => fs.open(file, "r+"), 500) : fs.open(file, "r"));
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP") return null;
+    if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP" || heldByProgram(error)) return null;
     throw error;
   }
   try {
@@ -124,7 +128,8 @@ export async function makeDurable(input: { root: string; files: readonly string[
   if (!input.files.length && !input.directories.length) return;
   if (input.files.length > FSYNC_BATCH && !flushingInBackground && (await syncFilesystem(input.root))) return;
   const flushes = new Map<number, string>();
-  await inParallel([...input.files, ...new Set([...input.directories, ...input.files.map((file) => path.dirname(file))])], 32, async (file) => {
+  const directories = WINDOWS ? [] : new Set([...input.directories, ...input.files.map((file) => path.dirname(file))]);
+  await inParallel([...input.files, ...directories], 32, async (file) => {
     const device = await syncPath(file);
     if (device !== null && !flushes.has(device)) flushes.set(device, file);
   });

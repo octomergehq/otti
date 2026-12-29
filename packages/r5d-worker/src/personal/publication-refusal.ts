@@ -1,3 +1,4 @@
+import { CHECKOUT_LEAVING_CODE } from "@ricsam/r5d-api/worker-state";
 import { WorkspaceError } from "../runtime/workspace/contracts";
 import { StorageRefusalError } from "../runtime/workspace/storage-refusals";
 /** How the worker accounts for a workspace cycle or a checkout history step
@@ -10,6 +11,8 @@ import { StorageRefusalError } from "../runtime/workspace/storage-refusals";
  * state only once it persisted for a few runs in a row. */
 export const TRANSIENT_PUBLICATION_CODES: ReadonlySet<string> = new Set([
   "not_initialized",
+  // One that lasts is reported on its own (`stillLeaving`, `sync/engine.ts`).
+  CHECKOUT_LEAVING_CODE,
   "apply_refused",
   "mirror_advanced",
   // The checkout, or the server's head of its branch, moved while its history

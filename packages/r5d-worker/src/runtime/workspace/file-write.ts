@@ -4,11 +4,13 @@ import path from "node:path";
 import { z } from "zod";
 import { canonicalJson, RuntimeId } from "@ricsam/r5d-api/runtime-protocol";
 import { WORKER_CANNOT_SAVE_CODE } from "@ricsam/r5d-api/worker-execution";
-import { renamePatiently } from "../storage";
+import { UNHELD_NAMES_CODE } from "@ricsam/r5d-api/worker-state";
 import { unrecordedProblem, unrecordedRequestMessage } from "../store-problem";
 import { WorkspaceError } from "./contracts";
 import { durableJson, noSymlinkAncestors, readHostRegular, readRegular } from "./files";
+import { blockedByScanner, heldByProgram, replaceFile, syncDirectory } from "./host-files";
 import { safeTreePath } from "./storage-wire";
+import { diskRules } from "./sync/disk-rules";
 
 export const WorkspaceFileWrite = z.object({
   method: z.literal("fileWrite"),
@@ -88,11 +90,29 @@ async function inTurn<T>(target: string, task: () => Promise<T>): Promise<T> {
   }
 }
 
-/** What a write that failed before the rename answers: a definite refusal, with its reason. */
-function fileNotWritten(error: unknown, label: string): WorkspaceError {
+/** A file that another program has open: Windows lets nobody read it, or replace it. */
+export const FILE_IN_USE_CODE = "file_in_use";
+const fileInUse = (label: string) => `${label} is open in another program on this computer that keeps others from changing it. Nothing was written; close that program or let it finish, then write the file again.`;
+/** Refuses a write to a file with a name Windows can't hold: `a:b` would go into a stream of the file `a`, `what?.md`
+ * fails, and `aux.ts` is a file no program there opens and no other worker gets. */
+function refuseUnheldFile(file: string, label: string) {
+  const { holdsName } = diskRules();
+  if (!holdsName) return;
+  const name = file.slice(path.parse(file).root.length).split(/[\\/]/).find((part) => part && part !== "." && part !== ".." && !holdsName(part));
+  if (name) throw new WorkspaceError(UNHELD_NAMES_CODE, `Windows can't hold a file or folder called ${JSON.stringify(name)}. ${label} was not written: choose another name, or write it on a worker on Linux, macOS or in WSL.`);
+}
+
+/** What a write that failed before the rename answers: a definite refusal, with its reason. `replacing`: the rename is
+ * what failed. */
+function fileNotWritten(error: unknown, label: string, replacing: boolean): WorkspaceError {
   const refusal = (code: string, message: string) => new WorkspaceError(code, message, true);
   if (error instanceof WorkspaceError) return refusal(error.code, error.message);
+  if (blockedByScanner(error)) return refusal("write_failed", `${label} was not written: Windows refuses it, as it does when a virus scanner such as Windows Security takes the content for a virus.`);
+  if (replacing && heldByProgram(error)) return refusal(FILE_IN_USE_CODE, fileInUse(label));
   switch ((error as NodeJS.ErrnoException | null)?.code) {
+    // Windows: a program keeps the file to itself, so not even a read is possible.
+    case "EBUSY":
+      return refusal(FILE_IN_USE_CODE, fileInUse(label));
     case "EACCES":
     case "EPERM":
       return refusal("permission_denied", `Permission denied: the worker account may not write ${label}`);
@@ -129,6 +149,7 @@ const readTarget = ({ file, checkout }: Target) => orNull((checkout === null ? r
  * hard-linked package in node_modules, a checkout's symlink, a read-only system file). */
 async function inspectTarget(target: Target, expectedSha256: string | null): Promise<number> {
   const { file, label, checkout } = target;
+  refuseUnheldFile(file, label);
   let current = checkout ?? path.parse(file).root, writable = current;
   for (const part of file.slice(current.length).split(path.sep).filter(Boolean).slice(0, -1)) {
     current = path.join(current, part);
@@ -206,7 +227,7 @@ export async function writeFileOnce(input: {
     const finished = receipt && (receipt.state === "completed" ? receipt.result : await settle(input.receipt, receipt));
     if (finished) return finished;
     const content = contentBeside(file, id);
-    let result: FileWriteResult;
+    let result: FileWriteResult, replacing = false;
     try {
       input.admit?.();
       const mode = await inspectTarget(target, expectedSha256);
@@ -234,14 +255,15 @@ export async function writeFileOnce(input: {
       });
       // Again right before the rename: somebody may have edited the file meanwhile.
       await sameAsRead(target, expectedSha256);
-      await (process.platform === "win32" ? renamePatiently(content, file) : fs.rename(content, file));
+      // On Windows a file that another program has open (an editor, a scanner)
+      // can't be replaced for that moment: tried again briefly.
+      replacing = true;
+      await replaceFile(content, file);
     } catch (error) {
       await withdraw(input.receipt, content).catch(() => undefined);
-      throw fileNotWritten(error, label);
+      throw fileNotWritten(error, label, replacing);
     }
-    // Windows opens no directory for an fsync, and NTFS journals its directories.
-    if (process.platform !== "win32")
-      await fs.open(path.dirname(file), constants.O_RDONLY).then(async (directory) => directory.sync().finally(() => directory.close())).catch(() => undefined);
+    await syncDirectory(path.dirname(file)).catch(() => undefined);
     // A disk that takes no receipt now doesn't undo the write: the one it has tells it (`settle`).
     await durableJson(input.receipt, { id, hash, state: "completed", result } satisfies Receipt).catch(() => undefined);
     return result;

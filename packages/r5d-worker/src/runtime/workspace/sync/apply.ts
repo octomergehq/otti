@@ -2,15 +2,28 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { objectHasher } from "../workspace-objects";
+import { blockedByScanner, deleteFile, heldByProgram, replaceFile } from "../host-files";
+import { diskRules, type DiskRules } from "./disk-rules";
 import { isFree, placeFolders, type FolderFile } from "./folders";
+import { vanished } from "./looks";
 import { EMPTY_TREE_ID, objectId, type FileMode } from "./format";
 import { STREAM_BYTES, type LocalObjectStore } from "./objects";
+import { askScanner, isRefusal, type VirusScanner } from "./scanner";
 import { STILL_TO_WRITE, type StatRow } from "./state";
-import { isDirectoryMode, joinPath, parentOf, sameEntry, type FileEntry } from "./tree";
+import { entryAt, isDirectoryMode, joinPath, parentOf, sameEntry, type FileEntry } from "./tree";
 
 const RACY_NS = 2_000_000_000n;
 const wallNs = () => BigInt(Date.now()) * 1_000_000n;
 const byPath = (left: string, right: string) => (left < right ? -1 : left > right ? 1 : 0);
+/** Windows: how often one apply step waits, in all, for programs that have
+ * files open which it replaces or deletes, and for how long. A path held after
+ * that is left. */
+const HELD_WAITS = 40;
+const HELD_WAIT_MS = 50;
+/** Windows: how many new files are made ahead of their turn. A virus scanner
+ * answers for one a few milliseconds after it was written, and for sixteen as
+ * soon (Microsoft Defender: 1,080 files a second instead of 190). */
+const AHEAD = 16;
 
 export type ApplyInput = {
   store: LocalObjectStore;
@@ -20,7 +33,7 @@ export type ApplyInput = {
   result: string;
   /** The stat cache, with this cycle's own updates. */
   stat: (path: string) => StatRow | null;
-  /** Directories that must exist even when empty: the checkout roots the result holds. */
+  /** The checkout roots the result holds. An empty one is made too. */
   directories: readonly string[];
   /** Directories never removed when they become empty (checkout roots, the root). */
   keep: (directory: string) => boolean;
@@ -69,12 +82,23 @@ export type ApplyInput = {
    * of what was placed, `absent`, or `directory`. */
   onWritten?: (path: string, holds: StatRow | "absent" | "directory") => void;
   now?: () => bigint;
+  /** What the disk can hold (default: this platform's). */
+  rules?: DiskRules;
+  /** Windows: what a virus scanner refused so far. That is not written again
+   * before its time, and what it refuses now is added. */
+  scanner?: VirusScanner | null;
+  /** The files that were held (`ApplySkip`) the last time: looked at once,
+   * never waited for, so one that stays open slows nothing down. */
+  held?: ReadonlySet<string>;
 };
 /** Why a path was left as it is: the disk no longer holds ours there
  * (`changed`: it is dirty, and the next cycle merges it), an ancestor is not
- * a real directory or the name is taken (`blocked`), or this worker does not
- * synchronize it (`excluded`, a whole directory when it is one). */
-export type ApplySkip = { path: string; reason: "changed" | "blocked" | "excluded" };
+ * a real directory or the name is taken (`blocked`), this worker does not
+ * synchronize it (`excluded`, a whole directory when it is one), or, on
+ * Windows, another program has the file open (`held`: tried again later) or a
+ * virus scanner refuses what should be there (`refused`, `to`; `gone`: nothing
+ * is there, else an earlier version is). */
+export type ApplySkip = { path: string; reason: "changed" | "blocked" | "excluded" | "held" } | { path: string; reason: "refused"; to: FileEntry; gone: boolean };
 export type ApplyResult = {
   /** The stat cache's new rows for what was written (null: removed). */
   stats: Map<string, StatRow | null>;
@@ -87,6 +111,11 @@ export type ApplyResult = {
   /** Folders made whole and moved into place: none of their files is in
    * `touched`. */
   folders: string[];
+  /** Files that were gone again right after they got their place: somebody
+   * moved or deleted them, or their folder, or a virus scanner took them. They
+   * count as written, without a stat row, and the next look at them says what
+   * became of them. */
+  gone: string[];
 };
 
 /**
@@ -96,14 +125,16 @@ export type ApplyResult = {
  * through real directories (never through a symbolic link), and never where
  * this worker does not synchronize. A write is a temporary file renamed over
  * the path, so a hard-linked file is replaced without changing its other
- * links; a link is made the same way. Removed paths are deleted and
- * directories left empty are removed, except those `keep` names.
+ * links; a link is made the same way (on Windows a file that holds its
+ * target, `disk-rules.ts`). Removed paths are deleted and directories left
+ * empty are removed, except those `keep` names.
  *
  * Folders the disk does not hold at all are made whole in the staging
  * directory and renamed into place (`folders.ts`).
  */
 export async function applyResult(input: ApplyInput): Promise<ApplyResult> {
   const now = input.now ?? wallNs;
+  const rules = input.rules ?? diskRules();
   const deletions: Array<{ path: string; from: FileEntry }> = [];
   const writes: Array<{ path: string; from: FileEntry | null; to: FileEntry }> = [];
   const skipped: ApplySkip[] = [];
@@ -153,11 +184,20 @@ export async function applyResult(input: ApplyInput): Promise<ApplyResult> {
   if (deletions.length || writes.length || [...folders.values()].some((files) => files.length)) await input.begin?.(skipped.map((skip) => skip.path), [...folders.keys()]);
   const stats = new Map<string, StatRow | null>();
   const touched: ApplyResult["touched"] = [];
+  const realRoot = await fs.realpath(input.workspaceRoot).catch(() => null);
   /** Whether `directory` and its ancestors are real directories; with
-   * `create`, missing ones are made (through real directories only). */
+   * `create`, missing ones are made (through real directories only). Its real
+   * path says it at once: beneath a link it is another one. Where the disk
+   * spells a name otherwise, each directory is looked at. */
   const directory = async (directory: string, create: boolean): Promise<boolean> => {
+    if (!directory) return true;
+    const [real, stat] = await Promise.all([fs.realpath(absolute(directory)).catch(() => null), fs.lstat(absolute(directory)).catch(() => null)]);
+    if (stat?.isDirectory() && realRoot !== null && real === path.join(realRoot, directory)) return true;
+    return everyDirectory(directory, create);
+  };
+  const everyDirectory = async (directory: string, create: boolean): Promise<boolean> => {
     let current = "";
-    for (const part of directory ? directory.split("/") : []) {
+    for (const part of directory.split("/")) {
       current = current ? `${current}/${part}` : part;
       const stat = await fs.lstat(absolute(current)).catch(() => null);
       if (stat?.isDirectory()) continue;
@@ -181,17 +221,50 @@ export async function applyResult(input: ApplyInput): Promise<ApplyResult> {
     if (!entry) return stat === null;
     const row = input.stat(file);
     if (!stat || !row || row.id !== entry.id || row.mode !== entry.mode) return false;
-    const mode = stat.isSymbolicLink() ? "120000" : stat.isFile() ? ((Number(stat.mode) & 0o100) !== 0 ? "100755" : "100644") : null;
+    // A disk that keeps no executable bit, or no links, says only that a file is there.
+    const mode = stat.isSymbolicLink() ? "120000" : !stat.isFile() ? null : !rules.executableBit ? row.mode : (Number(stat.mode) & 0o100) !== 0 ? "100755" : "100644";
     const same = mode === row.mode && Number(stat.size) === row.size && String(stat.mtimeNs) === row.mtime && String(stat.ctimeNs) === row.ctime && String(stat.ino) === row.ino;
     if (!same || row.verified) return same;
     if (mode === "100644" || mode === "100755") {
       if (stat.size >= BigInt(STREAM_BYTES)) return (await hashFile(absolute(file), Number(stat.size))) === entry.id;
     }
-    const data = mode === "120000" ? await fs.readlink(absolute(file), { encoding: "buffer" }).catch(() => null) : await fs.readFile(absolute(file)).catch(() => null);
+    const data = stat.isSymbolicLink() ? await fs.readlink(absolute(file), { encoding: "buffer" }).catch(() => null) : await fs.readFile(absolute(file)).catch(() => null);
     return !!data && objectId("blob", data) === entry.id;
   };
-  const record = async (file: string, entry: FileEntry) => {
-    const stat = await fs.lstat(absolute(file), { bigint: true });
+  /** Waits left for files other programs have open: one count for all of
+   * them, since a build can hold a thousand. */
+  let waits = HELD_WAITS;
+  /** `holds`; "held" where Windows lets nobody look at the file. */
+  const look = (file: string, entry: FileEntry | null) => holds(file, entry).catch((error: unknown) => {
+    if (!heldByProgram(error)) throw error;
+    return "held" as const;
+  });
+  /** Makes `change` at `file` while the disk still holds `from` there. Where
+   * another program has the file open, it looks and tries again for a while:
+   * an edit made meanwhile is never replaced. Not for one held the last time,
+   * nor for a virus scanner, whose refusal stays. */
+  const changeWhile = async (file: string, from: FileEntry | null, change: () => Promise<void>): Promise<"done" | "changed" | "held"> => {
+    for (;;) {
+      const found = await look(file, from);
+      if (found !== true) return found || "changed";
+      input.onWrite?.(file);
+      try {
+        await change();
+        return "done";
+      } catch (error) {
+        if (!heldByProgram(error)) throw error;
+        if (blockedByScanner(error) || input.held?.has(file) || waits-- <= 0) return "held";
+        await new Promise((resolve) => setTimeout(resolve, HELD_WAIT_MS));
+      }
+    }
+  };
+  /** Records what was placed at `file`. False when it is gone again. */
+  const record = async (file: string, entry: FileEntry): Promise<boolean> => {
+    const stat = await fs.lstat(absolute(file), { bigint: true }).catch((error: unknown) => {
+      if (vanished(error)) return null;
+      throw error;
+    });
+    if (!stat) return false;
     const changed = stat.mtimeNs > stat.ctimeNs ? stat.mtimeNs : stat.ctimeNs;
     const row: StatRow = {
       path: file, size: Number(stat.size), mtime: String(stat.mtimeNs), ctime: String(stat.ctimeNs), ino: String(stat.ino),
@@ -200,38 +273,112 @@ export async function applyResult(input: ApplyInput): Promise<ApplyResult> {
     stats.set(file, row);
     touched.push({ path: file, stat: row });
     input.onWritten?.(file, row);
+    return true;
   };
-  /** A temporary file for `file`: in the staging directory, or beside the
-   * target when the staging directory is on another file system. */
-  const place = async (file: string, write: (temporary: string) => Promise<void>) => {
-    const target = absolute(file);
-    const beside = path.join(path.dirname(target), `.r5d-sync-${randomBytes(8).toString("hex")}`);
-    let temporary = input.staging ? path.join(input.staging, randomBytes(8).toString("hex")) : beside;
-    try {
-      await write(temporary);
+  /** Writes what `to` names (its content, where the caller `has` it) to the new
+   * file `temporary`. A large blob streams from the store into it, never whole
+   * in memory. */
+  const writeNew = async (to: FileEntry, temporary: string, has?: Buffer) => {
+    const data = has ?? (to.mode === "120000" ? await input.store.blob(to.id) : await input.store.smallBlob(to.id));
+    if (to.mode === "120000" && rules.symbolicLinks) await fs.symlink(data!.toString("utf8"), temporary);
+    // The user's umask applies, as for a file Git checks out.
+    else if (!data) await input.store.blobToFile(to.id, temporary, { mode: modeBits(to.mode) });
+    else await fs.writeFile(temporary, data, { flag: "wx", mode: modeBits(to.mode) });
+  };
+  /** Deletes what is left of a new file, now or once a program lets go of it. */
+  const drop = (temporary: string) => fs.rm(temporary, { force: true }).catch(() => void deleteFile(temporary).catch(() => undefined));
+  /** Windows: the contents met so far, true once the virus scanner let one be. */
+  const shown = new Map<string, boolean>();
+  /** Shows the new file `temporary` to it: whether it refuses the content.
+   * While some program keeps the file to itself, nobody knows. */
+  const refuses = async (to: FileEntry, temporary: string, patienceMs?: number) => {
+    const answer = await askScanner(temporary, patienceMs);
+    if (answer === "free") shown.set(to.id, true);
+    return answer === "refused";
+  };
+  /** The new files made ahead of their turn, by the path they are for (null:
+   * none, so it is made at its turn). */
+  const ahead = new Map<string, Promise<string | null>>();
+  /** Makes the new file for `file` now and shows it to the virus scanner. Each
+   * content for its first path alone, since each refusal is a warning on the
+   * screen; no large one, nor one whose path was held the last time. Whatever
+   * else goes wrong comes again at the file's turn. */
+  const makeAhead = ({ path: file, to }: { path: string; to: FileEntry }, scanner: VirusScanner, staging: string) => {
+    if (shown.has(to.id) || scanner.refuses(to.id)) return;
+    shown.set(to.id, false);
+    if (input.held?.has(file) || (to.mode === "120000" && rules.symbolicLinks)) return;
+    const make = async () => {
+      const temporary = path.join(staging, randomBytes(8).toString("hex"));
       try {
-        // The last look before the rename: an edit made since is never replaced.
-        if (!(await holdsNow())) return false;
-        input.onWrite?.(file);
-        await fs.rename(temporary, target);
+        const data = await input.store.smallBlob(to.id);
+        if (!data) return null;
+        await writeNew(to, temporary, data);
+        if (!(await refuses(to, temporary))) return temporary;
+        scanner.refused(to.id);
+      } catch (error) {
+        if (await isRefusal(error, temporary)) scanner.refused(to.id);
+      }
+      await drop(temporary);
+      return null;
+    };
+    ahead.set(file, make());
+  };
+  /** `writes` in their order, on Windows with the new files of the next ones
+   * made ahead. */
+  const inTurn = async function* () {
+    const order = writes.sort((left, right) => byPath(left.path, right.path)), { scanner, staging } = input;
+    let made = 0;
+    try {
+      for (const [turn, write] of order.entries()) {
+        if (scanner && staging) for (; made < Math.min(order.length, turn + AHEAD); made++) makeAhead(order[made]!, scanner, staging);
+        // The scanner's answer first.
+        await ahead.get(write.path);
+        yield write;
+      }
+    } finally {
+      // Those of paths that were left as they are, and after a failure the rest.
+      for (const temporary of await Promise.all(ahead.values())) if (temporary) await drop(temporary);
+    }
+  };
+  /** Puts what `to` names at `file`, where the disk still holds `from` (the last
+   * look comes right before the rename: an edit made since is never
+   * replaced): a temporary file in the staging directory, or beside the
+   * target when the staging directory is on another file system. "refused":
+   * a virus scanner doesn't let that file be. */
+  const place = async (file: string, from: FileEntry | null, to: FileEntry) => {
+    const target = absolute(file);
+    const random = randomBytes(8).toString("hex");
+    const beside = path.join(path.dirname(target), `.r5d-sync-${random}`);
+    const ready = (await ahead.get(file)) ?? null;
+    ahead.delete(file);
+    let temporary = ready ?? (input.staging ? path.join(input.staging, random) : beside);
+    const rename = async () => {
+      const placed = await changeWhile(file, from, () => replaceFile(temporary, target, 0));
+      if (placed === "done") temporary = "";
+      return placed;
+    };
+    try {
+      if (!ready) await writeNew(to, temporary);
+      // One made ahead was waited for already.
+      if (input.scanner && !shown.get(to.id) && (await refuses(to, temporary, ready ? 0 : undefined))) return "refused";
+      try {
+        return await rename();
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EXDEV" || temporary === beside) throw error;
         await fs.rm(temporary, { force: true });
         temporary = beside;
-        await write(temporary);
-        if (!(await holdsNow())) return false;
-        input.onWrite?.(file);
-        await fs.rename(temporary, target);
+        await writeNew(to, temporary);
+        return await rename();
       }
-      return true;
+    } catch (error) {
+      if (input.scanner && (await isRefusal(error, temporary))) return "refused";
+      // Its folder went away meanwhile, renamed or deleted here.
+      if (vanished(error) && !(await fs.lstat(path.dirname(target)).catch(() => null))) return "changed";
+      throw error;
     } finally {
-      await fs.rm(temporary, { force: true }).catch(() => undefined);
-    }
-    function holdsNow() {
-      return current ? holds(file, current.from) : Promise.resolve(true);
+      if (temporary) await drop(temporary);
     }
   };
-  let current: { from: FileEntry | null } | null = null;
 
   let removed = 0;
   const emptied = new Set<string>();
@@ -240,12 +387,14 @@ export async function applyResult(input: ApplyInput): Promise<ApplyResult> {
       skipped.push({ path: file, reason: "blocked" });
       continue;
     }
-    if (!(await holds(file, from))) {
-      skipped.push({ path: file, reason: "changed" });
+    // One that somebody deletes at the same moment is deleted.
+    const deleted = await changeWhile(file, from, () => deleteFile(absolute(file), 0).catch((error: unknown) => {
+      if (!vanished(error)) throw error;
+    }));
+    if (deleted !== "done") {
+      skipped.push({ path: file, reason: deleted });
       continue;
     }
-    input.onWrite?.(file);
-    await fs.unlink(absolute(file));
     stats.set(file, null);
     touched.push({ path: file, stat: null });
     input.onWritten?.(file, "absent");
@@ -263,12 +412,13 @@ export async function applyResult(input: ApplyInput): Promise<ApplyResult> {
   }
 
   let written = 0;
+  const gone: string[] = [];
   // Folders the disk does not hold come whole; what keeps one from that
   // leaves its files to be written like any other.
   const { record: recordFolders, firstCopy = false } = input;
   const whole = input.staging && recordFolders && folders.size
     ? await placeFolders({
-        store: input.store, workspaceRoot: input.workspaceRoot, staging: input.staging, folders, roots, now, firstCopy,
+        store: input.store, workspaceRoot: input.workspaceRoot, staging: input.staging, folders, roots, now, rules, scanner: input.scanner, firstCopy,
         makeDirectory: (needed) => directory(needed, true),
         record: recordFolders, halted: input.halted, log: input.log,
         onFolder: (folder, placed) => {
@@ -277,8 +427,8 @@ export async function applyResult(input: ApplyInput): Promise<ApplyResult> {
           else input.onWrite?.(folder.path);
         },
       })
-    : { placed: [], left: [...folders.values()].flat() };
-  for (const folder of whole.placed) written += folders.get(folder)!.length;
+    : { placed: [], files: 0, left: [...folders.values()].flat() };
+  written += whole.files;
   for (const { path: file, to } of whole.left) {
     writes.push({ path: file, from: null, to });
     // Recorded with its folder, maybe, which did not get its place.
@@ -293,44 +443,59 @@ export async function applyResult(input: ApplyInput): Promise<ApplyResult> {
       }
     await recordFolders([{ path: "", rows }]);
   }
-  for (const { path: file, from, to } of writes.sort((left, right) => byPath(left.path, right.path))) {
+  for await (const { path: file, from, to } of inTurn()) {
     if (firstCopy && input.halted?.()) throw new Error("The worker is stopping");
-    if (!(await directory(parentOf(file), true))) {
+    const refused = input.scanner?.refuses(to.id) ?? false;
+    // Both before anything is written; the file is looked at again right before it is replaced.
+    const [real, found] = await Promise.all([directory(parentOf(file), !refused), look(file, from)]);
+    if (!real && !refused) {
       skipped.push({ path: file, reason: "blocked" });
       continue;
     }
+    let free = found;
     // A directory this result replaces with a file: gone if the removals emptied it.
-    if (!from) {
+    if (!free && !from && !refused && (await fs.lstat(absolute(file)).then((stat) => stat.isDirectory(), () => false))) {
       input.onWrite?.(file);
       if (await fs.rmdir(absolute(file)).then(() => true, () => false)) {
         touched.push({ path: file, stat: null, directory: "removed" });
         input.onWritten?.(file, "absent");
+        free = await look(file, from);
       }
     }
-    if (!(await holds(file, from))) {
+    if (free === "held") {
+      skipped.push({ path: file, reason: "held" });
+      continue;
+    }
+    if (!free) {
       skipped.push({ path: file, reason: from ? "changed" : (await fs.lstat(absolute(file)).then(() => true, () => false)) ? "blocked" : "changed" });
       continue;
     }
-    current = { from };
-    // A large blob streams from the store into place, never whole in memory.
-    const large = to.mode !== "120000" && (await input.store.size(to.id)) >= STREAM_BYTES;
-    const data = large ? null : await input.store.blob(to.id);
-    const placed = await place(file, async (temporary) => {
-      if (to.mode === "120000") await fs.symlink(data!.toString("utf8"), temporary);
-      // The user's umask applies, as for a file Git checks out.
-      else if (large) await input.store.blobToFile(to.id, temporary, { mode: modeBits(to.mode) });
-      else await fs.writeFile(temporary, data!, { flag: "wx", mode: modeBits(to.mode) });
-    });
-    current = null;
-    if (!placed) {
-      skipped.push({ path: file, reason: "changed" });
+    const placed = refused ? "refused" : await place(file, from, to);
+    if (placed === "refused") {
+      // An earlier version stays.
+      input.scanner!.refused(to.id);
+      if (!from) stats.set(file, null);
+      skipped.push({ path: file, reason: "refused", to, gone: !from });
       continue;
     }
-    await record(file, to);
+    if (placed !== "done") {
+      skipped.push({ path: file, reason: placed });
+      continue;
+    }
     written++;
+    if (await record(file, to)) input.scanner?.accepted(to.id);
+    else {
+      stats.set(file, null);
+      gone.push(file);
+    }
   }
-  for (const root of input.directories) if (!(await excluded(root, true, false))) await directory(root, true);
-  return { stats, skipped, written, removed, touched, folders: whole.placed };
+  // One that holds files came with them. Where it isn't there all the same,
+  // somebody took it away since (`leaving.ts`).
+  for (const root of input.directories) {
+    const holds = await entryAt(input.store, input.result, root);
+    if ((!holds || holds.id === EMPTY_TREE_ID) && !(await excluded(root, true, false))) await directory(root, true);
+  }
+  return { stats, skipped, written, removed, touched, folders: whole.placed, gone };
 }
 
 const modeBits = (mode: FileMode) => (mode === "100755" ? 0o777 : 0o666);

@@ -28,7 +28,7 @@ import { LAUNCHER_VARIABLE_NAMES } from "@ricsam/r5d-api/client-launch";
  * (`OTTI_LIFE_VEST`, `R5D_LIFE_VEST`), which names where the worker writes its
  * heartbeat.
  *
- * On Windows (a native remote) the search path is `Path` and every variable
+ * On Windows the search path is `Path` and every variable
  * name compares without regard to case, so no POSIX PATH is added beside it,
  * and `SystemRoot`, `windir`, `ComSpec`, `PATHEXT`, `TEMP` and `TMP` stay as
  * the host has them: a program started without `SystemRoot` loses Winsock and

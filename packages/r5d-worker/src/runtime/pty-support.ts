@@ -70,7 +70,6 @@ export function terminalsUnavailableReason(): string {
         : !PREBUILT.has(platform)
           ? `node-pty, which opens them, has no binary for ${platform}`
           : `node-pty, which opens them, did not load: ${helperReason()}`;
-  const machine = process.platform === "win32" ? "remote" : "worker";
-  reason = `Terminals are unavailable on this ${machine}: ${why}. Agent commands and file tools still run. Terminals need Node.js and macOS, Linux with glibc 2.28 or newer, or Windows 10 1809 or newer, on x64 or arm64.`;
+  reason = `Terminals are unavailable on this worker: ${why}. Agent commands and file tools still run. Terminals need Node.js and macOS, Linux with glibc 2.28 or newer, or Windows 10 1809 or newer, on x64 or arm64.`;
   return reason;
 }

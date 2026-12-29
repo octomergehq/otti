@@ -80,6 +80,13 @@ export const PublicationRefusalPath = z
   })
   .strict();
 export type PublicationRefusalPath = z.infer<typeof PublicationRefusalPath>;
+/** How the rule ends of a link or a file in the place of a folder of checkouts:
+ * somebody moved the folder, to a larger drive for one, or made something where
+ * a new branch's goes. */
+export const MOVED_FOLDER_REMEDY = "Move it away, and the worker copies the folder from the server; nothing is deleted on the other workers";
+/** Whether the rule of a refused path says that the worker's account has no
+ * right to read it, or to list what is in it. */
+export const isUnreadableRule = (rule: string) => /\b(?:cannot be (?:read|listed)|could not be read)\b[^.]*\((?:permission denied|EACCES|EPERM)\)/.test(rule);
 /** What storage measured for a capacity refusal (`workspace_too_large`), as
  * storage sent it (its `StorageRefusalDetail`): the measure (`tree`,
  * `directory`, `uploads`, ...), its unit, the value and the limit. Whoever

@@ -123,7 +123,7 @@ export function runToolProbe(file: string, args: readonly string[], options: { e
 
 /** The program agents' commands run as `name`: the first executable file of
  * that name on `env`'s PATH (`agentProbeEnvironment`); null when there is
- * none. On Windows (a native remote), the first on the host's Path by PATHEXT
+ * none. On Windows, the first on the host's Path by PATHEXT
  * (`findWindowsProgram`), where agents' commands look too; for git, Git for
  * Windows' own beside Git Bash's, which puts it on the search path of every
  * command it runs. */
