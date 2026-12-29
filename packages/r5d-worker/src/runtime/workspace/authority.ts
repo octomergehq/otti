@@ -2629,6 +2629,13 @@ export class WorkspaceAuthority {
     await this.markResetUnfinished(b, operationId);
     let head: string;
     try {
+      // The worker finishes a reset by itself (no `id`): one that was left to
+      // it had no check yet that a fresh copy exists, and what the checkout
+      // holds stays until there is one.
+      if (id === undefined && this.inWorkspace(b)) {
+        await this.assertListed(b, this.engine());
+        await this.linkedInstallSource(b, await this.history(b, identity));
+      }
       await this.removeCheckout(b);
       if (this.inWorkspace(b)) {
         // The checkout's files come back first, as the current snapshot
@@ -2753,6 +2760,20 @@ export class WorkspaceAuthority {
     if (b.state.blocked?.code !== RESET_UNFINISHED_CODE) return { finished: false, head: b.state.head };
     await this.finishReset(b, identity);
     return { finished: true, head: b.state.head };
+  }
+  /** Leaves a reset that can't be carried out now (the server doesn't answer)
+   * to the worker: the checkout is blocked as by a reset that stopped part
+   * way (`reset_unfinished`), so nothing of it is used or published before
+   * the worker finishes the reset. False where the checkout stays as it is:
+   * it isn't set up, or another block has to be settled first. */
+  async deferReset(identity: WorkspaceIdentity): Promise<boolean> {
+    const b = await this.bench(identity);
+    return this.serial(b, async () => {
+      if (b.state.blocked) return b.state.blocked.code === RESET_UNFINISHED_CODE;
+      if (!b.state.initialized) return false;
+      await this.markResetUnfinished(b);
+      return true;
+    });
   }
   /** Workbench ids of the checkouts whose reset began deleting them and has
    * not installed their fresh copy yet. */

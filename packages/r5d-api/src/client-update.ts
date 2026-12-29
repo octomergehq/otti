@@ -1332,8 +1332,9 @@ export function onStopSignals(stop: (signal: NodeJS.Signals) => void): () => voi
 }
 
 /** A client's arguments for a start that is not the person's own (an update's
- * restart, or a life vest's after a crash): what the person asked of their own
- * start isn't asked again. `--initial-sync reset` merges instead, and
+ * restart, or a life vest's once a worker of it had started): what the person
+ * asked of their own start isn't asked again. `--initial-sync reset` merges
+ * instead, and
  * `--keep-awake` and `--no-keep-awake` go: they set the computer's setting
  * once, which someone may have changed since. */
 export function restartArguments(args: readonly string[]): string[] {

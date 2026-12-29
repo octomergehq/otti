@@ -454,9 +454,13 @@ export async function runLifeVest(options: LifeVestOptions): Promise<"restart" |
     if (consoleClosedAt !== null) leaving = result;
     return result;
   };
-  const start = (first: boolean): Run => {
-    // What the person asked of their own start applies to the first one only.
-    const args = ["start", ...(first ? options.args : restartArguments(options.args))];
+  /** Whether a worker of this life vest finished its start: what the person
+   * asked of their start is done then. One that failed before, such as while
+   * the server couldn't be reached, may not have done it, a reset of the
+   * checkouts for one, and starting it again must not merge them instead. */
+  let begun = false;
+  const start = (): Run => {
+    const args = ["start", ...(begun ? restartArguments(options.args) : options.args)];
     const child = spawn(process.execPath, [options.entrypoint, ...args], { stdio: "inherit", env: { ...process.env, ...launchVariableValues(LIFE_VEST_VARIABLE, directory) } });
     const started: Run = { child, pid: child.pid ?? 0, startedAt: performance.now(), exit: Promise.resolve({ code: 1, signal: null }), exited: false, hung: null, termAt: null, killed: false };
     started.exit = new Promise<Ended>((resolve) => {
@@ -479,7 +483,7 @@ export async function runLifeVest(options: LifeVestOptions): Promise<"restart" |
       if (stopping) return await stopped(0);
       // A stop written for the worker before (a hung one's) is not this one's.
       clearStop();
-      const current = (run = start(first));
+      const current = (run = start());
       if (first)
         log(
           `life vest on for the ${role} (PID ${current.pid}): it ` +
@@ -494,6 +498,8 @@ export async function runLifeVest(options: LifeVestOptions): Promise<"restart" |
       const exit = await current.exit;
       run = null;
       watch = null;
+      const heartbeat = readHeartbeat(directory);
+      if (heartbeat?.pid === current.pid && heartbeat.phase !== "starting") begun = true;
       // A worker that another process had replaced stopped in order too, and
       // left what it ran to its keeper on purpose.
       const keepsRuns = exit.code === RUNS_KEPT_EXIT_CODE, ended = keepsRuns ? { ...exit, code: 0 } : exit;
@@ -525,8 +531,7 @@ export async function runLifeVest(options: LifeVestOptions): Promise<"restart" |
       // a console that closes tells the worker first and this life vest only
       // after it: a worker that stopped in order is not started again.
       if (process.platform === "win32" && ended.code === 0) {
-        const last = readHeartbeat(directory);
-        if (last?.pid === current.pid && last.phase === "stopping") {
+        if (heartbeat?.pid === current.pid && heartbeat.phase === "stopping") {
           log(`the ${role} (PID ${current.pid}) stopped in order (its console closed, or Ctrl+C); the life vest stops too`);
           return keepsRuns ? 0 : await stopped(0);
         }

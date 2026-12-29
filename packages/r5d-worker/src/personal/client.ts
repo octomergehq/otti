@@ -99,11 +99,10 @@ export class PersonalWorkerStopped extends Error {
   }
 }
 
-/** What the first synchronization after `r5d-worker start` does to checkouts
- * that diverged from the server while the worker was away: `merge` integrates
- * them and opens a conflict remediation when needed (the default); `reset`
- * takes the server state and keeps the discarded local changes aside under
- * the checkout's retained directory. */
+/** What `r5d-worker start` does with checkouts that diverged from the server
+ * while the worker was away: `merge` integrates them and opens a conflict
+ * remediation when needed (the default); `reset` deletes them, before
+ * anything of them is sent, and copies them afresh from the server. */
 export type PersonalWorkerInitialSync = "merge" | "reset";
 export type PersonalWorkerOptions = {
   label: string;
@@ -1139,6 +1138,7 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
       cliEntrypoint: cli.entrypoint,
       grant,
       archiveWorkspaceLock: options.archiveWorkspaceLock,
+      resetCheckouts: options.initialSync === "reset",
       storage: (scope) => async (storageRequest) => {
         try {
           // The workspace's snapshots belong to the account, project history
@@ -1200,9 +1200,9 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
       // Once the workspace is open: a reset an interruption left unfinished
       // is finished, and with `--initial-sync reset` every initialized
       // project checkout is deleted and copied afresh from the server, its
-      // local divergence and ignored files gone rather than integrated. The
-      // engine's first cycle runs meanwhile, so edits a checkout got while
-      // the worker was stopped may be published before its reset freezes it.
+      // local divergence and ignored files gone rather than integrated.
+      // Nothing of a checkout is sent before its reset: neither the engine,
+      // whose first cycle runs meanwhile, nor a history step takes it.
       // A stop ends it before the next checkout; the one in progress finishes.
       const all = options.initialSync === "reset";
       const results = await runtime.resetProjectCheckouts({ all, idPrefix: `initial-sync-${resetBatchId(identity.instanceId)}`, signal: halt.signal });
@@ -1211,8 +1211,17 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
       if (all)
         process.stderr.write(`${WORKER_LOG} initial sync reset: ${reset.length} checkout(s) deleted and copied afresh from the server${reset.length ? ` (${names(reset)}); what the server had came back, whatever its name, and their changes not published yet and what the project's ignore rules exclude were deleted, with no copy kept` : ""}\n`);
       if (finished.length) process.stderr.write(`${WORKER_LOG} finished ${finished.length} interrupted reset(s): ${names(finished)} deleted and copied afresh from the server\n`);
-      for (const entry of results.filter((entry) => entry.error))
-        process.stderr.write(`${WORKER_LOG} ${all ? "initial sync reset" : "finishing an interrupted reset"} skipped ${entry.name}: ${entry.error}${entry.error === RESET_UNFINISHED_CODE ? workerNamed("; the worker tries again by itself (when the checkout is next used, at its history runs, and when it starts), and `r5dctl workspace status` names what stopped it") : ""}\n`);
+      for (const entry of results.filter((entry) => entry.error)) {
+        const again = "the worker tries again by itself (when the checkout is next used, at its history runs, and when it starts)";
+        const then = entry.error === RESET_UNFINISHED_CODE
+          ? workerNamed(`; ${again}, and \`r5dctl workspace status\` names what stopped it`)
+          : entry.deferred
+            ? `; ${again}, and nothing of the checkout is used or sent before`
+            : all
+              ? "; its changes stay, and are synchronized as after any other start"
+              : "";
+        process.stderr.write(`${WORKER_LOG} ${all ? "initial sync reset" : "finishing an interrupted reset"} skipped ${entry.name}: ${entry.error}${then}\n`);
+      }
       checkStop();
     }
     try {

@@ -1062,8 +1062,10 @@ refuses before anything changed, retryable: `workspace_sync_starting`.
 
 ## Resets
 
-A destructive reset (`r5dctl workspace reset`, `r5d-worker start
---initial-sync reset`) freezes the checkout directory (once no cycle runs),
+A start with `--initial-sync reset` freezes every checkout before the first
+cycle, so that nothing of a checkout is sent before its reset. A destructive
+reset (`r5dctl workspace reset`, and each of that start's) freezes the
+checkout directory (once no cycle runs),
 deletes it whole, writes it again from the current snapshot
 (`restoreDirectory`, which the freeze does not keep out: the reset writes
 the files itself, before the checkout is installed again), installs the

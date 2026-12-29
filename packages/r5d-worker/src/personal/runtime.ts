@@ -107,6 +107,10 @@ const INSTALLS_PER_CYCLE = 20;
 /** A failed installation is tried again after this long, doubling, at most
  * an hour apart. */
 const INSTALL_RETRY_MS = 2 * 60_000;
+/** Why a start's reset leaves a checkout as it is (`resetProjectCheckouts`):
+ * its branch was deleted, or the server has no copy of it to install. Any
+ * other failure may pass. */
+const RESET_REFUSALS: ReadonlySet<string> = new Set(["archived", "invalid_input", "conflict", "not_found", "empty_repository", CHECKOUT_NOT_IN_SNAPSHOT_CODE]);
 /** How long one storage greeting serves every history request. */
 const HISTORY_GREETING_MS = 10_000;
 /** A checkout history step that failed is tried again after this long,
@@ -169,6 +173,9 @@ export async function openPersonalWorkerRuntime(options: {
    * workspace lock that cannot tell whether the process that took it still
    * runs is archived. */
   archiveWorkspaceLock?: boolean;
+  /** `--initial-sync reset`: this start resets every checkout
+   * (`resetProjectCheckouts`), and nothing of them is sent before. */
+  resetCheckouts?: boolean;
 }) {
   const grant = PersonalWorkerGrant.parse(options.grant),
     root = path.resolve(options.root),
@@ -475,6 +482,13 @@ export async function openPersonalWorkerRuntime(options: {
      * restart. Mirrors must not move under the remediation; its own
      * confirmation is what ends the stop. */
     const pausedFor = () => workspaceSync?.stopped()?.incidentId ?? null;
+    /** The checkouts a start with `--initial-sync reset` still has to reset,
+     * by workbench, from before the engine's first cycle on: what they got
+     * while the worker was stopped is to be deleted, so neither their files
+     * (the engine leaves their directories out until the function kept here
+     * is called) nor their commits (no history step runs for them) leave this
+     * worker before. Null once each was reset, and at any other start. */
+    let awaitingReset: Map<string, () => void> | null = options.resetCheckouts ? new Map() : null;
     // The refusal each checkout (and the account workspace, "workspace") met in
     // an unbroken run of cycles and history steps, for `publicationState()`.
     // A success ends the run; a run that skipped a checkout leaves
@@ -812,6 +826,8 @@ export async function openPersonalWorkerRuntime(options: {
         if (!manifest || manifest.rootProfile !== "project") continue;
         const root = workspaceRelative(manifest.cwd);
         if (!wanted(root)) continue;
+        // To be deleted by this start's reset, its commits too.
+        if (awaitingReset?.has(workbenchId)) continue;
         if (keptHere(workbenchId, root)) {
           results.push({ workbenchId, root, error: CHECKOUT_KEPT_CODE, detail: CHECKOUT_KEPT_DETAIL });
           // Its history never runs while kept, and its bench goes with the kept directory.
@@ -1081,6 +1097,8 @@ export async function openPersonalWorkerRuntime(options: {
           await engine.close();
           return;
         }
+        // Before the first cycle, which would send what they hold.
+        if (awaitingReset) for (const checkout of await authority.syncCheckouts(grant.userId)) awaitingReset.set(checkout.workbenchId, await engine.freeze(checkout.root));
         workspaceSync = engine;
         // An earlier failed opening, shown in the publication state, is over.
         if (activationFailure) recordPublicationCycle([{ workbenchId: "workspace" }]);
@@ -1482,12 +1500,24 @@ export async function openPersonalWorkerRuntime(options: {
      * checkout: deleted like `rm -rf`, ignored files and changes the server
      * does not have included, and copied afresh from the server, with no
      * copy kept. The account root is never reset this way because it contains
-     * the checkouts. A stop (`signal`) ends it before the next checkout. */
+     * the checkouts. A stop (`signal`) ends it before the next checkout.
+     *
+     * Nothing of a checkout is sent before its reset (`awaitingReset`), nor
+     * of those a stop left. One whose reset can't be carried out now, such as
+     * while the server doesn't answer, is left to the worker, which finishes
+     * it by itself and uses and sends nothing of it before (`deferred`). One
+     * that can't be reset at all (its branch has no copy on the server, or
+     * another block has to be settled first) stays as it is and synchronizes
+     * again. */
     async function resetProjectCheckouts(input: { all: boolean; idPrefix: string; signal?: AbortSignal }) {
       // The checkouts whose history this worker publishes: a checkout the
       // server no longer scopes to this worker (a retired import, a session
       // moved elsewhere) is reported, not merged, and never fails the start.
-      const results: Array<{ workbenchId: string; name: string; head: string | null; finished?: true; error?: string }> = [];
+      const results: Array<{ workbenchId: string; name: string; head: string | null; finished?: true; error?: string; deferred?: true }> = [];
+      const release = (workbenchId: string) => {
+        awaitingReset?.get(workbenchId)?.();
+        awaitingReset?.delete(workbenchId);
+      };
       const unfinished = new Set(authority.unfinishedResets());
       for (const [workbenchId, sessionId] of publicationSessions) {
         if (input.signal?.aborted) break;
@@ -1504,8 +1534,18 @@ export async function openPersonalWorkerRuntime(options: {
           const result = await authority.reset(identity, { id: `${input.idPrefix}-${workbenchId}`, retain: false });
           results.push({ workbenchId, name: describe(workbenchId), head: result.head ?? null });
         } catch (error) {
-          results.push({ workbenchId, name: describe(workbenchId), head: null, error: error instanceof WorkspaceError ? error.code : error instanceof Error && "code" in error && typeof error.code === "string" ? error.code : "reset_failed" });
+          const code = error instanceof WorkspaceError ? error.code : error instanceof Error && "code" in error && typeof error.code === "string" ? error.code : "reset_failed";
+          const deferred = input.all && code !== RESET_UNFINISHED_CODE && !RESET_REFUSALS.has(code) && (await authority.deferReset(identity).catch(() => false));
+          results.push({ workbenchId, name: describe(workbenchId), head: null, error: code, ...(deferred ? { deferred } : {}) });
+        } finally {
+          release(workbenchId);
         }
+      }
+      if (input.all && !input.signal?.aborted) {
+        for (const workbenchId of [...(awaitingReset?.keys() ?? [])]) release(workbenchId);
+        awaitingReset = null;
+        // The history steps that passed over a checkout until its reset.
+        if (workspaceSync) requestHistory({ history: "all", installs: false });
       }
       return results;
     }
