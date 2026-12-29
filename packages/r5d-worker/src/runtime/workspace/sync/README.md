@@ -72,6 +72,7 @@ Project history is separate: each checkout mirrors its branch through the
 | `ignore-changes.ts` | The files a `.gitignore` change newly excludes under the synchronized rules (below) |
 | `scope.ts` | `Inclusion`: whether a path is synchronized (platform entries, a checkout's `.git`, gitfiles, submodules, ignore rules, tracked paths), with per-directory and per-index caches |
 | `walk.ts` | Walks a subtree, yielding included entries with their stat data in Git's order, and path problems |
+| `looks.ts` | What a failed look at the disk says: nothing is there, or nothing at all |
 | `inotify.ts` | Linux's inotify through `bun:ffi`: one descriptor, its watches, and the reader thread that drains it |
 | `watcher.ts` | Change events: per-directory inotify watches on Linux (up to its watch limit, past which subtrees stay unwatched and are scanned), one recursive FSEvents watch on macOS, overflow and fallback |
 | `dirty.ts` | Dirty paths and settling |
@@ -897,7 +898,15 @@ that this worker's disk no longer holds where the base holds it.
 4. Build ours from the settled dirty paths and scans; a path or file rule
    stops the worker before anything is applied (saving ours, and the base
    with what step 3 did to it, with the stop). A tracked file over the file
-   limit is no opinion instead (below).
+   limit is no opinion instead (below). What can't be looked at never counts
+   as gone, which would delete it on every worker: ours keeps what it has
+   there. Such a path stops the worker (`unsafe_file`), unless the process
+   only lacked something for a moment (too many open files, `looks.ts`): then
+   the cycle ends and is tried again. The same holds for ignore rules that
+   can't be read, a `.gitignore`'s or `info/exclude`'s, and until they can,
+   what isn't tracked beneath them is no opinion: ours must not take in files
+   they ignore, which would be published once the stop is resolved. Nobody
+   looks at a path that this worker leaves out whatever is there.
 5. Merge base, ours and theirs per path (`merge.ts`). On a worker's first
    copy (its cycles until one applied a snapshot), an existing file the base
    lacks that differs from the snapshot's is kept as a `first_copy`

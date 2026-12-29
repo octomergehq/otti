@@ -26,6 +26,7 @@ import { SyncState, SYNC_STATE_DATABASE, EMPTY_BASE, STILL_TO_WRITE, type BaseRo
 import { refusalReason, type LargeStoredObject, type StoredObject, type WorkspaceSnapshot, type WorkspaceStore } from "./store-client";
 import { collectObjects, diffTrees, editTree, entryAt, isDirectoryMode, listFiles, newObjects, parentOf, sameEntry, within, type PathEntry } from "./tree";
 import type { Inclusion } from "./scope";
+import { vanished } from "./looks";
 import { walkIncluded, type WalkItem } from "./walk";
 import { WorkspaceWatcher, type WatchEvent, type WatchLimit } from "./watcher";
 import { DirtyPaths, type DirtyTake } from "./dirty";
@@ -1380,7 +1381,11 @@ export class WorkspaceSync {
     const marked: string[] = [];
     for (const conflict of this.state.conflicts()) {
       if (conflict.kind !== "text") continue;
-      const bytes = await fs.readFile(path.join(this.options.workspaceRoot, conflict.path)).catch(() => null);
+      // Deleted is resolved, too. One that can't be read is not.
+      const bytes = await fs.readFile(path.join(this.options.workspaceRoot, conflict.path)).catch((error: unknown) => {
+        if (vanished(error) || (error as NodeJS.ErrnoException).code === "EISDIR") return null;
+        throw error;
+      });
       if (bytes && hasConflictMarkers(bytes)) marked.push(conflict.path);
     }
     if (!marked.length) return;
@@ -1663,6 +1668,12 @@ export class WorkspaceSync {
     this.forgetLfsPointers([...ours.stats.keys(), ...ours.oversized]);
     this.forgetHeld(ours.stats);
     for (const file of ours.unsettled) this.dirty.mark(file, "scan", performance.now());
+    // Ignore rules that could not be read before: what is beneath them was
+    // left out and not watched.
+    for (const directory of this.options.inclusion.takeReadAgain()) {
+      this.dirty.markScan(directory, performance.now());
+      void this.watcher?.recheck(directory).catch(() => undefined);
+    }
     const changed = ours.root !== structure.ours;
     if (ours.problems.length) {
       for (const problem of ours.problems) this.dirty.mark(problem.path, "scan", performance.now());
@@ -2433,7 +2444,7 @@ export class WorkspaceSync {
     // checkout, is still being written: a checkout of it this worker holds
     // waits (masked), never removed for it (as the seeding treats it).
     const adopting = new Set(Object.entries(S.checkouts).filter(([directory]) => isAdoptingDirectory(directory)).map(([, entry]) => entry.branchId));
-    const exists = (directory: string) => fs.lstat(path.join(this.options.workspaceRoot, directory)).then(() => true, () => false);
+    const exists = (directory: string) => fs.lstat(path.join(this.options.workspaceRoot, directory)).then(() => true, (error) => !vanished(error));
     const remove = async (directory: string) => {
       baseRoot = await editTree(this.objects, baseRoot, [[directory, null]]);
       oursRoot = await editTree(this.objects, oursRoot, [[directory, null]]);
@@ -3975,7 +3986,7 @@ export class WorkspaceSync {
         excluded: (file) => this.isMasked(file) || shadowedBy(this.caseShadowed, file), keepEmpty: keep,
       });
       this.written += ours.stats.size;
-      const problems = ours.problems.filter((problem) => within(problem.path, directory));
+      const problems = ours.problems.filter((problem) => within(problem.path, directory) || within(directory, problem.path));
       if (problems.length) throw carryRefusal("unsafe_content", stopEvidence(ruleRefusals(problems)));
       const subtree = await entryAt(this.objects, ours.root, directory);
       const tree = subtree && isDirectoryMode(subtree.mode) ? subtree.id : EMPTY_TREE_ID;
@@ -4623,7 +4634,10 @@ export class WorkspaceSync {
           pointers.add(file);
         }
     }
-    const stat = (file: string) => fs.lstat(path.join(cwd, file), { bigint: true }).catch(() => null);
+    const stat = (file: string) => fs.lstat(path.join(cwd, file), { bigint: true }).catch((error: unknown) => {
+      if (vanished(error)) return null;
+      throw error;
+    });
     // The authority's history steps since the last run: each path they
     // added, changed or deleted, with its index blob before the first one.
     const stepped = { ...(this.historyChanges()[root] ?? {}) };

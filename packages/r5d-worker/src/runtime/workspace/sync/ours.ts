@@ -6,6 +6,7 @@ import { DirectoryEntriesError, STREAM_BYTES, type LocalObjectStore } from "./ob
 import { directoryEntriesProblem, fileRuleProblem, type RuleProblem } from "./checks";
 import { POINTER_BYTES } from "./oversized";
 import { foldName } from "./case-collisions";
+import { passing, vanished } from "./looks";
 import type { StatRow } from "./state";
 import { editTree, entryAt, isDirectoryMode, listFiles, parentOf, sameEntry, within, type FileEntry } from "./tree";
 
@@ -13,8 +14,9 @@ import { editTree, entryAt, isDirectoryMode, listFiles, parentOf, sameEntry, wit
  * checkout's index tracks it (when known). */
 export type DiskEntry = { path: string; kind: "file" | "link" | "dir"; mode: TreeMode; size: number; mtimeNs: bigint; ctimeNs: bigint; ino: bigint; target?: Uint8Array; tracked?: boolean };
 /** A name the walk could not take (not UTF-8, or breaking the path rules),
- * or an entry the worker's account cannot read (`unsafe_file`). */
-export type DiskProblem = { problem: true; code: "unsafe_path" | "unsafe_file"; path: string; hex?: string; rule: string };
+ * or an entry the worker's account cannot read (`unsafe_file`; `directory`:
+ * what the walk could not decide for it). */
+export type DiskProblem = { problem: true; code: "unsafe_path" | "unsafe_file"; path: string; hex?: string; rule: string; directory?: string };
 /** The engine's view of the disk: the synchronization scope and the walk. */
 export interface DiskSource {
   decide(path: string, isDirectory: boolean): Promise<"included" | "excluded" | "tracked-only">;
@@ -95,12 +97,18 @@ function outermost(directories: Iterable<string>): string[] {
   return [...kept];
 }
 
+/** The rule that a path breaks which can't be read, or looked at. */
+const unreadableRule = (code: string) => `cannot be read by the worker's account (${code === "EACCES" || code === "EPERM" ? "permission denied" : code})`;
+/** Ends the look at a path that is reported already (`look`). */
+class Unseen extends Error {}
+
 /**
  * Builds ours: the previous disk tree with the settled dirty paths read from
  * disk again. A file whose stat data equals its verified cache entry keeps
  * its blob; any other file or link is hashed into the local store. A
  * directory scanned whole loses every entry the walk no longer yields
- * (deleted, or now excluded). Nothing on disk is changed.
+ * (deleted, or now excluded). What can't be looked at is not gone: ours keeps
+ * what it has there. Nothing on disk is changed.
  */
 export async function buildOurs(input: OursInput): Promise<OursResult> {
   const { store, source, previous } = input;
@@ -119,6 +127,33 @@ export async function buildOurs(input: OursInput): Promise<OursResult> {
     const root = source.checkoutOf(file);
     return root ? { checkout: root } : {};
   };
+  /** Paths the worker can't look at, or into. */
+  const unseen = new Set<string>();
+  const isUnseen = (file: string) => {
+    if (!unseen.size) return false;
+    let at = file;
+    while (at && !unseen.has(at)) at = parentOf(at);
+    return unseen.has(at);
+  };
+  /** What a look at `file` found: null when nothing is there. One that can't
+   * be looked at is a problem, as for the walk. Where only the process lacked
+   * something for a moment (`passing`), the cycle ends, and the next one looks
+   * again. */
+  const look = async <T>(file: string, found: Promise<T>): Promise<T | null> => {
+    try {
+      return await found;
+    } catch (error) {
+      if (vanished(error)) return null;
+      if (passing(error)) throw error;
+      unseen.add(file);
+      problems.push({ code: "unsafe_file", path: file, rule: unreadableRule((error as NodeJS.ErrnoException).code ?? "unknown"), ...checkout(file) });
+      throw new Unseen();
+    }
+  };
+  const unlessUnseen = <T>(looking: Promise<T>): Promise<T | null> => looking.catch((error: unknown) => {
+    if (error instanceof Unseen) return null;
+    throw error;
+  });
 
   /** Whether `directory` and each of its ancestors is a real directory. */
   const realDirectory = async (directory: string) => {
@@ -127,7 +162,7 @@ export async function buildOurs(input: OursInput): Promise<OursResult> {
       current = current ? `${current}/${part}` : part;
       let known = real.get(current);
       if (known === undefined) {
-        known = await fs.lstat(path.join(input.workspaceRoot, current)).then((stat) => stat.isDirectory(), () => false);
+        known = !!(await look(current, fs.lstat(path.join(input.workspaceRoot, current))))?.isDirectory();
         real.set(current, known);
       }
       if (!known) return false;
@@ -141,7 +176,7 @@ export async function buildOurs(input: OursInput): Promise<OursResult> {
   const listings = new Map<string, Promise<Set<string> | null>>();
   const listing = (directory: string) => {
     let names = listings.get(directory);
-    if (!names) listings.set(directory, (names = fs.readdir(path.join(input.workspaceRoot, directory)).then((found) => new Set(found), () => null)));
+    if (!names) listings.set(directory, (names = look(directory, fs.readdir(path.join(input.workspaceRoot, directory))).then((found) => found && new Set(found))));
     return names;
   };
   const spelled = async (file: string) => {
@@ -220,6 +255,9 @@ export async function buildOurs(input: OursInput): Promise<OursResult> {
    * what it held there, and a path that comes into scope later is merged
    * then. */
   const outOfScope = async (file: string, isDirectory: boolean) => (await source.decide(file, isDirectory)) === "excluded";
+  /** Whether that is so whatever is there. Then nobody looks: it may be a
+   * folder the account may not enter, or a mount that does not answer. */
+  const leftOut = async (file: string) => (await outOfScope(file, false)) && (await outOfScope(file, true));
   /** Removes `file` from ours, and every file beneath it if it was a
    * directory, where this worker synchronizes it. */
   const remove = async (file: string) => {
@@ -255,7 +293,7 @@ export async function buildOurs(input: OursInput): Promise<OursResult> {
       const read = await readEntry(input.workspaceRoot, entry, store);
       if (read === "changed") return void unsettled.add(entry.path);
       if (read === "gone") return remove(entry.path);
-      if (read === "unreadable") return void problems.push({ code: "unsafe_file", path: entry.path, rule: "cannot be read by the worker's account (permission denied)", ...checkout(entry.path) });
+      if ("unreadable" in read) return void problems.push({ code: "unsafe_file", path: entry.path, rule: unreadableRule(read.unreadable), ...checkout(entry.path) });
       const problem = fileRuleProblem({ path: entry.path, kind: entry.kind, size: read.size, target: entry.kind === "link" ? read.data : undefined }, source.checkoutOf(entry.path));
       if (problem) return void problems.push(problem);
       id = read.id ?? (await store.putBlob(read.data!));
@@ -300,9 +338,10 @@ export async function buildOurs(input: OursInput): Promise<OursResult> {
       return null;
     }
     if (siblings) await respell(file);
+    if (await leftOut(file)) return null;
     const asSpelled = await spelled(file);
     const stat = (await realDirectory(file.includes("/") ? file.slice(0, file.lastIndexOf("/")) : "")) && asSpelled
-      ? await fs.lstat(path.join(input.workspaceRoot, file), { bigint: true }).catch(() => null)
+      ? await look(file, fs.lstat(path.join(input.workspaceRoot, file), { bigint: true }))
       : null;
     const kind = !stat ? null : stat.isDirectory() ? "dir" : stat.isFile() ? "file" : stat.isSymbolicLink() ? "link" : null;
     // Gone, or no longer a type that synchronizes: a deletion where this
@@ -328,6 +367,7 @@ export async function buildOurs(input: OursInput): Promise<OursResult> {
    * gone (never what this worker only does not synchronize). */
   const scan = async (directory: string, followed = false, siblings = true): Promise<void> => {
     if (siblings && directory) await respell(directory);
+    if (directory && (await leftOut(directory))) return;
     // A directory the disk spells otherwise (case-insensitive): what ours
     // holds under this spelling is gone, the disk's spelling is scanned.
     if (directory && !(await spelled(directory))) {
@@ -341,7 +381,7 @@ export async function buildOurs(input: OursInput): Promise<OursResult> {
         if (await outOfScope(directory, true)) return;
       } else {
         // A file or link where the directory was is a single entry.
-        const stat = await fs.lstat(path.join(input.workspaceRoot, directory)).catch(() => null);
+        const stat = await look(directory, fs.lstat(path.join(input.workspaceRoot, directory)));
         if (stat && !stat.isDirectory() && (await realDirectory(directory.includes("/") ? directory.slice(0, directory.lastIndexOf("/")) : ""))) {
           await remove(directory);
           const entry = await single(directory);
@@ -360,6 +400,7 @@ export async function buildOurs(input: OursInput): Promise<OursResult> {
     for await (const item of source.walk(directory)) {
       if ("problem" in item) {
         problems.push({ code: item.code, path: item.path, ...(item.hex ? { hex: item.hex } : {}), rule: item.rule, ...checkout(item.path) });
+        if (item.code === "unsafe_file") unseen.add(item.directory ?? item.path);
         continue;
       }
       if (item.kind === "dir" || input.excluded(item.path)) continue;
@@ -376,25 +417,25 @@ export async function buildOurs(input: OursInput): Promise<OursResult> {
       stats.set(directory, null);
       return;
     }
-    // What the walk did not yield is gone, unless this worker does not
-    // synchronize it (then ours keeps it: no opinion), or it is a tracked
-    // file over the file limit (no opinion either).
+    // What the walk did not yield is gone, unless it could not look there, or
+    // this worker does not synchronize it (then ours keeps it: no opinion), or
+    // it is a tracked file over the file limit (no opinion either).
     for await (const file of listFiles(store, subtree.id, directory))
-      if (!seen.has(file.path) && !oversized.has(file.path) && !input.excluded(file.path) && !unsettled.has(file.path) && !(await outOfScope(file.path, false))) {
+      if (!seen.has(file.path) && !isUnseen(file.path) && !oversized.has(file.path) && !input.excluded(file.path) && !unsettled.has(file.path) && !(await outOfScope(file.path, false))) {
         changes.set(file.path, null);
         stats.set(file.path, null);
       }
   };
 
   const scans = outermost(input.scans);
-  for (const directory of scans) await scan(directory);
+  for (const directory of scans) await unlessUnseen(scan(directory));
   // In path order, so a directory comes before the paths beneath it, which
   // its scan already took.
   scanned.push(...scans);
   let batch: DiskEntry[] = [];
   for (const file of [...new Set(input.paths)].filter(Boolean).sort(byPath)) {
     if (scanned.some((directory) => within(file, directory))) continue;
-    const entry = await single(file);
+    const entry = await unlessUnseen(single(file));
     if (!entry) {
       if (await fs.lstat(path.join(input.workspaceRoot, file)).then((stat) => stat.isDirectory(), () => false)) scanned.push(file);
       continue;
@@ -452,7 +493,7 @@ export async function buildOurs(input: OursInput): Promise<OursResult> {
  * the stat data before and after the read must equal the walk's. A file of
  * `STREAM_BYTES` or more is stored as it is read (its id answered, its
  * content never whole in memory). */
-async function readEntry(root: string, entry: DiskEntry, store: LocalObjectStore): Promise<{ data?: Buffer; id?: string; size: number } | "changed" | "gone" | "unreadable"> {
+async function readEntry(root: string, entry: DiskEntry, store: LocalObjectStore): Promise<{ data?: Buffer; id?: string; size: number } | "changed" | "gone" | { unreadable: string }> {
   const absolute = path.join(root, entry.path);
   try {
     if (entry.kind === "link") {
@@ -484,8 +525,8 @@ async function readEntry(root: string, entry: DiskEntry, store: LocalObjectStore
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ENOTDIR") return "gone";
-    if (code === "EACCES" || code === "EPERM") return "unreadable";
     if (code === "ELOOP" || code === "EISDIR" || code === "ENXIO") return "changed";
-    throw error;
+    if (!code || passing(error)) throw error;
+    return { unreadable: code };
   }
 }

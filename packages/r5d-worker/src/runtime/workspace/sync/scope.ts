@@ -27,7 +27,9 @@
  * `tracked-only`, and only the tracked paths beneath it, and the directories
  * leading to them, are synchronized. A directory that holds a checkout root
  * (or is one) is tracked-only rather than excluded when rules ignore it, so
- * that checkouts are never cut off.
+ * that checkouts are never cut off. Where rules exist and can't be read, what
+ * they may ignore is not known: beneath them everything that is not tracked is
+ * left out too (`unread`), and the walk reports a problem.
  *
  * Caches:
  * - parsed `.gitignore` files per directory, validated against the file's
@@ -59,6 +61,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { gitTransportResult } from "../files";
 import { APPLY_TEMPORARY, evidenceName, isCheckoutGitEntry, isKeptAsideEntry, isPlatformRootEntry, WORKSPACE_LIMITS, workspacePathViolation } from "./format";
 import { IgnoreFile, type IgnorePattern, type IgnoreRule } from "./ignore";
+import { passing } from "./looks";
 import { joinPath, parentOf, within } from "./tree";
 
 /** A checkout as the engine knows it. Without `gitDir` (its files arrived,
@@ -92,7 +95,15 @@ export type Exclusion =
   /** A checkout's submodule: a gitlink in its index. */
   | { kind: "submodule"; path: string; checkout: string }
   /** Ignore rules: `rule` is the deciding pattern. */
-  | { kind: "ignored"; path: string; rule: IgnoreRule };
+  | { kind: "ignored"; path: string; rule: IgnoreRule }
+  /** Not known: ignore rules that apply to it could not be read. */
+  | ({ kind: "unread" } & UnreadRules);
+
+/** Ignore rules that could not be read, and why: those of the directory
+ * `path`. What they say of a path that is not tracked is not known, so it is
+ * no opinion: taken for not ignored, it would be synchronized. `passes`: the
+ * reason does (`passing`). */
+export type UnreadRules = { path: string; source: ".gitignore" | "info/exclude"; problem: string; passes?: boolean };
 
 export type Explanation = {
   decision: Decision;
@@ -152,8 +163,8 @@ export type DirectoryState = {
   /** The checkout holding the children: this directory when it is a checkout root. */
   readonly checkout: CheckoutState | null;
   readonly isCheckoutRoot: boolean;
-  /** This directory's `.gitignore` exists but could not be read (Git warns and goes on without it). */
-  readonly ignoreProblem?: string;
+  /** This directory's ignore rules could not be read, or those of one above it. */
+  readonly unread?: UnreadRules;
 };
 
 /** What a walk's listing says about a directory's `.gitignore`: its name
@@ -162,7 +173,10 @@ export type IgnoreHint = { name: string; stat: BigIntStats | null } | null;
 
 /** How many directories' states `Inclusion` keeps. */
 const STATES_KEPT = 1024;
-type IgnoreSlot = { key: string | null; file: IgnoreFile | null; problem?: string };
+type IgnoreSlot = { key: string | null; file: IgnoreFile | null; problem?: string; passes?: boolean };
+const unreadSlot = (error: NodeJS.ErrnoException): IgnoreSlot => ({ key: null, file: null, problem: `could not be read (${error.code ?? error.message})`, passes: passing(error) });
+/** The rules of the directory `path` that `slot` could not read. */
+const unreadOf = (path: string, source: UnreadRules["source"], slot: IgnoreSlot): UnreadRules | undefined => (slot.problem ? { path, source, problem: slot.problem, passes: slot.passes } : undefined);
 const NO_IGNORE: IgnoreSlot = Object.freeze({ key: null, file: null });
 const statKey = (st: BigIntStats) => `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
 const encoder = new TextEncoder();
@@ -238,6 +252,9 @@ export class Inclusion {
    * empties it when it changes (`forgetStates`). */
   private readonly states = new Map<string, DirectoryState | Exclusion>();
   private statesForgotten = 0;
+  /** Ignore files that could not be read the last time, by their directory. */
+  private readonly unread = { ".gitignore": new Set<string>(), "info/exclude": new Set<string>() };
+  private readonly readAgain = new Set<string>();
 
   constructor(options: InclusionOptions) {
     if (!nodePath.isAbsolute(options.root)) throw new Error("The workspace root must be an absolute path");
@@ -546,6 +563,7 @@ export class Inclusion {
     }
     // Tracked paths are synchronized whatever the rules say.
     if (tracked) return INCLUDED_TRACKED;
+    if (parent.unread) return { decision: isDirectory && this.holdsTracked(checkout, key, child) ? "tracked-only" : "excluded", tracked: false, reason: { kind: "unread", ...parent.unread } };
     const match = this.lastMatch(parent, child, isDirectory);
     if (!match || match.pattern.negative) return INCLUDED;
     const reason: Exclusion = { kind: "ignored", path: child.path, rule: match.file.rule(match.pattern) };
@@ -580,8 +598,10 @@ export class Inclusion {
   private state(parent: DirectoryState | null, child: ChildRef | null, decided: ChildDecision | null, slot: IgnoreSlot, root: CheckoutState | null = null): DirectoryState {
     const file = slot.file && !slot.file.empty ? slot.file : null;
     const files = parent ? (file ? [...parent.files, file] : parent.files) : file ? [file] : [];
+    const path = child?.path ?? "";
+    const unread = parent?.unread ?? unreadOf(path, ".gitignore", slot) ?? (root ? unreadOf(path, "info/exclude", root.exclude) : undefined);
     return {
-      path: child?.path ?? "",
+      path,
       bytes: child?.bytes ?? EMPTY,
       trackedOnly: decided?.decision === "tracked-only",
       ...(decided?.reason ? { reason: decided.reason } : {}),
@@ -589,7 +609,7 @@ export class Inclusion {
       exclude: root ? root.exclude.file : (parent?.exclude ?? null),
       checkout: root ?? parent?.checkout ?? null,
       isCheckoutRoot: !!root,
-      ...(slot.problem ? { ignoreProblem: slot.problem } : {}),
+      ...(unread ? { unread } : {}),
     };
   }
 
@@ -624,7 +644,7 @@ export class Inclusion {
       const stat = await fs.lstat(nodePath.join(this.root, directory, name), { bigint: true }).catch((error: NodeJS.ErrnoException) => error);
       if (stat instanceof Error) {
         if (stat.code === "ENOENT" || stat.code === "ENOTDIR") hint = null;
-        else return this.remember(directory, { key: null, file: null, problem: `could not be read (${stat.code})` });
+        else return this.remember(directory, unreadSlot(stat));
       } else hint = { name, stat };
     }
     if (hint === null || !hint.stat) return this.remember(directory, NO_IGNORE);
@@ -637,11 +657,24 @@ export class Inclusion {
   }
 
   private remember(directory: string, slot: IgnoreSlot): IgnoreSlot {
+    this.noteRead(".gitignore", directory, slot);
     this.ignoreLoads.delete(directory);
     const before = this.ignores.get(directory);
     this.ignores.set(directory, slot);
     if (before && before !== slot) this.forgetStates();
     return slot;
+  }
+
+  private noteRead(source: UnreadRules["source"], directory: string, slot: IgnoreSlot) {
+    if (slot.problem) this.unread[source].add(directory);
+    else if (this.unread[source].delete(directory)) this.readAgain.add(directory);
+  }
+  /** The directories whose ignore rules could be read again since the last
+   * call. Meanwhile nothing beneath them that is not tracked was decided. */
+  takeReadAgain(): string[] {
+    const directories = [...this.readAgain];
+    this.readAgain.clear();
+    return directories;
   }
 
   private loadIgnore(directory: string, name: string): Promise<IgnoreSlot> {
@@ -673,9 +706,12 @@ export class Inclusion {
     if (commonDir) {
       const file = nodePath.join(commonDir, "info", "exclude");
       const st = await fs.stat(file, { bigint: true }).catch((error: NodeJS.ErrnoException) => error);
-      if (st instanceof Error) checkout.exclude = st.code === "ENOENT" || st.code === "ENOTDIR" ? NO_IGNORE : { key: null, file: null, problem: `could not be read (${st.code})` };
+      if (st instanceof Error) checkout.exclude = st.code === "ENOENT" || st.code === "ENOTDIR" ? NO_IGNORE : unreadSlot(st);
       else if (!st.isFile()) checkout.exclude = NO_IGNORE;
       else if (checkout.exclude.key !== statKey(st)) checkout.exclude = await readIgnoreFile(file, checkout.root, file, true);
+      // Read again at the next use.
+      if (checkout.exclude.problem) checkout.dirty = true;
+      this.noteRead("info/exclude", checkout.root, checkout.exclude);
     } else checkout.exclude = NO_IGNORE;
     if (checkout.exclude !== exclude) this.forgetStates();
     if (!gitDir) {
@@ -782,7 +818,7 @@ async function readIgnoreFile(file: string, directory: string, source: string, f
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ENOTDIR") return NO_IGNORE;
     if (code === "ELOOP") return { key: "link", file: null };
-    return { key: null, file: null, problem: `could not be read (${code})` };
+    return unreadSlot(error as NodeJS.ErrnoException);
   }
   try {
     const st = await handle.stat({ bigint: true });
@@ -791,7 +827,7 @@ async function readIgnoreFile(file: string, directory: string, source: string, f
     const content = await handle.readFile();
     return { key: statKey(st), file: IgnoreFile.parse(content, { directory, source }) };
   } catch (error) {
-    return { key: null, file: null, problem: `could not be read (${(error as NodeJS.ErrnoException).code ?? (error as Error).message})` };
+    return unreadSlot(error as NodeJS.ErrnoException);
   } finally {
     await handle.close().catch(() => undefined);
   }
@@ -890,5 +926,7 @@ export function describeExclusion(reason: Exclusion): string {
       return `${JSON.stringify(reason.path)} is a submodule of ${JSON.stringify(reason.checkout)}, which is never synchronized`;
     case "ignored":
       return `${JSON.stringify(reason.path)} is ignored by ${JSON.stringify(reason.rule.pattern)} (${reason.rule.source}:${reason.rule.line})`;
+    case "unread":
+      return `the ${reason.source} of ${JSON.stringify(reason.path || ".")} ${reason.problem}, so whether it ignores the path is not known`;
   }
 }

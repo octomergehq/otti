@@ -20,9 +20,10 @@
  *   are yielded, never thrown, and only for what would be synchronized: an
  *   ignored name is no problem.
  * - **Unreadable content** (a directory the worker's account cannot list, an
- *   entry it cannot stat, a `.gitignore` it cannot read) is a problem too
+ *   entry it cannot stat, ignore rules it cannot read) is a problem too
  *   (`unsafe_file`): the walk cannot see what is there, and treating it as
- *   gone would delete it everywhere.
+ *   gone would delete it everywhere. Where only the process lacked something
+ *   for a moment (`passing`), the walk ends with that error.
  * - **Concurrency.** Filesystem calls go through one limiter (`concurrency`,
  *   default 32), and the directories after the current one are prepared
  *   ahead (`readAhead` per level, default 16), so a walk keeps the disk busy
@@ -38,8 +39,9 @@
 import fs from "node:fs/promises";
 import type { BigIntStats } from "node:fs";
 import { WORKSPACE_LIMITS, workspaceNameViolation, workspacePathViolation, type TreeMode } from "./format";
-import { childRef, type ChildDecision, type ChildRef, type DirectoryState, type Inclusion } from "./scope";
-import { parentOf } from "./tree";
+import { passing, vanished } from "./looks";
+import { childRef, type ChildDecision, type ChildRef, type DirectoryState, type Inclusion, type UnreadRules } from "./scope";
+import { joinPath, parentOf } from "./tree";
 
 /** One synchronized directory, file or symbolic link, with its lstat data. */
 export type WalkEntry = {
@@ -75,6 +77,9 @@ export type WalkProblem = {
   rule: string;
   /** The checkout it lies in. */
   checkout?: string;
+  /** For ignore rules that could not be read: the directory they apply to,
+   * whose untracked paths are not yielded. */
+  directory?: string;
 };
 
 export type WalkItem = WalkEntry | WalkProblem;
@@ -90,7 +95,6 @@ export type WalkOptions = {
 const DARWIN = process.platform === "darwin";
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const EMPTY = new Uint8Array(0);
-const VANISHED = new Set(["ENOENT", "ENOTDIR"]);
 const ASCII_UPPER = /[A-Z]/g;
 /** Printable ASCII without `/` and `\`: a name that cannot break the name rules. */
 const PLAIN_NAME = /^[\x20-\x2e\x30-\x5b\x5d-\x7e]+$/;
@@ -137,6 +141,13 @@ function problem(code: WalkProblem["code"], ref: { path: string; bytes: Uint8Arr
   if (bytes.length <= 4096) found.hex = bytes.toString("hex");
   if (scope) found.checkout = scope;
   return found;
+}
+
+/** Ignore rules that could not be read. Of what they apply to, only tracked paths are yielded. */
+function unreadRules({ path, source, problem: why, passes }: UnreadRules, scope: string): WalkProblem {
+  if (passes) throw new Error(`The ignore rules of ${JSON.stringify(path || ".")} (${source}) ${why}`);
+  const file = source === ".gitignore" ? joinPath(path, source) : path;
+  return { ...problem("unsafe_file", { path: file, bytes: Buffer.from(file) }, `${file === path ? `has an ${source} that ` : ""}${why}, so its ignore rules could not be applied`, scope), directory: path };
 }
 
 function entryOf(path: string, kind: WalkEntry["kind"], st: BigIntStats, scope: string, decided: ChildDecision): WalkEntry {
@@ -214,8 +225,8 @@ async function prepare(walk: Walk, parent: DirectoryState | null, child: ChildRe
     names = await limiter.run(() => fs.readdir(absolute(walk, here), { encoding: "buffer" }));
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (!child) throw error;
-    if (code && VANISHED.has(code)) return [];
+    if (!child || passing(error)) throw error;
+    if (vanished(error)) return [];
     const scope = inclusion.isCheckoutRoot(child.path) ? child.path : (parent?.checkout?.root ?? "");
     return [problem("unsafe_file", child, `cannot be listed by the worker's account (${code ?? (error as Error).message})`, scope)];
   }
@@ -241,8 +252,8 @@ async function prepare(walk: Walk, parent: DirectoryState | null, child: ChildRe
       try {
         item.stat = await limiter.run(() => fs.lstat(absolute(walk, item.ref), { bigint: true }));
       } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (!code || !VANISHED.has(code)) item.error = code ?? (error as Error).message;
+        if (passing(error)) throw error;
+        if (!vanished(error)) item.error = (error as NodeJS.ErrnoException).code ?? (error as Error).message;
       }
     }),
   );
@@ -255,11 +266,7 @@ async function prepare(walk: Walk, parent: DirectoryState | null, child: ChildRe
   const scope = state.checkout?.root ?? "";
 
   const slots: Slot[] = [];
-  if (state.ignoreProblem) {
-    const ignore = listed.find((item) => isIgnoreFileName(item.ref.name, inclusion.caseInsensitive));
-    const ref = ignore?.ref ?? childRef(here, ".gitignore");
-    slots.push({ name: ref.bytes.subarray(ref.basename), directory: false, item: problem("unsafe_file", ref, `${state.ignoreProblem}, so its ignore rules could not be applied`, scope) });
-  }
+  if (state.unread?.path === state.path) slots.push({ name: EMPTY, directory: false, item: unreadRules(state.unread, scope) });
   const links: Array<{ ref: ChildRef; entry: WalkEntry; slot: Slot }> = [];
   for (const { ref, name, stat, error, duplicate } of listed) {
     if (error) {
@@ -288,8 +295,9 @@ async function prepare(walk: Walk, parent: DirectoryState | null, child: ChildRe
         entry.target = await limiter.run(() => fs.readlink(absolute(walk, ref), { encoding: "buffer" }));
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
+        if (passing(error)) throw error;
         // Gone, or no longer a link: the watcher reports what replaced it.
-        if (code && (VANISHED.has(code) || code === "EINVAL")) slot.gone = true;
+        if (vanished(error) || code === "EINVAL") slot.gone = true;
         else slot.item = problem("unsafe_file", ref, `cannot be read by the worker's account (${code ?? (error as Error).message})`, scope);
       }
     }),
@@ -350,7 +358,10 @@ async function* emit(walk: Walk, first: Item[]): AsyncGenerator<WalkItem, void, 
 async function realAncestors(root: string, path: string): Promise<boolean> {
   const ancestors: string[] = [];
   for (let slash = path.indexOf("/"); slash > 0; slash = path.indexOf("/", slash + 1)) ancestors.push(path.slice(0, slash));
-  const real = await Promise.all(ancestors.map((directory) => fs.lstat(`${root}/${directory}`).then((st) => st.isDirectory(), () => false)));
+  const real = await Promise.all(ancestors.map((directory) => fs.lstat(`${root}/${directory}`).then((st) => st.isDirectory(), (error) => {
+    if (vanished(error)) return false;
+    throw error;
+  })));
   return real.every(Boolean);
 }
 
@@ -374,6 +385,8 @@ export async function* walkIncluded(inclusion: Inclusion, start = "", options: W
   if (violation) throw new Error(`Cannot walk ${JSON.stringify(start)}: the path ${violation}`);
   if (!(await realAncestors(inclusion.root, start))) return;
   const parent = await inclusion.directory(parentOf(start), { fresh: true });
+  const unread = "files" in parent ? parent.unread : parent.kind === "unread" ? parent : undefined;
+  if (unread) yield unreadRules(unread, inclusion.checkoutOf(unread.path) ?? "");
   if (!("files" in parent)) return;
   const ref = inclusion.child(parent, start.slice(start.lastIndexOf("/") + 1));
   const scope = parent.checkout?.root ?? "";
@@ -382,7 +395,8 @@ export async function* walkIncluded(inclusion: Inclusion, start = "", options: W
     st = await fs.lstat(absolute(walk, ref), { bigint: true });
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code && VANISHED.has(code)) return;
+    if (passing(error)) throw error;
+    if (vanished(error)) return;
     if (inclusion.mayInclude(parent, ref)) yield problem("unsafe_file", ref, `cannot be read by the worker's account (${code ?? (error as Error).message})`, scope);
     return;
   }
@@ -396,7 +410,8 @@ export async function* walkIncluded(inclusion: Inclusion, start = "", options: W
       entry.target = await fs.readlink(absolute(walk, ref), { encoding: "buffer" });
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
-      if (code && (VANISHED.has(code) || code === "EINVAL")) return;
+      if (passing(error)) throw error;
+      if (vanished(error) || code === "EINVAL") return;
       yield problem("unsafe_file", ref, `cannot be read by the worker's account (${code ?? (error as Error).message})`, scope);
       return;
     }
