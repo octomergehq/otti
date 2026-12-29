@@ -211,6 +211,7 @@ import { executeQueueCommand, parseQueueCommand, parseQueueDuration, parseQueueP
 import type { ApprovalReference, R5dctlQueuePlacement } from "@ricsam/r5d-api";
 import { waitForApproval } from "./approval";
 import { executeFolderCommand, FOLDER_HELP_ENTRIES, FOLDER_HELP_TEXT, parseFolderCommand, RECENT_SESSIONS_DEFAULT, RECENT_SESSIONS_MAX, type FolderCommand } from "./folder";
+import { executeSidebarCommand, parseSidebarCommand, SIDEBAR_HELP_ENTRIES, SIDEBAR_HELP_TEXT, type SidebarCommand } from "./sidebar";
 import { commandHelp } from "./help-text";
 import { executeProjectIconCommand, parseProjectIconCommand, PROJECT_ICON_HELP_ENTRIES, PROJECT_ICON_HELP_TEXT, projectIconWords, type ProjectIconCommand } from "./project-icon";
 import { LIFETIME_HELP, LIFETIME_USAGE, LIFETIME_VALUE_FLAGS, lifetimeFlag, NO_LIFETIME_FLAG, storedLifetimeProblem } from "./lifetime-flags";
@@ -266,6 +267,7 @@ type CommandExecutionPlan =
   | { kind: "schedules"; command: ScheduleCommand }
   | { kind: "queue"; command: QueueCommand }
   | { kind: "folder"; command: FolderCommand }
+  | { kind: "sidebar"; command: SidebarCommand }
   | { kind: "share"; command: R5dctlShareCommand }
   | { kind: "teams"; command: R5dctlTeamsCommand }
   | { kind: "work-items"; command: R5dctlWorkItemsCommand }
@@ -283,7 +285,7 @@ type CommandExecutionPlan =
       text: string;
     };
 
-type R5dctlHelpSection = "auth" | "account" | "workspace" | "projects" | "branches" | "envs" | "sessions" | "folders" | "sharing" | "processes" | "shell";
+type R5dctlHelpSection = "auth" | "account" | "workspace" | "projects" | "branches" | "envs" | "sessions" | "sidebar" | "folders" | "sharing" | "processes" | "shell";
 type R5dctlExtraHelpEntry = {
   section: R5dctlHelpSection;
   usage: string;
@@ -925,6 +927,7 @@ const SHARED_HELP_ENTRIES: readonly R5dctlHelpEntry[] = [
     description: "Remove future unclaimed runs; a run already claimed may still complete, and sessions it launched are not stopped.",
   },
   ...QUEUE_HELP_ENTRIES.map((entry) => ({ ...entry, section: "sessions" as const })),
+  ...SIDEBAR_HELP_ENTRIES.map((entry) => ({ ...entry, section: "sidebar" as const })),
   ...FOLDER_HELP_ENTRIES.map((entry) => ({ ...entry, section: "folders" as const })),
   {
     section: "sessions",
@@ -1136,6 +1139,7 @@ const HELP_SECTION_ORDER: readonly R5dctlHelpSection[] = [
   "branches",
   "envs",
   "sessions",
+  "sidebar",
   "folders",
   "sharing",
   "processes",
@@ -1149,6 +1153,7 @@ const HELP_SECTION_TITLES: Record<R5dctlHelpSection, string> = {
   branches: "Branches",
   envs: "Environment variables",
   sessions: "Sessions",
+  sidebar: "Sections of your sidebar",
   folders: "Folders of your sidebar",
   sharing: "Sharing with teams",
   processes: "Processes and transfers",
@@ -1186,6 +1191,7 @@ const GROUP_HELP_TEXTS: ReadonlyMap<string, string> = new Map([
   ["session work-items", WORK_ITEMS_HELP_TEXT],
   ["share", SHARE_HELP_TEXT],
   ["folder", FOLDER_HELP_TEXT],
+  ["sidebar", SIDEBAR_HELP_TEXT],
   ["icon", PROJECT_ICON_HELP_TEXT],
   ["queue", [
     "Usage:",
@@ -1216,7 +1222,7 @@ const GROUP_HELP_TEXTS: ReadonlyMap<string, string> = new Map([
 ]);
 
 /** The commands whose own help is laid out for a terminal of 80 columns, by their usage. */
-const COMMAND_HELP_TEXTS: ReadonlyMap<string, string> = new Map([...FOLDER_HELP_ENTRIES, ...PROJECT_ICON_HELP_ENTRIES].map((entry) => [entry.usage, commandHelp(entry)]));
+const COMMAND_HELP_TEXTS: ReadonlyMap<string, string> = new Map([...SIDEBAR_HELP_ENTRIES, ...FOLDER_HELP_ENTRIES, ...PROJECT_ICON_HELP_ENTRIES].map((entry) => [entry.usage, commandHelp(entry)]));
 
 /** A command group that is no command itself, such as `workspace`, `get` or
  * `auth api-key`: commands extend its path and none ends there. */
@@ -4643,7 +4649,7 @@ export function parseGlobalArgs(argv: string[]): { options: GlobalOptions; rest:
     }
 
     if (arg === "--") {
-      if (rest[0] === "account" || rest[0] === "folder") rest.push(arg);
+      if (rest[0] === "account" || rest[0] === "folder" || rest[0] === "sidebar") rest.push(arg);
       rest.push(...argv.slice(i + 1));
       break;
     }
@@ -10762,8 +10768,9 @@ export function resolveCommandExecution(options: GlobalOptions, rest: string[]):
   // Work queues: account-wide; -s names the session a queue add job wakes.
   if (command === "queue") return { kind: "queue", command: parseQueueCommand(commandArgs, options) };
 
-  // The sidebar's folders are the user's: no project, branch or session of the context applies.
+  // The sidebar's folders and sections are the user's: no project, branch or session of the context applies.
   if (command === "folder") return { kind: "folder", command: parseFolderCommand(commandArgs, options) };
+  if (command === "sidebar") return { kind: "sidebar", command: parseSidebarCommand(commandArgs, options) };
 
   if (command === "answer-questions") {
     const sessionId = options.session;
@@ -10824,7 +10831,7 @@ function commandCategory(command: string | undefined): CliInvocationDiagnostic["
     case "account": case "projects": case "sessions": case "workspace":
     case "auth": case "transfer": case "ps": case "get": case "set": case "describe":
     case "create": case "update": case "rename": case "remote": case "delete": case "conversation": case "shell":
-    case "checkout": case "session": case "schedule": case "queue": case "folder": case "icon": case "share": case "teams": case "archive": case "unarchive": case "files": case "search": return command;
+    case "checkout": case "session": case "schedule": case "queue": case "folder": case "sidebar": case "icon": case "share": case "teams": case "archive": case "unarchive": case "files": case "search": return command;
     case "git-identity": return "git_identity";
     case "instructions": return "instructions";
     case "answer-questions": return "answer_questions";
@@ -10929,6 +10936,16 @@ async function runCommand(argv: string[], diagnostic: CliInvocationDiagnostic, c
     writeDataOutput(options.json, result.data, result.human);
     if (result.problem) process.stderr.write(`${named(result.problem)}\n`);
     return result.problem ? 1 : 0;
+  }
+
+  if (execution.kind === "sidebar") {
+    // An agent's output names the sections' owner "the user", a person's own "you".
+    const result = await executeSidebarCommand(client, execution.command, { reader: operationReaderOf(connection), readText: readMessageText }).catch((error: unknown) => {
+      throw isUnsupportedServerRoute(error) ? new Error("This server does not support `sidebar` yet. Update the server.", { cause: error }) : error;
+    });
+    writeDataOutput(options.json, result.data, result.human);
+    process.stderr.write(named(result.notes));
+    return 0;
   }
 
   if (execution.kind === "project-icon") {

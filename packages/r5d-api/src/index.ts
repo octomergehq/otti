@@ -212,6 +212,37 @@ export type R5dctlFolderContents = {
   chatsInNoFolder?: number;
 };
 
+/** A section of the user's own sidebar: its name, and the rule that says which chats are in it. */
+export type R5dctlSidebarSection = { id: string; name: string; rule: string };
+
+/** The sections of a sidebar in their order: a chat is in the first whose rule it fits. `rest`: what stands after them for
+ * the chats no rule fits, under a name, in their folders and projects (`project`) or as one list (`time`); null: those chats
+ * are not in the sidebar. */
+export type R5dctlSidebarSections = { sections: R5dctlSidebarSection[]; rest: { by: "project" | "time"; name: string } | null };
+
+/** Sections to keep: one without an ID gets one from its name, and the rest without a name is "Everything else". */
+export type R5dctlSidebarSectionsInput = {
+  sections: Array<{ id?: string; name: string; rule: string }>;
+  rest: { by: "project" | "time"; name?: string } | null;
+};
+
+/** What the layout My own of the user's sidebar shows. */
+export type R5dctlSidebar = {
+  /** Null until there are some: the layout shows the `initial` ones then. */
+  sections: R5dctlSidebarSections | null;
+  /** What they were before the last change: null, there were none, or nothing was changed yet. */
+  before: R5dctlSidebarSections | null;
+  initial: R5dctlSidebarSections;
+  /** Those of the layout Inbox. */
+  inbox: R5dctlSidebarSections;
+  /** Of the sections that show, how many chats are in each now, by its ID, and by `rest` how many no rule fits. */
+  chats: Record<string, number>;
+  /** The sections without a chat whose rule some fit all the same, by ID: those chats are in sections above them. */
+  taken: string[];
+  /** Of the sections that show, by ID, the words of its rule that are looked for in the chats' names. */
+  inNames: Record<string, string[]>;
+};
+
 /** A project's icon, as its owner chose it: a color of `ICON_COLORS`, and one or two letters or an emoji. What is absent
  * is automatic. */
 export type R5dctlProjectIcon = { color?: string; text?: string };
@@ -4424,6 +4455,16 @@ export class R5dctlClient {
      * `FOLDER_PLACES_MAX` of each. */
     place: (folderId: string | null, input: { chats?: string[]; projects?: string[] }) =>
       this.request<R5dctlFolderMoved & R5dctlFolders>({ method: "PUT", path: "/api/otti/folders/places", body: { folderId, ...input } }),
+  };
+
+  /** The sections of the user's own sidebar, the same on every device. `today`: when the user's day began, for `today` in a
+   * rule (ISO); without it, the day in UTC. */
+  readonly sidebar = {
+    get: (input: { today?: string } = {}) => this.request<R5dctlSidebar>({ method: "GET", path: "/api/otti/sidebar", query: { today: input.today } }),
+    /** Keeps these sections in place of all there are; null: none. `from`: the ones the change was made of, as `sections`
+     * answered them; when others were kept meanwhile, it is refused with 409 `sections_changed`. */
+    save: (sections: R5dctlSidebarSectionsInput | null, input: { from?: R5dctlSidebarSectionsInput | null; today?: string } = {}) =>
+      this.request<R5dctlSidebar>({ method: "PUT", path: "/api/otti/sidebar", query: { today: input.today }, body: { sections, from: input.from } }),
   };
 
   /** Work queues: each job wakes or starts a session when it's its turn; marking a job done hands the queue on. */

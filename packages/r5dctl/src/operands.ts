@@ -10,8 +10,8 @@ export type Operands = {
 };
 
 /** Reads `args` by the flags `command` takes, each once, those of `listFlags` any number of times. `-` alone is an operand
- * (stdin), and `--` ends the flags. */
-export function parseOperands(args: readonly string[], valueFlags: readonly string[], booleanFlags: readonly string[], command: string, listFlags: readonly string[] = []): Operands {
+ * (stdin), and `--` ends the flags. `dashed`: so is a word that starts with one dash, as a rule may (`-done`). */
+export function parseOperands(args: readonly string[], valueFlags: readonly string[], booleanFlags: readonly string[], command: string, listFlags: readonly string[] = [], { dashed = false } = {}): Operands {
   const parsed: Operands = { positionals: [], values: new Map(), booleans: new Set(), lists: new Map(listFlags.map((flag) => [flag, []])) };
   const withValue = [...valueFlags, ...listFlags];
   let flags = true;
@@ -37,7 +37,7 @@ export function parseOperands(args: readonly string[], valueFlags: readonly stri
       else parsed.values.set(flag, value);
       continue;
     }
-    if (flags && arg.startsWith("-") && arg !== "-") throw new CliValidationError(`Unknown ${command} flag: ${arg}`);
+    if (flags && arg.startsWith(dashed ? "--" : "-") && arg !== "-") throw new CliValidationError(`Unknown ${command} flag: ${arg}`);
     parsed.positionals.push(arg);
   }
   return parsed;

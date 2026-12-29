@@ -661,6 +661,75 @@ otti get sessions my-project --no-headers | awk '$6 > 0 { print $1 }'
 otti sessions children PARENT_SESSION_ID --tsv --no-headers | awk -F '\t' '$6 > 0 { print $1, $7 }'
 ```
 
+### Sidebar sections
+
+```text
+otti sidebar show [--inbox]
+otti sidebar add <name> <rule> [--first|--before <section>|--after <section>]
+otti sidebar change <section> [--name <name>] [--rule <rule>] [--first|--last|--before <section>|--after <section>]
+otti sidebar remove <section>...
+otti sidebar rest [projects|list|hidden] [--name <name>]
+otti sidebar set (-|--file <path>|--inbox)
+otti sidebar undo
+```
+
+The sidebar's layout **My own** shows your chats in sections. A section has a name and a rule, and a chat is in the
+first section whose rule it fits, and only there, so the order of the sections matters. The chats no rule fits are the
+rest, which stands after the sections or is hidden. A change of the sections shows on every device at once. The layout
+is chosen on each device, under **View** in the sidebar, as is the order of the chats in it, and no command changes
+either. Only you see your sections; agents with your sign-in can change them for you.
+
+A rule is made of these words:
+
+| Word | What it says of a chat |
+| --- | --- |
+| `needs-you` | It is yours to act on: an agent asks you something, its answer is unseen, or it stopped and needs you to go on. |
+| `unseen`, `seen` | You haven't seen its latest answer, or you have. |
+| `draft` | A draft waits in it or in one of its subagents: a message that isn't sent yet. |
+| `asking`, `running`, `waiting`, `stopped` | One of its agents asks you something, works, waits (for a timer, its subagents or a worker), or stopped before it was finished. |
+| `done` | Its own agent finished and asks nothing, whether or not you have seen its answer. |
+| `pr:open` | Its branch has an open pull request, or a draft one. Also `pr:draft`, `pr:merged`, `pr:closed`, and `pr:none`: it has none. |
+| `project:storefront` | It is in that project. A name with spaces goes in quotes, `project:"web shop"`, and a team's project by its repository, `project:acme/api`. `project:none`: it is in no project. |
+| `branch:login` | Its branch's name contains the text. |
+| `active:7d`, `created:7d` | It was active, or created, in the last 7 days. Also `1h`, `1d`, `30d`, `90d` and `today`. |
+| `invoice`, `"fix the bug"` | Its name contains the text: any other word, or what stands in quotes. A quote in quotes is written twice. |
+
+Two words side by side, or with `and` between them, must both fit; with `or`, one of them; and `not` stands before what
+must not fit. Parentheses go first, then `not`, `and`, `or`: `(running or draft) not project:infra`. No word names a
+folder. A rule has at most 300 characters and 16 words, and a sidebar at most 12 sections.
+
+- **`sidebar show`** prints a line for each section, `Open pull requests: pr:open`, with how many chats are in it now as
+  a note after a `#`. The last line is the rest's: `rest:projects` (in their folders and projects), `rest:list` (as one
+  list) or `rest:hidden`. While you have no sections of your own, it prints those the layout starts with. `--inbox`
+  prints those of the layout Inbox instead, to start from. Every change prints the sections like this too, and on stderr
+  what else there is to know, such as which words of a rule are looked for in the chats' names, so that a mistyped one
+  stands out.
+- **`sidebar add`** adds a section, last unless a flag says where, and **`sidebar change`** gives one another name, rule
+  or place. `<section>` is a section's name, in upper or lower case, or its ID.
+- **`sidebar remove`** removes sections. A chat in one goes to the next section whose rule it fits, else to the rest.
+- **`sidebar rest`** says what becomes of the rest, and what it is called. In `projects`, a project whose chats are all in
+  sections keeps its row: when each project has a section, `list` suits better.
+- **`sidebar set`** replaces all of the sections by the lines on stdin or in a file, written as `sidebar show` prints
+  them. Lines that start with `#` and notes are skipped. The rest stays as it is without a line of its own. A section
+  keeps its ID while it keeps its name or its rule. `--inbox` copies the sections of the layout Inbox.
+- **`sidebar undo`** takes back the last change, whether you made it here or in the app, or an agent did. Once more, and
+  it is back. Only the last change can be taken back, so change several things with one `sidebar set`.
+
+`--json` prints `sections` (each with `id`, `name`, `rule` and `chats`, and with `taken: true` where it has no chat
+because those that fit are in sections above it), `rest` (`by`, `name` and `chats`), `saved` (false while you have none
+of your own) and, after a change, `changed`.
+
+```bash
+otti sidebar add 'Open pull requests' 'pr:open' --before Running
+otti sidebar add Storefront 'project:storefront active:7d' --first
+otti sidebar set - <<'EOF'
+Needs you: needs-you
+Open pull requests: pr:open not done
+Not done: not done
+Everything else: rest:hidden
+EOF
+```
+
 ### Folders
 
 ```text

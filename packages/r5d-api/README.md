@@ -218,6 +218,7 @@ the approved credential in the configuration file), `clientAuthStatus`, `clientL
 - `folders`: `list()`, `contents({ within?, chats? })`, `create({ name, icon?, parent?, before?, chats?, projects?, id? })`,
   `update(folderId, { name?, icon?, parent?, before? })`, `delete(folderId)`,
   `place(folderId | null, { chats?, projects? })` ([below](#folders)).
+- `sidebar`: `get({ today? })`, `save(sections | null, { from?, today? })` ([below](#sidebar-sections)).
 - `schedules`: `create(projectRef, { requestId, worker, worktree, prompt, timing, model?, effort?, speed?, daybreak?, provider?, parentSessionId? })`,
   `list({ project?, worker? })`, `remove(scheduleId)`.
 - `models.list({ project?, branch? })`, `skills.list({ session?, project?, branch? })`,
@@ -446,6 +447,34 @@ out is automatic. `create` with the same `id` again finds the same folder.
 subagents, and `sessions.recent({ folder: "none", since: "7d" })` this week's chats that are in no folder.
 `sessions.recent(…)`, `sessions.describe(…)` and `projects.sessions.list(…)` say each one's `folder` (`id`, `name` and
 `path`; null for none).
+
+### Sidebar sections
+
+The sections of the user's own sidebar, which its layout My own shows, the same on every device; nobody else sees them.
+Each has a `name` and a `rule`, and a chat is in the first section whose rule it fits. `rest` says what stands after
+them for the chats no rule fits: their folders and projects (`by: "project"`) or one list (`by: "time"`), under a
+`name`; null, and those chats are not in the sidebar. The words of a rule are in the CLI's README and in `otti sidebar
+--help`.
+
+`sidebar.get()` answers the `sections`, null while the user has none of their own; the `initial` ones the layout shows
+then; the `inbox` ones of the layout Inbox; and `before`, what the sections were before the last change. Of the sections
+that show it has `chats`, how many chats are in each now, by its ID, and by `rest` how many no rule fits; `taken`, those
+without a chat because the ones that fit are in sections above them; and `inNames`, the words of a rule that are looked
+for in the chats' names. `today` is when the user's day began, for `active:today` in a rule; without it, the day in UTC.
+
+`sidebar.save(sections)` replaces all of them, answers like `get`, and refuses what a rule or a name can't be with 400
+`invalid_sections`. A section without an `id` gets one from its name. With `from`, the `sections` a change was made of,
+it is refused with 409 `sections_changed` when others were saved meanwhile: read them and make the change again. To take
+back the last change, save `before`.
+
+```ts
+const { sections, initial } = await client.sidebar.get();
+const own = sections ?? initial;
+await client.sidebar.save(
+  { ...own, sections: [{ name: "Open pull requests", rule: "pr:open" }, ...own.sections] },
+  { from: sections },
+);
+```
 
 ### Drafts
 
