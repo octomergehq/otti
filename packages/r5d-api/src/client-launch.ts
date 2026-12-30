@@ -379,6 +379,18 @@ export function findBun(env: Record<string, string | undefined>): string | undef
   );
 }
 
+/**
+ * Bun's options, before the script, for each start of a client, or of a helper
+ * of its, in a folder that isn't its own. Bun reads the `.env` files and the
+ * `bunfig.toml` of the folder it starts in, and people start clients in their
+ * projects: a worker would give that project's variables to the commands of
+ * every other one, and a `bunfig.toml` that is broken, or preloads what isn't
+ * installed, would keep the client from starting. The null device in the place
+ * of each leaves the folder as the working directory and nothing else.
+ * (`--no-env-file` is ignored by a Bun before 1.3.3.)
+ */
+export const CLIENT_BUN_OPTIONS: readonly string[] = Object.freeze([`--env-file=${os.devNull}`, `--config=${os.devNull}`]);
+
 /** What a client says, and exits with, when it finds no Bun to run on;
  * `command` is the name it was started by. A worker needs Bun
  * WORKER_MINIMUM_BUN, which it checks when it starts; a browser Bun 1.3. */
@@ -422,7 +434,7 @@ export async function launchClient(input: { client: Exclude<LaunchedClient, "r5d
     process.stderr.write(missingBunMessage(input.client, input.command ?? input.client));
     process.exit(MISSING_BUN_EXIT_CODE);
   }
-  const child = spawn(bun, [main, ...process.argv.slice(2)], { stdio: "inherit", env });
+  const child = spawn(bun, [...CLIENT_BUN_OPTIONS, main, ...process.argv.slice(2)], { stdio: "inherit", env });
   // A terminal's Ctrl+C and hangup reach the client as well; a stop sent to
   // this process (by npx, or a service manager signalling the main process)
   // is passed on, and this process waits for the client to exit. On Windows

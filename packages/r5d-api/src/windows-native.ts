@@ -230,7 +230,8 @@ function windowsKeepAwakeApart(reason: string, seconds: number): void {
     view.setBigUint64(8, BigInt(ptr(text)), true);
     PowerSetRequest(PowerCreateRequest(context), ${POWER_REQUEST_SYSTEM_REQUIRED});
     setTimeout(() => process.exit(), ${seconds * 1000});`;
-  const child = spawn(process.execPath, ["-e", script], { stdio: "ignore", detached: true, windowsHide: true });
+  // Not in the folder the client was started in, whose bunfig.toml may keep a Bun from starting.
+  const child = spawn(process.execPath, ["-e", script], { cwd: path.dirname(process.execPath), stdio: "ignore", detached: true, windowsHide: true });
   child.on("error", () => {
     // The computer goes to sleep once this process ended, as without it.
   });

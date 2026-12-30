@@ -9,6 +9,7 @@ import { WorkspaceError } from "./contracts";
 import { gitProgram } from "./git-program";
 import { deleteEntries, directlyInside, openWithoutFollowing, patiently, removeDirectory, replaceFile, syncDirectory, WINDOWS } from "./host-files";
 import { diskRules, unheldPath } from "./sync/disk-rules";
+import { CLIENT_BUN_OPTIONS } from "@ricsam/r5d-api/client-launch";
 import { privateAccessProblem, sameFile } from "@ricsam/r5d-api/private-access";
 import { windowsCloseHandle, windowsHearInterrupts, windowsHoldProcess, windowsNativeLoaded, windowsTerminateJob, type WindowsHandle } from "@ricsam/r5d-api/windows-native";
 import { objectHasher } from "./workspace-objects";
@@ -382,7 +383,7 @@ function signalGit(child: ChildProcess, signal: NodeJS.Signals) {
   if (WINDOWS) {
     const job = gitJobs.get(child);
     if (signal === "SIGTERM" && child.pid) {
-      const interrupt = spawn(process.execPath, [GIT_INTERRUPT_ENTRYPOINT, String(child.pid)], { stdio: "ignore", windowsHide: true });
+      const interrupt = spawn(process.execPath, [...CLIENT_BUN_OPTIONS, GIT_INTERRUPT_ENTRYPOINT, String(child.pid)], { stdio: "ignore", windowsHide: true });
       interrupt.on("error", () => undefined);
       interrupt.unref();
     } else if (job) windowsTerminateJob(job, 1);

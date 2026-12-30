@@ -5,7 +5,7 @@ import { execFile, execFileSync, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { z } from "zod";
 import type { ClientUpdatePolicy } from "./client-identity";
-import { CLIENT_UPDATE_CHILD_VARIABLE, clientCommandName, clientPackageRegistry, findExecutable, launchVariableValues, readLaunchVariable, searchPathOf } from "./client-launch";
+import { CLIENT_BUN_OPTIONS, CLIENT_UPDATE_CHILD_VARIABLE, clientCommandName, clientPackageRegistry, findExecutable, launchVariableValues, readLaunchVariable, searchPathOf } from "./client-launch";
 import { createPrivateJson, makePrivateDirectories, othersMayChange, privateAccessProblem, syncDirectory } from "./private-access";
 import { loadWindowsNative, windowsBootId, windowsNativeLoaded, windowsProcess, windowsProcessIds } from "./windows-native";
 
@@ -1472,7 +1472,7 @@ export async function runUpdatingClient(input: {
       // unattended update restart of the same running client.
       const own = process.argv.slice(2);
       const args = restarted ? restartArguments(own) : own;
-      child = spawn(process.execPath, [entrypoint, ...args], {
+      child = spawn(process.execPath, [...CLIENT_BUN_OPTIONS, entrypoint, ...args], {
         stdio: "inherit",
         env: { ...process.env, ...launchVariableValues(CHILD, store.directory) },
       });

@@ -10,6 +10,7 @@ import { tokenHash } from "../runtime/executor";
 import { EXECUTOR_CAPABILITY, EXECUTOR_CAPACITY_CAPABILITY, EXECUTOR_PIPE_TERMINAL_CAPABILITY, EXECUTOR_RELEASE_CAPABILITY, EXECUTOR_STORE_RECOVERY_CAPABILITY, ExecutorError, PRODUCT_CREDENTIAL_ID, type AdapterGrant, type ExecutorCredential, type ExecutorStatus } from "../runtime/protocol";
 import { privateDirectory, readPrivateJson, removePatiently, renamePatiently } from "../runtime/storage";
 import { lacksRoom, storeProblem, storeProblemMessage, storeProblemReason, type StoreProblem } from "../runtime/store-problem";
+import { CLIENT_BUN_OPTIONS } from "@ricsam/r5d-api/client-launch";
 import { msysPath } from "@ricsam/r5d-api/host-paths";
 import { createPrivateJson, othersMayChange } from "@ricsam/r5d-api/private-access";
 import { GitIdentity, ProjectGitAttribution } from "../runtime/workspace/git-identity";
@@ -232,9 +233,9 @@ function requestedCommandSlots(value: unknown): number | null | undefined {
  * it names the CLI's command in the CLI's launch record (`OTTI_CLIENT_LAUNCH`)
  * for this one process, which the CLI takes out of its environment when it
  * starts: nothing it runs, and nothing else in the agent's shell, sees it.
- * Arguments are quoted shell words.
+ * Arguments are quoted shell words; `bun` is Bun with its options.
  */
-export function agentOttiWrapper(executable: string, cli: string, version: string): string {
+export function agentOttiWrapper(bun: string, cli: string, version: string): string {
   return [
     "#!/bin/sh",
     "# otti: the worker's bundled CLI, by Octomerge's name.",
@@ -250,7 +251,7 @@ export function agentOttiWrapper(executable: string, cli: string, version: strin
     "  esac",
     "done",
     `export OTTI_CLIENT_LAUNCH='{"package":"@ricsam/r5dctl","method":"package","registry":null,"command":"otti"}'`,
-    `exec ${executable} ${cli} "$@"`,
+    `exec ${bun} ${cli} "$@"`,
     "",
   ].join("\n");
 }
@@ -263,7 +264,7 @@ export function agentOttiWrapper(executable: string, cli: string, version: strin
  * `otti`'s does. Paths are a Windows path each, without quotes; `%` is the only
  * character cmd would expand inside the quotes the wrapper puts around them.
  */
-export function agentOttiCmdWrapper(executable: string, cli: string, version: string): string {
+export function agentOttiCmdWrapper(bun: readonly string[], cli: string, version: string): string {
   const quoted = (value: string) => `"${value.replace(/%/g, "%%")}"`;
   return [
     "@echo off",
@@ -273,7 +274,7 @@ export function agentOttiCmdWrapper(executable: string, cli: string, version: st
     'if "%~1"=="-v" goto version',
     'set "BUN_RUNTIME_TRANSPILER_CACHE_PATH=0"',
     `set "OTTI_CLIENT_LAUNCH={"package":"@ricsam/r5dctl","method":"package","registry":null,"command":"otti"}"`,
-    `${quoted(executable)} ${quoted(cli)} %*`,
+    `${[...bun, cli].map(quoted).join(" ")} %*`,
     "exit /b %ERRORLEVEL%",
     ":version",
     `echo otti ${version.replace(/[^0-9A-Za-z.+-]/g, "")}`,
@@ -598,8 +599,10 @@ export async function openPersonalExecutorHost(options: {
         }
       };
       // Git Bash runs the sh wrapper (by its shebang), cmd and PowerShell `otti.cmd`.
-      await install("otti", agentOttiWrapper(quote(process.platform === "win32" ? msysPath(executable) : executable), quote(cli), quote(version)));
-      if (process.platform === "win32") await install("otti.cmd", agentOttiCmdWrapper(executable, cli, version));
+      // Agents run it in their checkouts, whose bunfig.toml must not keep it from starting.
+      const bun = [process.platform === "win32" ? msysPath(executable) : executable, ...CLIENT_BUN_OPTIONS].map(quote).join(" ");
+      await install("otti", agentOttiWrapper(bun, quote(cli), quote(version)));
+      if (process.platform === "win32") await install("otti.cmd", agentOttiCmdWrapper([executable, ...CLIENT_BUN_OPTIONS], cli, version));
       // Releases of the transition from r5dctl to otti also wrote
       // `bin/r5dctl`, which agents' shells no longer get: every start
       // removes it.
