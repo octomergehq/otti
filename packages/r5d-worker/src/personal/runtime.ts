@@ -472,7 +472,7 @@ export async function openPersonalWorkerRuntime(options: {
       const relativePath = (directory: string) => path.relative(workspaceRoot, directory).split(path.sep).join("/");
       const staleRename = Boolean(
         previous && slugRenameTransition(previous, row) &&
-        workspaceSync?.delivered(relativePath(previous.cwd)) && !workspaceSync?.delivered(relativePath(row.cwd)),
+        workspaceSync?.staysAt(relativePath(previous.cwd), relativePath(row.cwd), row.repositoryId),
       );
       // A manifest retained from an older release names the legacy layout, or
       // from before a
@@ -1099,15 +1099,15 @@ export async function openPersonalWorkerRuntime(options: {
             },
             lastUsed: () => authority.lastUsed(grant.userId),
             removeCheckout: (directory) => authority.removeSyncedCheckout(grant.userId, directory),
-            moveCheckout: async (from, to, arrived) => {
-              const result = await authority.moveSyncedCheckout(grant.userId, from, to, arrived);
+            moveCheckout: async (from, to, arrived, projectId) => {
+              const result = await authority.moveSyncedCheckout(grant.userId, from, to, arrived, projectId);
               if (result === "moved") {
                 const fromAbs = path.join(workspaceRoot, ...from.split("/"));
                 const toAbs = path.join(workspaceRoot, ...to.split("/"));
                 const under = (directory: string, root: string) => directory === root || directory.startsWith(`${root}${path.sep}`);
                 let updated = false;
                 for (const [id, row] of manifests) {
-                  if (row.rootProfile !== "project" || !under(row.cwd, fromAbs)) continue;
+                  if (row.rootProfile !== "project" || !under(row.cwd, fromAbs) || (projectId && row.repositoryId !== projectId)) continue;
                   const nextCwd = path.join(toAbs, path.relative(fromAbs, row.cwd));
                   const segments = path.relative(workspaceRoot, nextCwd).split(path.sep);
                   if (segments[0] !== "projects" || segments.length < 3 || segments.slice(2).join("/") !== row.branch) continue;
@@ -1119,7 +1119,9 @@ export async function openPersonalWorkerRuntime(options: {
               }
               return result;
             },
+            isInUse: (directory) => authority.syncedCheckoutInUse(grant.userId, directory),
             liesAt: (from, to, projectId) => authority.syncedCheckoutLiesAt(from, to, projectId),
+            isAnothers: (directory, projectId) => authority.syncedCheckoutIsAnothers(directory, projectId),
             frozen: () => authority.syncFrozen(grant.userId),
             // A checkout kept for a restore whose branch was created again
             // under the same name moves aside; its workbench is
@@ -1451,12 +1453,12 @@ export async function openPersonalWorkerRuntime(options: {
           // worker sent anything to get there.
           // A conversation that moves waits for its own checkout. After a start, the
           // others are looked at one after the other, for minutes maybe.
-          const own = manifests.get(routes.get(request.sessionId) ?? ""), directory = own?.rootProfile === "project" ? workspaceRelative(own.cwd) : null;
+          const own = () => manifests.get(routes.get(request.sessionId) ?? ""), place = () => (own()?.rootProfile === "project" ? workspaceRelative(own()!.cwd) : null), directory = place();
           const { sequence, published, leaving } = await requireWorkspaceSync().sync({ ...(atLeast === undefined ? { asked: true } : { atLeast }), ...(directory ? { directories: [directory] } : {}) });
           // What the conversation's own checkout holds isn't in the snapshot then.
           if (directory && leaving?.includes(directory)) throw checkoutLeaving(directory);
           // Nor is what a checkout holds that has to move to its new place first.
-          const waits = directory && atLeast === undefined ? requireWorkspaceSync().waitsFor(directory) : null;
+          const now = place(), waits = now && atLeast === undefined ? requireWorkspaceSync().waitsFor(now) : null;
           if (waits) throw new WorkspaceError("busy", `What this conversation did last isn't on the server yet: ${waits}`, true);
           // The conversation moves to another worker and commits there next: the worker it leaves publishes its checkout's
           // commits first, and the one it moves to takes them, instead of when a history run comes to the checkout. A

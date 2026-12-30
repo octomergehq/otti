@@ -344,7 +344,9 @@ file systems compare them), which one it holds:
   keeps the base as it was, so the rename back (the remediation) confirms
   with nothing to publish. A directory renamed onto another worker's file,
   or a file onto its directory, meets it in the merge (a file/directory
-  conflict, with the evidence).
+  conflict, with the evidence). A project's folder that has the letters the
+  server has for all its branches here is no such rename: they are merged one
+  by one, and one that still has its record at the old name waits.
 - **A stop that comes before the merge is saved** (unsafe content or a
   large diff in the rename's own cycle, or the directory rename's stop
   itself) leaves the cycle's case-only renames unrecorded (`caseRenames`):
@@ -381,7 +383,9 @@ file systems compare them), which one it holds:
   of its group) leaves the base and the disk tree at the start of the
   cycle (`dropShadowed`), its stat rows too: this worker holds no version
   of it, so nothing of it is published, its deletion least of all, and
-  once it is held again it is written as an addition.
+  once it is held again it is written as an addition. Not a checkout that
+  waits there to get its project's new name: it takes no part anyway, and what
+  both sides change meanwhile is told by the version that stays there.
 - **A name the disk spells otherwise** than the snapshot, for an entry this
   worker does not synchronize (`Logs/` holding only ignored files, the
   snapshot's `logs/readme.txt`): writing there would go into the other
@@ -1218,21 +1222,63 @@ masked:
   worker writes the folder again at the new place once that is gone.
 - **Nothing of it is synchronized, so its history isn't either** (`waits`): a
   commit that came or went without its files would read as undone where it
-  arrives, and the next commit there would take it back. Nor does a conversation
-  leave this worker then (`waitsFor`), since what it did last would stay behind.
+  arrives, and the next commit there would take it back. That goes for every
+  checkout that the server has elsewhere (`elsewhere`), whatever keeps it. Nor
+  does a conversation leave this worker then (`waitsFor`), since what it did last
+  would stay behind.
 - **Then it moves with everything in it.** The base moves along, so what
   changed on both sides meanwhile is merged as usual.
 - **A worker can be ended in between,** after the move and before the cycle saved
   it. The host's own record names the place then. The next cycle takes it from
   there first (`followRecords`), also where the project has yet another name.
+  Ended even before the host recorded the move, it left a note of where each
+  checkout was about to go, saved before the first folder moves
+  (`plannedMoves`), and the record follows by that. It also follows where the two
+  differ in the letters' case only, on a disk that ignores it.
 - **A place that another checkout leaves is free from the next cycle on,** when
   the state doesn't have that checkout there any more. Otherwise its removal
   would take what moved there.
-- **A new place that is the same folder keeps the checkout where it is:** a
-  project renamed by letter case only, through a third name this worker never
-  saw, on a disk that ignores case. It waits until the project gets another
-  name. The log says that, and never asks to take the folder away. The same
-  goes for a new name that Windows can't hold.
+- **Where checkouts wait for each other** (`knotOf`), as those of two projects
+  that swapped their names, all of them move in one cycle, once nothing uses any
+  of them: each to its new place as soon as nobody is in its way, and one aside
+  where none can go (`projects/aside-…`, a place that no project has). Each step
+  is saved before the next (`saveMoved`), so a worker that ends in between, or a
+  step that fails, leaves nothing but checkouts that have to move.
+- **A move takes only its own project's records along.** The project that has the
+  old name by now has records for the same places, and its chats get no folder of
+  the one that waits there (`delivered` and `staysAt` ask for the project).
+- **Another project's folder in a checkout's place** (`strangersIn`), which
+  somebody put there: its `.git` names the other one's repository. It never moves
+  along, goes out as this one's, or is deleted with it. The checkout takes no part
+  until its own folder is back, or in its new place: then only its record follows.
+  A `.git` that somebody copied with other files says nothing: its own folder is in
+  its place still, or some of the checkout's files are those that this worker read
+  or wrote there (`isStillIn`). Nor does one that can't be read. After a move the
+  worker writes a worktree's new place into its `gitdir` itself: `git worktree repair`
+  also writes the `.git` of the repository's other worktrees, whoever's folder is there.
+- **A folder that can't be moved** (read-only, somebody else's, a mount point) is
+  a reason for its own checkout to wait, never for the others, and it is tried
+  again from time to time.
+- **A new place that is the same folder:** a project renamed by letter case only,
+  through a third name this worker never saw or hadn't followed yet, on a disk
+  that ignores case. The project's folder gets the new letters at once
+  (`respellTo`), and with them the files that it holds beside its checkouts go on
+  by the new name. Where a program on Windows keeps it from that, nothing in the
+  folder goes on. Its checkouts follow together, once nothing uses any of them.
+  Until then they wait, and so does a checkout that would move in beside them: the
+  project would have two names on this disk. A new branch doesn't wait. The folder
+  keeps the letters it has where the server has neither spelling any more. The log
+  never asks to take the folder away.
+- **Another project gets the name in other letters** while a checkout still waits
+  in the old folder: its checkouts, new ones too, wait until that one has left.
+- **Somebody gives a project's folder other letters by hand** on such a disk. It gets
+  its own again (`respell`), at the look at any checkout in it, and right after a
+  start before the workspace's own files are read: what it holds beside its checkouts
+  would else go out by the wrong ones. Where that has happened (an earlier release),
+  the base keeps those files at the place where the server has them (`moveIn`), so
+  that they are published at their own again, and nobody's are deleted.
+- **A new name that Windows can't hold** keeps the checkout where it is until the
+  project gets another one.
 
 Earlier releases wrote the branch's files at the new place all the same, and
 held both directories. The one without Git is a copy. It stays on the disk, out
@@ -1382,7 +1428,8 @@ where somebody deleted them, and go where somebody brought them back.
   whose objects are durable before the row is. A file as it was before the
   apply did not arrive. Whatever nobody can tell stays as it is. A checkout
   directory that was removed or moved can be back, too: then the next cycle does
-  that again.
+  that again. The disk's own spelling says which: where only the letters' case
+  changed, on a disk that ignores it, the folder answers to both names.
 - **A row that is of no use** (one of its objects is lost, or an older release
   synchronized in between) goes with a line in the log, and the files count as
   changed here. A full disk only puts it off.

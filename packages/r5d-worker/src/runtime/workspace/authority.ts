@@ -583,7 +583,7 @@ export class WorkspaceAuthority {
    * what kept its files away. */
   private assertDelivered(b: Bench, sync: WorkspaceSync, why?: string) {
     const root = this.workspaceRelative(b);
-    if (root && sync.delivered(root)) return;
+    if (root && sync.delivered(root, b.config.repositoryId)) return;
     const stop = sync.stopped();
     throw new WorkspaceError(
       CHECKOUT_NOT_IN_SNAPSHOT_CODE,
@@ -601,7 +601,7 @@ export class WorkspaceAuthority {
    * frozen by an unfinished reset. */
   private async assertListed(b: Bench, sync: WorkspaceSync) {
     const root = this.workspaceRelative(b);
-    if (root && (await sync.listsCheckout(root))) return;
+    if (root && (await sync.listsCheckout(root, b.config.repositoryId))) return;
     throw new WorkspaceError(
       CHECKOUT_NOT_IN_SNAPSHOT_CODE,
       "This branch's directory is not in the workspace snapshot, so this worker cannot write the branch's files from it: the server has not written the branch's checkout into the snapshot yet (it writes the checkouts of an account whose branches existed before its first snapshot one branch at a time). Retry in a moment.",
@@ -1757,8 +1757,8 @@ export class WorkspaceAuthority {
     const sync = this.engine();
     const root = this.workspaceRelative(b);
     let failure: unknown = null;
-    if (root && !sync.delivered(root) && !sync.stopped()) await sync.sync({ directories: [root] }).catch((error: unknown) => { failure = error; });
-    if (failure !== null && !sync.stopped() && !(root && sync.delivered(root))) {
+    if (root && !sync.delivered(root, b.config.repositoryId) && !sync.stopped()) await sync.sync({ directories: [root] }).catch((error: unknown) => { failure = error; });
+    if (failure !== null && !sync.stopped() && !(root && sync.delivered(root, b.config.repositoryId))) {
       const reason = failure instanceof WorkspaceError ? `${failure.code}: ${failure.message}` : failure instanceof Error ? failure.message : String(failure);
       this.assertDelivered(b, sync, `This branch's files have not arrived on this worker yet, so its checkout is not installed here: the workspace synchronization that brings them did not complete (${reason.replace(/\s+/g, " ").slice(0, 400)}). Nothing was changed; retry in a moment.`);
     }
@@ -2053,39 +2053,41 @@ export class WorkspaceAuthority {
     if (!checkoutRelocation(b.config, config)) return;
     const workTree = path.resolve(this.config.workspaceRoot ?? this.config.root);
     const relative = (cwd: string) => path.relative(workTree, cwd).split(path.sep).join("/");
-    const sync = this.sync();
+    const sync = this.sync(), projectId = config.repositoryId, staysThere = () => slugRenameTransition(b.config, config) && !!sync?.staysAt(relative(b.config.cwd), relative(config.cwd), projectId);
     if (slugRenameTransition(b.config, config) && sync && !sync.stopped()) {
       await sync.sync({ directories: [] }).catch(() => undefined);
       if (!checkoutRelocation(b.config, config)) return;
       // Stale request naming an earlier slug after sync already moved `b` to
       // the snapshot's current directory: keep `b` where the snapshot has it.
-      if (sync.delivered(relative(b.config.cwd)) && !sync.delivered(relative(config.cwd))) return;
+      if (staysThere()) return;
     }
     await this.serialKey("relocations", async () => {
-      if (!checkoutRelocation(b.config, config)) return;
-      if (slugRenameTransition(b.config, config) && sync?.delivered(relative(b.config.cwd)) && !sync.delivered(relative(config.cwd))) return;
-      await this.applyDirectoryMove(config.userId, relative(b.config.cwd), relative(config.cwd));
+      if (!checkoutRelocation(b.config, config) || staysThere()) return;
+      // The folder there can be another project's, which had the name before or has it now: then only the record goes.
+      const named = await this.linkedRegistrationAt(b.config.cwd).catch(() => null), isOther = (named && named.repositoryId !== projectId) || (slugRenameTransition(b.config, config) && sync?.holds(relative(b.config.cwd), projectId) === false);
+      await this.applyDirectoryMove(config.userId, relative(b.config.cwd), relative(config.cwd), projectId, isOther ? true : undefined);
     });
-    if (checkoutRelocation(b.config, config) && !(slugRenameTransition(b.config, config) && sync?.delivered(relative(b.config.cwd)) && !sync.delivered(relative(config.cwd))))
+    if (checkoutRelocation(b.config, config) && !staysThere())
       throw new WorkspaceError("invalid_state", "The checkout could not be moved to its slug directory; inspect the worker");
   }
   /**
    * Moves a workspace directory (`from` → `to`, relative to the workspace
    * root) on this worker: the directory with everything in it, the linked
-   * worktrees beneath it (`git worktree repair`) and their records. A worker
+   * worktrees beneath it and their records. A worker
    * that never held `from` only rebinds its records. So does one whose
    * directory is at `to` already (`arrived`), whatever is left at `from`: the
-   * engine knows that. Whoever doesn't goes by the `.git` at `from`.
+   * engine knows that. Whoever doesn't goes by the `.git` at `from`. A record of
+   * another project at `from` stays: it has the name by now.
    */
-  private async applyDirectoryMove(userId: string, from: string, to: string, arrived?: boolean) {
+  private async applyDirectoryMove(userId: string, from: string, to: string, projectId: string, arrived?: boolean) {
     const workTree = path.resolve(this.config.workspaceRoot ?? this.config.root);
     const fromAbs = path.join(workTree, ...from.split("/")), toAbs = path.join(workTree, ...to.split("/"));
     const under = (cwd: string, root: string) => cwd === root || cwd.startsWith(`${root}${path.sep}`);
-    const affected = [...this.benches.values()].filter((b) => b.config.userId === userId && under(b.config.cwd, fromAbs));
+    const there = [...this.benches.values()].filter((b) => b.config.userId === userId && under(b.config.cwd, fromAbs)), affected = there.filter((b) => !projectId || b.config.repositoryId === projectId);
     // Do not compete with another local Git operation or a running command:
     // refused (`busy`) before any file change, and moved once it ended.
     // Terminals in the directory are hung up instead.
-    const done = await this.clearForDirectoryChange(affected, "checkout_moved", `move:${from}:${to}`, "move");
+    const done = await this.clearForDirectoryChange(there, "checkout_moved", `move:${from}:${to}`, "move");
     try {
       const moved = (b: Bench) => path.join(toAbs, path.relative(fromAbs, b.config.cwd)), hasPointer = async (cwd: string) => (await isPlainFolder(cwd)) && (await fileExists(path.join(cwd, ".git")));
       // Git finds a worktree at its new place by the pointer in it (`rebindCheckout`). One that is there already was moved
@@ -2161,20 +2163,23 @@ export class WorkspaceAuthority {
     }
   }
   /** Rebind a linked checkout to the path it now has: the common repository's
-   * worktree record (`git worktree repair`) and the manifest (slug layout). */
+   * worktree record and the manifest (slug layout). */
   private async rebindCheckout(b: Bench, cwd: string) {
     const workTree = path.resolve(this.config.workspaceRoot ?? this.config.root);
     const segments = path.relative(workTree, cwd).split(path.sep);
     if (segments[0] !== "projects" || segments.length < 3 || segments.slice(2).join("/") !== b.config.branch)
       throw new WorkspaceError("invalid_state", `Checkout ${cwd} does not follow the projects/<slug>/<branch> layout`);
-    // Another repository there (`git clone`) is somebody's own, and Git would refuse to repair it. So it does with a
-    // `.git` that names no worktree here, as in a folder that somebody copied from another computer.
-    const pointer = await fs.lstat(path.join(cwd, ".git")).catch((error) => { if (error.code === "ENOENT") return null; throw error; });
-    if (b.state.initialized && b.state.blocked?.code !== "archived" && pointer?.isFile())
-      await git(b.repo, ["worktree", "repair", cwd]).catch(async (error) => {
-        const named = await this.linkedRegistrationAt(cwd).catch(() => null);
-        if (named?.repo === b.repo && (await fileExists(named.gitDirectory))) throw error;
-      });
+    // Another repository there (`git clone`) is somebody's own, and a `.git` of another project's stays that one's.
+    // Not by `git worktree repair`: it writes this project's into every folder where the repository has a worktree.
+    if (b.state.initialized && b.state.blocked?.code !== "archived") {
+      const named = await this.linkedRegistrationAt(cwd).catch(() => null);
+      // Beside it first: cut short, an empty one would say that the worktree has no folder.
+      if (named?.repo === b.repo && (await fileExists(named.gitDirectory))) {
+        const file = path.join(named.gitDirectory, "gitdir");
+        await fs.writeFile(`${file}.next`, `${gitPath(path.join(cwd, ".git"))}\n`, { mode: 0o600 });
+        await renameUnlessHeld(`${file}.next`, file);
+      }
+    }
     const { namespace, projectName, ...rest } = b.config;
     const remoteUrl = rest.remoteUrl ?? (namespace && projectName ? `https://github.com/${namespace}/${projectName}.git` : undefined);
     b.config = ApprovedWorkbench.parse({ ...rest, slug: segments[1], cwd, ...(remoteUrl ? { remoteUrl } : {}) });
@@ -2690,33 +2695,49 @@ export class WorkspaceAuthority {
    * any change while a process started from it runs. A move an interruption
    * left done (nothing at `from`, the directory at `to`), or that somebody made
    * (`arrived`), only rebinds. */
-  async moveSyncedCheckout(userId: string, from: string, to: string, arrived: boolean): Promise<"moved" | "busy"> {
+  async moveSyncedCheckout(userId: string, from: string, to: string, arrived: boolean, projectId: string): Promise<"moved" | "busy"> {
     safeTreePath(from);
     safeTreePath(to);
     try {
-      await this.applyDirectoryMove(userId, from, to, arrived);
+      await this.applyDirectoryMove(userId, from, to, projectId, arrived);
     } catch (error) {
       if (error instanceof WorkspaceError && error.code === "busy") return "busy";
       throw error;
     }
     return "moved";
   }
+  /** Whether something keeps the checkout at `directory` from moving now: a Git
+   * operation of the worker, or what was started from it. Its terminals are hung
+   * up for a move, and keep nothing. */
+  async syncedCheckoutInUse(userId: string, directory: string): Promise<boolean> {
+    const root = path.join(path.resolve(this.config.workspaceRoot ?? this.config.root), ...directory.split("/"));
+    for (const b of this.benches.values()) {
+      if (b.config.userId !== userId || (b.config.cwd !== root && !b.config.cwd.startsWith(`${root}${path.sep}`))) continue;
+      if (this.queues.has(b.repo) || (this.store.hasUnsettledRun(b.config.id) && (await this.liveRuns(b)).others.length)) return true;
+    }
+    return false;
+  }
   /** Whether the `.git` of the checkout that is recorded at `from` is at `to`:
    * it names a worktree of its project that is registered for either place
-   * (`git worktree repair` comes after a move). */
+   * (its record follows a move). */
   async syncedCheckoutLiesAt(from: string, to: string, projectId: string): Promise<boolean> {
     const at = (directory: string) => path.join(this.config.workspaceRoot!, ...directory.split("/"));
-    // Behind a link it isn't the workspace's folder.
-    const registration = await this.linkedRegistrationAt(at(to)).catch((error) => {
-      if (error instanceof WorkspaceError) return null;
-      throw error;
-    });
+    // Behind a link it isn't the workspace's folder. And one that can't be read says nothing.
+    const registration = await this.linkedRegistrationAt(at(to)).catch(() => null);
     if (registration?.repositoryId !== projectId) return false;
-    const place = await readRegular(path.join(registration.gitDirectory, "gitdir"), 4096).catch((error) => {
-      if (error.code === "ENOENT") return null;
-      throw error;
-    });
+    const place = await readRegular(path.join(registration.gitDirectory, "gitdir"), 4096).catch(() => null);
     return !!place && [from, to].some((directory) => path.normalize(place.toString("utf8").trim()) === path.join(at(directory), ".git"));
+  }
+
+  /** Whether the `.git` at `directory`, where a checkout of the project belongs,
+   * names another project's repository here. One that can't be read says nothing. */
+  async syncedCheckoutIsAnothers(directory: string, projectId: string): Promise<boolean> {
+    const cwd = path.join(this.config.workspaceRoot!, ...directory.split("/")), named = await this.linkedRegistrationAt(cwd).catch(() => null);
+    if (!named || named.repositoryId === projectId) return false;
+    // Copied here with other files, while its own folder is in its place still.
+    const place = await readRegular(path.join(named.gitDirectory, "gitdir"), 4096).then((text) => path.dirname(path.normalize(text.toString("utf8").trim())), () => null);
+    if (!place || (await this.linkedRegistrationAt(place).catch(() => null))?.gitDirectory !== named.gitDirectory) return true;
+    return Promise.all([place, cwd].map((folder) => fs.realpath(folder))).then(([its, here]) => its === here, () => true);
   }
 
   // ---- Checkouts kept after a restore, moved aside ---------------------------
@@ -3645,7 +3666,7 @@ export class WorkspaceAuthority {
     }
     if (b.state.initialized) return { installed: false, head: b.state.head };
     const sync = this.sync(), root = this.workspaceRelative(b);
-    if (!sync || !root || !sync.delivered(root)) return { installed: false, head: b.state.head };
+    if (!sync || !root || !sync.delivered(root, b.config.repositoryId)) return { installed: false, head: b.state.head };
     const result = await this.changing(b, () => this.hydrateLinkedIdle(b, identity, install));
     return { installed: true, head: result.head };
   }
