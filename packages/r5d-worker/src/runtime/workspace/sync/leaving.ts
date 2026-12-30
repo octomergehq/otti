@@ -5,8 +5,9 @@
  * folder is not deleted for the other workers (`wentWithCheckout` in `ours.ts`).
  * The checkout takes no part in the cycles until that is over:
  *
- * - The folder is gone: this worker holds that checkout no longer, and gets it
- *   from the snapshot again, as a new worker would.
+ * - The folder is gone, and nothing else in the workspace goes any more: this
+ *   worker holds that checkout no longer, and gets it from the snapshot again, as
+ *   a new worker would.
  * - All of its files are there again, and its `.git`: somebody moved it back.
  *   Where only the `.git` is missing for a minute, the host sets Git up again
  *   (`whole`).
@@ -30,16 +31,14 @@ import path from "node:path";
 import { CHECKOUT_LEAVING_CODE, partMovedText } from "@ricsam/r5d-api/worker-state";
 import { WorkspaceError } from "../contracts";
 import { vanished } from "./looks";
+import { countWorkspace, GONE_MS, shrank } from "./missing";
 import type { LocalObjectStore } from "./objects";
 import { entryAt, isDirectoryMode, joinPath, parentOf, type FileEntry } from "./tree";
 
-/** How long nothing has to be at the folder's place: some move a folder and
- * then make a link there (`displaced` in `ours.ts`), or put another copy there. */
-const GONE_MS = 3_000;
 /** How long no more of its files has to go, or come, until nobody moves it any
  * more: without its `.git`, and with it. The former is long, since a single file
  * can take minutes, and a question on the screen waits for its answer. */
-const STILL_MS = { part: 60 * 60_000, back: 60_000 };
+const STILL_MS = { part: 60 * 60_000, back: 60_000, others: 10 * 60_000 };
 /** How long a deletion in a checkout is remembered: `rm -rf` can be busy with a
  * large ignored folder for long. Less where something was made or edited there
  * since (`edited`), for then somebody works on. Not at once, since a program that
@@ -63,8 +62,10 @@ type Leaving = {
   missing: number;
   since: number;
   lookedAt: number;
-  /** Since when nothing is at its place. */
+  /** Since when nothing is at its place, and how many entries the workspace's
+   * folders had then: it doesn't come back while others still go. */
   goneAt: number | null;
+  counts: ReadonlyMap<string, number> | null;
   lately: Lately;
 };
 export type LeavingLook = {
@@ -201,6 +202,8 @@ export class LeavingCheckouts {
    * Something that can't be looked at stays as it was. */
   async look(directories: Iterable<string>, ours: string, withGit: ReadonlySet<string>, asked = false): Promise<LeavingLook> {
     const result: LeavingLook = { leaving: [], fresh: [], waiting: [], lost: [], back: [], renewed: [], whole: [] };
+    let counted: Promise<ReadonlyMap<string, number>> | null = null;
+    const count = () => (counted ??= countWorkspace(this.options.workspaceRoot));
     for (const directory of new Set([...this.leaving.keys(), ...this.begun.keys(), ...directories])) {
       const known = this.leaving.get(directory), place = await this.placeOf(directory), now = this.now();
       if (place === "other") {
@@ -238,7 +241,12 @@ export class LeavingCheckouts {
       this.leaving.set(directory, entry);
       if (entry.missing !== missing.length) Object.assign(entry, { missing: missing.length, since: now });
       entry.lookedAt = now;
-      entry.goneAt = place === "gone" ? (entry.goneAt ?? now) : null;
+      if (place !== "gone") entry.goneAt = null;
+      else if (entry.goneAt === null) Object.assign(entry, { goneAt: now, counts: await count() });
+      else if (now - entry.goneAt >= GONE_MS && now - entry.since < STILL_MS.others) {
+        const counts = await count();
+        if (shrank(entry.counts!, counts)) Object.assign(entry, { goneAt: now, counts });
+      }
       if (entry.goneAt !== null ? now - entry.goneAt >= GONE_MS : missing.length && now - entry.since >= (hasGit ? STILL_MS.back : STILL_MS.part)) {
         this.leaving.delete(directory);
         this.lately.delete(directory);
@@ -298,7 +306,7 @@ export class LeavingCheckouts {
     return (this.options.now ?? (() => performance.now()))();
   }
   private first(lately: Lately): Leaving {
-    return { at: new Date().toISOString(), missing: 0, since: this.now(), lookedAt: -Infinity, goneAt: null, lately };
+    return { at: new Date().toISOString(), missing: 0, since: this.now(), lookedAt: -Infinity, goneAt: null, counts: null, lately };
   }
   /** What went of a checkout before its `.git`, as far as nobody may have meant
    * just that: `rm -rf` takes the files and folders at the checkout's top one

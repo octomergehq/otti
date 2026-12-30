@@ -90,6 +90,7 @@ Project history is separate: each checkout mirrors its branch through the
 | `disk-rules.ts` | What Windows' file systems can't hold as the snapshot does: executable files, symbolic links, some names |
 | `scanner.ts` | What a virus scanner on Windows refused or took away, told from a person's deletion |
 | `leaving.ts` | Checkouts whose folder somebody moves or deletes here: until when they take no part, and which ones are written again |
+| `missing.ts` | Files that are gone: until when nobody can say that somebody deleted them, and which ones went with a folder above them and are written again |
 | `apply.ts` | Writes the merge result to disk under the safety rules |
 | `arrived.ts` | What an apply that was cut short had already written, and the look at the disk that tells |
 | `engine.ts` | `WorkspaceSync`: the cycle, its triggers, stops, hydration (a first copy), resets, carries, rechecks, status |
@@ -200,7 +201,8 @@ Project history is separate: each checkout mirrors its branch through the
     `ours.ts`). Nor could the worker tell what the index tracks and what
     `info/exclude` keeps here. Where only the `.git` is gone, Git is set up again
     after a minute (`isWhole`), not into a folder that somebody begins to move.
-  - It is over once nothing was at its place for 3 s, or all files are back.
+  - It is over once nothing was at its place for 3 s and nothing else in the
+    workspace went meanwhile, or all files are back.
     With its own `.git` back and no other file for a minute, the missing ones
     are written again. A repository of its own there (`git init`) means that
     somebody began something new, and what is gone is deleted. A folder that
@@ -253,8 +255,100 @@ Project history is separate: each checkout mirrors its branch through the
     that from an edit; the log advises against it.
   - A folder renamed by case only (`Main` for `main`), on a disk that ignores
     case, gets its name back (`respell`), unless another branch has that name.
-- **A folder of checkouts with something else in its place** (`displaced`,
-  `ours.ts`). Whoever moves `projects/shop` to a larger drive leaves a link
+- **Files that are gone, and the folders above them** (`missing.ts`). Whoever
+  deletes a note deletes it on every worker. Whoever deletes or moves this
+  worker's folder, its workspace, or one of the folders at the workspace's top
+  (`memory`, `plans`, `project-instructions`, `projects`, `skills`) means this
+  computer, and nothing is deleted for the others. The two look alike at first:
+  `rm` takes the files one after the other, in the order that the disk lists
+  them, and `.gitignore` or `AGENTS.md` can go minutes before the folder does.
+  And a deletion that was published can't be taken back by a worker whose own
+  state goes next. So a file that is gone is only *missing* at first: ours keeps
+  it, nothing of it is published, and the apply leaves its place alone. What
+  somebody makes or edits meanwhile goes out at once.
+  - It was deleted once nothing else went for 5 s and the folders are the ones
+    they were: the workspace's own, those at its top, and for a file beside
+    branches its project's. That goes for many files at once as well, a whole
+    skill or all plans, as long as the folder at the top is there.
+  - It waits longer while folders shrink, since then somebody still deletes or
+    moves something: 30 s at most for a file in a folder at the top, and 2 minutes
+    for any other, or for as long as ten entries fewer are there every 5 s. Explorer
+    moves about fifty files a second to another drive, and a workspace can have ten
+    thousand notes and plans. Not every system reports what happens in folders that
+    aren't synchronized, such as `node_modules`, so their entries are counted
+    (`countFolders`, 10,000 folders at most): once when a file is missing, and again
+    when its wait is over. A worker that misses nothing counts nothing; each cycle
+    only looks whether the folders at the top are the same.
+  - The workspace's own `.gitignore`, or two files at its top, wait for a minute:
+    who moves the whole folder moves these first, and a large file can be next. What
+    the rules keep out on the other workers would go to everyone meanwhile.
+  - Where one of these folders is gone, all that is missing went with it, wherever
+    it was. Nothing is written into a folder that somebody still deletes. So 3 s
+    after the last file went, and once nothing shrinks any more, the files leave
+    the base and ours, and the snapshot's version arrives like a new file. What
+    somebody had written here and wasn't published yet comes back as it was.
+  - A folder is told by its inode and its time of birth (`identityOf`), since ext4
+    gives a new folder the inode of the one deleted right before: the next
+    command makes `memory/<session>` again, and what is missing in a new `memory`
+    wasn't deleted one by one. Somebody can delete one that came back just now once
+    more, before the save has it: so the worker notes which folder it makes for the
+    files (`made`), and another one there at the save went again (`learn`). The state
+    keeps which ones there were (`meta.missingFiles`), so one that was deleted while
+    the worker was off comes back at its start. Where a file system says something
+    else each time, only a folder's absence counts.
+  - A project's folder went where it is gone, or where one of its checkouts is
+    leaving (`leaving.ts`): a program that still runs in it makes it again.
+  - Some tools delete all files first and the folders last (`del /s`, then
+    `rmdir /s`). A folder at the top without a file looks like somebody who deleted
+    all plans, and then it was that. But it went where more goes (`emptied`):
+    somebody deletes a checkout, too, or many files in two of these folders. And on
+    Windows, where `rmdir /s` leaves a folder with a file that a program has open:
+    ten files or more of it are gone, and all that are left are in use.
+  - What was published as deleted in the hour before goes back to the others at once
+    (`takeMissingBack`), where nobody made something else there since: all of it if
+    the workspace's folder went or two at its top, else what was in the folder that
+    went. Not what was only moved elsewhere. This worker's own state may go next, so
+    that doesn't wait until the files are written here again.
+  - It doesn't wait at all where somebody meant just that file: it lies elsewhere
+    in the workspace now (the same inode, size and time), something else is in its
+    place, or a remediation confirms what the disk holds. A `sync` waits for it,
+    15 s at most, so that its answer has the deletion.
+  - In a checkout, files wait only where its folder itself seems to go: a whole
+    folder at its top is gone, or two entries there. Where nobody could say more
+    than that somebody may have begun to delete it, they wait for a second, in
+    which a deletion that goes on shows: a file at its top, a whole folder further
+    down, twenty files at once. What Git took away (`git rm`, `git stash`, another
+    branch) doesn't wait: its index listed that until then (`leftIndex`). Nor does
+    a file whose folder is still there. Those are asked about once more right
+    before they are published (`doubted`).
+  - The rules of a missing `.gitignore` hold until it counts as deleted, outside
+    the checkouts also where the worker starts again meanwhile (`rulesOfMissing`).
+    Else what it keeps out would go to everyone, and the scan that follows would
+    read everything in the middle of a deletion.
+- **The worker's own state gone with its folder** (`hasOwnState`). Without the
+  database and the objects nobody can tell a deletion from a folder that went,
+  and nothing could be brought back. So every cycle asks first whether the open
+  database is still the file at its path, the objects are there and the authority's
+  root has its binding (`installation.json`), and a publication once more before it
+  uploads and before it is sent. If not, the engine stands still, says so once, and
+  every new command is refused (`worker_folder_gone`). Most often the worker takes
+  no work at all then, since its keeper's files are gone, too, and reports that as
+  the reason, so its chats pause and say it. It doesn't begin anew in what is left
+  of the folder: the next start of the worker does, as a new one. It goes on where
+  somebody moves the folder back. (On a Mac, SQLite answers nothing any more once
+  the file is deleted. On Windows an open file can't be deleted, so the databases
+  are still there, also at the next start, which deletes them first:
+  `clearDeletedRoot`, [`../deleted-root.ts`](../deleted-root.ts). And the objects
+  stay where one of them was written meanwhile, which is why the binding counts.
+  It goes right after the workspace's folder, though, when the engine has just
+  begun to give back what it had published as deleted before (`takeMissingBack`):
+  so it counts once it was gone for two seconds, `ROOT_GONE_MS`.)
+  Where only the workspace's folder is gone, it is made again
+  (`makeRootAgain`), once the rest of the worker's folder doesn't shrink, too,
+  and the watcher begins anew in it.
+- **A folder with something else in its place** (`displaced`, `ours.ts`), one of
+  checkouts or one at the workspace's top. Whoever moves `projects/shop` or
+  `memory` to a larger drive leaves a link
   there: a junction on Windows, an alias, which is a file, on a Mac. The worker
   can't write the folder again, so it stops and names it (`unsafe_file`,
   `MOVED_FOLDER_REMEDY`), a checkout's own or any above it. Once the link is
@@ -1111,7 +1205,9 @@ that this worker's disk no longer holds where the base holds it.
    ([below](#a-checkout-that-cant-move-yet)). Reset directories are masked
    too (`freeze`, `frozen`), and after a start the checkouts that weren't
    looked at yet (`notLookedAt`).
-4. Build ours from the settled dirty paths and scans; a path or file rule
+4. Build ours from the settled dirty paths and scans, and from the files that
+   are missing, which leave it only once it is clear that somebody deleted them
+   (`missing.ts`); a path or file rule
    stops the worker before anything is applied (saving ours, and the base
    with what step 3 did to it, with the stop). A tracked file over the file
    limit is no opinion instead (below). What can't be looked at never counts
@@ -1185,7 +1281,8 @@ that this worker's disk no longer holds where the base holds it.
 8. Save base, disk tree, stat cache and checkouts in one transaction. Local
    objects nothing retains are deleted once enough were written, alone with
    the cycles, carries, resets and rechecks. What is retained: the base and
-   its snapshot, the disk tree, a pending publication, recorded conflicts,
+   its snapshot, the disk tree, a pending publication, recorded conflicts, what
+   may come back with a folder that goes (`leaving.ts`, `missing.ts`),
    and the objects the local store already holds of the snapshot the last
    cycle read (one that failed midway, so its fetch is never thrown away).
 
@@ -1525,6 +1622,8 @@ refuses before anything changed, retryable: `workspace_sync_starting`.
   and one for the whole workspace until all were. A stopped worker refuses
   definitely (a large-content stop waiting for its recheck is waited for
   first, Settling), and a worker paused for an incident refuses `remediation_paused`.
+  Files that are missing are waited for, 15 s at most, until it is clear whether
+  somebody deleted them (`missing.ts`).
   After the cycle comes the history step of the conversation's own checkout,
   as a run does it, on heads read for it (`movedConversationHistory`): the
   conversation moves to another worker, which must have its branch as it left

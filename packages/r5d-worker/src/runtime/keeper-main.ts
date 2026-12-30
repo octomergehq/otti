@@ -74,12 +74,13 @@ export async function runPersonalKeeper(configFile: string) {
       },
     );
   }
-  // Orphaned: nothing runs and no worker has asked anything for a while.
+  // Orphaned: nothing runs and no worker has asked anything for a while. What
+  // it could not save keeps it only as long as somebody can still ask for it.
   timers.push(
     setInterval(
       () => {
-        if (!stopping && daemon.executor.idle && Date.now() - lastContact >= orphanMs)
-          stop(`no runs and no worker contact for ${seconds(orphanMs)}`);
+        if (stopping || daemon.executor.running || Date.now() - lastContact < orphanMs) return;
+        if (daemon.executor.idle || !daemon.isReachable()) stop(`no runs and no worker contact for ${seconds(orphanMs)}`);
       },
       Math.max(50, Math.min(1000, Math.floor(orphanMs / 4))),
     ),

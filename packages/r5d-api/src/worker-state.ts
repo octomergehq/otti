@@ -396,6 +396,10 @@ export const WORKER_REMEDIATION_EVIDENCE_CAPABILITY = "remediationEvidence";
 export const BRANCH_REPLACED_CODE = "personal_storage_branch_replaced";
 /** A branch, or its commit, has a name Windows can't hold, so a worker there has no checkout of it. */
 export const UNHELD_NAMES_CODE = "unheld_names";
+/** Somebody deleted or moved a worker's folder while the worker ran, with all that
+ * it knows of the workspace. It sends nothing any more. */
+export const WORKER_FOLDER_GONE_CODE = "worker_folder_gone";
+export const WORKER_FOLDER_GONE_TEXT = "This worker's folder was deleted or moved while it ran, so it synchronizes nothing any more. Stop it, and start it again to download everything.";
 /** Somebody moved or deleted a branch's folder on a worker, or only a part of
  * it, so nothing in it is synchronized for now. */
 export const CHECKOUT_LEAVING_CODE = "checkout_leaving";

@@ -2,7 +2,7 @@ import { ARTIFACT_DELETE_CAPABILITY, ARTIFACT_TRANSFER_CHUNK_BYTES, ARTIFACT_TRA
 import { PersonalActionLifecycle } from "@ricsam/r5d-api/personal-action-lifecycle";
 import { reportCliError, createWorkerTelemetryQueue, personalActionTelemetry } from "@ricsam/r5d-api/telemetry-node";
 import path from "node:path";
-import { RESET_UNFINISHED_CODE, WORKER_BOOT_REPLACED_CODE, WORKER_CHECKOUT_INVENTORY_CAPABILITY, WORKER_REPORT_NEW_FIELDS, WORKER_RESTORE_LABEL_CAPABILITY, WORKER_HISTORY_PUBLICATION_CAPABILITY, WORKER_PUBLICATION_CAPABILITY, WORKER_PUBLICATION_METADATA_KEY, WORKER_REMEDIATION_EVIDENCE_CAPABILITY, WORKER_REPLACES_BOOT_METADATA_KEY, WORKER_STATE_INTERVAL_MS, WORKER_WORKSPACE_SNAPSHOTS_CAPABILITY, WORKER_WORKSPACE_SNAPSHOTS_ONLY_CAPABILITY, WorkerWorkspaceAnnouncement, type WorkerPublicationState, type WorkerStateReport } from "@ricsam/r5d-api/worker-state";
+import { RESET_UNFINISHED_CODE, WORKER_BOOT_REPLACED_CODE, WORKER_CHECKOUT_INVENTORY_CAPABILITY, WORKER_FOLDER_GONE_CODE, WORKER_REPORT_NEW_FIELDS, WORKER_RESTORE_LABEL_CAPABILITY, WORKER_HISTORY_PUBLICATION_CAPABILITY, WORKER_PUBLICATION_CAPABILITY, WORKER_PUBLICATION_METADATA_KEY, WORKER_REMEDIATION_EVIDENCE_CAPABILITY, WORKER_REPLACES_BOOT_METADATA_KEY, WORKER_STATE_INTERVAL_MS, WORKER_WORKSPACE_SNAPSHOTS_CAPABILITY, WORKER_WORKSPACE_SNAPSHOTS_ONLY_CAPABILITY, WorkerWorkspaceAnnouncement, type WorkerPublicationState, type WorkerStateReport } from "@ricsam/r5d-api/worker-state";
 import { WORKER_COMMAND_SLOTS_CAPABILITY, WORKER_LOAD_METADATA_KEY, type WorkerLoadReport } from "@ricsam/r5d-api/worker-capacity";
 import { WORKER_CANNOT_SAVE_CODE, WORKER_EXECUTION_METADATA_KEY, WORKER_EXECUTION_REPORT_CAPABILITY, WORKER_NOT_TAKING_WORK_AFTER_MS, type WorkerExecutionReport } from "@ricsam/r5d-api/worker-execution";
 import { WORKER_DATA_DIRECTORY_METADATA_KEY, WORKER_REMOVAL_CAPABILITY, WORKER_REMOVAL_PROBLEMS_SHOWN, WORKER_SHUTDOWN_CAPABILITY, WorkerRemovalRequest, WorkerRemovalResult, type WorkerRemovalReport } from "@ricsam/r5d-api/worker-removal";
@@ -2013,7 +2013,7 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
       } catch (error) {
         if (!isStaleFence(error)) {
           // Nothing this poll delivered starts: the server offers it again.
-          const now = Date.now(), reason = renewalFailure(error);
+          const now = Date.now(), isFolderGone = activeRuntime.remote === null && (await activeRuntime.isFolderGone()), reason = isFolderGone ? WORKER_FOLDER_GONE_CODE : renewalFailure(error);
           if (refusedRenewals) refusedRenewals.count += 1;
           else refusedRenewals = { count: 1, since: now, logged: null };
           const refused = refusedRenewals;
@@ -2218,7 +2218,9 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
           log("the console closed: reporting the stop now; the keeper finishes stopping what still runs by itself");
         }
       } catch (error) {
-        failure = { error };
+        // What went with the worker's folder can't be closed, and needn't be.
+        if (activeRuntime.remote === null && (await activeRuntime.isFolderGone())) log(`stopping without the worker's folder: ${safeError(error)}`);
+        else failure = { error };
       }
       // A removal the server acknowledged, before this close or while it
       // waited for the actions under way (a user stop meanwhile changes

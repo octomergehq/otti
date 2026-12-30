@@ -13,6 +13,7 @@ import { isDiskFailure } from "./runtime/store-problem";
 import { gitStartupWarning } from "./runtime/workspace/git-version";
 import { terminalsUnavailableReason } from "./runtime/pty-support";
 import { BUN_TOO_OLD_EXIT_CODE, openLifeVestLink, RUNS_KEPT_EXIT_CODE, START_DECLINED_EXIT_CODE, type LifeVestLink } from "./life-vest/link";
+import { WORKER_FOLDER_IN_USE_CODE } from "./runtime/workspace/deleted-root";
 import { WORKSPACE_LOCK_UNVERIFIED_CODE, WorkspaceLockDeclined } from "./runtime/workspace/lock";
 import { WorkspaceError } from "./runtime/workspace/contracts";
 import { BUN_TOO_OLD_CODE } from "./personal/bun-version";
@@ -29,7 +30,7 @@ import type { WorkerRemovalReport } from "@ricsam/r5d-api/worker-removal";
 declare const __R5D_PACKAGE_VERSION__: string;
 /** Refusals of a start whose message says what to do: the workspace lock's,
  * and a Bun older than the worker's minimum (personal/bun-version.ts). */
-const EXPLAINED_START_REFUSALS = new Set(["authority_busy", WORKSPACE_LOCK_UNVERIFIED_CODE, BUN_TOO_OLD_CODE]);
+const EXPLAINED_START_REFUSALS = new Set(["authority_busy", WORKSPACE_LOCK_UNVERIFIED_CODE, WORKER_FOLDER_IN_USE_CODE, BUN_TOO_OLD_CODE]);
 /** This release's terminal helper, which an update compares the next release's terminals with. */
 const PTY_HOST = fileURLToPath(new URL("./runtime/pty-host.mjs", import.meta.url));
 /** How long the process may take to end by itself, once it has stopped or its start has failed. */

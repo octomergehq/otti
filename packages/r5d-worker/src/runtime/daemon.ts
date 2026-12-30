@@ -208,15 +208,31 @@ export async function startHostExecutor(input: Config, hooks: HostExecutorHooks 
     await executor.close();
     throw error;
   }
+  const own = windows ? null : lstatSync(socketPath);
+  /** Whether callers still find this server at its path. Whoever deletes the
+   * worker's folder takes the socket away, and the next keeper there makes its
+   * own. (Windows answers `lstat` of a socket with another error than that of a
+   * missing file, and there the store stays, which keeps the next one out.) */
+  function isReachable(): boolean {
+    try {
+      const now = lstatSync(socketPath);
+      return !own || (now.ino === own.ino && now.dev === own.dev);
+    } catch (error) {
+      return !["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "");
+    }
+  }
   return {
     executor,
     socketPath,
+    isReachable,
     /** `drainMs` stops accepting connections first and lets replies already
      * being answered reach their callers (up to that long) before the
      * remaining sockets are cut; the default cuts them at once. */
     close(options: { drainMs?: number } = {}): Promise<void> {
       return (closing ??= (async () => {
-        const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+        // Closing the server deletes the file at its path. That can be the next
+        // keeper's socket: then the listener ends with this process.
+        const closed = isReachable() ? new Promise<void>((resolve) => server.close(() => resolve())) : Promise.resolve(void server.unref());
         const drainUntil = Date.now() + Math.max(0, options.drainMs ?? 0);
         while (replying.size && Date.now() < drainUntil) await new Promise((resolve) => setTimeout(resolve, 10));
         for (const socket of sockets) socket.destroy();

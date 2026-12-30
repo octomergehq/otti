@@ -46,6 +46,7 @@ import { refusedBeforeAdmission, SHORT_PLATFORM_FAILURES, shortFailureRetryDelay
 import type { KeepAsideOutcome, KeptAsideTarget, ResetLosses, SyncCheckout, WorkspaceSync } from "./sync/engine";
 import { isKeptAsideEntry, KEPT_AFTER_RESTORE_DIRECTORY } from "./sync/format";
 import { checkoutLeaving } from "./sync/leaving";
+import { vanished } from "./sync/looks";
 import {
   checkoutFilesAt,
   completeTree,
@@ -63,6 +64,7 @@ import {
   publicationExclusions,
   repackAfterUnbundle,
 } from "./git-history";
+import { clearDeletedRoot, ROOT_BINDING } from "./deleted-root";
 import { GitIdentity } from "./git-identity";
 import { CHECKOUT_SSH_COMMAND, isSshRemoteUrl } from "./ssh-remote";
 import {
@@ -723,6 +725,7 @@ export class WorkspaceAuthority {
     const authority = new WorkspaceAuthority(options);
     const { config } = authority;
     await privateRoot(config.root, config.installationId);
+    await clearDeletedRoot(config.root, options.log);
     const contents = await fs.readdir(config.root);
     const binding = { installationId: config.installationId, workbenches: config.workbenches, ...(config.dynamicWorkbenches ? { dynamicWorkbenches: true } : {}) };
     if (Boolean(config.dynamicWorkbenches) !== Boolean(options.resolveWorkbench)) throw new WorkspaceError("invalid_config", "Dynamic workspace requires catalog authorization");
@@ -734,7 +737,7 @@ export class WorkspaceAuthority {
     for (const b of config.workbenches)
       if (b.cwd !== authority.expectedCwd(b)) throw new WorkspaceError("unsafe_root", "Approved cwd does not match its managed worktree path");
     if (contents.length) {
-      const existing = JSON.parse((await readRegular(path.join(config.root, "installation.json"), 128 * 1024)).toString());
+      const existing = JSON.parse((await readRegular(path.join(config.root, ROOT_BINDING), 128 * 1024)).toString());
       if (canonicalJson(existing) !== canonicalJson(binding))
         throw new WorkspaceError("wrong_binding", "Existing root binding cannot be changed");
     }
@@ -768,6 +771,10 @@ export class WorkspaceAuthority {
     }
     return authority;
   }
+  /** Whether the root still has its binding, which only somebody who deletes or moves the worker's folder takes away. */
+  isRootInPlace(): Promise<boolean> {
+    return fs.stat(path.join(this.config.root, ROOT_BINDING)).then(() => true, (error: unknown) => !vanished(error));
+  }
   private validateDurableWorkbench(b: ReturnType<typeof ApprovedWorkbench.parse>, id: string) {
     if (b.id !== id || b.cwd !== this.expectedCwd(b)) throw new WorkspaceError("wrong_binding", "Invalid durable dynamic workbench");
   }
@@ -786,7 +793,7 @@ export class WorkspaceAuthority {
     const { config } = this;
     const stateRoot = path.join(config.root, "state");
     if (fresh) {
-      await durableJson(path.join(config.root, "installation.json"), binding);
+      await durableJson(path.join(config.root, ROOT_BINDING), binding);
       await fs.mkdir(path.join(config.root, "workbenches"), { mode: 0o700 });
       await fs.mkdir(stateRoot, { mode: 0o700 });
       await fs.mkdir(path.join(config.root, "repositories"), { mode: 0o700 });
@@ -1467,6 +1474,8 @@ export class WorkspaceAuthority {
   /** Removes the lock this authority took; never a successor's. */
   private async releaseLock() {
     const lock = path.join(this.config.root, WORKSPACE_LOCK);
+    // Somebody deleted it with the worker's folder.
+    if (!(await fileExists(lock))) return;
     const owner = JSON.parse((await readRegular(path.join(lock, "owner.json"), 4096)).toString());
     if (owner.lockId !== this.lockId) throw new WorkspaceError("authority_lost", "Never release a successor's lock");
     await removeDirectory(lock);

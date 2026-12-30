@@ -5,6 +5,7 @@ import { z } from "zod";
 import { PublicationEvidence } from "@ricsam/r5d-api/runtime-protocol";
 import { WorkspaceError } from "../contracts";
 import { syncPath } from "./durable";
+import { vanished } from "./looks";
 import { EMPTY_TREE_ID, OBJECT_ID, type FileMode, type TreeMode } from "./format";
 
 /** `state.sqlite` beside the local object store (`<authority root>/workspace-sync/`). */
@@ -90,8 +91,16 @@ const json = <T>(schema: z.ZodType<T>, value: string | null): T => schema.parse(
 export class SyncState {
   /** The write-ahead log, where the file system lets SQLite keep one. */
   private readonly log: string | null;
-  private constructor(private readonly db: Database, file: string) {
+  private readonly place: BigIntStats;
+  private constructor(private readonly db: Database, private readonly file: string) {
     this.log = (db.query("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode === "wal" ? `${file}-wal` : null;
+    this.place = fs.statSync(file, { bigint: true });
+  }
+  /** Whether the open database still is the file at its path. Somebody can delete
+   * it, or move it with the folder it is in, and it stays open. (A network's file
+   * system can give a file another number, but not another time of birth.) */
+  isInPlace(): Promise<boolean> {
+    return fs.promises.stat(this.file, { bigint: true }).then((now) => now.ino === this.place.ino || now.birthtimeNs === this.place.birthtimeNs, (error: unknown) => !vanished(error));
   }
   static open(file: string, binding: { userId: string; installationId: string }) {
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });

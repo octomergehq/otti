@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import { ArtifactRequest } from "@ricsam/r5d-api/artifact-transfer";
 import { OwnedArtifactStore, ArtifactError } from "../runtime/workspace/owned-artifacts";
 import { CHECKOUT_LEAVING_CODE, WORKER_PUBLICATION_MAX_CHECKOUTS, WorkerCheckoutInventory, checkoutInventoryHeads, WorkerStateSnapshot, BRANCH_REPLACED_CODE, RESET_UNFINISHED_CODE, UNHELD_NAMES_CODE, WorkerWorkspaceAnnouncement, type WorkerPublicationState } from "@ricsam/r5d-api/worker-state";
+import { isPersonalMutation } from "./action-class";
 import { publicationFailureDetail, TRANSIENT_PUBLICATION_CODES } from "./publication-refusal";
 import { PersonalTcpManager } from "./tcp";
 import { randomBytes } from "node:crypto";
@@ -32,7 +33,7 @@ import { GIT_MISSING_CODE, gitDirectoriesTooLongBy } from "../runtime/workspace/
 import { gitVersion } from "../runtime/workspace/git-version";
 import { openGitChannel, type GitChannel } from "./git-channel";
 import { gitChannelSocketPath, prepareKeeperSocketDirectory } from "./keeper-socket";
-import { CHECKOUT_KEPT_CODE, CHECKOUT_KEPT_DETAIL, SyncStoppedError, WorkspaceSync } from "../runtime/workspace/sync/engine";
+import { CHECKOUT_KEPT_CODE, CHECKOUT_KEPT_DETAIL, folderGone, SyncStoppedError, WorkspaceSync } from "../runtime/workspace/sync/engine";
 import { checkoutLeaving } from "../runtime/workspace/sync/leaving";
 import { Inclusion, probeCaseInsensitive } from "../runtime/workspace/sync/scope";
 import { relayWorkspaceStore } from "../runtime/workspace/sync/store-client";
@@ -340,6 +341,8 @@ export async function openPersonalWorkerRuntime(options: {
      * workspace announcement opened it; the authority asks it for everything
      * about the workspace's files. */
     let workspaceSync: WorkspaceSync | null = null;
+    /** Whether somebody deleted or moved the worker's folder while it runs. */
+    const isFolderGone = async () => !!workspaceSync && !(await workspaceSync.hasOwnState());
     /** The latest `workspace` a registration or poll answer announced. */
     let announcedWorkspace: WorkerWorkspaceAnnouncement | null = null;
     const authority = await WorkspaceAuthority.open({
@@ -932,8 +935,9 @@ export async function openPersonalWorkerRuntime(options: {
         historyRequest = null;
         try {
           // A paused worker's history waits for the stop to end: mirrors must
-          // not move under the remediation.
-          if (pausedFor()) {
+          // not move under the remediation. And without the worker's folder
+          // there is nothing to do; the next cycle after that asks for it again.
+          if (pausedFor() || (await isFolderGone())) {
             historyHeld = mergeHistory(historyHeld, next);
             continue;
           }
@@ -1079,6 +1083,7 @@ export async function openPersonalWorkerRuntime(options: {
           installationId: grant.installationId,
           workspaceRoot,
           stateDirectory,
+          isRootInPlace: () => authority.isRootInPlace(),
           gitRoot: path.join(authorityRoot, "repositories"),
           store: relayWorkspaceStore(scopedClient({ scope: "account" })),
           host: {
@@ -1265,6 +1270,9 @@ export async function openPersonalWorkerRuntime(options: {
       if (request.userId !== grant.userId)
         throw new Error("Wrong personal worker principal");
       if (request.kind === "tcp") return tcp.dispatch(request.sessionId, request.command);
+      // Without its own state nothing new begins on this worker: what a command
+      // did here would never leave this computer.
+      if (isPersonalMutation(request) && (await isFolderGone())) throw folderGone();
       // The workbenches a request uses keep their manifest rows while it runs.
       const held = [...(request.sharedWorkbenches ?? []), request.workbench].map((workbench) => workbench.id);
       for (const id of held) hold(id);
@@ -1273,6 +1281,9 @@ export async function openPersonalWorkerRuntime(options: {
         await approve(request.workbench);
         // The commands it starts get the credentials it carries.
         return await host.withCredentials(request.credentials ?? [], () => dispatchApproved(request));
+      } catch (error) {
+        // What failed since failed for that.
+        throw (await isFolderGone()) ? folderGone(error instanceof WorkspaceError && error.rejectedBeforeAdmission) : error;
       } finally {
         for (const id of held) release(id);
       }
@@ -1682,6 +1693,7 @@ export async function openPersonalWorkerRuntime(options: {
        * first opens the workspace sync engine, and a newer snapshot or
        * inventory revision starts a cycle. */
       observeWorkspace,
+      isFolderGone,
       /** Polls work again after failing: the engine scans the whole workspace. */
       reconnected() {
         workspaceSync?.reconnected();

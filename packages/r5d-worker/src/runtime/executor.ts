@@ -241,6 +241,8 @@ export class HostExecutor {
   private readonly unsaved = new Map<string, ActiveRun>();
   /** Nothing runs, and nothing that ran waits to be saved. */
   get idle() { return this.active.size === 0 && this.unsaved.size === 0; }
+  /** Whether a command or terminal still runs. */
+  get running() { return this.active.size > 0; }
   private readonly subscribers = new Map<StreamSink, Subscriber>();
   private readonly leaseTimer: ReturnType<typeof setInterval>;
   private closing = false;

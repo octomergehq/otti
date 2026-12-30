@@ -1,10 +1,10 @@
 import fs from "node:fs/promises";
-import { constants, mkdirSync, statSync, writeFileSync, type BigIntStats } from "node:fs";
+import { constants, lstatSync, mkdirSync, statSync, writeFileSync, type BigIntStats } from "node:fs";
 import path from "node:path";
 import { AsyncResource } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { type PublicationEvidence, type PublicationRefusal, type PublicationRefusalPath, type WorkspacePublicationReport } from "@ricsam/r5d-api/runtime-protocol";
-import { CHECKOUT_KEPT_AFTER_RESTORE_CODE, keptAsideText, restoreKeptText } from "@ricsam/r5d-api/worker-state";
+import { CHECKOUT_KEPT_AFTER_RESTORE_CODE, keptAsideText, restoreKeptText, WORKER_FOLDER_GONE_CODE, WORKER_FOLDER_GONE_TEXT } from "@ricsam/r5d-api/worker-state";
 import { hostBootId, hostStartedAt } from "../../../process-tree";
 import { WorkspaceError } from "../contracts";
 import { gitTransportResult } from "../files";
@@ -28,6 +28,7 @@ import { blobsAt, changedBetween, checkoutFromIndex, downloadLfsContent, holdsLf
 import { asRecorded, SyncState, SYNC_STATE_DATABASE, EMPTY_BASE, STILL_TO_WRITE, type ApplyingRow, type BaseRow, type CheckoutRow, type ConflictRow, type StatRow, type StopKind, type StopRow, type SyncStateTransaction, type UnflushedRow } from "./state";
 import { VirusScanner } from "./scanner";
 import { asSnapshot, checkoutLeaving, LeavingCheckouts, type Lately } from "./leaving";
+import { countFolders, GONE_MS, identityOf, MissingFiles, shrank, UNKNOWN } from "./missing";
 import { refusalReason, type LargeStoredObject, type StoredObject, type WorkspaceSnapshot, type WorkspaceStore } from "./store-client";
 import { collectObjects, diffTrees, editTree, entryAt, isDirectoryMode, isVacant, joinPath, listFiles, newObjects, parentOf, sameEntry, within, type FileEntry, type PathEntry } from "./tree";
 import type { Inclusion, IndexMode } from "./scope";
@@ -144,6 +145,9 @@ const CARRY_HOLD_MS = 120_000;
  * (transiently, naming it): well within the HTTP edge's 100 s, with room for
  * its cycles. */
 const SYNC_CARRY_WAIT_MS = 30_000;
+/** ...and this long for files that are missing, until it is clear whether
+ * somebody deleted them. After that they are still there for the others. */
+const SYNC_MISSING_WAIT_MS = 15_000;
 /** A stop the server did not answer with its incident is reported again
  * after this long, doubling up to REPORT_RETRY_MAX_MS. */
 const REPORT_RETRY_MS = 5_000;
@@ -197,6 +201,22 @@ const GITFILE_SWEEP = "1";
 /** The checkouts whose base is older than the rest's (JSON): they took no part
  * when it was saved, and what changed in them elsewhere is still to come in. */
 const BEHIND = "behind";
+/** The meta row of the files that are missing, and of those deleted lately
+ * (`missing.ts`). */
+const MISSING = "missingFiles";
+/** The longest wait before the workspace's folder is made again, while the rest of
+ * the worker's folder still goes. */
+const ROOT_WAIT_MS = 120_000;
+/** How long the authority root may lack its binding before this worker's state
+ * counts as gone. The database and the objects still are there then, and what
+ * was published as deleted before goes back to the others in this time
+ * (`takeMissingBack`). Shorter than what the engine waits for before it makes
+ * the workspace's folder again (`GONE_MS`). */
+const ROOT_GONE_MS = 2_000;
+/** The refusal of everything once this worker's own state is gone (`hasOwnState`).
+ * `isDefinite`: before anything was done. */
+export const folderGone = (isDefinite = true) => new WorkspaceError(WORKER_FOLDER_GONE_CODE, WORKER_FOLDER_GONE_TEXT, isDefinite);
+const isFolderGone = (error: unknown) => error instanceof WorkspaceError && error.code === WORKER_FOLDER_GONE_CODE;
 /** Changes and ignore files a confirmation lists at most (it counts all). */
 const PUBLISHED_CHANGES_MAX = 200;
 const PUBLISHED_IGNORE_FILES_MAX = 50;
@@ -295,6 +315,9 @@ export type WorkspaceSyncOptions = {
   workspaceRoot: string;
   /** `<authority root>/workspace-sync`: objects/ and state.sqlite. */
   stateDirectory: string;
+  /** Whether the authority root is still where it was: a deletion may take the
+   * engine's own files last, and Windows leaves some of them. */
+  isRootInPlace?: () => Promise<boolean>;
   /** The directory that holds every checkout's Git directory (the authority's
    * repositories), which Windows and macOS watch as one. */
   gitRoot?: string;
@@ -390,6 +413,9 @@ export class SyncStoppedError extends WorkspaceError {
   }
 }
 
+/** A file that comes back with this cycle though the snapshot has another version,
+ * or none: `entry`, unless somebody changed what the snapshot had, `instead`. */
+type ComesBack = { path: string; entry: FileEntry; instead: PathEntry | null };
 /** A checkout to write again (`WorkspaceSync.lost`). */
 type LostCheckout = { branchId: string; whole: boolean; lately: Lately };
 type CheckoutStructure = {
@@ -647,6 +673,18 @@ export class WorkspaceSync {
       isLeftOut: async (file, isDirectory) => (await options.inclusion.decide(file, isDirectory)) === "excluded",
     });
     this.lost = this.savedLost();
+    const { inclusion } = options;
+    this.missing = new MissingFiles({
+      workspaceRoot: options.workspaceRoot, objects, saved: state.meta(MISSING),
+      checkoutOf: (file) => inclusion.checkoutOf(file), checkoutRoots: () => inclusion.checkoutRoots(), isLeaving: (checkout) => this.leaving.has(checkout),
+      readIndex: (checkout) => inclusion.invalidateCheckout(checkout), isGits: (file) => inclusion.leftIndex(file),
+      isLeftOut: (file) => this.outOfScope(file, false, { absent: true }),
+    });
+    inclusion.rulesOfMissing = async (directory) => {
+      const file = joinPath(directory, ".gitignore"), root = inclusion.checkoutOf(file) ? null : state.meta("oursRoot");
+      const entry = root && state.hydrated() ? await entryAt(objects, root, file) : null;
+      return entry && !isDirectoryMode(entry.mode) ? { id: entry.id, content: await objects.blob(entry.id) } : null;
+    };
     if (!this.rules.executableBit) state.indexSpecialFiles();
     // New content settles on the quiet of new content in its scope: a log or
     // database file written all the time, already known, must not hold every
@@ -704,6 +742,7 @@ export class WorkspaceSync {
     }
     this.logUnwatched();
     this.watchCheckouts();
+    this.watched = await identityOf(this.options.workspaceRoot, true);
     this.started = true;
     this.fullScan = true;
     this.trigger();
@@ -848,7 +887,16 @@ export class WorkspaceSync {
     return new WorkspaceWatcher({
       root: this.options.workspaceRoot,
       shouldWatch: async (directory: string) => !this.isMasked(directory) && (await this.options.inclusion.decide(directory, true)) !== "excluded",
-      onEvents: (events: WatchEvent[]) => this.events(events),
+      onEvents: (events: WatchEvent[]) => {
+        try {
+          this.events(events);
+        } catch (error) {
+          // The next cycle says what is wrong with the state, and reads everything.
+          this.log(`watcher events deferred: ${error instanceof Error ? error.message : String(error)}`);
+          this.fullScan = true;
+          this.trigger();
+        }
+      },
       onRescan: (reason: string) => {
         this.log(`workspace watcher: ${reason}; scanning the workspace`);
         this.fullScan = true;
@@ -869,13 +917,25 @@ export class WorkspaceSync {
     const revised = !!previous && previous.inventoryRevision !== answer.inventoryRevision;
     if (revised) this.history = "all";
     const moved = !previous || previous.sequence !== answer.sequence;
-    const base = this.state.base();
-    if (revised || (moved && (!base || answer.sequence !== base.sequence))) this.trigger();
+    if (revised || (moved && answer.sequence !== this.baseSequence())) this.trigger();
+    // Not every system says that somebody moved the workspace's folder, or all of
+    // the worker's. The cycle says so.
+    else if (this.started && !this.running && this.lastError?.code !== WORKER_FOLDER_GONE_CODE)
+      void Promise.all([this.isElsewhere(), this.hasOwnState()]).then(([isElsewhere, hasState]) => {
+        if (isElsewhere || !hasState) this.trigger();
+      }, () => undefined);
+  }
+  private baseSequence(): number | null {
+    try {
+      return this.state.base()?.sequence ?? null;
+    } catch {
+      return null;
+    }
   }
   /** One of the authority's queues ran empty: a checkout removal or move
    * that waited for a local Git operation is tried again. */
   queueDrained() {
-    if (this.structureWaiting && !this.closed && !this.state.stop()) this.trigger();
+    if (this.structureWaiting && !this.closed && !this.isStopped()) this.trigger();
   }
   /** Paths the worker's own file tools wrote: taken at once. */
   wrote(paths: Iterable<string>) {
@@ -1077,8 +1137,8 @@ export class WorkspaceSync {
     }, wait);
     this.watcherTimer.unref?.();
   }
-  private async restartWatcher() {
-    if (this.closed || this.watcher?.state().mode !== "none") return;
+  private async restartWatcher(isOther = false) {
+    if (this.closed || (!isOther && this.watcher?.state().mode !== "none")) return;
     this.watcher?.close();
     const watcher = this.createWatcher();
     this.watcher = watcher;
@@ -1135,7 +1195,10 @@ export class WorkspaceSync {
         if (file?.endsWith("/.git") && this.isCheckoutRoot(parentOf(file))) void this.gitChanged(file);
         continue;
       }
-      if (file === ".gitignore" || file.endsWith("/.gitignore")) {
+      // The rules of one that is gone hold until the cycle that finds it deleted
+      // (`followIgnoreFiles`): it may go with the folder it is in, and a scan now
+      // would read the rest in the middle of that.
+      if ((file === ".gitignore" || file.endsWith("/.gitignore")) && !(this.isGone(file) && this.state.hasStat(file))) {
         const directory = parentOf(file);
         this.options.inclusion.invalidateDirectory(directory);
         this.dirty.markScan(directory, performance.now());
@@ -1160,6 +1223,13 @@ export class WorkspaceSync {
     if (keptAside) this.trigger();
     this.schedule();
     this.scheduleBurstCheck();
+  }
+  private isGone(file: string): boolean {
+    try {
+      return !lstatSync(path.join(this.options.workspaceRoot, file), { throwIfNoEntry: false });
+    } catch {
+      return false;
+    }
   }
   /** The `.git` of a checkout changed: where it is gone, or names a worktree
    * that is (the folder's old copy was moved back), the host sets it up again
@@ -1309,7 +1379,10 @@ export class WorkspaceSync {
   /** Records the apply step's writes as the engine's own: before one
    * (`pending`), and after it, with what the path holds since. */
   private readonly ownWrite = (file: string) => this.setEcho(file, "pending");
-  private readonly ownWritten = (file: string, holds: StatRow | "absent" | "directory") => this.setEcho(file, holds);
+  private readonly ownWritten = (file: string, holds: StatRow | "absent" | "directory") => {
+    this.setEcho(file, holds);
+    if (holds === "directory") this.missing.made(file);
+  };
   private setEcho(file: string, holds: StatRow | "absent" | "directory" | "pending") {
     const now = performance.now();
     // Oldest first: what expired is at the front.
@@ -1440,7 +1513,7 @@ export class WorkspaceSync {
     if (this.closed) return;
     const ripe = this.dirty.nextRipeAt();
     let at = this.failures ? Math.max(ripe ?? this.retryAt, this.retryAt) : ripe;
-    if (at !== null && this.state.stop()) at = Math.max(at, this.cycledAt + STOPPED_CYCLE_MS);
+    if (at !== null && this.isStopped()) at = Math.max(at, this.cycledAt + STOPPED_CYCLE_MS);
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     if (at === null) return;
@@ -1517,7 +1590,9 @@ export class WorkspaceSync {
         this.failures = 0;
         this.retryAt = 0;
         if (this.structureNext) this.trigger();
-      } catch (error) {
+      } catch (failure) {
+        // Without its own state, whatever failed failed for that.
+        const error = (await this.hasOwnState()) ? failure : folderGone();
         cycle = { error };
         confirmation?.reject(error);
         const code = error instanceof WorkspaceError ? error.code : "sync_failed";
@@ -1537,11 +1612,25 @@ export class WorkspaceSync {
       this.completed = request;
       for (const waiter of this.waiters.filter((entry) => entry.request <= request)) waiter.resolve(cycle);
       this.waiters = this.waiters.filter((entry) => entry.request > request);
-      const { history, setUp } = this.historyDue();
+      const isGone = "error" in cycle && isFolderGone(cycle.error);
+      const { history, setUp } = isGone ? { history: new Set<string>(), setUp: false } : this.historyDue();
       try {
         this.options.afterCycle?.({ history, setUp, outcome: result });
       } catch (error) {
         this.log(`checkout history step deferred: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      if (isGone) {
+        // Somebody may move the folder back. Until then nothing here asks the
+        // state, which answers no more on some systems.
+        if (!this.closed) {
+          if (this.timer) clearTimeout(this.timer);
+          this.timer = setTimeout(() => {
+            this.timer = null;
+            this.trigger();
+          }, RETRY_MAX_MS);
+          this.timer.unref?.();
+        }
+        continue;
       }
       // Alone with the cycles, carries, resets and rechecks: what it keeps is
       // counted from the roots as they are, and none is written meanwhile.
@@ -1673,9 +1762,10 @@ export class WorkspaceSync {
     // A carry's hold is waited for at most this long in all (the answer must
     // come well within the HTTP edge's 100 s).
     const holdDeadline = performance.now() + SYNC_CARRY_WAIT_MS;
-    const recheckDeadline = performance.now() + SYNC_RECHECK_WAIT_MS;
+    const recheckDeadline = performance.now() + SYNC_RECHECK_WAIT_MS, missingDeadline = performance.now() + SYNC_MISSING_WAIT_MS;
     let published = false;
     for (let attempt = 0; ; attempt++) {
+      if (!(await this.hasOwnState())) throw folderGone();
       await this.recheckSettled(recheckDeadline, options.signal);
       const stop = this.state.stop();
       if (stop) throw new SyncStoppedError(stop);
@@ -1696,6 +1786,13 @@ export class WorkspaceSync {
       // A carry that started meanwhile held the publication back: wait for it again.
       if (cycle.outcome.held) continue;
       if (lacks()) {
+        attempt--;
+        continue;
+      }
+      // Files are gone, and in a moment it is clear whether somebody deleted them.
+      const wait = this.missing.wait();
+      if (wait !== null && performance.now() + wait < missingDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, wait + 50));
         attempt--;
         continue;
       }
@@ -1770,7 +1867,75 @@ export class WorkspaceSync {
 
   // ---- The cycle -------------------------------------------------------------
 
+  /** Whether this worker is stopped, for timers and events. Where somebody deleted
+   * its state, some systems answer nothing about it any more: the next cycle says
+   * that. */
+  private isStopped(): boolean {
+    try {
+      return !!this.state.stop();
+    } catch {
+      return false;
+    }
+  }
+  /** Whether this worker still has its own state. Whoever deletes its folder while
+   * it runs deletes that, too. Then nothing may leave this computer any more: what
+   * went with the folder looks like somebody's deletions, and could not be brought
+   * back. Nor does it begin anew by itself, in what is left of the folder. */
+  async hasOwnState(): Promise<boolean> {
+    if (!(await this.state.isInPlace()) || !(await this.objects.isInPlace())) return false;
+    if (await (this.options.isRootInPlace?.() ?? true)) this.rootGoneAt = null;
+    else this.rootGoneAt ??= performance.now();
+    return this.rootGoneAt === null || performance.now() - this.rootGoneAt < ROOT_GONE_MS;
+  }
+  /** Since when the authority root is gone. */
+  private rootGoneAt: number | null = null;
+  /** Makes the workspace's own folder again, which somebody deleted or moved: what
+   * was in it comes back (`missing.ts`). Not while the rest of the worker's folder
+   * still goes as well. The watcher has to begin anew, also in a folder that
+   * somebody else put there. */
+  private async makeRootAgain() {
+    const { workspaceRoot: root, stateDirectory } = this.options;
+    let identity = await identityOf(root, true);
+    if (identity === null) {
+      const around = path.dirname(stateDirectory), from = performance.now();
+      let counts = await countFolders(around), since = from;
+      while ((identity = await identityOf(root, true)) === null) {
+        if (this.closed) throw new WorkspaceError("authority_closed", "The workspace synchronization is stopping", true);
+        if (!(await this.hasOwnState())) throw folderGone();
+        if (performance.now() - since >= GONE_MS) {
+          const now = await countFolders(around);
+          if (!shrank(counts, now) || performance.now() - from >= ROOT_WAIT_MS) {
+            await fs.mkdir(root, { recursive: true, mode: 0o700 });
+            this.log("workspace snapshots: somebody deleted or moved the workspace's folder on this computer. The other workers keep all files, and they are written again here. To get rid of this worker, stop it first");
+          }
+          counts = now;
+          since = performance.now();
+        } else await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    }
+    if (this.isAnotherRoot(identity)) {
+      this.fullScan = true;
+      await this.restartWatcher(true);
+    }
+    if (this.started && identity !== UNKNOWN) this.watched = identity;
+  }
+  /** Which folder the watcher watches. */
+  private watched: string | null = null;
+  /** Whether that is another one than `identity`. On Linux a new folder can have the
+   * number of the one before, but there the watcher ends with it. */
+  private isAnotherRoot(identity: string): boolean {
+    if (this.watched === null || identity === UNKNOWN || identity === this.watched) return false;
+    return identity.split(":")[0] !== this.watched.split(":")[0] || this.watcher?.state().mode === "none";
+  }
+  /** Whether nothing is at the workspace's place, or another folder. */
+  private async isElsewhere(): Promise<boolean> {
+    const identity = await identityOf(this.options.workspaceRoot, true);
+    return identity === null || this.isAnotherRoot(identity);
+  }
+
   private async cycle(request: number, confirm?: SyncConfirmation): Promise<CycleOutcome> {
+    if (!(await this.hasOwnState())) throw folderGone();
+    await this.makeRootAgain();
     await this.initialize();
     // A publication in flight is repeated before anything else, and a repeat
     // storage did not accept yet would consume a carry's uploads: with both,
@@ -1795,7 +1960,7 @@ export class WorkspaceSync {
         all = true;
         this.takeAllRequests.delete(asked);
       }
-    const due = all ? this.dirty.takeAll(now) : this.dirty.take(now);
+    const due = all ? this.dirty.takeAll(now) : this.dirty.take(now), missing = [...this.missing.paths()];
     // The subtrees the watcher leaves unwatched past its limit, when their
     // scan is due (a full scan covers them too). A confirmation always scans
     // them, as the check it follows did: no event names what changed there.
@@ -1842,14 +2007,15 @@ export class WorkspaceSync {
       // first look its checkouts wait for their turn again, but not after a
       // stop: what they hold is part of what the repair is about.
       const isStop = error instanceof SyncStoppedError || error instanceof DirectoryEntriesError, again = !isStop && !!this.firstLook;
-      for (const file of paths) this.dirty.mark(file, "scan", performance.now());
+      for (const file of [...paths, ...missing]) this.dirty.mark(file, "scan", performance.now());
+      this.missing.notSaved();
       for (const directory of scans) if (!again || !looks.includes(directory)) this.dirty.markScan(directory, performance.now());
       if (!again) this.lookedAt(looks, performance.now() - started);
       else for (const directory of looks) {
         this.notLookedAt.add(directory);
         this.masked.add(directory);
       }
-      if (error instanceof MissingObjectError) await this.repairMissing(error.id).catch((repair) => this.log(`local object repair deferred: ${repair instanceof Error ? repair.message : String(repair)}`));
+      if (error instanceof MissingObjectError && (await this.hasOwnState())) await this.repairMissing(error.id).catch((repair) => this.log(`local object repair deferred: ${repair instanceof Error ? repair.message : String(repair)}`));
       // A directory the merge would make past the directory limit (ours and
       // the snapshot each under it): nothing can publish it, so the worker
       // stops, naming it, instead of failing every cycle.
@@ -2096,8 +2262,11 @@ export class WorkspaceSync {
     const oursBeforeDrop = structure.ours;
     // A stop's save from before the merge: the renamed-from names keep
     // their base, and this cycle's case-only renames stay unrecorded.
-    const savedBeforeMerge = async (save: SaveInput) =>
-      this.keepingCaseRenames(save.base ? { ...save, base: await this.withShadowedBases(save.base, { base: baseBeforeDrop, ours: oursBeforeDrop }, keepEmpty) } : save, baseBeforeDrop, oursBeforeDrop, keepEmpty);
+    const savedBeforeMerge = async (save: SaveInput) => {
+      // Of what went with a folder neither the base nor ours has anything then.
+      save = { ...save, ...(save.base ? { base: { ...save.base, root: await this.withoutMissing(save.base.root, ours.back, keepEmpty) } } : {}), meta: { ...save.meta, ...(await this.savedMissing(ours.changes, null)) } };
+      return this.keepingCaseRenames(save.base ? { ...save, base: await this.withShadowedBases(save.base, { base: baseBeforeDrop, ours: oursBeforeDrop }, keepEmpty) } : save, baseBeforeDrop, oursBeforeDrop, keepEmpty);
+    };
     if (this.caseShadowed.size) {
       structure.base = await this.dropShadowed(structure.base, keepEmpty);
       structure.ours = await this.dropShadowed(structure.ours, keepEmpty, unshadowed);
@@ -2131,14 +2300,18 @@ export class WorkspaceSync {
       base: structure.base,
       stat: recorded,
       source: this.disk(input.measure),
-      // With the files another program kept to itself the last time, and those
-      // whose mode only the index says.
-      paths: [...input.paths, ...this.heldReads, ...putBack, ...[...indexModes.changed.values()].map((entry) => entry.path)],
+      // With the files that are missing, those another program kept to itself the
+      // last time, and those whose mode only the index says.
+      paths: [...input.paths, ...this.missing.paths(), ...this.heldReads, ...putBack, ...[...indexModes.changed.values()].map((entry) => entry.path)],
       scans: [...input.scans, ...this.heldReads.filter((file) => !file)].filter((directory) => !this.isMasked(directory)),
       excluded: (file) => this.isMasked(file) || this.isLocalKept(file) || this.leftToOthers(file),
       keepEmpty,
       modes: this.unseenModes(theirs, indexModes.changed),
+      // A first copy deletes nothing.
+      ...(this.state.hydrated() ? { judge: (gone: ReadonlyMap<string, StatRow | null>, arrived: readonly StatRow[]) => this.missing.judge(gone, structure.ours, arrived, !!input.confirm) } : {}),
     });
+    const comesBack = await this.takeMissingBack(structure, ours, theirs, keepEmpty), went = this.missing.went;
+    if (this.missing.size) this.scheduleLook();
     for (const file of ours.blocked) this.blocked.add(file);
     this.leaving.noteChanges(ours.changes, (file) => this.options.inclusion.checkoutOf(file));
     // Somebody began to move or delete its folder since it was looked at.
@@ -2183,7 +2356,7 @@ export class WorkspaceSync {
         save: await savedBeforeMerge({ ...this.unmerged(base, ours, structure), base: { ...base, root: baseBeforeDrop }, stats }),
       });
     }
-    const merge = await this.mergeInScope({ S, base: structure.base, ours: ours.root, theirs, masked: structure.masked, keepEmpty, structure });
+    const merge = await this.mergeInScope({ S, base: structure.base, ours: ours.root, theirs, masked: structure.masked, keepEmpty, structure, comesBack });
     const inTheWay = placesTaken(S, merge);
     if (inTheWay.length) {
       for (const problem of inTheWay) this.dirty.mark(problem.path, "scan", performance.now());
@@ -2232,7 +2405,7 @@ export class WorkspaceSync {
       directories: Object.keys(S.checkouts).filter((directory) => !this.isMasked(directory)),
       // A submodule's directory stays when emptied, as `git checkout` makes it.
       keep: (directory) => !directory || keepEmpty(directory) || this.options.inclusion.isSubmoduleLoaded(directory),
-      excluded: (file, isDirectory, absent) => this.outOfScope(file, isDirectory, { absent }),
+      excluded: async (file, isDirectory, absent) => this.missing.waits(file) || this.outOfScope(file, isDirectory, { absent }),
       force: new Set(scope.remove.keys()),
       held: new Set(this.held),
       firstCopy,
@@ -2268,6 +2441,10 @@ export class WorkspaceSync {
     const rulesLeftAlone = skipped.some((file) => file === ".gitignore" || file.endsWith("/.gitignore"));
     if (rulesLeftAlone) skipped.push(...removing);
     const pendingRemovals = rulesLeftAlone ? [] : removing;
+    // So does what may have gone with a folder after all: this worker still has it.
+    const deleted = ours.changes.flatMap(({ path: file, after }) => (after ? [] : [file])), doubted = await this.missing.doubted(deleted, structure.ours);
+    if (doubted.length) this.scheduleLook();
+    for (const file of doubted) skipped.push(file);
     const unchangedState = [...skipped, ...pendingRemovals];
     const logRemovals = (outcome: "published" | "pending" | "rules_left_alone", why?: string) =>
       this.logRuleRemovals(scope.counts.removedForRules, scope.counts.keptForRules, outcome, why);
@@ -2282,14 +2459,18 @@ export class WorkspaceSync {
     // snapshot's arrives again, and its absence is no deletion made here.
     const taken = leftAlone.filter((skip) => skip.reason === "refused" && skip.gone).map((skip) => skip.path);
     if (this.scanner) meta.refusedFiles = this.noteRefused(ours.taken, leftAlone);
-    this.blocked = new Set(ours.blocked);
+    // One that is missing since keeps that mark, until it is clear what became of it.
+    this.blocked = new Set([...ours.blocked, ...[...this.blocked].filter((file) => this.missing.waits(file))]);
     const asLeft = async (target: string, source: string, paths: readonly string[]) => this.overridden(await this.overridden(target, source, paths), EMPTY_TREE_ID, taken);
     const behind: string[] = [];
     for (const directory of structure.masked) if (!sameEntry(await entryAt(this.objects, theirs, directory), await entryAt(this.objects, structure.base, directory))) behind.push(directory);
     meta[BEHIND] = behind.length ? JSON.stringify(behind) : null;
     const newBase = await asLeft(await this.keepMasked(theirs, structure.base, structure.masked), structure.base, unchangedState);
-    const newOurs = await asLeft(await this.keepMasked(merge.root, ours.root, structure.masked), ours.root, unchangedState);
+    const newOurs = await this.overridden(await asLeft(await this.keepMasked(merge.root, ours.root, structure.masked), ours.root, unchangedState), structure.ours, doubted);
     const stats = new Map([...ours.stats, ...applied.stats]);
+    for (const file of doubted) stats.delete(file);
+    const doubts = new Set(doubted);
+    Object.assign(meta, await this.savedMissing(ours.changes.filter(({ path: file }) => !doubts.has(file)), newOurs));
     for (const file of unshadowed) if (!stats.has(file)) stats.set(file, null);
     // What left the snapshot without a deletion is no longer synchronized
     // here (a pending removal keeps its row until it is accepted).
@@ -2341,6 +2522,9 @@ export class WorkspaceSync {
     const publishing = published !== theirs && !held;
     const removalsMeta = publishing && pendingRemovals.length ? JSON.stringify(pendingRemovals) : null;
     await this.save({ base: integrated, ours: newOurs, stats, structure, delivered: true, pending: publishing ? { expected: S.sequence, root: published } : null, resolved: !!input.confirm, hydrated: true, meta: { ...meta, pendingRemovals: removalsMeta } });
+    this.logMissingBack(went, ours.back.size);
+    // Only now are the rules of a deleted `.gitignore` over.
+    this.followIgnoreFiles(ours.changes.flatMap(({ path: file, after }) => (after || doubts.has(file) ? [] : [{ path: file, stat: null }])));
     for (const root of sweepRoots) this.gitfileSweeps.delete(root);
     if (!publishing) {
       if (pendingRemovals.length) logRemovals("pending", held ? "a carry holds this worker's publications" : undefined);
@@ -2351,14 +2535,16 @@ export class WorkspaceSync {
     let sequence: number;
     let step: "upload" | "publish" = "upload";
     try {
+      if (!(await this.hasOwnState())) throw folderGone();
       await this.upload(published, theirs);
       step = "publish";
+      if (!(await this.hasOwnState())) throw folderGone();
       ({ sequence } = await this.publish(S.sequence, published));
     } catch (error) {
       // An answer that did not come: the publication may have been accepted,
       // so it stays pending and the next cycle repeats it exactly (storage
       // answers an accepted one with its sequence).
-      if (!isDefinite(error)) throw error;
+      if (!isDefinite(error) || isFolderGone(error)) throw error;
       await this.commit((tx) => {
         tx.setPending(null);
         tx.setMeta("pendingRemovals", null);
@@ -2557,8 +2743,9 @@ export class WorkspaceSync {
    * for a process) take no part. Nothing is recorded here: `gitlinks`,
    * `sweepGitfiles` and `sweepRoots` are for the cycle that saves it.
    * `against`: the snapshot's tree it was merged with, without the masked
-   * directories. `structure`: a cycle's, which writes lost checkouts again. */
-  private async mergeInScope({ S, masked, keepEmpty, structure, ...trees }: { S: WorkspaceSnapshot; base: string; ours: string; theirs: string; masked: readonly string[]; keepEmpty: (directory: string) => boolean; structure?: CheckoutStructure }) {
+   * directories. `structure`: a cycle's, which writes lost checkouts again, and what
+   * else `comesBack` (`takeMissingBack`). */
+  private async mergeInScope({ S, masked, keepEmpty, structure, comesBack, ...trees }: { S: WorkspaceSnapshot; base: string; ours: string; theirs: string; masked: readonly string[]; keepEmpty: (directory: string) => boolean; structure?: CheckoutStructure; comesBack?: readonly ComesBack[] }) {
     const mask = (root: string) => this.maskTree(root, masked);
     const [base, ours, theirs] = [await mask(trees.base), await mask(trees.ours), await mask(trees.theirs)];
     const both = await mergeTrees({
@@ -2574,7 +2761,7 @@ export class WorkspaceSync {
       // after a rebase onto no snapshot.
       firstCopy: !this.state.hydrated() || this.rebasedOntoNothing(),
     });
-    const merged = structure ? await this.withLostFiles(S, structure, keepEmpty, both) : both;
+    const merged = structure ? await this.withLostFiles(S, structure, keepEmpty, await this.withMissingFiles(both, comesBack ?? [], keepEmpty)) : both;
     // What leaves the snapshot without a deletion (`removals.ts`): files a
     // `.gitignore` change newly excludes, gitfiles, entries beneath new
     // gitlinks. Their files stay on disk (a foreign gitfile excepted).
@@ -4022,10 +4209,10 @@ export class WorkspaceSync {
   /** Starts a cycle when the next look at one of them is due. */
   private scheduleLook() {
     if (this.leavingTimer) clearTimeout(this.leavingTimer);
-    const wait = this.misspelled.size ? HELD_RETRY_MS : this.leaving.wait();
+    const waits = [this.misspelled.size ? HELD_RETRY_MS : this.leaving.wait(), this.missing.wait()].filter((ms) => ms !== null), wait = waits.length ? Math.min(...waits) : null;
     this.leavingTimer = wait === null || this.closed ? null : setTimeout(() => {
       this.leavingTimer = null;
-      if (!this.closed && !this.state.stop()) this.trigger();
+      if (!this.closed && !this.isStopped()) this.trigger();
     }, wait + 50);
     this.leavingTimer?.unref?.();
   }
@@ -4050,6 +4237,52 @@ export class WorkspaceSync {
     const ignored = uncovered.size ? (await newlyIgnored({ store: this.objects, before: merged.root, after: root, isHolder: this.holderTest(S) })).paths.filter((file) => uncovered.has(file)) : [];
     if (ignored.length) root = await editTree(this.objects, root, ignored.map((file) => [file, null] as [string, null]), keepEmpty);
     return { ...merged, root };
+  }
+  /** Files that are gone from this computer: whether somebody deleted them, or they
+   * went with a folder above them. */
+  private readonly missing: MissingFiles;
+  /** Those that went with a folder leave the base and the disk tree once that is
+   * over, so that the snapshot's version arrives like a new file. Answers what
+   * comes back though the snapshot doesn't have it: what somebody wrote here that
+   * wasn't published yet. What was published as deleted before the folder went is
+   * published again at once, where nothing else took its place since: this worker's
+   * own state may go next. Here it is missing with the rest. */
+  private async takeMissingBack(structure: CheckoutStructure, ours: OursResult, theirs: string, keepEmpty: (directory: string) => boolean): Promise<ComesBack[]> {
+    const comesBack: ComesBack[] = [], again: Array<[string, FileEntry]> = [], { back } = ours;
+    for (const [file, entry] of this.missing.returning()) if ((await isVacant(this.objects, theirs, file)) && (await isVacant(this.objects, ours.root, file)) && (await this.objects.has(entry.id))) again.push([file, entry]);
+    if (again.length) {
+      ours.root = await editTree(this.objects, ours.root, again, keepEmpty);
+      this.missing.returned(again.map(([file]) => file));
+    }
+    if (!back.size) return comesBack;
+    for (const file of back) {
+      const entry = await entryAt(this.objects, ours.root, file), instead = await entryAt(this.objects, structure.base, file);
+      if (entry && !isDirectoryMode(entry.mode) && !sameEntry(entry, instead)) comesBack.push({ path: file, entry: entry as FileEntry, instead });
+      ours.stats.set(file, null);
+    }
+    structure.base = await this.withoutMissing(structure.base, back, keepEmpty);
+    ours.root = await this.withoutMissing(ours.root, back, keepEmpty);
+    return comesBack;
+  }
+  private async withoutMissing(root: string, back: ReadonlySet<string>, keepEmpty: (directory: string) => boolean): Promise<string> {
+    return back.size ? editTree(this.objects, root, [...back].map((file) => [file, null] as [string, null]), keepEmpty) : root;
+  }
+  private logMissingBack(folders: readonly string[], files: number) {
+    if (!files) return;
+    const written = `${files.toLocaleString("en-US")} file${files === 1 ? " is" : "s are"} written again here`;
+    this.log(`workspace snapshots: ${folders.includes("") ? `${written}, beside the projects`
+      : `somebody deleted or moved ${folders.slice(0, 5).map((folder) => JSON.stringify(folder)).join(", ")} on this computer. The other workers keep the files, and ${written}. To delete a file on every worker, delete just that file`}`);
+  }
+  private async withMissingFiles(merged: MergeResult, comesBack: readonly ComesBack[], keepEmpty: (directory: string) => boolean): Promise<MergeResult> {
+    const back: Array<[string, FileEntry]> = [];
+    for (const { path: file, entry, instead } of comesBack) if ((instead ? sameEntry(await entryAt(this.objects, merged.root, file), instead) : await isVacant(this.objects, merged.root, file)) && (await this.objects.has(entry.id))) back.push([file, entry]);
+    return back.length ? { ...merged, root: await editTree(this.objects, merged.root, back, keepEmpty) } : merged;
+  }
+  /** What a save records of the missing files: `changes` are this cycle's, `disk` is the
+   * disk tree that it wrote. */
+  private async savedMissing(changes: OursResult["changes"], disk: string | null): Promise<Record<string, string>> {
+    const saved = await this.missing.saved(changes, disk);
+    return saved === null ? {} : { [MISSING]: saved };
   }
   /** Whether Git may be set up again in a checkout without its `.git`, which is
    * gone for `ms`: this worker wrote the folder again, or nothing else there
@@ -4398,7 +4631,7 @@ export class WorkspaceSync {
    * only departures of these blobs (null: every one). */
   private async waitingDepartures(baseRoot: string, oursRoot: string | null, ids: ReadonlySet<string> | null): Promise<Departure[]> {
     const found = new Map<string, Departure>();
-    for (const file of this.dirty.waiting()) {
+    for (const file of new Set([...this.dirty.waiting(), ...this.missing.paths()])) {
       const entry = file ? await entryAt(this.objects, baseRoot, file) : null;
       if (!entry) continue;
       const directory = isDirectoryMode(entry.mode);
@@ -5110,6 +5343,7 @@ export class WorkspaceSync {
    * fetches every object of the snapshot and writes the files (a first copy:
    * a file the disk already holds that differs stops as `first_copy`). */
   private async initialize() {
+    if (!(await this.hasOwnState())) throw folderGone();
     await this.checkUnflushed();
     const base = this.state.base();
     if (base) {
@@ -5326,7 +5560,7 @@ export class WorkspaceSync {
       if (error instanceof MissingObjectError) return void this.log(`local object collection skipped: ${error.message}`);
       throw error;
     }
-    for (const id of this.leaving.contents()) keep.add(id);
+    for (const id of [...this.leaving.contents(), ...this.missing.contents()]) keep.add(id);
     for (const { lately } of this.lost.values()) for (const { id } of lately.deleted.values()) keep.add(id);
     // What a cycle fetched of the snapshot it read before it failed (storage
     // busy, a lost answer): the next cycle goes on from there, never from
@@ -5748,8 +5982,9 @@ export class WorkspaceSync {
       const ours = await this.readDisk({
       caseInsensitive: this.options.caseInsensitive,
         store: this.objects, workspaceRoot: this.options.workspaceRoot, previous, base: base.root,
-        stat: (file) => this.state.stat(file), source: this.disk(), paths: [...waiting.paths, ...[...indexModes.values()].map((entry) => entry.path)], scans, excluded: (file) => this.isMasked(file) || this.isLocalKept(file) || this.leftToOthers(file), keepEmpty: keep,
+        stat: (file) => this.state.stat(file), source: this.disk(), paths: [...waiting.paths, ...this.missing.paths(), ...[...indexModes.values()].map((entry) => entry.path)], scans, excluded: (file) => this.isMasked(file) || this.isLocalKept(file) || this.leftToOthers(file), keepEmpty: keep,
         modes: this.unseenModes(S.root, indexModes),
+        judge: (gone) => this.missing.foreseen(gone, previous),
       });
       const scanned = performance.now() - started;
       const merge = await this.mergeInScope({ S, base: base.root, ours: ours.root, theirs, masked, keepEmpty: keep });
@@ -6074,7 +6309,7 @@ export class WorkspaceSync {
     this.heldRetryMs = Math.min(wait * 2, HELD_RETRY_MAX_MS);
     this.heldTimer = setTimeout(() => {
       this.heldTimer = null;
-      if (!this.closed && !this.state.stop()) this.trigger();
+      if (!this.closed && !this.isStopped()) this.trigger();
     }, wait);
     this.heldTimer.unref?.();
   }
@@ -6166,7 +6401,7 @@ export class WorkspaceSync {
     if (wait === null || this.closed) return;
     this.scannerTimer = setTimeout(() => {
       this.scannerTimer = null;
-      if (!this.closed && !this.state.stop()) this.trigger();
+      if (!this.closed && !this.isStopped()) this.trigger();
     }, wait + 100);
     this.scannerTimer.unref?.();
   }

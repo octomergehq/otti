@@ -173,6 +173,8 @@ export type DirectoryState = {
  * and lstat data (or why there are none), or null when the directory has none. */
 export type IgnoreHint = { name: string; stat: BigIntStats | null; error?: unknown } | null;
 
+/** How long it is remembered that a file left a checkout's index. */
+const LEFT_MS = 60_000;
 /** How many directories' states `Inclusion` keeps. */
 const STATES_KEPT = 1024;
 type IgnoreSlot = { key: string | null; file: IgnoreFile | null; problem?: string; passes?: boolean; held?: boolean };
@@ -213,6 +215,8 @@ export class CheckoutState {
   submodules = new Set<string>();
   /** Each tracked file that is not an ordinary one (executable, or a link), by key. */
   modes: ReadonlyMap<string, IndexMode> = new Map();
+  /** What left the index lately, by key, and when it was read without it. */
+  readonly left = new Map<string, number>();
   status: IndexStatus;
   exclude: IgnoreSlot = NO_IGNORE;
   /** The index's stat at the last good read. */
@@ -266,6 +270,9 @@ export class Inclusion {
   /** Ignore files that could not be read the last time, by their directory. */
   private readonly unread = { ".gitignore": new Set<string>(), "info/exclude": new Set<string>() };
   private readonly readAgain = new Set<string>();
+  /** What a `.gitignore` held that is gone from a directory, or null: until it is
+   * clear that somebody deleted it (`missing.ts`), what it keeps out stays out. */
+  rulesOfMissing: ((directory: string) => Promise<{ id: string; content: Uint8Array } | null>) | null = null;
 
   constructor(options: InclusionOptions) {
     if (!nodePath.isAbsolute(options.root)) throw new Error("The workspace root must be an absolute path");
@@ -472,6 +479,14 @@ export class Inclusion {
     if (!checkout || checkout.root === path) return false;
     await this.ensureCheckout(checkout);
     return checkout.tracked.has(this.fold(path));
+  }
+
+  /** Whether the index listed a file until lately, and doesn't any more: Git took
+   * it away, as `git rm`, `git stash` and another branch do. */
+  async leftIndex(path: string): Promise<boolean> {
+    if (await this.isTracked(path)) return false;
+    const at = this.checkoutStateOf(path)?.left.get(this.fold(path));
+    return at !== undefined && performance.now() - at <= LEFT_MS;
   }
 
   /** As `isTracked`, synchronously: undefined until the index of the
@@ -702,7 +717,12 @@ export class Inclusion {
       } else hint = { name, stat };
     }
     if (hint?.error) return this.remember(directory, unreadSlot(hint.error as NodeJS.ErrnoException));
-    if (hint === null || !hint.stat) return this.remember(directory, NO_IGNORE);
+    if (hint === null || !hint.stat) {
+      const missing = await this.rulesOfMissing?.(directory);
+      if (!missing) return this.remember(directory, NO_IGNORE);
+      const key = `missing:${missing.id}`, known = this.ignores.get(directory);
+      return known?.key === key ? known : this.remember(directory, { key, file: IgnoreFile.parse(missing.content, { directory, source: joinPath(directory, ".gitignore") }) });
+    }
     const stat = hint.stat;
     // Git reads no patterns from a symbolic link or a directory named `.gitignore`.
     if (!stat.isFile()) return this.remember(directory, { key: `other:${statKey(stat)}`, file: null });
@@ -821,7 +841,9 @@ export class Inclusion {
         const said = listing.stderr.toString("utf8").trim().split("\n").pop()?.slice(0, 240);
         return keepLastRead(checkout, `git ls-files exited with code ${listing.code}${said ? `: ${said}` : ""}`);
       }
-      const parsed = parseStageListing(listing.stdout, this.caseInsensitive, checkout.root);
+      const parsed = parseStageListing(listing.stdout, this.caseInsensitive, checkout.root), now = performance.now();
+      for (const file of checkout.tracked) if (!parsed.tracked.has(file)) checkout.left.set(file, now);
+      for (const [file, at] of checkout.left) if (now - at > LEFT_MS || parsed.tracked.has(file)) checkout.left.delete(file);
       checkout.tracked = parsed.tracked;
       checkout.trackedDirs = parsed.trackedDirs;
       checkout.submodules = parsed.submodules;

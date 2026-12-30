@@ -7,6 +7,7 @@ import { WorkspaceError } from "../contracts";
 import { objectHasher, objectHeader, parseObjectHeader } from "../workspace-objects";
 import { heldByProgram, replaceFile } from "../host-files";
 import { makeDurable } from "./durable";
+import { vanished } from "./looks";
 import { decodeTree, deflateObject, encodeTree, EMPTY_TREE_ID, OBJECT_ID, objectId, objectPath, verifyObject, WORKSPACE_LIMITS, type ObjectKind, type TreeEntry } from "./format";
 
 /** Raised for an object the local store does not hold (or holds damaged):
@@ -87,6 +88,10 @@ export class LocalObjectStore {
     // Temporary files of writes an earlier process did not finish.
     await store.removeTemporaries();
     return store;
+  }
+  /** Whether its directory is still there. */
+  isInPlace(): Promise<boolean> {
+    return fs.stat(this.directory).then((stat) => stat.isDirectory(), (error: unknown) => !vanished(error));
   }
   private file(id: string) {
     if (!OBJECT_ID.test(id)) throw new WorkspaceError("invalid_input", "Invalid object id");

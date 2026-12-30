@@ -291,10 +291,14 @@ export async function openPersonalKeeper(options: PersonalKeeperOptions) {
         if (Date.now() >= deadline) throw fail(new Error(`The ${keeperLabel(pid)} did not answer within ${Math.round(readyTimeoutMs / 1000)} s`));
         await delay(50);
       }
-      // A keeper that is still stopping holds the store for a moment longer.
-      if (ended?.code === KEEPER_EXIT_STORE_BUSY && Date.now() < deadline) {
-        await delay(250);
-        continue;
+      // A keeper that is still stopping holds the store for a moment longer. One
+      // whose folder somebody deleted holds it for as long as it runs something:
+      // Windows keeps the store, but nobody can reach that keeper any more.
+      if (ended?.code === KEEPER_EXIT_STORE_BUSY) {
+        do await delay(250);
+        while (Date.now() < deadline && keeperHoldsStore(stateDir));
+        if (Date.now() < deadline) continue;
+        throw new KeeperStartError(`Another keeper still holds ${stateDir} and doesn't answer`);
       }
       throw new KeeperStartError(
         `The personal keeper exited during startup (${ended?.error ?? (ended?.signal ? `signal ${ended.signal}` : `code ${ended?.code}`)}); its reason is logged above`,
@@ -378,11 +382,15 @@ export async function openPersonalKeeper(options: PersonalKeeperOptions) {
     log(`started ${keeperLabel(facts.pid)}`);
   }
 
+  /** Whether somebody deleted or moved the worker's folder: the keeper's configuration went with it. Another keeper would
+   * write into what is left. (A folder that lost its rights is still there: there another keeper can help.) */
+  const isFolderGone = () => !occupied(configFile);
   // The heartbeat keeps an attached keeper from exiting as orphaned while the
   // server is unreachable, and replaces a keeper that died: its store then
   // marks the runs it had as unknown, exactly as after any executor crash.
   let beat: Promise<void> | null = null,
-    silent = false;
+    silent = false,
+    restartProblem: string | null = null;
   const heartbeat = setInterval(() => {
     if (beat || detached) return;
     beat = (async () => {
@@ -395,6 +403,7 @@ export async function openPersonalKeeper(options: PersonalKeeperOptions) {
         }
         observe(status);
         silent = false;
+        restartProblem = null;
       } catch (error) {
         if (detached) return;
         if (!keeperAbsent(error)) {
@@ -402,11 +411,17 @@ export async function openPersonalKeeper(options: PersonalKeeperOptions) {
           silent = true;
           return;
         }
-        log(`${keeperLabel(facts?.pid)} is gone; starting a new one (its unfinished runs become unknown)`);
+        // It may still run commands there (Windows keeps the files that it has open).
+        const isGone = isFolderGone();
+        if (restartProblem === null) log(isGone ? `${keeperLabel(facts?.pid)} can't be reached: its folder ${stateDir} was deleted or moved` : `${keeperLabel(facts?.pid)} is gone; starting a new one (its unfinished runs become unknown)`);
         facts = null;
         protocol = null;
         capabilities = [];
         lanes = null;
+        if (isGone) {
+          restartProblem = "folder gone";
+          return;
+        }
         try {
           const started = await spawnKeeper();
           if (detached) {
@@ -420,9 +435,13 @@ export async function openPersonalKeeper(options: PersonalKeeperOptions) {
           observe(started);
           adopted = false;
           silent = false;
+          restartProblem = null;
           log(`started ${keeperLabel(started.keeper.pid)}`);
         } catch (restart) {
-          log(`personal keeper restart failed (${describe(restart)}); retrying`);
+          // Said once: what keeps one from starting does so at every heartbeat.
+          const problem = describe(restart);
+          if (problem !== restartProblem) log(`personal keeper restart failed (${problem}); retrying`);
+          restartProblem = problem;
         }
       }
     })().catch((error) => log(`personal keeper heartbeat failed (${describe(error)})`)).finally(() => {
@@ -478,6 +497,7 @@ export async function openPersonalKeeper(options: PersonalKeeperOptions) {
     get degraded(): boolean {
       return degraded;
     },
+    isFolderGone,
     /** Why its store takes no writes and since when, where it says so
      * (`host-store-recovery-v1`). */
     get storeFailure(): ExecutorStatus["storeFailure"] {

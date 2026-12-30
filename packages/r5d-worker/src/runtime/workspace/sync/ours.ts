@@ -11,6 +11,7 @@ import { foldName } from "./case-collisions";
 import { isLinkText, portableLinkTarget } from "./disk-rules";
 import { passing, unreadableRule, vanished } from "./looks";
 import type { StatRow } from "./state";
+import { TOP_FOLDERS, type MissingVerdict } from "./missing";
 import { diffTrees, editTree, entryAt, isDirectoryMode, listFiles, parentOf, sameEntry, within, type FileEntry } from "./tree";
 
 /** What the walk reports of one synchronized entry on disk; `tracked`: its
@@ -74,6 +75,11 @@ export type OursInput = {
   caseInsensitive?: boolean;
   /** On a disk that keeps no modes (`disk-rules.ts`), what says them. */
   modes?: UnseenModes;
+  /** Says which of the files that are gone somebody deleted (`missing.ts`), given
+   * what the stat cache has of them, and the new and changed files that this build
+   * found (`arrived`). Of the others, ours keeps what it has. Without it, all that is
+   * gone was deleted. */
+  judge?: (gone: ReadonlyMap<string, StatRow | null>, arrived: readonly StatRow[]) => Promise<MissingVerdict>;
 };
 export type UnseenModes = {
   /** The mode of the file `entry`, given the one this worker has for its path
@@ -102,6 +108,9 @@ export type OursResult = {
    * somebody moves or deletes it here. That is no deletion of those files,
    * since only the server says which branches there are: ours keeps them. */
   leaving: ReadonlyMap<string, number>;
+  /** Files that went with a folder above them and are to be written again
+   * (`judge`). Ours still has them. */
+  back: ReadonlySet<string>;
   /** Tracked files over the file limit (`WORKSPACE_LIMITS.fileBytes`): no
    * opinion, never synchronized (each worker has them from Git). */
   oversized: string[];
@@ -110,8 +119,9 @@ export type OursResult = {
   lfsPointers: string[];
 };
 
-/** The problem with a link or a file in the place of a folder of checkouts. */
-export const placeTaken = (path: string, isLink: boolean): RuleProblem => ({ code: "unsafe_file", path, rule: `is a ${isLink ? "link" : "file"}, where a folder with project files belongs. ${MOVED_FOLDER_REMEDY}` });
+/** The problem with a link or a file in the place of a folder of checkouts, or of one
+ * that every workspace has at its top. */
+export const placeTaken = (path: string, isLink: boolean): RuleProblem => ({ code: "unsafe_file", path, rule: `is a ${isLink ? "link" : "file"}, where ${TOP_FOLDERS.has(path) && path !== "projects" ? "one of the workspace's own folders" : "a folder with project files"} belongs. ${MOVED_FOLDER_REMEDY}` });
 
 const sameStat = (row: StatRow, entry: DiskEntry) =>
   row.size === entry.size && row.mtime === String(entry.mtimeNs) && row.ctime === String(entry.ctimeNs) && row.ino === String(entry.ino) && row.mode === entry.mode;
@@ -232,19 +242,19 @@ export async function buildOurs(input: OursInput): Promise<OursResult> {
   });
 
   const { checkouts } = input;
-  /** Whether `folder` is or holds checkouts, and `stat`, a link or a file, is
-   * in its place now: whoever moves such a folder to another drive leaves a
-   * link there. A problem, since the folder can't come back while that is
-   * there; what was in it is not deleted. */
+  /** Whether `folder` is or holds checkouts, or is one of the workspace's own at
+   * its top, and `stat`, a link or a file, is in its place now: whoever moves such
+   * a folder to another drive leaves a link there. A problem, since the folder
+   * can't come back while that is there; what was in it is not deleted. */
   const displaced = async (folder: string, stat: Pick<Stats, "isSymbolicLink">): Promise<boolean> => {
-    const roots = [...(checkouts?.roots ?? [])].filter((root) => within(root, folder));
-    if (!roots.length) return false;
+    const roots = [...(checkouts?.roots ?? [])].filter((root) => within(root, folder)), isTop = TOP_FOLDERS.has(folder);
+    if (!roots.length && !isTop) return false;
     const before = await entryAt(store, previous, folder);
     if (!before || !isDirectoryMode(before.mode)) return false;
     unseen.add(folder);
     // One that has to move elsewhere, or to go, waits for that by itself, and
     // says so: also one whose turn after the start hasn't come yet.
-    if (roots.some((root) => checkouts!.listed.has(root) && !checkouts!.moving.has(root))) problems.push({ ...placeTaken(folder, stat.isSymbolicLink()), ...checkout(folder) });
+    if (isTop || roots.some((root) => checkouts!.listed.has(root) && !checkouts!.moving.has(root))) problems.push({ ...placeTaken(folder, stat.isSymbolicLink()), ...checkout(folder) });
     return true;
   };
   const isThere = async (name: string) => (await spelled(name)) && !!(await look(name, fs.lstat(path.join(input.workspaceRoot, name))));
@@ -380,6 +390,23 @@ export async function buildOurs(input: OursInput): Promise<OursResult> {
   /** Whether that is so whatever is there. Then nobody looks: it may be a
    * folder the account may not enter, or a mount that does not answer. */
   const leftOut = async (file: string) => (await outOfScope(file, false)) && (await outOfScope(file, true));
+  /** What is gone from the disk, until all is read: then somebody says whether it
+   * was deleted (`judge`). And the files that are new or changed. */
+  const gone = new Set<string>(), arrived: StatRow[] = [];
+  const vanish = (file: string) => {
+    gone.add(file);
+    changes.delete(file);
+    stats.delete(file);
+  };
+  /** Whether something else is in the place of a file that is gone, or of a folder
+   * above it: then somebody meant just that. */
+  const taken = new Map<string, Promise<boolean>>();
+  const isReplaced = async (file: string) => !!(await look(file, fs.lstat(path.join(input.workspaceRoot, file)))) || isTaken(parentOf(file));
+  const isTaken = (directory: string): Promise<boolean> => {
+    let answer = taken.get(directory);
+    if (!answer) taken.set(directory, (answer = !directory ? Promise.resolve(false) : look(directory, fs.lstat(path.join(input.workspaceRoot, directory))).then((stat) => (stat ? !stat.isDirectory() : isTaken(parentOf(directory))))));
+    return answer;
+  };
   /** Removes `file` from ours, and every file beneath it if it was a
    * directory, where this worker synchronizes it. */
   const remove = async (file: string) => {
@@ -387,15 +414,12 @@ export async function buildOurs(input: OursInput): Promise<OursResult> {
     if (before && isDirectoryMode(before.mode)) {
       if (await outOfScope(file, true)) return;
       for await (const inner of listFiles(store, before.id, file))
-        if (!input.excluded(inner.path) && !(await outOfScope(inner.path, false)) && !(await wentWithCheckout(inner.path))) {
-          changes.set(inner.path, null);
-          stats.set(inner.path, null);
-        }
+        if (!input.excluded(inner.path) && !(await outOfScope(inner.path, false)) && !(await wentWithCheckout(inner.path))) vanish(inner.path);
       return;
     }
     if (before && ((await outOfScope(file, false)) || (await wentWithCheckout(file)))) return;
-    if (before) changes.set(file, null);
-    stats.set(file, null);
+    if (before) vanish(file);
+    else stats.set(file, null);
   };
   /** `entry` with the mode of its file, where the disk keeps none. */
   const withMode = async (entry: DiskFile): Promise<DiskFile> => {
@@ -419,6 +443,7 @@ export async function buildOurs(input: OursInput): Promise<OursResult> {
   };
   const consider = async (found: DiskEntry) => {
     if (found.kind === "dir" || isMisspelled(found.path)) return;
+    gone.delete(found.path);
     const before = await entryAt(store, previous, found.path);
     if (before && isDirectoryMode(before.mode) && (await displaced(found.path, { isSymbolicLink: () => found.kind === "link" }))) return;
     const entry = await withMode({ ...found, kind: found.kind });
@@ -472,6 +497,7 @@ export async function buildOurs(input: OursInput): Promise<OursResult> {
     if (!sameEntry(before, after)) {
       changes.set(entry.path, after);
       files.set(entry.path, { kind: entry.kind, size: entry.size });
+      if (row) arrived.push(row);
     }
   };
   /** One file, link or directory named on its own (a dirty path): a file or
@@ -579,10 +605,7 @@ export async function buildOurs(input: OursInput): Promise<OursResult> {
     // this worker does not synchronize it (then ours keeps it: no opinion), or
     // it is a tracked file over the file limit (no opinion either).
     for await (const file of listFiles(store, subtree.id, directory, source.skips))
-      if (!seen.has(file.path) && !isUnseen(file.path) && !oversized.has(file.path) && !input.excluded(file.path) && !unsettled.has(file.path) && !(await outOfScope(file.path, false)) && !(await wentWithCheckout(file.path))) {
-        changes.set(file.path, null);
-        stats.set(file.path, null);
-      }
+      if (!seen.has(file.path) && !isUnseen(file.path) && !oversized.has(file.path) && !input.excluded(file.path) && !unsettled.has(file.path) && !(await outOfScope(file.path, false)) && !(await wentWithCheckout(file.path))) vanish(file.path);
   };
 
   const scans = outermost(input.scans);
@@ -606,6 +629,19 @@ export async function buildOurs(input: OursInput): Promise<OursResult> {
   }
   await Promise.all(batch.map(consider));
 
+  let deleted: Iterable<string> = gone, back: ReadonlySet<string> = new Set();
+  if (input.judge) {
+    const missing = new Map<string, StatRow | null>(), replaced: string[] = [];
+    for (const file of gone) if (await unlessUnseen(isReplaced(file))) replaced.push(file);
+    else missing.set(file, input.stat(file));
+    const verdict = await input.judge(missing, arrived);
+    deleted = [...replaced, ...verdict.deleted];
+    back = verdict.back;
+  }
+  for (const file of deleted) {
+    changes.set(file, null);
+    stats.set(file, null);
+  }
   let ordered = [...changes].sort(([left], [right]) => byPath(left, right));
   // A directory past the directory limit can never be committed, and no
   // tree of it can be read back (`TreeDecoder`): its changes stay out (ours
@@ -648,7 +684,7 @@ export async function buildOurs(input: OursInput): Promise<OursResult> {
   return {
     root: ours.root,
     changes: ordered.map(([file, after]) => ({ path: file, before: before.get(file) ?? null, after })).filter((change) => !sameEntry(change.before, change.after)),
-    stats, files, problems: unique, unsettled: [...unsettled].sort(byPath), held: [...held].sort(byPath), blocked: [...blocked].sort(byPath), leaving, oversized: [...oversized].sort(byPath), lfsPointers: [...lfsPointers].sort(byPath),
+    stats, files, problems: unique, unsettled: [...unsettled].sort(byPath), held: [...held].sort(byPath), blocked: [...blocked].sort(byPath), leaving, back, oversized: [...oversized].sort(byPath), lfsPointers: [...lfsPointers].sort(byPath),
   };
 }
 

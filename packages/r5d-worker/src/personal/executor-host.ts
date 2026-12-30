@@ -14,7 +14,7 @@ import { CLIENT_BUN_OPTIONS } from "@ricsam/r5d-api/client-launch";
 import { msysPath } from "@ricsam/r5d-api/host-paths";
 import { createPrivateJson, othersMayChange } from "@ricsam/r5d-api/private-access";
 import { GitIdentity, ProjectGitAttribution } from "../runtime/workspace/git-identity";
-import { allStopped, KeeperStartError, openPersonalKeeper, type PersonalKeeper } from "./keeper";
+import { allStopped, keeperHoldsStore, KeeperStartError, openPersonalKeeper, type PersonalKeeper } from "./keeper";
 import {
   missingKeeperCapabilities,
   nextKeeperGeneration,
@@ -456,7 +456,10 @@ export async function openPersonalExecutorHost(options: {
    * it; `ready` readies it first, for a worker that serves already. One that
    * fails leaves nothing behind: nothing ever ran there. */
   async function startGeneration(ready?: (generation: Generation) => Promise<void>): Promise<Generation> {
-    const name = nextKeeperGeneration(generations);
+    let name = nextKeeperGeneration(generations);
+    // Held by a keeper that nobody names any more: Windows leaves its store
+    // where somebody deleted the worker's folder while a command ran.
+    while (keeperHoldsStore(path.join(root, name))) name = nextKeeperGeneration({ ...generations, current: name });
     let started: Generation | undefined;
     try {
       // The name may be one that failed to start before.
@@ -811,7 +814,8 @@ export async function openPersonalExecutorHost(options: {
           if (!waits || performance.now() >= giveUpAt) break;
           await new Promise((resolve) => setTimeout(resolve, 250));
         }
-        if (stopped) return false;
+        // Its folder went: no store could save anything there.
+        if (stopped || failing.isFolderGone()) return false;
         const problem = currentProblem(), why = `keeper ${failing.pid} of release ${failing.version} can't save what commands print or how they end (${storeProblemReason(problem)})`;
         const note = (line: string) => {
           if (line !== replacementNote) log(line);
@@ -1092,6 +1096,7 @@ export async function openPersonalExecutorHost(options: {
       get degraded() {
         return current.keeper.degraded;
       },
+      isFolderGone: () => current.keeper.isFolderGone(),
       get storeFailure() {
         return current.keeper.storeFailure;
       },
