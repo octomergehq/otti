@@ -1757,7 +1757,10 @@ and 120 s).
   meanwhile in those that had their turn. On Linux a checkout's directories are
   watched right before it is scanned: what changes after the scan came by is an
   event.
-- **A cycle that fails** leaves its checkouts for the next one.
+- **A cycle that fails** leaves its checkouts for the next one. But they had
+  their turn once what they hold is saved, also where another worker published
+  first: with others that publish all the time, the look would else begin again
+  with the same ones, over and over.
 - **A stop** ends the look (`endFirstLook`): everything takes part again and is
   scanned once while the worker is stopped (`lookOnce`), as on a worker that is
   stopped at its start, which has no first look. So one repair is about all that

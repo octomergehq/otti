@@ -101,6 +101,9 @@ export type PublicationCycleState = Omit<WorkerPublicationState, "bootId">;
 /** Cycles a transient refusal must persist before it is reported: one
  * that clears itself on the next cycle is not a publication problem. */
 const TRANSIENT_REPORT_CYCLES = 3;
+/** Another worker published first, and the next cycle publishes again: only a
+ * run of those that lasts this long is reported. */
+const LOST_RACES_REPORT_MS = 5 * 60_000;
 /** A manifest row a request approved this recently is never dropped: the
  * request's next step (hydration, a shell) may still need it. */
 const MANIFEST_PRUNE_GRACE_MS = 10 * 60_000;
@@ -1712,7 +1715,9 @@ export async function openPersonalWorkerRuntime(options: {
           const cwd = manifests.get(workbenchId)?.cwd;
           return !!cwd && !!workspaceSync?.waits(workspaceRelative(cwd));
         };
-        const persisting = [...publicationRuns].filter(([workbenchId, run]) => (!TRANSIENT_PUBLICATION_CODES.has(run.code) || run.cycles >= TRANSIENT_REPORT_CYCLES) && !(run.code === "busy" && waits(workbenchId)));
+        const passes = (workbenchId: string, run: { code: string; since: string; cycles: number }) =>
+          workbenchId === "workspace" && run.code === "conflict" ? Date.now() - Date.parse(run.since) < LOST_RACES_REPORT_MS : TRANSIENT_PUBLICATION_CODES.has(run.code) && run.cycles < TRANSIENT_REPORT_CYCLES;
+        const persisting = [...publicationRuns].filter(([workbenchId, run]) => !passes(workbenchId, run) && !(run.code === "busy" && waits(workbenchId)));
         const workspace = persisting.find(([workbenchId]) => workbenchId === "workspace");
         const unheld = [...installRetries].flatMap(([workbenchId, retry]) => (retry.unheld ? [[workbenchId, { code: UNHELD_NAMES_CODE, detail: retry.unheld.detail, since: retry.unheld.since }] as const] : []));
         const leaving = (workspaceSync?.stillLeaving() ?? []).flatMap(({ directory, since }) => {

@@ -1779,7 +1779,8 @@ export class WorkspaceSync {
     const report: ConfirmationReport = {};
     // More of the first look since the start. Not in a confirmation: it
     // publishes what the check before it read.
-    const started = performance.now(), looks = confirm ? [] : await this.takeLooks(all);
+    const started = performance.now();
+    let looks = confirm ? [] : await this.takeLooks(all);
     scans.push(...looks);
     try {
       if (!everything) {
@@ -1789,7 +1790,11 @@ export class WorkspaceSync {
       }
       for (let attempt = 1; ; attempt++) {
         const outcome = await this.attempt({ paths, scans, asked: all, confirm, attempt, ...(confirm ? { report } : {}), ...(measure && attempt === 1 ? { measure } : {}) });
-        if (outcome !== "retry") this.lookedAt(looks, performance.now() - started);
+        // What they hold is saved now, also where another worker published
+        // first ("retry"): they had their turn, whatever becomes of the
+        // publication.
+        if (attempt === 1) this.lookedAt(looks, performance.now() - started);
+        looks = [];
         if (outcome !== "retry")
           return { ...outcome, published: outcome.published || settled, fullScan, ...(report.published ? { publishedChanges: report.published } : {}), ...(measure?.ms !== undefined ? { scan: measure } : {}) };
         paths = [];
