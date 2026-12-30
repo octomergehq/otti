@@ -13,7 +13,7 @@ import { chromeAppPath } from "./chrome-install";
 import { readChromeSession, writePrivateJson, type ChromeSessionRecord } from "./chrome-session-state";
 import { UnresponsiveTabGate, type GatedTab, type GateListener } from "./unresponsive-tab-gate";
 import { jsonObject, readPreferences, writePreferences } from "./profile-preferences";
-import { installWindowTheme, prepareWindowTheme, type WindowTheme } from "./window-theme";
+import { installWindowTheme, placeMark, prepareWindowTheme, type WindowTheme } from "./window-theme";
 import { BROWSER_LOG } from "./log-prefix";
 import {
   LINUX_CHROME_PATH,
@@ -2324,7 +2324,7 @@ async function launchPreparedChrome(
         const chromeVersion = browser.version();
         if (!/^\d+(?:\.\d+)+$/.test(chromeVersion)) throw new Error(`Google Chrome reported an invalid version: ${chromeVersion}`);
         // Refused, for example by a company's policy: the windows have its color without the mark.
-        if (themed) await installWindowTheme(browser, theme).catch(() => undefined);
+        const marked = themed && (await installWindowTheme(browser, theme).then(() => true, () => false));
         // A session's windows that Chrome reopened in front go out of the way at once.
         const minimizeReopened = options.background && reopenLeftoverTabs;
         if (minimizeReopened) await minimizeReopenedWindows(browser).catch(() => undefined);
@@ -2335,6 +2335,7 @@ async function launchPreparedChrome(
           if ((await verificationPage.evaluate(() => navigator.webdriver)) !== false) {
             throw new Error("Google Chrome unexpectedly exposed navigator.webdriver; refusing an automation-marked session.");
           }
+          if (marked) await placeMark(browser, verificationPage, theme).catch(() => undefined);
         } finally {
           if (hadExistingPages || options.background) await verificationPage.close().catch(() => undefined);
         }

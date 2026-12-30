@@ -9,6 +9,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { deflateSync } from "node:zlib";
 import { createCanvas, loadImage, type Image, type SKRSContext2D } from "@napi-rs/canvas";
 
 /** The mark's head, eyes and hands, with its arms in `arms`: lighter on a dark ground, where their own violet would not
@@ -55,121 +56,39 @@ function dockBadge(image: Image): string {
   });
 }
 
-/**
- * The picture that Chrome draws behind the tabs, from the window's left edge, and repeats beyond its width. It lays the
- * picture 16 px above the tabs, whose bar is 41 px high, so the middle of the bar is 37 px down.
- *
- * Chrome knows nothing of the marks in it: tabs cover them, and between two tabs and around the "+" a few px of the bar
- * show through. A mark in a wrong place is seen in part there, or under the window's buttons. So `places` looks for places
- * where tabs cover a mark whole or leave it free, in the windows Chrome opens and with the tabs people have, and where a
- * whole mark stays free at the right end however many tabs there are.
- */
-const BAR = { width: 2700, height: 76, middle: 37, mark: 25 };
-function tabBar(image: Image, middles: number[], scale: number): string {
-  return png(BAR.width * scale, BAR.height * scale, (context) => {
-    context.scale(scale, scale);
-    const height = (BAR.mark * image.height) / image.width;
-    // Each from a whole pixel: sharp, and the same pixels every time, which pack well.
-    for (const x of middles) context.drawImage(image, Math.floor(x - BAR.mark / 2), BAR.middle - height / 2, BAR.mark, height);
-  });
-}
-
-/** Chrome's tab bar, measured in Chrome 159: where the first tab begins, what the window keeps free after the last one,
- * how much of that its own buttons take at the right end, and the widths of its windows on the screen with their weight.
- * The heaviest is one in which Chrome opens a window. */
-type TabBar = { first: number; reserved: number; buttons: number; windows: Record<number, number> };
-const TAB_BARS: Record<"darwin" | "win32" | "linux", TabBar> = {
-  darwin: { first: 125, reserved: 85, buttons: 0, windows: { 1200: 12, 1280: 1, 1440: 2, 1470: 1, 1512: 2, 1728: 2, 1920: 1 } },
-  win32: { first: 38, reserved: 222, buttons: 140, windows: { 931: 10, 1186: 5, 824: 2, 1280: 1, 1536: 1, 1707: 1, 1920: 2 } },
-  linux: { first: 42, reserved: 184, buttons: 104, windows: { 945: 5, 1046: 3, 1200: 3, 1280: 1, 1920: 2 } },
-};
-const WIDEST_TAB = 238;
-/** How much each number of tabs counts. */
-const TAB_COUNTS: Record<number, number> = { 1: 12, 2: 10, 3: 7, 4: 5, 5: 4, 6: 3, 7: 2, 8: 2, 9: 1, 10: 1, 12: 1 };
-
-function places({ first, reserved, buttons, windows }: TabBar): number[] {
-  const half = BAR.mark / 2;
-  /** What a mark in the middle `x` costs: seen in part it costs one, under the window's buttons three; whole beside four
-   * or more tabs it earns one. */
-  const cost = (x: number): number => {
-    let total = 0;
-    for (const [window, windowWeight] of Object.entries(windows))
-      for (const [count, countWeight] of Object.entries(TAB_COUNTS)) {
-        const width = Number(window);
-        const tabs = Number(count);
-        const tab = Math.min(WIDEST_TAB, (width - reserved - first) / tabs);
-        const plus = first + tab * tabs + 16;
-        const [from, to] = [x - half, x + half];
-        const between = Array.from({ length: tabs }, (_, index) => first + tab * (index + 1)).some((gap) => Math.min(to, gap + 4) - Math.max(from, gap - 4) > 1);
-        const underPlus = to > plus - 15 && from < plus + 15;
-        const each =
-          from >= width ? 0
-          : buttons && to > width - buttons ? 3
-          : underPlus ? (from >= plus - 15 && to <= plus + 15 ? 0 : 1)
-          : from < plus ? (between ? 1 : 0)
-          : tabs >= 4 && from >= plus + 16 && to <= width - buttons - 6 ? -1
-          : 0;
-        total += each * windowWeight * countWeight;
-      }
-    return total;
-  };
-  // The cheapest row of marks, 160 to 250 px apart and best 200: each mark's best row so far, from left to right.
-  type Row = { cost: number; previous?: number };
-  const rows = new Map<number, Row>();
-  for (let x = first + 20; x <= BAR.width - 100; x += 1) {
-    const own = cost(x);
-    let best: Row | undefined = x - first >= 180 && x - first <= 370 ? { cost: own + Math.abs(x - first - 300) / 100 } : undefined;
-    for (let step = 160; step <= 250; step += 1) {
-      const row = rows.get(x - step);
-      const total = row && row.cost + own + 0.2 * Math.abs(step - 200);
-      if (total !== undefined && (!best || total < best.cost)) best = { cost: total, previous: x - step };
-    }
-    if (best) rows.set(x, best);
-  }
-  let [last] = [...rows].filter(([x]) => x > BAR.width - 300).sort(([, a], [, b]) => a.cost - b.cost)[0]!;
-  const middles = [last];
-  for (let previous = rows.get(last)!.previous; previous !== undefined; previous = rows.get(last)!.previous) middles.unshift((last = previous));
-  return middles;
+/** The mark for the tab bar, a square of 25 px. Its pixels: the browser client puts them in their place in the picture of the
+ * bar, which depends on how wide the window is (src/window-theme.ts). */
+const BAR_MARK_SIZE = 25;
+function barMark(image: Image, scale: number): string {
+  const size = BAR_MARK_SIZE * scale;
+  const context = createCanvas(size, size).getContext("2d");
+  const height = (size * image.height) / image.width;
+  context.drawImage(image, 0, (size - height) / 2, size, height);
+  return deflateSync(context.getImageData(0, 0, size, size).data, { level: 9 }).toString("base64");
 }
 
 const [own, onDark, white] = await Promise.all([load(mark("#8b5cf6")), load(mark("#c4b5fd")), load(whiteMark)]);
 const badge = dockBadge(own!);
-const bars = Object.entries(TAB_BARS).map(([platform, bar]) => {
-  const middles = places(bar);
-  const [colored, plain] = [onDark!, white!].map((image) => [tabBar(image, middles, 1), tabBar(image, middles, 2)]);
-  return { platform, middles, colored: colored!, white: plain! };
-});
+const [colored, plain] = [onDark!, white!].map((image) => [barMark(image, 1), barMark(image, 2)]);
 
 fs.writeFileSync(
   path.join(import.meta.dir, "..", "src", "mark-images.ts"),
-  `/** The mark as the agents' Chrome wears it, as PNGs in base64. Generated by scripts/mark-images.ts; don't edit it by hand. */
+  `/** The mark as the agents' Chrome wears it. Generated by scripts/mark-images.ts; don't edit it by hand. */
 
-/** The badge on Chrome's icon in the Dock: a picture of the icon's size, empty but for its bottom right. */
+/** The badge on Chrome's icon in the Dock: a picture of the icon's size, empty but for its bottom right. A PNG in base64. */
 export const DOCK_BADGE =
   "${badge}";
 
-/** The marks in the tab bar of each system's Chrome, for an ordinary screen and for one with twice the pixels: in color on
- * the dark violet of the browser's own windows, and in white on the color of a session's. */
-export const TAB_BAR_MARKS: Record<"darwin" | "win32" | "linux", Record<"colored" | "white", readonly [once: string, twice: string]>> = {
-${bars
-  .map(
-    ({ platform, middles, colored, white: plain }) => `  // Marks at ${middles.join(", ")} px.
-  ${platform}: {
-    colored: [
-${colored.map((data) => `      "${data}",`).join("\n")}
-    ],
-    white: [
-${plain.map((data) => `      "${data}",`).join("\n")}
-    ],
-  },`,
-  )
+/** The side of the mark in the tab bar, in px. */
+export const BAR_MARK_SIZE = ${BAR_MARK_SIZE};
+/** The mark in the tab bar, for an ordinary screen and for one with twice the pixels: in color on the dark violet of the
+ * browser's own windows, and in white on the color of a session's. Its pixels (RGBA), deflated, in base64. */
+export const BAR_MARKS: Record<"colored" | "white", readonly [once: string, twice: string]> = {
+${Object.entries({ colored, white: plain })
+  .map(([name, marks]) => `  ${name}: [\n${marks!.map((data) => `    "${data}",`).join("\n")}\n  ],`)
   .join("\n")}
 };
 `,
 );
 const bytes = (data: string) => Buffer.from(data, "base64").length;
-console.log("badge", bytes(badge), "bytes");
-for (const { platform, middles, colored, white: plain } of bars) console.log(platform, middles.join(" "), [...colored, ...plain].map(bytes).join(" "), "bytes");
-if (process.argv[2])
-  for (const { platform, colored, white: plain } of bars)
-    [...colored, ...plain].forEach((data, index) => fs.writeFileSync(path.join(process.argv[2]!, `${platform}-${["colored", "colored@2x", "white", "white@2x"][index]}.png`), Buffer.from(data, "base64")));
+console.log("badge", bytes(badge), "bytes; marks", [...colored!, ...plain!].map(bytes).join(" "), "bytes");
