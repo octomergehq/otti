@@ -32,8 +32,8 @@ declare const __R5D_PACKAGE_VERSION__: string;
 const EXPLAINED_START_REFUSALS = new Set(["authority_busy", WORKSPACE_LOCK_UNVERIFIED_CODE, BUN_TOO_OLD_CODE]);
 /** This release's terminal helper, which an update compares the next release's terminals with. */
 const PTY_HOST = fileURLToPath(new URL("./runtime/pty-host.mjs", import.meta.url));
-/** How long a start that failed may take to end by itself. */
-const FAILED_START_EXIT_MS = 5_000;
+/** How long the process may take to end by itself, once it has stopped or its start has failed. */
+const EXIT_MS = 5_000;
 /** How often a worker that another process replaced says again why it serves nothing. */
 const SUPERSEDED_REMINDER_MS = 30 * 60_000;
 const USAGE =
@@ -321,7 +321,10 @@ async function runWorker(options: PersonalWorkerOptions, version: string, update
     stopSignals();
   }
 }
-void main().catch(async error => {
+/** Whatever is still open, such as an error report without an answer, the process ends: whoever stopped it waits for
+ * that, and its life vest starts the worker again only then. */
+const endSoon = () => void setTimeout(() => process.exit(process.exitCode), EXIT_MS).unref();
+void main().then(endSoon, async error => {
   reportCliError(error, "worker_startup_failed");
   await flushCliTelemetry();
   // A refused connection explains itself; a stack trace would bury the fix.
@@ -341,7 +344,5 @@ void main().catch(async error => {
     error instanceof ClientCredentialError || error instanceof WorkerSettingError ? CLIENT_CREDENTIAL_EXIT_CODE
     : error instanceof WorkspaceError && error.code === BUN_TOO_OLD_CODE ? BUN_TOO_OLD_EXIT_CODE
     : 1;
-  // Whatever a failed start left open, its process ends: its life vest starts
-  // the worker again only then.
-  setTimeout(() => process.exit(process.exitCode), FAILED_START_EXIT_MS).unref();
+  endSoon();
 });

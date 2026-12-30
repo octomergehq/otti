@@ -1,3 +1,5 @@
+import http from "node:http";
+import https from "node:https";
 import { discoverTelemetry, sanitizeTelemetryEvent, sentryReportingAllowed } from "./telemetry-common";
 
 import { classifyCliError, type CliDiagnostic, type CliInvocationDiagnostic } from "./telemetry-cli";
@@ -20,6 +22,16 @@ export function createWorkerTelemetryQueue() {
   };
 }
 
+/** How long one report may take. The process doesn't end while one is on its way, and on a connection that loses
+ * packets its answer may never come. */
+const REPORT_MS = 5_000;
+/** `node:http` or `node:https`, with requests that end after REPORT_MS. */
+const limitedHttp = (protocol: string) => ({
+  request: ((options: http.RequestOptions, callback?: (response: http.IncomingMessage) => void) => {
+    const request = (protocol === "http:" ? http : https).request(options, callback), limit = setTimeout(() => request.destroy(new Error("The report took too long")), REPORT_MS);
+    return request.once("close", () => clearTimeout(limit));
+  }) as typeof http.request,
+});
 let sdk: typeof import("@sentry/node") | undefined;
 let identity: string | undefined;
 /** The Sentry settings a CLI starts with. Discovered from its server, they are the server's public configuration
@@ -48,6 +60,8 @@ export async function initializeCliTelemetry(component: string, version: string,
       // their `module.register()` printed a DeprecationWarning (DEP0205) on every command.
       registerEsmLoaderHooks: false,
       sendDefaultPii: false, maxBreadcrumbs: 0, beforeSend: sanitizeTelemetryEvent,
+      // No report about reports that didn't arrive: it would wait once more.
+      transportOptions: { httpModule: limitedHttp(new URL(config.dsn).protocol) }, sendClientReports: false,
       initialScope: { tags: { component, environment_slug: config.slug, namespace: config.namespace, server_release: config.release } },
     });
     identity = nextIdentity;
