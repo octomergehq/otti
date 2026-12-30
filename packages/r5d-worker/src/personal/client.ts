@@ -2168,6 +2168,11 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
       // in flight and the keeper's stop. An update's switch already left the loop.
       if (!closeOptions.handover) halt.abort();
       const orderly = !closeOptions.handover && !closeOptions.update && !closeOptions.keepRuns;
+      // A question about nothing, so that a server that doesn't answer is found
+      // out while the commands end (`serverSilent`), and not only after that:
+      // together the two waits last nearly as long as what stops the worker
+      // gives it.
+      if (orderly) void request(`${endpoint}/retire`, { instanceId: identity.instanceId, ids: [] }).catch(() => undefined);
       let closedAt: number | null = null;
       const deadline = orderly && closeOptions.consoleClosed
         ? closeOptions.consoleClosed.then((at) => {
