@@ -6,7 +6,7 @@ export const TELEMETRY_EVENTS = [
   "sdk_exception", "cli_error", "r5dctl_command_failed", "native_command_failed", "macos_vm_command_failed", "r5dinfra_failed",
   "worker_startup_failed", "browser_startup_failed", "manager_startup_failed", "worker_reconnect", "browser_tool_failed",
   "database_idle_client_error", "database_stall_sample_failed", "http_request_failed", "personal_observation_transport_failed", "lease_renewal_retry", "model_failure",
-  "product_tool_failed", "run_blocked", "run_execution_interrupted", "runner_admission_delayed", "shell_preparation_failed", "storage_lease_lost",
+  "product_tool_failed", "run_blocked", "run_execution_interrupted", "runner_admission_delayed", "runner_stood_still", "shell_preparation_failed", "storage_lease_lost",
   "session_status_read_failed", "control_reconciliation_failed",
 ] as const;
 export const TELEMETRY_ERROR_TYPES = ["Error", "TypeError", "RangeError", "TimeoutError", "AbortError", "SyntaxError", "ReferenceError", "BrowserKeeperError", "PersonalRelayError", "ControlStoreError", "DatabaseError", "RecoveryPaused"] as const;
