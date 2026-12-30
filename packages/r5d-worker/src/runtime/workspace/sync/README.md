@@ -1874,7 +1874,9 @@ and 120 s).
   `ReadDirectoryChangesExW` with a buffer of 1 MB (`windows-watch.ts`), read
   by a thread of its own: Bun's recursive `fs.watch` reads them into 4 KB on
   the event loop and named 622 of 5,000 files another process wrote, this one
-  all of them. A buffer that runs over asks for a full scan. A failure falls
+  all of them. A ReFS drive, as a Dev Drive is one, has only
+  `ReadDirectoryChangesW`, whose events don't say what is a directory: the
+  thread looks. A buffer that runs over asks for a full scan. A failure falls
   back to scanning as on Linux. An entry that Windows names by its short name
   (`PROGRA~1`) is looked for in its directory.
 - **A packed repository is no change.** Git writes `info/refs` whenever it

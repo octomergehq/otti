@@ -19,6 +19,9 @@ import { Worker } from "node:worker_threads";
  *   times. A write to an entry changes its directory's write time as well, which
  *   Windows reports for the directory: those say nothing new and are dropped
  *   (`directory`, from the attributes the extended events carry).
+ * - **ReFS**, as a Dev Drive is one, has no extended events. There the thread
+ *   asks with `ReadDirectoryChangesW`, whose events name a path alone, and looks
+ *   itself whether one whose write time changed is a directory.
  * - The directory is opened for everyone to rename and delete, so a watch holds
  *   nothing up but the deletion of the watched directory itself.
  * - **Closing** sets a shared flag that the thread looks at every 250 ms; it
@@ -27,9 +30,11 @@ import { Worker } from "node:worker_threads";
 
 const ACTION = { added: 1, removed: 2, modified: 3, renamedFrom: 4, renamedTo: 5 } as const;
 const DIRECTORY_ATTRIBUTE = 0x10;
+/** In the place of an event's action: it says nothing new. */
+const DROPPED = 0;
 
 /** One change: `path` as Windows names it from the watched directory, with `/`. */
-export type WindowsWatchEvent = { path: string; action: number; directory: boolean };
+export type WindowsWatchEvent = { path: string; action: number };
 
 export type WindowsWatchOptions = {
   /** Changes in Windows' order, in batches. */
@@ -47,13 +52,18 @@ const { directory, stop } = workerData;
 const SIZE = 1 << 20;
 const FILTER = 0x1 | 0x2 | 0x8 | 0x10; // file names, directory names, sizes, write times
 const WAIT_TIMEOUT = 258, ERROR_IO_PENDING = 997, ERROR_NOTIFY_ENUM_DIR = 1022, EXTENDED = 2;
-let call = null, handle = -1n, event = null;
+// ERROR_INVALID_FUNCTION (ReFS), ERROR_NOT_SUPPORTED, ERROR_INVALID_LEVEL: a file system without extended events.
+const NOT_EXTENDED = [1, 50, 124];
+const MODIFIED = 3, NO_ATTRIBUTES = 0xffffffff;
+let call = null, handle = -1n, event = null, extended = true;
 try {
   const { dlopen, ptr } = require("bun:ffi");
   call = dlopen("kernel32.dll", {
     CreateFileW: { args: ["ptr", "u32", "u32", "ptr", "u32", "u32", "ptr"], returns: "i64" },
     CreateEventW: { args: ["ptr", "i32", "i32", "ptr"], returns: "ptr" },
     ReadDirectoryChangesExW: { args: ["i64", "ptr", "u32", "i32", "u32", "ptr", "ptr", "ptr", "i32"], returns: "i32" },
+    ReadDirectoryChangesW: { args: ["i64", "ptr", "u32", "i32", "u32", "ptr", "ptr", "ptr"], returns: "i32" },
+    GetFileAttributesW: { args: ["ptr"], returns: "u32" },
     WaitForSingleObject: { args: ["ptr", "u32"], returns: "u32" },
     GetOverlappedResult: { args: ["i64", "ptr", "ptr", "i32"], returns: "i32" },
     CancelIoEx: { args: ["i64", "ptr"], returns: "i32" },
@@ -76,10 +86,26 @@ try {
   const ask = () => {
     overlapped.fill(0);
     new DataView(overlapped.buffer).setBigUint64(24, BigInt(event), true);
-    if (call.ReadDirectoryChangesExW(handle, ptr(buffer), SIZE, 1, FILTER, null, ptr(overlapped), null, EXTENDED)) return;
+    if (extended ? call.ReadDirectoryChangesExW(handle, ptr(buffer), SIZE, 1, FILTER, null, ptr(overlapped), null, EXTENDED)
+      : call.ReadDirectoryChangesW(handle, ptr(buffer), SIZE, 1, FILTER, null, ptr(overlapped), null)) return;
     const code = call.GetLastError();
     if (code === ERROR_NOTIFY_ENUM_DIR) { parentPort.postMessage({ type: "overflow" }); return ask(); }
-    if (code !== ERROR_IO_PENDING) failed("ReadDirectoryChangesEx", code);
+    if (extended && NOT_EXTENDED.includes(code)) { extended = false; return ask(); }
+    if (code !== ERROR_IO_PENDING) failed(extended ? "ReadDirectoryChangesEx" : "ReadDirectoryChanges", code);
+  };
+  // FILE_NOTIFY_INFORMATION: { DWORD NextEntryOffset, Action, FileNameLength; WCHAR FileName[]; }.
+  const dropDirectories = (part, length) => {
+    const view = new DataView(part.buffer);
+    for (let at = 8; at < 8 + length; ) {
+      const next = view.getUint32(at, true);
+      if (view.getUint32(at + 4, true) === MODIFIED) {
+        const changed = Buffer.concat([Buffer.from(directory + "\\\\", "utf16le"), part.subarray(at + 12, at + 12 + view.getUint32(at + 8, true)), Buffer.alloc(2)]);
+        const attributes = call.GetFileAttributesW(changed);
+        if (attributes !== NO_ATTRIBUTES && attributes & 0x10) view.setUint32(at + 4, 0, true);
+      }
+      if (!next) return;
+      at += next;
+    }
   };
   // Windows completes a request that it answers at once as well as one that waits.
   ask();
@@ -105,14 +131,18 @@ try {
       read[0] = 0;
     }
     const bytes = read[0];
+    let part = null;
     if (bytes) {
-      // Each part starts with its length, 8 bytes, so that what follows stays aligned.
-      const part = new Uint8Array(8 + Math.ceil(bytes / 8) * 8);
+      // Each part starts with its length and the kind of its events, 8 bytes, so that what follows stays aligned.
+      part = new Uint8Array(8 + Math.ceil(bytes / 8) * 8);
       new DataView(part.buffer).setUint32(0, bytes, true);
+      new DataView(part.buffer).setUint32(4, extended ? 1 : 0, true);
       part.set(buffer.subarray(0, bytes), 8);
       pending.push(part); size += part.length;
     } else { send(); parentPort.postMessage({ type: "overflow" }); }
     ask();
+    // The next request is out already: Windows gathers what comes while the thread looks.
+    if (part && !extended) dropDirectories(part, bytes);
     if (size >= 4 * SIZE) send();
   }
   call.CancelIoEx(handle, null);
@@ -189,19 +219,20 @@ export class WindowsWatch {
 
 const names = new TextDecoder("utf-16le");
 
-/** The events of a reader's message: parts of `FILE_NOTIFY_EXTENDED_INFORMATION` records, each after its length. A
- * directory whose own write time changed is left out: what changed in it is an event of its own. */
+/** The events of a reader's message: parts of `FILE_NOTIFY_EXTENDED_INFORMATION` or `FILE_NOTIFY_INFORMATION` records,
+ * each after its length and which of the two it is. A directory whose own write time changed is left out: what changed
+ * in it is an event of its own. */
 export function parseWindowsEvents(message: ArrayBuffer): WindowsWatchEvent[] {
   const view = new DataView(message);
   const events: WindowsWatchEvent[] = [];
   for (let part = 0; part + 8 <= message.byteLength; ) {
-    const length = view.getUint32(part, true), start = part + 8;
+    const length = view.getUint32(part, true), extended = view.getUint32(part + 4, true) === 1, start = part + 8;
     for (let at = start; at < start + length; ) {
       const next = view.getUint32(at, true);
       const action = view.getUint32(at + 4, true);
-      const directory = (view.getUint32(at + 56, true) & DIRECTORY_ATTRIBUTE) !== 0;
-      if (!(directory && action === ACTION.modified))
-        events.push({ path: names.decode(new Uint8Array(message, at + 84, view.getUint32(at + 80, true))).replaceAll("\\", "/"), action, directory });
+      const directory = extended && (view.getUint32(at + 56, true) & DIRECTORY_ATTRIBUTE) !== 0;
+      const name = extended ? new Uint8Array(message, at + 84, view.getUint32(at + 80, true)) : new Uint8Array(message, at + 12, view.getUint32(at + 8, true));
+      if (action !== DROPPED && !(directory && action === ACTION.modified)) events.push({ path: names.decode(name).replaceAll("\\", "/"), action });
       if (!next) break;
       at += next;
     }
