@@ -22,7 +22,9 @@ Project history is separate: each checkout mirrors its branch through the
 - **Base**: the snapshot this worker last integrated (`baseSequence`), as a
   tree (`baseRoot`). `snapshotRoot` is the stored root of that sequence (the
   `have` of `workspace.missing`); `baseRoot` differs from it only where a path
-  could not be applied in a cycle and keeps its older base entry.
+  could not be applied in a cycle, or a checkout took no part in it (a reset,
+  or [the first look](#after-a-start-the-first-look) hasn't come to it): there
+  it keeps its older base entry.
 - **Ours** (the disk tree): the files on this worker's disk, as a tree
   (`oursRoot`), built from the previous one plus the settled dirty paths.
 - **Theirs**: the current snapshot `S`.
@@ -111,8 +113,8 @@ Project history is separate: each checkout mirrors its branch through the
   the root's own, are taken at once, and the subtrees of that scope the
   watcher leaves unwatched past its limit get a stat scan; without one, a
   stat scan of its checkout or the root); a poll answer whose sequence
-  differs from the base or whose inventory revision changed; start (a full
-  stat scan); reconnection (a scan of what the Linux watcher leaves
+  differs from the base or whose inventory revision changed; start
+  ([the first look](#after-a-start-the-first-look)); reconnection (a scan of what the Linux watcher leaves
   unwatched: a working watcher missed nothing meanwhile; without one, a full
   stat scan); the scans that stand in for watching ([Watching](#watching)); a
   remediation's confirmation; the server's
@@ -1103,7 +1105,8 @@ that this worker's disk no longer holds where the base holds it.
    directory (it takes no part) and is tried again when the process or the
    operation ends; a move masks its new place, too
    ([below](#a-checkout-that-cant-move-yet)). Reset directories are masked
-   too (`freeze`, `frozen`).
+   too (`freeze`, `frozen`), and after a start the checkouts that weren't
+   looked at yet (`notLookedAt`).
 4. Build ours from the settled dirty paths and scans; a path or file rule
    stops the worker before anything is applied (saving ours, and the base
    with what step 3 did to it, with the stop). A tracked file over the file
@@ -1393,7 +1396,10 @@ where somebody deleted them, and go where somebody brought them back.
   large-content stop is reported only once its content stayed (Settling).
   While stopped, no cycle publishes or applies; a cycle only reads the
   snapshot, and a problem whose checkout the snapshot no longer lists is
-  dropped (the stop ends when none is left). Storage's `workspace_too_large`
+  dropped (the stop ends when none is left). Not a conflict in a branch that
+  only got another name elsewhere: its file holds conflict markers, so it stays
+  one, in the old folder, and the confirmation moves that. Any other problem is
+  found again where the folder goes. Storage's `workspace_too_large`
   (the account's workspace would pass its file count or its bytes of file
   content, a tree its entries, or this worker's uploads their room), for an
   upload or a publication, stops the worker as `unsafe_content`. Its
@@ -1466,7 +1472,10 @@ refuses before anything changed, retryable: `workspace_sync_starting`.
   or not (a file that kept changing while it was read is tried once more),
   and the base's sequence after it; a cycle that fails refuses with its
   reason. `sync { atLeast }` answers once the base is at least that sequence
-  (three cycles at most, then `workspace_behind`). A stopped worker refuses
+  (three cycles at most, then `workspace_behind`). While
+  [the first look](#after-a-start-the-first-look) lasts, the `sync` of a
+  conversation waits until its own checkout was looked at, which is next then,
+  and one for the whole workspace until all were. A stopped worker refuses
   definitely (a large-content stop waiting for its recheck is waited for
   first, Settling), and a worker paused for an incident refuses `remediation_paused`.
   After the cycle comes the history step of the conversation's own checkout,
@@ -1583,6 +1592,14 @@ root}`, the restored head.
   `first_copy` conflict, nothing is deleted). The save of the merge's result
   ends `restoreRebase`. The other reads of the snapshot (a stop's refresh, a
   reset, a carry, a recheck) rebase the same way.
+- **A base that is a mix.** While [the first look](#after-a-start-the-first-look)
+  lasts, and as long as a stop ended it before its time, the files of checkouts
+  without a turn have an older base than the rest (`behind`: where the base differs
+  from its own snapshot). Against the restored head, what others changed in between
+  would count as taken back here, and be published. So the base has nothing of such
+  a file: it merges as in a first copy, and one that differs is a conflict. A rebase
+  during the first look ends it (`endFirstLook`): one merge takes all that this
+  worker holds, and looks at it.
 - **Branches the restore lost** (`reconcile`). Until that merge, a checkout
   this worker holds whose branch the snapshot no longer lists, and at whose
   directory the restored head has nothing (or there is no restored head), is
@@ -1710,6 +1727,62 @@ first copy: the engine does not open, what needs it is refused as
 A worker that imported its first base from the older engine's outer
 repository (`outer.git`) keeps that base; the outer repository is no longer
 read.
+
+## After a start: the first look
+
+While the worker didn't run, anything can have changed on its disk, so a start
+compares every file with the stat cache. That takes a minute for a million files,
+and ten on a busy computer. An update starts the worker again in the middle of
+people's work, so it looks at one checkout after the other, those used last
+first, and each synchronizes from then on. With 540 checkouts of 2,000 files on
+a busy Linux server, a change in the one used last went out after 1 to 2 s
+instead of 85 to 113, and all were looked at after about as long as before (75
+and 120 s).
+
+- **Until its turn** a checkout that this worker held at the start takes no part
+  (`notLookedAt`): it is masked like one that a reset writes. Nothing in it is
+  read, written or published, its base and disk tree stay as they were, and
+  publications carry the snapshot's version of it. The workspace's own files and
+  checkouts that are new here synchronize from the first cycle on. One whose branch
+  was deleted or renamed elsewhere goes or moves at once.
+- **The order** (`toLookAt`): first those that somebody waits for (a
+  conversation's `sync`, a carry), and those whose files aren't all here. Then by
+  use: when a command or terminal last started or ended there (`lastUsed`, for the
+  time before the start), a file tool wrote, its Git wrote the index or the
+  reflog, or the watcher saw a change (on Linux it watches a checkout only from
+  its turn on). A cycle saves the latest of them with its changes
+  (`savedActivity`), since an editor leaves no trace in Git.
+- **A cycle takes some of them** (`takeLooks`), as many as fit in about a second
+  and at most 64, and the next one follows at once. It also takes whatever changed
+  meanwhile in those that had their turn. On Linux a checkout's directories are
+  watched right before it is scanned: what changes after the scan came by is an
+  event.
+- **A cycle that fails** leaves its checkouts for the next one.
+- **A stop** ends the look (`endFirstLook`): everything takes part again and is
+  scanned once while the worker is stopped (`lookOnce`), as on a worker that is
+  stopped at its start, which has no first look. So one repair is about all that
+  the disk holds. A large-content stop that waits for its recheck (Settling) only
+  interrupts it. There is none either before a first copy is complete.
+- **What follows a checkout's turn:** its history step (`historyDue`), which brings
+  its Git to the commits whose files came with the cycle, and the files it has
+  from its own Git. Once cycles have failed for a minute, no history step waits.
+- **What waits for all of them:** a `sync` of the whole workspace, a worker's
+  removal, the sweep of gitfiles, and the collection of local objects.
+- **Moved content** (`moves.ts`): a file that is gone from a checkout whose turn
+  is still to come explains the same content elsewhere (`statsHolding`), and
+  departures are remembered until the look is through.
+- **An update** waits for a moment without a cycle, so once nothing else holds it,
+  it has the look pause for ten seconds, at most once a minute (`pauseLook`). The
+  next process begins it anew: what the one before had not looked at still has its
+  older base.
+- **A checkout without its `.git`** doesn't get it back before its turn
+  (`isWhole`): somebody may have moved half of its folder away.
+- **One that has another name now** has its turn before anything is said or done
+  about it, unless its folder is only at the old place, where it just moves.
+  Whatever else is there, only a look tells whether somebody moved or deleted it
+  while the worker was off.
+- **Reported** as `firstLook` in the publication state: since when, how many
+  checkouts, and how many had their turn.
 
 ## Watching
 

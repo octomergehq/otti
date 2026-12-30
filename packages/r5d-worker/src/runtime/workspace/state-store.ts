@@ -647,6 +647,15 @@ export class WorkspaceStateStore {
       .all(workbenchId) as RunRow[];
     return rows.map((row) => [row.operation_id, runFromRow(row)]);
   }
+  /** When the last run of each workbench started (epoch milliseconds), or now
+   * while one isn't settled. */
+  lastStarts(): Map<string, number> {
+    const starts = new Map<string, number>();
+    const rows = this.db.query("SELECT workbench_id, started_at FROM runs WHERE seq IN (SELECT MAX(seq) FROM runs GROUP BY workbench_id)").all() as Array<{ workbench_id: string; started_at: string | null }>;
+    for (const row of rows) starts.set(row.workbench_id, Date.parse(row.started_at ?? "") || 0);
+    for (const row of this.db.query(`SELECT DISTINCT workbench_id FROM runs WHERE state NOT IN (${SETTLED_SQL})`).all() as Array<{ workbench_id: string }>) starts.set(row.workbench_id, Date.now());
+    return starts;
+  }
   hasUnsettledRun(workbenchId: string) {
     return this.db.query(`SELECT 1 FROM runs WHERE workbench_id = ? AND state NOT IN (${SETTLED_SQL}) LIMIT 1`).get(workbenchId) !== null;
   }

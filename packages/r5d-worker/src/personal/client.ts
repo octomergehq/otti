@@ -1795,9 +1795,10 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     // terminal slots in use, which the keeper's heartbeat refreshes,
     // in the tools a check found, in the screens it reaches, and in whether
     // this computer is kept awake; the cycle time and host load alone refresh
-    // with the regular metadata.
+    // with the regular metadata, and how far the first look since the start is
+    // every 10 s.
     const publication = publicationState();
-    const status = JSON.stringify([updates?.status ?? null, drain, activeRuntime.keeper.identity, publication && { ...publication, checkedAt: null }, activeRuntime.keeper.slots, tools.current() ?? null, lifeVest?.revision ?? null,
+    const status = JSON.stringify([updates?.status ?? null, drain, activeRuntime.keeper.identity, publication && { ...publication, checkedAt: null, ...(publication.firstLook ? { firstLook: Math.floor(Date.now() / 10_000) } : {}) }, activeRuntime.keeper.slots, tools.current() ?? null, lifeVest?.revision ?? null,
       // A change of whether it takes work is reported at once; its count of attempts goes with the next report.
       notTakingWork && { since: notTakingWork.since, reason: notTakingWork.reason }, activeComputers.reported(), keepAwake.report]);
     const sendMetadata = Date.now() - metadataAt > 60000 || status !== reportedStatus;

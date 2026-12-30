@@ -294,6 +294,8 @@ export class WorkspaceWatcher {
   /** Directories that this account may not watch, list or enter, as they were before that was refused: what is in one
    * is unknown, not gone. Looked at again once its rights change or something else takes its place. */
   private readonly unreadable = new Map<string, fs.Stats>();
+  /** What `watch` and `recheck` were asked for while the watcher started. */
+  private readonly asked = new Set<string>();
   private unwatchedNotice = false;
   /** Directories whose subtree is being watched; their event is delivered when that is done. */
   private readonly registering = new Map<string, Promise<void>>();
@@ -361,6 +363,8 @@ export class WorkspaceWatcher {
     }
     this.ready = true;
     this.live = !this.closed;
+    if (this.asked.size) await this.watch([...this.asked]);
+    this.asked.clear();
     // External directories set while it started.
     if (this.mode !== "none") this.setExternal([...this.externalWanted]);
   }
@@ -389,6 +393,7 @@ export class WorkspaceWatcher {
    * index or its `info/exclude` changed). Asks `shouldWatch` again for each, watches newly admitted directories
    * (reported as events) and stops watching refused ones. Elsewhere nothing to do. */
   async recheck(directory: string): Promise<void> {
+    if (!this.ready) this.asked.add(directory);
     if (!this.ready || this.closed || this.mode !== "directories") return;
     let top = directory;
     while (top && !this.watches.has(top) && !this.watches.has(parentOf(top))) top = parentOf(top);
@@ -401,6 +406,20 @@ export class WorkspaceWatcher {
     if (this.closed || this.mode !== "directories") return;
     for (const entry of added) this.queued.add(entry);
     this.scheduleFlush();
+  }
+
+  /** Linux: watches directories that `shouldWatch` refused until now, with everything beneath them, as far as the limit
+   * allows. Resolves once their watches are in place. Nothing is reported for it: who asks looks at them after it.
+   * While the watcher starts, which can have passed them already, it watches them at its end; who starts it looks at
+   * everything then. Elsewhere nothing to do. */
+  async watch(directories: readonly string[]): Promise<void> {
+    if (!this.ready) for (const directory of directories) this.asked.add(directory);
+    if (!this.ready || this.closed || this.mode !== "directories") return;
+    try {
+      for (const directory of directories) await this.reconcile(directory);
+    } catch (error) {
+      this.internalError(error);
+    }
   }
 
   /** Linux: the subtrees left unwatched for the limit, each a synchronized directory whose parent is watched. */

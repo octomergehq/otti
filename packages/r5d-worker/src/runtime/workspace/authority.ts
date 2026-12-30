@@ -1757,7 +1757,7 @@ export class WorkspaceAuthority {
     const sync = this.engine();
     const root = this.workspaceRelative(b);
     let failure: unknown = null;
-    if (root && !sync.delivered(root) && !sync.stopped()) await sync.sync().catch((error: unknown) => { failure = error; });
+    if (root && !sync.delivered(root) && !sync.stopped()) await sync.sync({ directories: [root] }).catch((error: unknown) => { failure = error; });
     if (failure !== null && !sync.stopped() && !(root && sync.delivered(root))) {
       const reason = failure instanceof WorkspaceError ? `${failure.code}: ${failure.message}` : failure instanceof Error ? failure.message : String(failure);
       this.assertDelivered(b, sync, `This branch's files have not arrived on this worker yet, so its checkout is not installed here: the workspace synchronization that brings them did not complete (${reason.replace(/\s+/g, " ").slice(0, 400)}). Nothing was changed; retry in a moment.`);
@@ -2055,7 +2055,7 @@ export class WorkspaceAuthority {
     const relative = (cwd: string) => path.relative(workTree, cwd).split(path.sep).join("/");
     const sync = this.sync();
     if (slugRenameTransition(b.config, config) && sync && !sync.stopped()) {
-      await sync.sync().catch(() => undefined);
+      await sync.sync({ directories: [] }).catch(() => undefined);
       if (!checkoutRelocation(b.config, config)) return;
       // Stale request naming an earlier slug after sync already moved `b` to
       // the snapshot's current directory: keep `b` where the snapshot has it.
@@ -2167,10 +2167,14 @@ export class WorkspaceAuthority {
     const segments = path.relative(workTree, cwd).split(path.sep);
     if (segments[0] !== "projects" || segments.length < 3 || segments.slice(2).join("/") !== b.config.branch)
       throw new WorkspaceError("invalid_state", `Checkout ${cwd} does not follow the projects/<slug>/<branch> layout`);
-    // Another repository there (`git clone`) is somebody's own, and Git would refuse to repair it.
+    // Another repository there (`git clone`) is somebody's own, and Git would refuse to repair it. So it does with a
+    // `.git` that names no worktree here, as in a folder that somebody copied from another computer.
     const pointer = await fs.lstat(path.join(cwd, ".git")).catch((error) => { if (error.code === "ENOENT") return null; throw error; });
     if (b.state.initialized && b.state.blocked?.code !== "archived" && pointer?.isFile())
-      await git(b.repo, ["worktree", "repair", cwd]);
+      await git(b.repo, ["worktree", "repair", cwd]).catch(async (error) => {
+        const named = await this.linkedRegistrationAt(cwd).catch(() => null);
+        if (named?.repo === b.repo && (await fileExists(named.gitDirectory))) throw error;
+      });
     const { namespace, projectName, ...rest } = b.config;
     const remoteUrl = rest.remoteUrl ?? (namespace && projectName ? `https://github.com/${namespace}/${projectName}.git` : undefined);
     b.config = ApprovedWorkbench.parse({ ...rest, slug: segments[1], cwd, ...(remoteUrl ? { remoteUrl } : {}) });
@@ -2634,6 +2638,16 @@ export class WorkspaceAuthority {
     if (file && gitDirectory && Date.now() - Number(stat.ctimeMs) > POINTER_SETTLED_MS) this.pointers.set(b, { cwd, repo, file, gitDirectory });
     return gitDirectory;
   }
+  /** When a command or terminal last started in each project checkout (epoch
+   * milliseconds, by directory in the workspace), or now while one runs. */
+  lastUsed(userId: string): ReadonlyMap<string, number> {
+    const starts = this.store.lastStarts(), used = new Map<string, number>();
+    for (const b of this.benches.values()) {
+      const at = starts.get(b.config.id), root = b.config.userId === userId && this.linkedWorkbench(b) ? this.workspaceRelative(b) : null;
+      if (root && at) used.set(root, Math.max(at, used.get(root) ?? 0));
+    }
+    return used;
+  }
   /** Removes the checkout directory `directory` (workspace-relative) whose
    * branch the snapshot no longer lists, as a server deletion did:
    * its terminals hung up, its workbenches archived, the directory moved into
@@ -2657,7 +2671,9 @@ export class WorkspaceAuthority {
       if (live.length) await this.saveAll(live);
       // A fresh entry each time: a later incarnation of the directory is another removal.
       try {
-        await this.discardDirectory(cwd, `sync-remove:${directory}:${randomUUID()}`);
+        // A link or a file that somebody left in its place goes, and what lies behind a link is his.
+        if (await isPlainFolder(cwd)) await this.discardDirectory(cwd, `sync-remove:${directory}:${randomUUID()}`);
+        else if (await reachedPlainly(path.dirname(cwd), new Map()).catch(() => false)) await fs.unlink(cwd).catch((error) => { if (error.code !== "ENOENT") throw error; });
       } catch (error) {
         if (error instanceof WorkspaceError && error.code === "busy") return "busy";
         throw error;
@@ -4042,6 +4058,7 @@ export class WorkspaceAuthority {
       this.store.transaction((tx) =>
         tx.insertRun(b.config.id, operation.operationId, { artifactEnvironment: true, sessionId: identity.sessionId, payloadHash: hash, mutating: true, state: "unknown", argv: payload.argv, cwd: payload.cwd, startedAt: admittedAt, updatedAt: admittedAt }),
       );
+      this.sync()?.runStarted(b.config.cwd);
       delivery.begun = true;
       for (let attempt = 0; ; attempt++) {
         try {

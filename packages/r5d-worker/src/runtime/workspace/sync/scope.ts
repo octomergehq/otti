@@ -413,6 +413,12 @@ export class Inclusion {
     for (const key of [...this.ignoreLoads.keys()]) if (key.startsWith(prefix)) this.ignoreLoads.delete(key);
   }
 
+  /** Forgets the rules read in these checkouts, if any were: their changes
+   * were not reported until now. */
+  forgetRulesIn(checkouts: readonly string[]) {
+    for (const root of checkouts) if (this.ignores.has(root) || this.ignoreLoads.has(root)) this.invalidateDirectory(root, true);
+  }
+
   /** The checkout's index or `info/exclude` changed: both are checked again
    * before the next use. */
   invalidateCheckout(root: string) {

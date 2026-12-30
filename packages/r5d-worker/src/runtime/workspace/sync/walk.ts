@@ -100,6 +100,8 @@ export type WalkOptions = {
    * everything beneath it, unread. Something made it all the same: `echo x > nul` in Git Bash makes a file `nul`, which
    * most programs on Windows can't open, and a directory of such a name can't even be listed. */
   holds?: ((name: string) => boolean) | null;
+  /** Directories that are yielded without what is in them, which is not even read. */
+  skips?: (directory: string) => boolean;
 };
 
 const DARWIN = process.platform === "darwin";
@@ -135,7 +137,7 @@ class Limiter {
   }
 }
 
-type Walk = { inclusion: Inclusion; limiter: Limiter; signal?: AbortSignal; readAhead: number; holds?: ((name: string) => boolean) | null; isDeleted: (file: string) => Promise<boolean> };
+type Walk = { inclusion: Inclusion; limiter: Limiter; signal?: AbortSignal; readAhead: number; holds?: ((name: string) => boolean) | null; skips?: (directory: string) => boolean; isDeleted: (file: string) => Promise<boolean> };
 /** A directory to enter once the walk reaches it. */
 type Descend = { descend: true; entry: WalkEntry; parent: DirectoryState; child: ChildRef; decided: ChildDecision };
 type Item = WalkItem | Descend;
@@ -316,7 +318,7 @@ async function prepare(walk: Walk, parent: DirectoryState | null, child: ChildRe
       continue;
     }
     const entry = entryOf(ref.path, kind, stat!, directory && inclusion.isCheckoutRoot(ref.path) ? ref.path : scope, decision);
-    const slot: Slot = { name, directory, item: directory ? { descend: true, entry, parent: state, child: ref, decided: decision } : entry };
+    const slot: Slot = { name, directory, item: directory && !walk.skips?.(ref.path) ? { descend: true, entry, parent: state, child: ref, decided: decision } : entry };
     slots.push(slot);
     if (kind === "link") links.push({ ref, entry, slot });
   }
@@ -402,7 +404,7 @@ async function realAncestors(root: string, path: string): Promise<boolean> {
  * through real directories, or neither a directory, a file nor a link.
  */
 export async function* walkIncluded(inclusion: Inclusion, start = "", options: WalkOptions = {}): AsyncGenerator<WalkItem, void, undefined> {
-  const walk: Walk = { inclusion, limiter: new Limiter(Math.max(1, options.concurrency ?? 32)), signal: options.signal, readAhead: Math.max(1, options.readAhead ?? 16), holds: options.holds, isDeleted: deletedSoon() };
+  const walk: Walk = { inclusion, limiter: new Limiter(Math.max(1, options.concurrency ?? 32)), signal: options.signal, readAhead: Math.max(1, options.readAhead ?? 16), holds: options.holds, skips: options.skips, isDeleted: deletedSoon() };
   walk.signal?.throwIfAborted();
   if (start && walk.holds && !start.split("/").every(walk.holds)) return;
   if (!start) {

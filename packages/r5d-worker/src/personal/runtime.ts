@@ -463,7 +463,7 @@ export async function openPersonalWorkerRuntime(options: {
       // authority and manifests move atomically — and stale requests still
       // naming the old slug after a move do not revert the manifest.
       if (previous && slugRenameTransition(previous, row) && workspaceSync && !workspaceSync.stopped()) {
-        await workspaceSync.sync().catch(() => undefined);
+        await workspaceSync.sync({ directories: [] }).catch(() => undefined);
         previous = manifests.get(input.id);
       }
       const relativePath = (directory: string) => path.relative(workspaceRoot, directory).split(path.sep).join("/");
@@ -1094,6 +1094,7 @@ export async function openPersonalWorkerRuntime(options: {
                 branchId: ids.has(checkout.workbenchId) ? ids.get(checkout.workbenchId) : complete ? null : undefined,
               }));
             },
+            lastUsed: () => authority.lastUsed(grant.userId),
             removeCheckout: (directory) => authority.removeSyncedCheckout(grant.userId, directory),
             moveCheckout: async (from, to, arrived) => {
               const result = await authority.moveSyncedCheckout(grant.userId, from, to, arrived);
@@ -1445,9 +1446,11 @@ export async function openPersonalWorkerRuntime(options: {
           const { atLeast } = SyncCommand.parse(command);
           // `{ sequence, published }`: what the base reached, and whether this
           // worker sent anything to get there.
-          const { sequence, published, leaving } = await requireWorkspaceSync().sync(atLeast === undefined ? { asked: true } : { atLeast });
-          // What the conversation's own checkout holds isn't in the snapshot then.
+          // A conversation that moves waits for its own checkout. After a start, the
+          // others are looked at one after the other, for minutes maybe.
           const own = manifests.get(routes.get(request.sessionId) ?? ""), directory = own?.rootProfile === "project" ? workspaceRelative(own.cwd) : null;
+          const { sequence, published, leaving } = await requireWorkspaceSync().sync({ ...(atLeast === undefined ? { asked: true } : { atLeast }), ...(directory ? { directories: [directory] } : {}) });
+          // What the conversation's own checkout holds isn't in the snapshot then.
           if (directory && leaving?.includes(directory)) throw checkoutLeaving(directory);
           // Nor is what a checkout holds that has to move to its new place first.
           const waits = directory && atLeast === undefined ? requireWorkspaceSync().waitsFor(directory) : null;
@@ -1717,6 +1720,7 @@ export async function openPersonalWorkerRuntime(options: {
           return row ? [[row.id, { code: CHECKOUT_LEAVING_CODE, since }] as const] : [];
         });
         const named = new Set([...unheld, ...leaving].map(([workbenchId]) => workbenchId));
+        const firstLook = workspaceSync?.firstLookReport();
         const checkouts = [...persisting.filter(([workbenchId]) => workbenchId !== "workspace" && !named.has(workbenchId)), ...unheld, ...leaving]
           .sort(([leftId, left], [rightId, right]) => left.since.localeCompare(right.since) || leftId.localeCompare(rightId));
         return {
@@ -1724,6 +1728,7 @@ export async function openPersonalWorkerRuntime(options: {
           workspace: workspace ? problem(workspace[1]) : null,
           checkouts: checkouts.slice(0, WORKER_PUBLICATION_MAX_CHECKOUTS).map(([workbenchId, run]) => ({ workbenchId, ...problem(run) })),
           omitted: Math.max(0, checkouts.length - WORKER_PUBLICATION_MAX_CHECKOUTS),
+          ...(firstLook ? { firstLook } : {}),
         };
       },
       /**
@@ -1819,7 +1824,13 @@ export async function openPersonalWorkerRuntime(options: {
        * remediation doesn't: `prepareForHandover`). A true answer freezes
        * internal work until close. */
       async prepareForUpdate() {
-        if (closing || workspaceSync?.busy() || historyRun || !tcp.idle || !(await keeper.idle()) || !await authority.readyForUpdate()) return false;
+        if (closing || !tcp.idle) return false;
+        if (workspaceSync?.busy() || historyRun) {
+          // No process holds it, so a moment without a cycle is all it lacks.
+          if (await keeper.idle()) workspaceSync?.pauseLook();
+          return false;
+        }
+        if (!(await keeper.idle()) || !await authority.readyForUpdate()) return false;
         if (closing || workspaceSync?.busy() || historyRun || !tcp.idle || !(await keeper.idle())) return false;
         closing = true;
         workspaceSync?.halt();
@@ -1835,8 +1846,11 @@ export async function openPersonalWorkerRuntime(options: {
        * agent, which waits for the update. A true answer
        * freezes internal work until close. */
       async prepareForHandover() {
-        if (closing || workspaceSync?.busy() || historyRun || !(await authority.readyForHandover())) return false;
-        if (closing || workspaceSync?.busy() || historyRun) return false;
+        if (!(await authority.readyForHandover()) || closing) return false;
+        if (workspaceSync?.busy() || historyRun) {
+          workspaceSync?.pauseLook();
+          return false;
+        }
         closing = true;
         workspaceSync?.halt();
         return true;

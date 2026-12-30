@@ -171,6 +171,10 @@ export class SyncState {
       after = rows.at(-1)!.path;
     }
   }
+  /** The files recorded with one of these contents. It reads the whole table. */
+  statsHolding(ids: ReadonlySet<string>): StatRow[] {
+    return (this.db.query("SELECT * FROM stat WHERE id IN (SELECT value FROM json_each(?))").all(JSON.stringify([...ids])) as RawStat[]).map(statRow);
+  }
   statCount(): number {
     return (this.db.query("SELECT count(*) AS count FROM stat").get() as { count: number }).count;
   }

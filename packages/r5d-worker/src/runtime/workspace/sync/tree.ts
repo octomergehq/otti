@@ -136,13 +136,14 @@ export async function diffTrees(
 }
 
 /** Every file and link beneath `root` (a tree id), with workspace paths
- * prefixed by `directory`. */
-export async function* listFiles(store: LocalObjectStore, root: string | null, directory = ""): AsyncGenerator<{ path: string } & FileEntry> {
+ * prefixed by `directory`, but for those in directories that `skips` names. */
+export async function* listFiles(store: LocalObjectStore, root: string | null, directory = "", skips?: (directory: string) => boolean): AsyncGenerator<{ path: string } & FileEntry> {
   if (!root) return;
   for (const entry of await store.tree(root)) {
     const path = joinPath(directory, entry.name);
-    if (isDirectoryMode(entry.mode)) yield* listFiles(store, entry.id, path);
-    else yield { path, mode: entry.mode as FileMode, id: entry.id };
+    if (isDirectoryMode(entry.mode)) {
+      if (!skips?.(path)) yield* listFiles(store, entry.id, path, skips);
+    } else yield { path, mode: entry.mode as FileMode, id: entry.id };
   }
 }
 

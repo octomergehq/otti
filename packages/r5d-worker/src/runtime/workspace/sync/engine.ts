@@ -174,9 +174,23 @@ const BUSY_RETRY_FIRST_MS = 5000;
 /** While the worker is stopped, changes start a cycle at most this often: each
  * one asks storage for the snapshot. */
 const STOPPED_CYCLE_MS = 5_000;
+/** After a start, a cycle looks at checkouts for about this long, and at most at
+ * this many (`takeLooks`): between two cycles, what changed in the others goes
+ * out. */
+const LOOK_MS = 1_000;
+const LOOKS_MAX = 64;
+/** How long that pauses for an update, which needs a moment without a cycle, and
+ * how long it goes on before the next pause. */
+const LOOK_PAUSE_MS = 10_000;
+const LOOK_PAUSES_APART_MS = 60_000;
+/** For how long of failing cycles a history step waits for its checkout's turn. */
+const HISTORY_WAITS_MS = 60_000;
 /** The release's sweep for gitfiles the snapshot or the disk tree hold
  * (`removals.ts`): once per worker, then only where theirs changes. */
 const GITFILE_SWEEP = "1";
+/** The checkouts whose base is older than the rest's (JSON): they took no part
+ * when it was saved, and what changed in them elsewhere is still to come in. */
+const BEHIND = "behind";
 /** Changes and ignore files a confirmation lists at most (it counts all). */
 const PUBLISHED_CHANGES_MAX = 200;
 const PUBLISHED_IGNORE_FILES_MAX = 50;
@@ -217,6 +231,9 @@ export type SyncCheckout = { root: string; workbenchId: string; gitDir: string |
 export type SyncCheckoutHost = {
   /** The Git checkouts installed beneath the workspace root. */
   checkouts(): Promise<SyncCheckout[]>;
+  /** When a command or terminal last started in each of them (epoch
+   * milliseconds, by root), or now while one runs. */
+  lastUsed?(): ReadonlyMap<string, number>;
   /** Removes the checkout at `directory`: its terminals hung up, its
    * workbench archived, the directory moved out of the workspace and deleted
    * in the background. `busy` while a process started from it runs: only
@@ -461,7 +478,7 @@ export class WorkspaceSync {
   private closed = false;
   private lastCycle: { at: string; outcome: string; error?: string } | null = null;
   private lastError: { code: string; message: string; at: string } | null = null;
-  private readonly masked = new Set<string>();
+  private readonly masked = new Masks();
   /** The checkouts that have to move and can't yet, by where they lie: where
    * to, and what the log says of it, once each. */
   private waitingMoves: ReadonlyMap<string, { to: string; said: string }> = new Map();
@@ -475,8 +492,25 @@ export class WorkspaceSync {
    * for (a Git operation in progress in it) may end without any event. */
   private keptRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private keptRetryMs = KEPT_RETRY_MS;
+  /** The checkouts that this worker held when it started and that no cycle has
+   * looked at since: what changed in them meanwhile, nobody knows. They take no
+   * part (they are masked) until it is their turn, those used last first
+   * (`takeLooks`). So the others synchronize while the rest is looked at, which
+   * takes minutes for a large workspace on a busy computer. */
+  private readonly notLookedAt = new Set<string>();
+  /** That first look, while it lasts: since when, at how many checkouts, at how
+   * many the next cycle looks, and the milliseconds that a cycle takes whatever
+   * it looks at. */
+  private firstLook: { startedAt: number; checkouts: number; next: number; fixed: number } | null = null;
+  /** How long the last cycle read the disk. */
+  private readMs = 0;
+  /** The checkouts that somebody waits for: they are looked at next. */
+  private readonly lookSoon = new Set<string>();
   /** Directories frozen by a reset in progress (`freeze`), with their holders. */
   private readonly freezes = new Map<string, number>();
+  /** Those whose reset ended since the last cycle: they are masked until the
+   * next one, but not for a check (`recheck`). */
+  private readonly thawed = new Set<string>();
   /** The installed checkouts, as the host last listed them. */
   private installed: SyncCheckout[] = [];
   /** Since the last `afterCycle`, a cycle delivered a checkout's files, or a
@@ -521,10 +555,13 @@ export class WorkspaceSync {
   private unwatchedScan = false;
   /** Each checkout's last activity (epoch milliseconds): a change reported
    * or found there, a file tool's write, a run that ended there; before any,
-   * when its Git last wrote its index or reflog. Past the Linux watcher's
-   * limit, the most active checkouts are watched and the least active ones
-   * scanned (`rankOf`, `adoptActive`, `roomFor`). */
+   * when its Git last wrote its index or reflog, or as an earlier process
+   * saved it (`savedActivity`). Past the Linux watcher's limit, the most active
+   * checkouts are watched and the least active ones scanned (`rankOf`,
+   * `adoptActive`, `roomFor`). */
   private readonly activity = new Map<string, number>();
+  /** There is some that the state doesn't have yet. */
+  private activityUnsaved = false;
   /** Checkouts with activity lately that may have unwatched subtrees, and
    * when each last tried to have them watched. */
   private readonly adoptPending = new Set<string>();
@@ -607,15 +644,18 @@ export class WorkspaceSync {
 
   // ---- Triggers -------------------------------------------------------------
 
-  /** Starts watching, then runs the first cycle (a full stat scan): cycles
-   * asked for before wait for it. */
+  /** Starts watching, then runs the first cycle: cycles asked for before wait
+   * for it. It looks at the workspace's own files and at the checkout used last,
+   * the next ones at the other checkouts (`takeLooks`). */
   async start() {
     if (this.started || this.closed) return;
     this.installed = await this.options.host.checkouts();
     this.pruneAttributeState();
     this.updateCheckouts(null);
-    // Past the Linux watcher's limit, the checkouts used last are watched first.
+    // The checkouts used last are looked at first and, past the Linux watcher's
+    // limit, watched first.
     this.seedActivity();
+    this.beginFirstLook();
     this.watcher = this.createWatcher();
     // Never rejects: a watcher that cannot work leaves mode "none", and the
     // workspace is scanned instead.
@@ -633,7 +673,139 @@ export class WorkspaceSync {
     // Tracked files over the file limit come from each checkout's Git; the
     // Git LFS downloads to retry from before a restart with them.
     this.loadLfsRetries();
-    this.requestOversized(this.installed.map((checkout) => checkout.root));
+    this.requestOversized(this.installed.map((checkout) => checkout.root).filter((root) => !this.notLookedAt.has(root)));
+  }
+  /** At a start, every checkout this worker holds is to be looked at, but for
+   * those that a reset writes again: they are scanned once they take part. Not
+   * where a cycle needs all of the workspace at once: a first copy that isn't
+   * complete, the merge after a restore of the server's database, and a worker
+   * that stopped, whose repair is about whatever the disk holds (`lookOnce`). */
+  private beginFirstLook() {
+    if (!this.state.hydrated() || this.state.stop() || this.restoreRebase()) return;
+    for (const directory of this.withoutFrozen(this.state.checkouts().map((row) => row.directory))) {
+      this.notLookedAt.add(directory);
+      this.masked.add(directory);
+    }
+    if (!this.notLookedAt.size) return;
+    this.firstLook = { startedAt: Date.now(), checkouts: this.notLookedAt.size, next: 1, fixed: Infinity };
+    this.log(`workspace synchronization looks at ${this.notLookedAt.size.toLocaleString("en-US")} checkout${this.notLookedAt.size === 1 ? "" : "s"}, those used last first; each synchronizes from then on`);
+  }
+  /** Those of `directories` that no reset holds, nor holds one they lie in. */
+  private withoutFrozen(directories: Iterable<string>): string[] {
+    const frozen = [...this.options.host.frozen(), ...this.freezes.keys()];
+    return [...directories].filter((directory) => !frozen.some((root) => within(directory, root)));
+  }
+  /** Those of them that a cycle can look at now. The ones first that somebody
+   * waits for, or whose files aren't all here, then those used last. */
+  private toLookAt(): string[] {
+    if (!this.notLookedAt.size) return [];
+    const soon = new Set([...this.lookSoon, ...this.state.incomplete(), ...this.lost.keys()]);
+    const used = (directory: string) => this.activity.get(directory) ?? 0;
+    return this.withoutFrozen(this.notLookedAt)
+      .sort((left, right) => Number(soon.has(right)) - Number(soon.has(left)) || used(right) - used(left) || (left < right ? -1 : 1));
+  }
+  /** The checkouts that this cycle looks at. From now on they take part, and on
+   * Linux they are watched before they are looked at: a change after the look
+   * is reported. `asked`: somebody waits for them (`sync`). */
+  private async takeLooks(asked: boolean): Promise<string[]> {
+    if (!this.firstLook || (!asked && performance.now() < this.lookPausedUntil)) return [];
+    const looks = this.toLookAt().slice(0, this.firstLook.next);
+    // One in another's folder takes part only once that one does.
+    for (const directory of [...looks]) for (let above = parentOf(directory); above; above = parentOf(above)) if (this.notLookedAt.has(above) && !looks.includes(above)) looks.push(above);
+    for (const directory of looks) {
+      this.notLookedAt.delete(directory);
+      this.masked.delete(directory);
+    }
+    await this.watchLooks(looks);
+    return looks;
+  }
+  /** On Linux, nobody told of changes in them until now, those of ignore rules
+   * that somebody had read included: they decide what is watched. */
+  private async watchLooks(looks: readonly string[]) {
+    this.options.inclusion.forgetRulesIn(looks);
+    await this.watcher?.watch(looks);
+  }
+  /** After a cycle that looked at `looks` in `ms`: their Git history follows
+   * (`afterCycle`) and the files that they have from their own Git, and the next
+   * cycle takes as many as fit in LOOK_MS, or in as long as it needs for
+   * everything else where that is more, such as on a busy disk. */
+  private lookedAt(looks: readonly string[], ms: number) {
+    this.followLooks(looks);
+    const look = this.firstLook;
+    if (!look) return;
+    look.fixed = Math.min(look.fixed, Math.max(0, ms - this.readMs));
+    if (looks.length >= look.next) look.next = Math.max(1, Math.min(LOOKS_MAX, looks.length * 2, Math.floor((looks.length * Math.max(LOOK_MS, look.fixed)) / Math.max(1, ms - look.fixed))));
+    if (this.toLookAt().length) return;
+    const { startedAt, checkouts } = look;
+    this.firstLook = null;
+    // A reset holds what is left, and what it holds is scanned after it anyway.
+    this.notLookedAt.clear();
+    this.lookSoon.clear();
+    this.log(`workspace synchronization has looked at all ${checkouts.toLocaleString("en-US")} checkout${checkouts === 1 ? "" : "s"}, ${spanText(Date.now() - startedAt)} after it started`);
+    this.options.onStateChange?.();
+  }
+  private followLooks(looks: readonly string[]) {
+    for (const directory of looks) {
+      this.lookSoon.delete(directory);
+      if (this.history !== "all") this.history.add(directory);
+    }
+    this.requestOversized(this.installed.map((checkout) => checkout.root).filter((root) => looks.includes(root)));
+  }
+  /** Waits until `directory` had its turn, which is next then. Fails with the
+   * cycle that was to look at it, or transiently while another carry keeps
+   * cycles from that. */
+  private async turnOf(directory: string) {
+    const deadline = performance.now() + SYNC_CARRY_WAIT_MS;
+    while (this.toLookAt().includes(directory)) {
+      // One that only interrupts the look; any other stop ends it.
+      await this.recheckSettled(deadline);
+      if (!this.notLookedAt.has(directory)) return;
+      this.lookSoon.add(directory);
+      this.takeAllRequests.add(this.requests + 1);
+      const cycle = await this.nextCycle();
+      if (!this.notLookedAt.has(directory)) return;
+      if ("error" in cycle) throw cycle.error;
+      if (performance.now() >= deadline) throw new WorkspaceError("carry_pending", `${JSON.stringify(directory)} can't be read yet: what others changed in it since this worker started comes in once another new branch has its checkout; try again in a moment`, true);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+  /** Ends the first look before its time: all that this worker holds takes part
+   * from now on, and the next full scan reads what is left. For a stop: else its
+   * repair would be about the checkouts looked at so far, and the next stop about
+   * the next ones. And for a rebase after a restore, which one merge does.
+   * Answers the checkouts whose turn hadn't come. */
+  private async endFirstLook(): Promise<string[]> {
+    if (!this.firstLook) return [];
+    const rest = this.withoutFrozen(this.notLookedAt);
+    this.firstLook = null;
+    this.notLookedAt.clear();
+    if (!rest.length) return rest;
+    for (const directory of rest) this.masked.delete(directory);
+    this.followLooks(rest);
+    this.fullScan = true;
+    await this.watchLooks(rest);
+    return rest;
+  }
+  /** An update waits for a moment without a cycle and asks for it again and
+   * again: the first look pauses, and the next worker process begins it anew.
+   * If something else holds the update, the look goes on all the same. */
+  pauseLook() {
+    const now = performance.now();
+    if (!this.firstLook || this.closed || now < this.lookPausedUntil + LOOK_PAUSES_APART_MS) return;
+    this.lookPausedUntil = now + LOOK_PAUSE_MS;
+    this.lookTimer = setTimeout(() => {
+      this.lookTimer = null;
+      this.trigger();
+    }, LOOK_PAUSE_MS);
+    this.lookTimer.unref?.();
+  }
+  private lookPausedUntil = -Infinity;
+  private lookTimer: ReturnType<typeof setTimeout> | null = null;
+  /** How far the first look is, for whoever shows it; null once it is through. */
+  firstLookReport(): { startedAt: string; checkouts: number; looked: number } | null {
+    if (!this.firstLook) return null;
+    const { startedAt, checkouts } = this.firstLook;
+    return { startedAt: new Date(startedAt).toISOString(), checkouts, looked: Math.max(0, checkouts - this.notLookedAt.size) };
   }
   private createWatcher() {
     return new WorkspaceWatcher({
@@ -678,6 +850,12 @@ export class WorkspaceSync {
       }
     this.noteActivity(scopes);
     this.trigger();
+  }
+  /** A shell or terminal run starts in `directory` (absolute): somebody works
+   * in that checkout, so it is looked at next, if it wasn't since the start. */
+  runStarted(directory: string) {
+    const relative = this.firstLook && this.relative(directory);
+    if (typeof relative === "string") this.noteActivity([this.options.inclusion.scopeOf(relative)]);
   }
   /** A shell or terminal run ended in `directory` (absolute). What it wrote
    * in its scope (its checkout, or the root's own scope) settled: with a
@@ -724,13 +902,15 @@ export class WorkspaceSync {
 
   // ---- Past the watcher's limit ----------------------------------------------
 
-  /** Each installed checkout's activity before this process saw any: when
-   * its Git last wrote its index or HEAD's reflog. */
+  /** Each installed checkout's activity before this process saw any: when a
+   * command last started there, its Git last wrote its index or HEAD's reflog,
+   * or somebody changed a file there while an earlier process ran. */
   private seedActivity() {
+    const used = this.options.host.lastUsed?.(), saved = this.savedActivity();
     for (const checkout of this.installed) {
-      if (this.activity.has(checkout.root) || !checkout.gitDir) continue;
-      let at = 0;
-      for (const file of [path.join(checkout.gitDir, "index"), path.join(checkout.gitDir, "logs", "HEAD")]) {
+      if (this.activity.has(checkout.root) || !(checkout.gitDir || used?.has(checkout.root) || saved.has(checkout.root))) continue;
+      let at = Math.max(used?.get(checkout.root) ?? 0, saved.get(checkout.root) ?? 0);
+      for (const file of checkout.gitDir ? [path.join(checkout.gitDir, "index"), path.join(checkout.gitDir, "logs", "HEAD")] : []) {
         try {
           at = Math.max(at, statSync(file).mtimeMs);
         } catch {
@@ -739,6 +919,11 @@ export class WorkspaceSync {
       }
       this.activity.set(checkout.root, at);
     }
+  }
+  /** The latest activity that a cycle saved with its changes (`save`): an
+   * editor's leaves no other trace. */
+  private savedActivity(): ReadonlyMap<string, number> {
+    return new Map(JSON.parse(this.state.meta("activity") ?? "[]") as Array<[string, number]>);
   }
   /** The watcher's order of siblings (highest first): a checkout's
    * directories by its last activity, a directory above checkouts by its
@@ -767,6 +952,7 @@ export class WorkspaceSync {
     for (const scope of scopes) {
       if (!scope) continue;
       this.activity.set(scope, now);
+      this.activityUnsaved = true;
       partial ??= !!this.watcher?.state().unwatched;
       if (partial) this.adoptPending.add(scope);
     }
@@ -979,9 +1165,8 @@ export class WorkspaceSync {
   private isCheckoutRoot(directory: string) {
     return !!this.current?.checkouts[directory] || this.installed.some((checkout) => checkout.root === directory);
   }
-  private isMasked(file: string, except?: string) {
-    for (const directory of this.masked) if (directory !== except && within(file, directory)) return true;
-    return false;
+  private isMasked(file: string, except?: string | ReadonlySet<string>) {
+    return this.masked.covers(file, except);
   }
   /** The checkouts' Git directories, watched for their index and info/exclude,
    * and the directories holding copies of kept checkouts moved aside. A
@@ -1315,9 +1500,7 @@ export class WorkspaceSync {
       this.completed = request;
       for (const waiter of this.waiters.filter((entry) => entry.request <= request)) waiter.resolve(cycle);
       this.waiters = this.waiters.filter((entry) => entry.request > request);
-      const history = this.history, setUp = this.setUpDue;
-      this.history = new Set();
-      this.setUpDue = false;
+      const { history, setUp } = this.historyDue();
       try {
         this.options.afterCycle?.({ history, setUp, outcome: result });
       } catch (error) {
@@ -1330,6 +1513,8 @@ export class WorkspaceSync {
       // A stopped worker takes no dirty paths, so it sets no timer for them.
       if (!this.state.stop()) this.schedule();
       this.scheduleStandInScan("outcome" in cycle ? cycle.outcome : null);
+      // More of the first look: the next cycle at once.
+      if ("outcome" in cycle && !cycle.outcome.held && performance.now() >= this.lookPausedUntil && !this.state.stop() && this.toLookAt().length) this.again = true;
       // Storage busy (its decode gate full): a cycle asked for meanwhile
       // waits out the first retry's wait, never one more refusal at once
       // (`halt` ends the wait).
@@ -1344,6 +1529,18 @@ export class WorkspaceSync {
     } while (this.again && !this.closed);
   }
   private busyWait: { timer: ReturnType<typeof setTimeout>; resolve: () => void } | null = null;
+  /** What the cycle that ended leaves to the history steps, and to the Git
+   * set up in checkouts. One that wasn't looked at yet has its step after its
+   * turn: the step brings its Git to what the branch is elsewhere, and its files
+   * come only then. But once cycles fail for a while, no step waits for one. */
+  private historyDue(): { history: Set<string> | "all"; setUp: boolean } {
+    const history = this.history, setUp = this.setUpDue, due = new Set<string>(), later = new Set<string>();
+    this.history = later;
+    this.setUpDue = false;
+    if (!this.notLookedAt.size || (this.lastError && Date.now() - this.failingSince >= HISTORY_WAITS_MS)) return { history, setUp };
+    for (const root of history === "all" ? [...this.options.inclusion.checkoutRoots(), ...this.installed.map((checkout) => checkout.root)] : history) (this.notLookedAt.has(root) ? later : due).add(root);
+    return { history: due, setUp: setUp || history === "all" };
+  }
   /** What stands in for watching: `"all"` without a working watcher (a
    * stat scan of the whole workspace), `"unwatched"` where the Linux watcher
    * leaves subtrees unwatched past its limit (a stat scan of those), null
@@ -1426,8 +1623,14 @@ export class WorkspaceSync {
    * while they were read, twice, may be missing). A carry waiting for the
    * server's `createDirectory` is waited for first, and so is a
    * large-content stop waiting for its recheck: the stop is the
-   * answer only once it stayed. `asked`: a person asks for it. */
-  async sync(options: { atLeast?: number; signal?: AbortSignal; asked?: boolean } = {}): Promise<SyncOutcome> {
+   * answer only once it stayed. `asked`: a person asks for it. After a start,
+   * the answer waits until every checkout was looked at, or, where the caller
+   * needs only some of them, those `directories`, which are next then. */
+  async sync(options: { atLeast?: number; signal?: AbortSignal; asked?: boolean; directories?: readonly string[] } = {}): Promise<SyncOutcome> {
+    const { directories } = options;
+    const isAwaited = (directory: string) => !directories || directories.some((wanted) => within(wanted, directory));
+    if (directories) for (const directory of this.notLookedAt) if (isAwaited(directory)) this.lookSoon.add(directory);
+    const lacks = () => this.toLookAt().some(isAwaited);
     // They may have told the virus scanner to leave a file alone.
     if (options.asked) this.scanner?.tryAgain();
     // A carry's hold is waited for at most this long in all (the answer must
@@ -1455,6 +1658,10 @@ export class WorkspaceSync {
       published ||= cycle.outcome.published;
       // A carry that started meanwhile held the publication back: wait for it again.
       if (cycle.outcome.held) continue;
+      if (lacks()) {
+        attempt--;
+        continue;
+      }
       const sequence = this.state.base()?.sequence ?? 0;
       if (cycle.outcome.unsettled && attempt < 1) continue;
       const leaving = this.leaving.directories();
@@ -1570,6 +1777,10 @@ export class WorkspaceSync {
     if (fullScan && (this.watcher?.state().mode ?? "none") === "none") this.lfsAttributes.clear();
     let paths = due.paths;
     const report: ConfirmationReport = {};
+    // More of the first look since the start. Not in a confirmation: it
+    // publishes what the check before it read.
+    const started = performance.now(), looks = confirm ? [] : await this.takeLooks(all);
+    scans.push(...looks);
     try {
       if (!everything) {
         const some = await this.inParts(due);
@@ -1578,15 +1789,24 @@ export class WorkspaceSync {
       }
       for (let attempt = 1; ; attempt++) {
         const outcome = await this.attempt({ paths, scans, asked: all, confirm, attempt, ...(confirm ? { report } : {}), ...(measure && attempt === 1 ? { measure } : {}) });
+        if (outcome !== "retry") this.lookedAt(looks, performance.now() - started);
         if (outcome !== "retry")
           return { ...outcome, published: outcome.published || settled, fullScan, ...(report.published ? { publishedChanges: report.published } : {}), ...(measure?.ms !== undefined ? { scan: measure } : {}) };
         paths = [];
         scans.length = 0;
       }
     } catch (error) {
-      // What this cycle took is looked at again by the next one.
+      // What this cycle took is looked at again by the next one. During the
+      // first look its checkouts wait for their turn again, but not after a
+      // stop: what they hold is part of what the repair is about.
+      const isStop = error instanceof SyncStoppedError || error instanceof DirectoryEntriesError, again = !isStop && !!this.firstLook;
       for (const file of paths) this.dirty.mark(file, "scan", performance.now());
-      for (const directory of scans) this.dirty.markScan(directory, performance.now());
+      for (const directory of scans) if (!again || !looks.includes(directory)) this.dirty.markScan(directory, performance.now());
+      if (!again) this.lookedAt(looks, performance.now() - started);
+      else for (const directory of looks) {
+        this.notLookedAt.add(directory);
+        this.masked.add(directory);
+      }
       if (error instanceof MissingObjectError) await this.repairMissing(error.id).catch((repair) => this.log(`local object repair deferred: ${repair instanceof Error ? repair.message : String(repair)}`));
       // A directory the merge would make past the directory limit (ours and
       // the snapshot each under it): nothing can publish it, so the worker
@@ -1726,19 +1946,45 @@ export class WorkspaceSync {
         throw fetch;
       }
     }
-    return this.baseOver(snapshot, oursRoot);
+    return this.baseOver(snapshot, oursRoot, this.checkoutsBehind());
   }
   /** `snapshot` as this worker's base, except where it left paths alone
    * outside its scope: there the disk tree's entries (`oursRoot`), which the
    * base agreed with (no opinion), so nothing it never wrote turns into a
-   * deletion once it comes into scope. */
-  private async baseOver(snapshot: string, oursRoot: string | null): Promise<string> {
-    if (!oursRoot) return snapshot;
+   * deletion once it comes into scope. The base has nothing at the paths in
+   * `older` (files or checkouts), which aren't as of that snapshot here: they
+   * merge as in a first copy, so neither side takes back what the other has. */
+  private async baseOver(snapshot: string, oursRoot: string | null, older: readonly string[]): Promise<string> {
+    const keep = (directory: string) => !!this.current?.checkouts[directory];
+    const root = older.length ? await editTree(this.objects, snapshot, older.map((directory) => [directory, null] as [string, null]), keep) : snapshot;
+    if (!oursRoot) return root;
     const changes: Array<[string, PathEntry | null]> = [];
-    await diffTrees(this.objects, snapshot, oursRoot, async (file, _before, after) => {
-      if (await this.outOfScope(file, false)) changes.push([file, after]);
+    await diffTrees(this.objects, root, oursRoot, async (file, _before, after) => {
+      if (await this.outOfScope(file, false, { unmasked: this.notLookedAt })) changes.push([file, after]);
     });
-    return changes.length ? editTree(this.objects, snapshot, changes, (directory) => !!this.current?.checkouts[directory]) : snapshot;
+    return changes.length ? editTree(this.objects, root, changes, keep) : root;
+  }
+  /** The files whose base is neither that of `base`'s snapshot nor that of the
+   * snapshot `earlier`: what became of them elsewhere up to `base`'s hasn't
+   * come in here yet. Those of checkouts that had no turn since the start, as
+   * a rule, also of an earlier process. */
+  private async behind(base: BaseRow, earlier: string): Promise<string[]> {
+    const behind: string[] = [];
+    if (base.snapshotRoot && base.root !== base.snapshotRoot)
+      await diffTrees(this.objects, base.root, base.snapshotRoot, async (file, held) => {
+        if (!sameEntry(held, await entryAt(this.objects, earlier, file)) && !(await this.outOfScope(file, false, { unmasked: this.notLookedAt }))) behind.push(file);
+      });
+    return behind;
+  }
+  /** The checkouts whose base was older than the rest's when it was saved last
+   * (`BEHIND`), for when the base itself is lost. */
+  private checkoutsBehind(): string[] {
+    try {
+      const value = JSON.parse(this.state.meta(BEHIND) ?? "[]") as unknown;
+      return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
+    } catch {
+      return [];
+    }
   }
   /** The paths of `root` whose entry is `id` (a lost subtree's own entry
    * included); subtrees that are lost too are passed over. */
@@ -1769,7 +2015,9 @@ export class WorkspaceSync {
     this.diskCollisions.clear();
     // A base the store's history no longer has (a restore of the server's
     // database discarded it) is rebased first (`readSnapshot`).
+    const waited = [...this.notLookedAt];
     const S = await this.readSnapshot(this.state.base() ?? EMPTY_BASE);
+    if (!this.notLookedAt.size) input.scans.push(...waited);
     const base = this.state.base() ?? EMPTY_BASE;
     const theirs = S.root ?? EMPTY_TREE_ID;
     this.useLfsTrees([theirs]);
@@ -1781,6 +2029,8 @@ export class WorkspaceSync {
     void this.objects.flush().catch(() => undefined);
     await this.releaseCarries(S);
     const structure = await this.reconcile(S, base, { looks: [...input.paths, ...input.scans], asked: input.asked });
+    // A cycle that fails from here on leaves them to the next one, too.
+    input.scans.push(...structure.scans);
     // Names that differ only in case, on a case-insensitive file system.
     // At a confirmation: a case-only rename's conflict resolved by deleting
     // the renamed name.
@@ -1842,7 +2092,7 @@ export class WorkspaceSync {
       // With the files another program kept to itself the last time, and those
       // whose mode only the index says.
       paths: [...input.paths, ...this.heldReads, ...putBack, ...[...indexModes.changed.values()].map((entry) => entry.path)],
-      scans: [...input.scans, ...structure.scans, ...this.heldReads.filter((file) => !file)],
+      scans: [...input.scans, ...this.heldReads.filter((file) => !file)].filter((directory) => !this.isMasked(directory)),
       excluded: (file) => this.isMasked(file) || this.isLocalKept(file) || this.leftToOthers(file),
       keepEmpty,
       modes: this.unseenModes(theirs, indexModes.changed),
@@ -1856,7 +2106,8 @@ export class WorkspaceSync {
       structure.masked.push(directory);
     }
     if (ours.leaving.size) this.scheduleLook();
-    if (input.measure) this.measured(input.measure, performance.now() - scanStarted, ours.changes);
+    this.readMs = performance.now() - scanStarted;
+    if (input.measure) this.measured(input.measure, this.readMs, ours.changes);
     this.written += ours.stats.size;
     this.forgetLfsPointers([...ours.stats.keys(), ...ours.oversized]);
     this.forgetHeld(ours.stats);
@@ -1991,6 +2242,9 @@ export class WorkspaceSync {
     if (this.scanner) meta.refusedFiles = this.noteRefused(ours.taken, leftAlone);
     this.blocked = new Set(ours.blocked);
     const asLeft = async (target: string, source: string, paths: readonly string[]) => this.overridden(await this.overridden(target, source, paths), EMPTY_TREE_ID, taken);
+    const behind: string[] = [];
+    for (const directory of structure.masked) if (!sameEntry(await entryAt(this.objects, theirs, directory), await entryAt(this.objects, structure.base, directory))) behind.push(directory);
+    meta[BEHIND] = behind.length ? JSON.stringify(behind) : null;
     const newBase = await asLeft(await this.keepMasked(theirs, structure.base, structure.masked), structure.base, unchangedState);
     const newOurs = await asLeft(await this.keepMasked(merge.root, ours.root, structure.masked), ours.root, unchangedState);
     const stats = new Map([...ours.stats, ...applied.stats]);
@@ -2139,11 +2393,12 @@ export class WorkspaceSync {
    * never replaces it), on a worker whose Git does not run Git LFS any lfs
    * path (it never receives real content there), a Git LFS pointer at an
    * lfs path (`keptLfsPointer`), and a local file the index stopped listing
-   * (`localKept`). `restoring`: the frozen directory a reset writes again,
-   * whose own mask does not keep its writes out. `absent`: the disk does not
-   * hold the directory it would be in, so nothing on disk is asked. */
-  private async outOfScope(file: string, isDirectory: boolean, { absent = false, restoring }: { absent?: boolean; restoring?: string } = {}) {
-    if (this.isMasked(file, restoring) || this.isLocalKept(file) || this.leftToOthers(file) || (await this.options.inclusion.decide(file, isDirectory, absent)) === "excluded") return true;
+   * (`localKept`). `unmasked`: masked directories that this doesn't ask about:
+   * the frozen one that a reset writes again, or the checkouts that only wait
+   * for the first look since the start. `absent`: the disk does not hold the
+   * directory it would be in, so nothing on disk is asked. */
+  private async outOfScope(file: string, isDirectory: boolean, { absent = false, unmasked }: { absent?: boolean; unmasked?: string | ReadonlySet<string> } = {}) {
+    if (this.isMasked(file, unmasked) || this.isLocalKept(file) || this.leftToOthers(file) || (await this.options.inclusion.decide(file, isDirectory, absent)) === "excluded") return true;
     if (!absent && (await this.spelledOtherwise(file))) return true;
     if (isDirectory) return false;
     if (!lfsSetup() && (await this.lfsMentioned(file)) && (await this.isLfsPath(file))) return true;
@@ -2282,7 +2537,8 @@ export class WorkspaceSync {
     // `.gitignore` change newly excludes, gitfiles, entries beneath new
     // gitlinks. Their files stay on disk (a foreign gitfile excepted).
     const gitlinks = await this.gitlinkChanges(masked);
-    const sweepGitfiles = this.state.meta("gitfilesSwept") !== GITFILE_SWEEP;
+    // Of everything at once: not while some of it takes no part.
+    const sweepGitfiles = !this.notLookedAt.size && this.state.meta("gitfilesSwept") !== GITFILE_SWEEP;
     const sweepRoots = [...this.gitfileSweeps].filter((root) => !this.isMasked(root));
     const scope = await scopeChanges({
       store: this.objects, workspaceRoot: this.options.workspaceRoot,
@@ -2396,7 +2652,7 @@ export class WorkspaceSync {
     // most of it.
     if (root) await this.fetchTree(root, base.snapshotRoot);
     const next: BaseRow = root
-      ? { sequence: reason.sequence, root: await this.baseOver(root, this.state.meta("oursRoot") ?? base.root), snapshotRoot: root }
+      ? { sequence: reason.sequence, root: await this.baseOver(root, this.state.meta("oursRoot") ?? base.root, await this.behind(base, root)), snapshotRoot: root }
       : { sequence: 0, root: EMPTY_TREE_ID, snapshotRoot: null };
     const rebase: RestoreRebase = { from: base.sequence, sequence: next.sequence, root, at: new Date().toISOString() };
     await this.commit((tx) => {
@@ -2404,6 +2660,8 @@ export class WorkspaceSync {
       tx.setMeta("restoreRebase", JSON.stringify(rebase));
     });
     this.fullScan = true;
+    // Its merge takes all this worker holds: `attempt` scans the rest.
+    await this.endFirstLook();
     this.log(`workspace snapshots: the server's database was restored to a point before snapshot ${base.sequence}, which this worker integrated: ${root
       ? `it merges what it holds onto snapshot ${reason.sequence}, the newest one the server still has, and publishes the result on top of the current one`
       : "the server keeps no snapshot this worker shares, so it merges what it holds as a first copy does (a file that differs from the server's stops for review)"}`);
@@ -2677,16 +2935,26 @@ export class WorkspaceSync {
     const adopting = new Set(Object.entries(S.checkouts).filter(([directory]) => isAdoptingDirectory(directory)).map(([, entry]) => entry.branchId));
     const exists = (directory: string) => fs.lstat(path.join(this.options.workspaceRoot, directory)).then(() => true, (error) => !vanished(error));
     const isFolder = (directory: string) => fs.lstat(path.join(this.options.workspaceRoot, directory)).then((stat) => stat.isDirectory(), () => false);
+    const frozen = new Set([...this.options.host.frozen(), ...this.freezes.keys()]);
+    /** Nothing of this checkout is in `directory` any more, so there is nothing
+     * to look at. Answers whether there was. */
+    const leaves = (directory: string) => {
+      const waited = this.notLookedAt.delete(directory);
+      if (waited && !frozen.has(directory)) this.masked.delete(directory);
+      return waited;
+    };
     const remove = async (directory: string) => {
       baseRoot = await editTree(this.objects, baseRoot, [[directory, null]]);
       oursRoot = await editTree(this.objects, oursRoot, [[directory, null]]);
       removed.push(directory);
+      leaves(directory);
     };
-    const previouslyMasked = new Set(this.masked);
+    const previouslyMasked = new Set([...this.masked, ...this.thawed]);
     this.masked.clear();
     this.clearedUp.clear();
-    const frozen = new Set([...this.options.host.frozen(), ...this.freezes.keys()]);
+    this.thawed.clear();
     for (const directory of frozen) this.masked.add(directory);
+    for (const directory of this.notLookedAt) this.masked.add(directory);
     // The checkouts of branches a restore of the server's database lost
     // stay as they are, out of synchronization, while their directory
     // does: never removed, moved or written. One whose directory is gone (the
@@ -2746,6 +3014,15 @@ export class WorkspaceSync {
     const delayed = new Map<string, { to: string; said: string; used?: true }>(), copies = new Map<string, { to: string; said: string }>();
     const key = (directory: string) => this.options.inclusion.pathKey(directory);
     const overlap = (left: string, right: string) => within(key(left), key(right)) || within(key(right), key(left));
+    /** Whether a checkout stays where it is because only the letters' case of
+     * its name changed (`itself` below), and `target` is in the same folder,
+     * by the new name. */
+    const isBeside = ({ directory, branchId }: CheckoutRow, target: string) => {
+      const listed = byBranch.get(branchId)?.directory;
+      if (!listed || listed === directory || key(listed) !== key(directory)) return false;
+      const [names, others] = [directory.split("/"), target.split("/")], at = names.findIndex((name, index) => name !== others[index]);
+      return at >= 0 && at < Math.min(names.length, others.length) - 1 && key(names[at]!) === key(others[at]!);
+    };
     // An installed checkout whose branch is not known yet takes no part
     // until it is (the seeding is tried again).
     for (const directory of unknown) this.masked.add(directory);
@@ -2823,6 +3100,14 @@ export class WorkspaceSync {
       // An old directory that somebody only emptied is gone, too.
       const emptied = await this.leaving.isGone(row.directory);
       const [from, to] = [!emptied && !gone.arrived.has(row.directory), await exists(target)];
+      // One that wasn't looked at since the start has its turn first, unless its
+      // folder is only at the old place: else nobody knows yet whether it went,
+      // or somebody moved it (`followLeaving`).
+      if (this.notLookedAt.has(row.directory) && (twins.length ? !from && !to : !from || to)) {
+        this.lookSoon.add(row.directory);
+        this.masked.add(target);
+        continue;
+      }
       const own = this.installed.find((checkout) => checkout.root === row.directory);
       const inTheOld = from ? await this.leaving.inTheWay(row.directory) : null, inTheWay = inTheOld ?? (await this.leaving.inTheWay(target));
       // Renamed by letter case only, on a disk that ignores it: what lies at the
@@ -2831,14 +3116,13 @@ export class WorkspaceSync {
       // One that can't be made yet leaves both directories out: the branch
       // goes on in the old one (`delivered`), nothing is written at the new
       // one, and nothing of it is published as deleted.
-      const wait = (until: string, caution = "", used = false) => {
-        const said = itself
-          ? `checkout ${row.directory} stays where it is: its new name ${target} is the same folder, because this disk doesn't tell the two names apart; it isn't synchronized until its project gets another name`
-          : `checkout ${row.directory} moves to ${target} once ${until}; it isn't synchronized until then${caution}`;
+      const stay = (said: string, used = false) => {
         if (this.waitingMoves.get(row.directory)?.said !== said) this.log(said);
-        delayed.set(row.directory, { to: target, said, ...(used && !itself ? { used: true as const } : {}) });
+        delayed.set(row.directory, { to: target, said, ...(used ? { used: true as const } : {}) });
         this.masked.add(row.directory);
       };
+      const oneName = (where: string) => `checkout ${row.directory} stays where it is: its new name ${target} is ${where}, because this disk doesn't tell the two names apart; it isn't synchronized until its project gets another name`;
+      const wait = (until: string, caution = "", used = false) => stay(itself ? oneName("the same folder") : `checkout ${row.directory} moves to ${target} once ${until}; it isn't synchronized until then${caution}`, used && !itself);
       // Somebody moved the folder away, or one above it, and left a link there.
       // Or made one with the new name: the folder would move through it, out of
       // the workspace.
@@ -2899,6 +3183,13 @@ export class WorkspaceSync {
         wait(`this worker, by itself, has moved or removed the checkout at ${other.directory}`);
         continue;
       }
+      // Beside one that stays where it is, the project would have two names
+      // here, and that stops the worker: this one stays, too.
+      const beside = from && !itself ? held.find((it) => it !== row && isBeside(it, target)) : undefined;
+      if (beside) {
+        stay(oneName(`in the folder of ${beside.directory}`));
+        continue;
+      }
       // Where nothing is in both, the two join. So a move is finished that
       // somebody began by hand, such as all but the hidden files, which a Mac
       // doesn't show. Else the new one is only in the way where it has nothing
@@ -2920,8 +3211,12 @@ export class WorkspaceSync {
         return { failed: error instanceof Error ? error.message : String(error) };
       });
       if (result === "goes" || (result === "busy" && ((from && (await this.leaving.isGone(row.directory))) || (await goes())))) {
-        await this.leaving.note(row.directory, oursRoot);
-        this.scheduleLook();
+        // Its turn in the first look, or it is one that is leaving.
+        if (this.notLookedAt.has(row.directory)) this.lookSoon.add(row.directory);
+        else {
+          await this.leaving.note(row.directory, oursRoot);
+          this.scheduleLook();
+        }
         this.masked.add(row.directory);
         this.masked.add(target);
         continue;
@@ -2943,7 +3238,11 @@ export class WorkspaceSync {
       moved.push({ from: row.directory, to: target, branchId: row.branchId, projectId: row.projectId });
       this.dirty.clear(row.directory);
       this.departures.clear(row.directory);
-      scans.push(target);
+      this.activity.set(target, Math.max(this.activity.get(target) ?? 0, this.activity.get(row.directory) ?? 0));
+      if (leaves(row.directory)) {
+        this.notLookedAt.add(target);
+        this.masked.add(target);
+      } else scans.push(target);
       this.leaving.moved(row.directory, target);
       this.forgetProvided(row.directory, target);
       if (emptied) await fs.rmdir(path.join(this.options.workspaceRoot, row.directory)).catch(() => undefined);
@@ -3008,9 +3307,15 @@ export class WorkspaceSync {
     }
     const holding = new Map(this.state.checkouts().map((row) => [row.directory, row]));
     for (const move of moved) holding.set(move.to, { directory: move.to, branchId: move.branchId, projectId: move.projectId });
+    // The branches whose checkout is elsewhere here still, and where. Another
+    // one left their new place just now, or they have yet to be looked at.
+    const left = new Set([...removed, ...moved.map(({ from }) => from)]);
+    const stays = new Map(held.filter(({ directory }) => !left.has(directory) && !isAdoptingDirectory(directory)).map(({ branchId, directory }) => [branchId, directory]));
     for (const [directory, entry] of Object.entries(S.checkouts)) {
-      const row = holding.get(directory);
+      const row = holding.get(directory), stay = stays.get(entry.branchId);
       if (row?.branchId === entry.branchId && !removed.includes(directory) && !this.lost.get(directory)?.whole) continue;
+      // A branch has one folder: a second one would keep the first from coming.
+      if (stay !== undefined && stay !== directory) this.masked.add(directory);
       if (this.isMasked(directory)) continue;
       // The base holds nothing of a checkout this worker does not hold: the
       // merge writes the snapshot's files, merging any already on disk. A file
@@ -3021,12 +3326,13 @@ export class WorkspaceSync {
       delivered.push({ directory, branchId: entry.branchId, projectId: entry.projectId });
     }
     // A directory masked until now takes part again: the watcher watches it
-    // again, and a scan takes what changed in it meanwhile.
-    for (const directory of previouslyMasked)
-      if (!this.isMasked(directory) && !removed.includes(directory)) {
-        void this.watcher?.recheck(directory).catch(() => undefined);
-        scans.push(directory);
-      }
+    // again (also one that is gone, whose name a new branch can have), and a
+    // scan takes what changed in it meanwhile.
+    for (const directory of previouslyMasked) {
+      if (this.isMasked(directory)) continue;
+      void this.watcher?.recheck(directory).catch(() => undefined);
+      if (!removed.includes(directory)) scans.push(directory);
+    }
     if (keptChanged) {
       await this.commit((tx) => tx.setMeta("restoreKept", keptEntries.length ? JSON.stringify(keptEntries) : null));
       for (const entry of keptNew) if (!movedAside.has(entry.directory)) this.log(`workspace snapshots: ${keptNotice(entry.directory)}`);
@@ -3093,6 +3399,10 @@ export class WorkspaceSync {
         tx.putCheckout({ directory: to, branchId, projectId });
       }
     });
+    for (const { from, to } of moved) {
+      this.activity.set(to, Math.max(this.activity.get(to) ?? 0, this.activity.get(from) ?? 0));
+      for (const waiting of [this.notLookedAt, this.lookSoon]) if (waiting.delete(from)) waiting.add(to);
+    }
     return next;
   }
   private readonly leaving: LeavingCheckouts;
@@ -3129,10 +3439,11 @@ export class WorkspaceSync {
     const isThere = (directory: string) => fs.lstat(path.join(this.options.workspaceRoot, directory)).then(() => true, (error: unknown) => !vanished(error));
     const once = new Set<string>(), twice = new Set<string>(), arrived = new Set<string>(), split = new Set<string>();
     for (const { branchId } of rows) (once.has(branchId) ? twice : once).add(branchId);
+    const rowAt = new Map(rows.map((row) => [row.directory, row]));
     for (const row of rows) {
       const { directory, branchId } = row;
       if (!holds.has(directory)) continue;
-      const target = listedAt(branchId)!, there = rows.find((other) => other.directory === target);
+      const target = listedAt(branchId)!, there = rowAt.get(target);
       const isGone = target !== directory && !(there && there.branchId !== branchId) && (await this.leaving.isGone(directory));
       const moved = target === directory ? null : there ? (isGone && (await isThere(target)) ? "all" : null) : await this.hasMoved(row, target, ours, isGone);
       if (moved) {
@@ -3166,7 +3477,16 @@ export class WorkspaceSync {
       looked.delete(directory);
       this.masked.add(directory);
     }
-    const { leaving, fresh, waiting, lost, back, renewed, whole: onlyGit } = await this.leaving.look(looked, ours, this.withGit(), asked);
+    const { leaving, fresh, waiting, lost: over, back, renewed, whole: onlyGit } = await this.leaving.look(looked, ours, this.withGit(), asked), lost: typeof over = [];
+    // Its `.git` is at its new place, and only a rest of it at the old one: what
+    // isn't here was moved, however long somebody leaves it like that.
+    for (const entry of over) {
+      const row = rowAt.get(entry.directory)!, target = listedAt(row.branchId)!;
+      if (entry.missing && target !== entry.directory && (await this.options.host.liesAt(entry.directory, target, row.projectId))) {
+        await this.leaving.note(entry.directory, ours);
+        leaving.push(entry.directory);
+      } else lost.push(entry);
+    }
     const names = (directories: readonly string[]) => `${directories.slice(0, 5).map((directory) => JSON.stringify(directory)).join(", ")}${directories.length > 5 ? `, … (${directories.length} checkouts)` : ""}`;
     if (fresh.length) this.log(`workspace snapshots: somebody moves or deletes ${names(fresh)} on this computer. The other workers keep the files, and nothing there is synchronized until the folder is gone or all of it is back`);
     if (back.length) this.log(`workspace snapshots: all files of ${names(back)} are back, and synchronize again`);
@@ -3335,11 +3655,13 @@ export class WorkspaceSync {
   /** Whether Git may be set up again in a checkout without its `.git`, which is
    * gone for `ms`: this worker wrote the folder again, or nothing else there
    * went for a minute. Whoever moves a folder away takes `.git` among the first.
-   * Not where the server no longer has it: the next cycle moves it, or records
-   * that its folder is at the new place already. In one that waits for that,
-   * only where a look found nothing else missing: nobody watches it. */
+   * Not before it was looked at since the start: with a `.git`, what went before
+   * would count as deleted. Nor where the server no longer has it: the next cycle
+   * moves it, or records that its folder is at the new place already. In one that
+   * waits for that, only where a look found nothing else missing: nobody watches
+   * it. */
   isWhole(directory: string, ms: number): boolean {
-    if (this.lost.has(directory)) return false;
+    if (this.lost.has(directory) || this.notLookedAt.has(directory)) return false;
     if (!this.current?.checkouts[directory] && !this.restoreKept().some((entry) => entry.directory === directory)) return this.waitingMoves.has(directory) && (this.leaving.isWhole(directory) || this.rewritten.has(directory));
     return this.leaving.has(directory) ? this.leaving.isWhole(directory) : this.rewritten.has(directory) || ms >= WITHOUT_GIT_MS;
   }
@@ -3631,11 +3953,13 @@ export class WorkspaceSync {
    * on), one earlier measures saw, or (for an untracked arrival) one among
    * the dirty paths still waiting. Each arrival claims its departure, in
    * `pairingOrder`. `oursRoot`: the disk tree the measure built. */
-  private async movedHere(arrivals: ReadonlyArray<{ path: string; id: string; ino?: string; tracked?: boolean }>, departures: readonly Departure[], baseRoot: string, oursRoot: string): Promise<Set<string>> {
+  private async movedHere(arrivals: ReadonlyArray<{ path: string; id: string; bytes?: number; ino?: string; tracked?: boolean }>, departures: readonly Departure[], baseRoot: string, oursRoot: string): Promise<Set<string>> {
     const now = performance.now();
     const holds = async (root: string, file: string, id: string) => (await entryAt(this.objects, root, file))?.id === id;
     // A claim past the window is done with once its arrival is published, or gone.
-    await this.departures.prune(now, async (entry) => (await holds(baseRoot, entry.claim!, entry.id)) || !(await holds(oursRoot, entry.claim!, entry.id)));
+    // While checkouts are still to be looked at since the start, the other half
+    // of a move can come late.
+    if (!this.firstLook) await this.departures.prune(now, async (entry) => (await holds(baseRoot, entry.claim!, entry.id)) || !(await holds(oursRoot, entry.claim!, entry.id)));
     this.departures.observe(departures, now);
     if (!arrivals.length) return new Set();
     const checks = {
@@ -3654,7 +3978,12 @@ export class WorkspaceSync {
     const rest = arrivals.filter((arrival) => !moved.has(arrival.path) && !arrival.tracked);
     if (!rest.length) return moved;
     // The old paths of a move whose new paths settled first.
-    const waiting = await this.waitingDepartures(baseRoot, oursRoot, new Set(rest.map((arrival) => arrival.id)));
+    const ids = new Set(rest.map((arrival) => arrival.id)), waiting = await this.waitingDepartures(baseRoot, oursRoot, ids);
+    // Or of one that a checkout lost which wasn't looked at yet since the start.
+    // Asked only where the files would stop this worker: it reads all of the
+    // stat cache.
+    if (this.notLookedAt.size && rest.reduce((bytes, arrival) => bytes + (arrival.bytes ?? 0), 0) > UNEXPLAINED_LIMIT_BYTES)
+      for (const row of this.state.statsHolding(ids)) if ([...this.notLookedAt].some((directory) => within(row.path, directory)) && !(await this.onDisk(row.path))) waiting.push({ path: row.path, id: row.id, size: row.size, ino: row.ino, mtime: row.mtime });
     if (!waiting.length) return moved;
     this.departures.observe(waiting, now);
     for (const file of await this.departures.explain(ordered(rest), checks)) moved.add(file);
@@ -3888,6 +4217,8 @@ export class WorkspaceSync {
     if (!same) this.log(`workspace synchronization stopped (${kind}${recheckAt !== null ? ", reported once its content stays" : ""}): ${loggedReason(row.message)}`);
     this.options.onStateChange?.();
     await this.reportStop();
+    // Its repair is about whatever the disk holds, which the next cycle reads (`lookOnce`).
+    if (recheckAt === null && (await this.endFirstLook()).length) this.trigger();
     return new SyncStoppedError(row);
   }
   /** Reports the open stop until the server answers it: a failed report is
@@ -3930,10 +4261,16 @@ export class WorkspaceSync {
     }
   }
   /** While stopped: read the snapshot (for status), drop problems whose
-   * checkout the snapshot no longer lists, and end the stop when none is left. */
+   * checkout the snapshot no longer lists, and end the stop when none is left.
+   * A branch that was only renamed keeps its conflicts. */
   private async refreshStop(stop: StopRow) {
     const S = await this.readSnapshot(this.state.base() ?? EMPTY_BASE);
-    const scopes = stop.scopes.filter((scope) => !scope || !!S.checkouts[scope]);
+    // A branch that got another name elsewhere, or whose project did, isn't
+    // deleted: the conflicts in it stay, at the folder that holds their files
+    // until the confirmation, which moves it.
+    const conflicted = new Set(this.state.conflicts().map((conflict) => this.scopeOf(conflict.path))), listed = new Set(Object.values(S.checkouts).map((entry) => entry.branchId));
+    const renamed = new Set(this.state.checkouts().filter((row) => conflicted.has(row.directory) && listed.has(row.branchId)).map((row) => row.directory));
+    const scopes = stop.scopes.filter((scope) => !scope || !!S.checkouts[scope] || renamed.has(scope));
     if (scopes.length === stop.scopes.length) {
       await this.reportStop();
       return;
@@ -3960,7 +4297,7 @@ export class WorkspaceSync {
    * the publication leaves as the snapshot holds them (masked directories,
    * names left to other workers, paths left alone) are no change.
    */
-  private async publishedChanges(theirs: string, published: string, most = PUBLISHED_CHANGES_MAX): Promise<PublishedChanges> {
+  private async publishedChanges(theirs: string, published: string, most = PUBLISHED_CHANGES_MAX, onDisk = (file: string) => file): Promise<PublishedChanges> {
     const result: PublishedChanges = { total: 0, changes: [], ignoreFiles: [] };
     await diffTrees(this.objects, theirs, published, async (file, before, after) => {
       result.total++;
@@ -3969,7 +4306,7 @@ export class WorkspaceSync {
       if (!listed && !ignoreFile) return;
       let status: PublishedChange["status"] = !before ? "added" : after ? "modified" : "deleted";
       if (status === "deleted") {
-        const stat = await fs.lstat(path.join(this.options.workspaceRoot, file)).catch(() => null);
+        const stat = await fs.lstat(path.join(this.options.workspaceRoot, onDisk(file))).catch(() => null);
         if (stat && !stat.isDirectory()) status = "excluded";
       }
       const entry = { path: file, status };
@@ -4134,6 +4471,10 @@ export class WorkspaceSync {
         tx.setMeta("copying", null);
       }
       for (const [key, value] of Object.entries(input.meta ?? {})) tx.setMeta(key, value);
+      if (this.activityUnsaved) {
+        this.activityUnsaved = false;
+        tx.setMeta("activity", JSON.stringify([...this.activity].sort(([, left], [, right]) => right - left).slice(0, LOOKS_MAX)));
+      }
     });
     if (firstCopy) {
       const files = this.state.statCount();
@@ -4342,7 +4683,7 @@ export class WorkspaceSync {
       ours: without, result: ours,
       stat: (file) => this.state.stat(file),
       directories: [...checkouts], keep: (directory) => !directory || keep(directory),
-      excluded: (file, isDirectory, absent) => this.outOfScope(file, isDirectory, { absent }),
+      excluded: (file, isDirectory, absent) => this.outOfScope(file, isDirectory, { absent, unmasked: this.notLookedAt }),
     });
     await this.makeAppliedDurable(applied.touched);
     // What was not written has no base: it arrives like a new file. What holds
@@ -4548,9 +4889,10 @@ export class WorkspaceSync {
    * disk tree, a pending publication and recorded conflicts. Runs between
    * cycles once enough was written since the last time (and at start), but
    * not before a first copy is complete, whose contents would be fetched
-   * again, nor while the disk may still go back to older versions of files. */
+   * again, nor while the disk may still go back to older versions of files,
+   * nor before all checkouts were looked at after a start: it takes seconds. */
   private async collectIfDue() {
-    if (this.written < COLLECT_AFTER_OBJECTS || !this.state.hydrated() || this.unflushed.size || this.lookFirst) return;
+    if (this.written < COLLECT_AFTER_OBJECTS || !this.state.hydrated() || this.unflushed.size || this.lookFirst || this.firstLook) return;
     const keep = new Set<string>();
     const base = this.state.base();
     try {
@@ -4606,6 +4948,7 @@ export class WorkspaceSync {
    * the host reports it `reset_unfinished`, also after a restart). */
   async freeze(directory: string): Promise<() => void> {
     this.freezes.set(directory, (this.freezes.get(directory) ?? 0) + 1);
+    this.thawed.delete(directory);
     this.masked.add(directory);
     await this.exclusive(async () => undefined);
     let released = false;
@@ -4614,7 +4957,10 @@ export class WorkspaceSync {
       released = true;
       const count = (this.freezes.get(directory) ?? 1) - 1;
       if (count > 0) this.freezes.set(directory, count);
-      else this.freezes.delete(directory);
+      else {
+        this.freezes.delete(directory);
+        this.thawed.add(directory);
+      }
       this.dirty.markScan(directory, performance.now());
       this.trigger();
     };
@@ -4656,7 +5002,7 @@ export class WorkspaceSync {
         // The directory is frozen for the reset (`freeze`): its own mask
         // never keeps the reset's writes out (else nothing would be written
         // and the next cycle would bring the files, after the reinstall).
-        excluded: (file, isDirectory, absent) => this.outOfScope(file, isDirectory, { absent, restoring: directory }),
+        excluded: (file, isDirectory, absent) => this.outOfScope(file, isDirectory, { absent, unmasked: directory }),
       }, directory);
       await this.makeAppliedDurable(applied.touched);
       // Nor may what the reset deleted come back.
@@ -4685,6 +5031,8 @@ export class WorkspaceSync {
       });
       this.dirty.clear(directory);
       this.departures.clear(directory);
+      // What it holds is known now: there is nothing left to look at since the start.
+      this.notLookedAt.delete(directory);
       for (const file of applied.gone) this.dirty.mark(file, "scan", performance.now());
       this.written += applied.written;
       this.log(`reset ${directory}: wrote ${applied.written} file${applied.written === 1 ? "" : "s"} of snapshot ${S.sequence}${skipped.length ? `, ${skipped.length} left as they were` : ""}`);
@@ -4861,14 +5209,17 @@ export class WorkspaceSync {
    * publication consumes the worker's uploads.
    */
   async prepareCarry(directory: string): Promise<{ tree: string; sequence: number }> {
+    // With what others changed there while this worker didn't run.
+    await this.turnOf(directory);
     return this.exclusive(async () => {
       await this.initialize();
       const S = await this.readSnapshot(this.state.base() ?? EMPTY_BASE);
       const base = this.state.base() ?? EMPTY_BASE;
       await this.fetchSnapshot(S, base);
       const keep = (path: string) => !!S.checkouts[path];
-      // One that only may turn out to be leaving is read as it is.
-      const isRead = this.leaving.mayBe(directory) && ![...this.options.host.frozen(), ...this.freezes.keys()].includes(directory);
+      // One that only may turn out to be leaving is read as it is, and so is
+      // one that wasn't looked at since the start.
+      const isRead = (this.leaving.mayBe(directory) || this.notLookedAt.has(directory)) && ![...this.options.host.frozen(), ...this.freezes.keys()].includes(directory);
       const ours = await this.readDisk({
         caseInsensitive: this.options.caseInsensitive,
         store: this.objects, workspaceRoot: this.options.workspaceRoot, previous: this.state.meta("oursRoot") ?? base.root, base: base.root,
@@ -4963,6 +5314,9 @@ export class WorkspaceSync {
       await this.fetchSnapshot(S, base);
       const theirs = S.root ?? EMPTY_TREE_ID;
       const keep = (path: string) => !!S.checkouts[path];
+      // What a reset held until it ended counts here: a stopped worker has no
+      // cycle that says so.
+      for (const directory of this.thawed) this.masked.delete(directory);
       const masked = [...this.masked];
       const full = (this.watcher?.state().mode ?? "none") === "none" || this.fullScan;
       const waiting = full ? { paths: [], scans: [""] } : this.dirty.peekAll();
@@ -5001,7 +5355,24 @@ export class WorkspaceSync {
         if (bytes && hasConflictMarkers(bytes)) withMarkers.push(conflict.path);
       }
       const artifacts = conflicts.length ? await this.conflictArtifacts(input.sessionId, conflicts) : null;
-      const changes = await this.publishedChanges(merge.against, merge.root, PLANNED_CHANGES_MAX);
+      // A branch that got another name elsewhere: the confirmation moves its
+      // folder first, and publishes what changed in it there.
+      const names = new Map(Object.entries(S.checkouts).map(([directory, entry]) => [entry.branchId, directory]));
+      const renamed = this.state.checkouts().flatMap((row) => {
+        const to = names.get(row.branchId);
+        return to !== undefined && to !== row.directory && !held.has(to) ? [{ from: row.directory, to }] : [];
+      });
+      const follow = async (root: string) => {
+        const edits: Array<[string, PathEntry | null]> = [];
+        for (const { from, to } of renamed) edits.push([from, null], [to, await entryAt(this.objects, root, from)]);
+        return editTree(this.objects, root, edits, keep);
+      };
+      const planned = renamed.length ? await this.mergeInScope({ S, base: await follow(base.root), ours: await follow(ours.root), theirs, masked, keepEmpty: keep }) : merge;
+      const onDisk = (file: string) => {
+        const moving = renamed.find(({ to }) => within(file, to));
+        return moving ? `${moving.from}${file.slice(moving.to.length)}` : file;
+      };
+      const changes = await this.publishedChanges(planned.against, planned.root, PLANNED_CHANGES_MAX, onDisk);
       const stop = this.state.stop();
       const storageDetail = stop?.evidence?.refusals.find((refusal) => refusal.storageDetail)?.storageDetail;
       return {
@@ -5015,7 +5386,7 @@ export class WorkspaceSync {
         blocked: stop ? { code: stop.code, message: stop.message.slice(0, 600), ...(storageDetail ? { storageDetail } : {}) } : null,
         refusals,
         size: { ...measure.size, largest: measure.groups.slice(0, 20).map(groupEvidence) },
-        publication: { ...(await this.publicationTotals(S, merge.against, merge.root)), unchanged: ours.root === previous, changes: { total: changes.total, paths: changes.changes } },
+        publication: { ...(await this.publicationTotals(S, planned.against, planned.root)), unchanged: ours.root === previous, changes: { total: changes.total, paths: changes.changes } },
         scan: { scope: full ? ("workspace" as const) : ("changes" as const), seconds: Math.round(scanned / 100) / 10, ...(full ? {} : { paths: waiting.paths.length, directories: scans.length }) },
         conflict: conflicts.length ? { total: conflicts.length, paths: conflicts.slice(0, 50).map((conflict) => conflict.path), withMarkers: withMarkers.slice(0, 50) } : null,
         ...(artifacts ? { conflictArtifacts: artifacts } : {}),
@@ -7193,7 +7564,9 @@ export class WorkspaceSync {
    * walks of its roots count the directories and files beneath them. */
   private disk(measure?: ScanMeasure): DiskSource {
     const inclusion = this.options.inclusion;
-    const walk = (directory: string) => walkIncluded(inclusion, directory, { holds: this.rules.holdsName });
+    // What takes no part is not even walked: it can be most of the workspace.
+    const skips = (directory: string) => this.masked.has(directory);
+    const walk = (directory: string) => walkIncluded(inclusion, directory, { holds: this.rules.holdsName, skips });
     const counted = measure ? new Set(measure.roots) : null;
     if (measure) {
       measure.directories = 0;
@@ -7203,6 +7576,7 @@ export class WorkspaceSync {
     return {
       decide: (file, isDirectory) => inclusion.decide(file, isDirectory),
       walk: (directory) => (counted?.has(directory) ? countWalk(walk(directory), directory, measure!) : walk(directory)),
+      skips,
       checkoutOf: (file) => inclusion.checkoutOf(file),
       isTracked: (file) => inclusion.isTracked(file),
       gitProvided: (file) => this.hasProvidedRecord(file),
@@ -7221,12 +7595,12 @@ export class WorkspaceSync {
     // The store client's own waits for a busy storage end too: a cycle
     // running finishes with the refusal instead of waiting up to 14 s.
     this.options.store.halt?.();
-    for (const timer of [this.timer, this.scanTimer, this.burstTimer, this.carryTimer, this.reportTimer, this.recheckTimer, this.seedTimer, this.keptRetryTimer, this.tailTimer, this.adoptTimer, this.watcherTimer, this.heldTimer, this.scannerTimer, this.leavingTimer, this.flushTimer, ...this.oversizedTimers.values(), ...this.attributeRechecks.values(), ...[...this.lfsRetries.values()].map((retry) => retry.timer)]) if (timer) clearTimeout(timer);
+    for (const timer of [this.timer, this.scanTimer, this.burstTimer, this.carryTimer, this.reportTimer, this.recheckTimer, this.seedTimer, this.keptRetryTimer, this.tailTimer, this.adoptTimer, this.watcherTimer, this.heldTimer, this.scannerTimer, this.leavingTimer, this.flushTimer, this.lookTimer, ...this.oversizedTimers.values(), ...this.attributeRechecks.values(), ...[...this.lfsRetries.values()].map((retry) => retry.timer)]) if (timer) clearTimeout(timer);
     this.oversizedTimers.clear();
     this.attributeRechecks.clear();
     // Kept (not due now): a run finishing meanwhile saves them as they are.
     for (const retry of this.lfsRetries.values()) retry.timer = null;
-    this.timer = this.scanTimer = this.burstTimer = this.carryTimer = this.reportTimer = this.recheckTimer = this.seedTimer = this.keptRetryTimer = this.tailTimer = this.adoptTimer = this.watcherTimer = this.heldTimer = this.scannerTimer = this.leavingTimer = this.flushTimer = null;
+    this.timer = this.scanTimer = this.burstTimer = this.carryTimer = this.reportTimer = this.recheckTimer = this.seedTimer = this.keptRetryTimer = this.tailTimer = this.adoptTimer = this.watcherTimer = this.heldTimer = this.scannerTimer = this.leavingTimer = this.flushTimer = this.lookTimer = null;
   }
   /** Stops: no further cycle, the watcher closed, the work in progress
    * finished, the state database closed. Repeatable. */
@@ -7240,6 +7614,42 @@ export class WorkspaceSync {
       this.state.close();
     })();
     return this.closing;
+  }
+}
+
+/** The directories that take no part in a cycle, each with all that is in it.
+ * There can be hundreds, and every file of a scan is asked about: the answer for
+ * the folder it is in is kept. */
+class Masks extends Set<string> {
+  private asked: string | null = null;
+  private answer = false;
+  override add(directory: string) {
+    this.asked = null;
+    return super.add(directory);
+  }
+  override delete(directory: string) {
+    this.asked = null;
+    return super.delete(directory);
+  }
+  override clear() {
+    this.asked = null;
+    super.clear();
+  }
+  /** Whether `file` is one of them or in one, `except` left out. */
+  covers(file: string, except?: string | ReadonlySet<string>): boolean {
+    if (!this.size) return false;
+    if (except !== undefined) return this.holds(file, except);
+    if (this.has(file)) return true;
+    const directory = parentOf(file);
+    if (directory !== this.asked) {
+      this.answer = this.holds(directory);
+      this.asked = directory;
+    }
+    return this.answer;
+  }
+  private holds(file: string, except?: string | ReadonlySet<string>): boolean {
+    for (let directory = file; directory; directory = parentOf(directory)) if (this.has(directory) && !(typeof except === "string" ? directory === except : except?.has(directory))) return true;
+    return false;
   }
 }
 

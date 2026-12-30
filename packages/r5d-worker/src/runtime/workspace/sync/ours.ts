@@ -26,6 +26,9 @@ export interface DiskSource {
   decide(path: string, isDirectory: boolean): Promise<"included" | "excluded" | "tracked-only">;
   /** Everything synchronized beneath a real, included directory. */
   walk(directory: string): AsyncIterable<DiskEntry | DiskProblem>;
+  /** Directories that the walk of one above them passes over: nobody knows
+   * what is in them, so nothing there counts as gone. */
+  skips?(directory: string): boolean;
   checkoutOf(path: string): string | null;
   /** Whether the checkout's index tracks the file or link. */
   isTracked(path: string): Promise<boolean>;
@@ -239,8 +242,9 @@ export async function buildOurs(input: OursInput): Promise<OursResult> {
     const before = await entryAt(store, previous, folder);
     if (!before || !isDirectoryMode(before.mode)) return false;
     unseen.add(folder);
-    // One that has to move elsewhere waits for that by itself, and says so.
-    if (roots.some((root) => !checkouts!.moving.has(root))) problems.push({ ...placeTaken(folder, stat.isSymbolicLink()), ...checkout(folder) });
+    // One that has to move elsewhere, or to go, waits for that by itself, and
+    // says so: also one whose turn after the start hasn't come yet.
+    if (roots.some((root) => checkouts!.listed.has(root) && !checkouts!.moving.has(root))) problems.push({ ...placeTaken(folder, stat.isSymbolicLink()), ...checkout(folder) });
     return true;
   };
   const isThere = async (name: string) => (await spelled(name)) && !!(await look(name, fs.lstat(path.join(input.workspaceRoot, name))));
@@ -574,7 +578,7 @@ export async function buildOurs(input: OursInput): Promise<OursResult> {
     // What the walk did not yield is gone, unless it could not look there, or
     // this worker does not synchronize it (then ours keeps it: no opinion), or
     // it is a tracked file over the file limit (no opinion either).
-    for await (const file of listFiles(store, subtree.id, directory))
+    for await (const file of listFiles(store, subtree.id, directory, source.skips))
       if (!seen.has(file.path) && !isUnseen(file.path) && !oversized.has(file.path) && !input.excluded(file.path) && !unsettled.has(file.path) && !(await outOfScope(file.path, false)) && !(await wentWithCheckout(file.path))) {
         changes.set(file.path, null);
         stats.set(file.path, null);
