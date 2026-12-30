@@ -1046,7 +1046,7 @@ accepted. When the input was accepted but the status can't be read afterwards, t
   queue. Status prints no commit hash, which would be stale by the time you act on it: find the branch's commits with
   git in its checkout, as the `Branch state` line says. `completed` means one execution ended, not that the task
   succeeded. For `pending_tool_replay`, check the named tools and the current files before deciding whether their
-  actions can be repeated; to continue without replaying them, an authorized user can use Force now on a queued
+  actions can be repeated; to continue without replaying them, an authorized user can use Send now on a queued
   message in the session UI.
 - **`session resume`** continues retained work on the session's worker without a new prompt or a model change.
   `--confirm` asserts that the user authorized the resume: agents must have that authorization first. Queued acceptance

@@ -486,7 +486,7 @@ const SESSION_RUN_HELP_TEXT = [
   "(a coordinator waiting for its sub-agents, for example) receives a queued message only after all of that turn's work, often hours later.",
   "force replaces the current tool round. Idle unfinished sessions may still require a user continuation.",
   "The first output line says how the message was delivered and, when queued, until when; session status shows the recipient's full state.",
-  "Blocked delivery does not start a generation: inspect its reason and original message/queue ID. Use session resume --confirm when authorized, or the session UI for queued Force now.",
+  "Blocked delivery does not start a generation: inspect its reason and original message/queue ID. Use session resume --confirm when authorized, or Send now on the queued message in the session UI.",
   "Where stopping or continuing a session can mean more than one thing, the command says which with a flag. Nothing is chosen",
   "by default: a command that leaves a choice open is refused, nothing stopped or sent, and the refusal names the flags and the",
   "sessions they concern. stop takes --subagents stop|continue when the session has subagents at work (stop: they stop too;",
@@ -7661,7 +7661,7 @@ function formatMessageDelivery(delivery: R5dctlMessageDelivery): string[] {
   }
   if (delivery.queueId && ["pending_tool_replay", "explicit_continuation_required"].includes(blocker.reason)) {
     lines.push(
-      "To replace the interrupted round without replaying it, use Force now on the earliest urgent queued message in the session UI. Later urgent messages retain their order.",
+      "To replace the interrupted round without replaying it, use Send now on the earliest urgent queued message in the session UI. Later urgent messages retain their order.",
       "Inspect current files before retrying interrupted edits. Use the existing queue item; do not send the prompt again.",
     );
   }
