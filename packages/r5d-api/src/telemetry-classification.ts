@@ -8,7 +8,20 @@ export const TELEMETRY_EVENTS = [
   "database_idle_client_error", "database_stall_sample_failed", "http_request_failed", "personal_observation_transport_failed", "lease_renewal_retry", "model_failure",
   "product_tool_failed", "run_blocked", "run_execution_interrupted", "runner_admission_delayed", "runner_stood_still", "shell_preparation_failed", "storage_lease_lost",
   "session_status_read_failed", "control_reconciliation_failed",
+  "account_disabling_failed", "account_erasure_failed", "approval_settlement_failed", "confirmation_ways_unavailable", "contact_request_store_failed", "passkey_push_failed", "your_agents_sync_failed",
+  "call_records_failed", "conversation_chapter_failed", "conversation_erasure_failed", "conversation_file_synchronized_read_failed", "conversation_files_record_failed", "conversation_search_index_failed",
+  "conversation_usage_failed", "deleted_session_files_announcement_failed", "history_archive_failed", "history_restore_unavailable", "recorded_version_read_failed",
+  "artifact_transfer_failed", "artifact_transfer_interrupted", "artifact_transfer_sweep", "file_cache_eviction_failed", "file_cache_fill_failed", "file_cache_request_failed", "older_file_copies_failed", "older_file_measure_failed",
+  "message_model_change_failed", "model_stream_compaction_failed", "model_usage_backfill_failed", "model_usage_record_failed", "model_usage_rollup_backfill_failed", "session_model_read_failed",
+  "mcp_auth_failed", "mcp_call_failed", "mcp_discovery_failed", "mcp_oauth_prune_failed", "mcp_result_mapping_failed",
+  "command_environment_unavailable", "shell_exit_wake_registration_failed", "shell_first_output_failed", "shell_poll_failed", "worker_switch_recovery_failed",
+  "database_pool_close_error", "instance_slot_superseded", "operation_waiters_delivery_failed", "personal_receipt_reconciliation_failed", "remediation_message_delivery_failed", "remediation_settlement_failed",
+  "runner_admitted_work_delayed", "runner_adoption_delayed", "runtime_notifications_failed", "scheduled_session_dispatch_failed", "standstill_unreported",
+  "work_queue_advance_failed", "work_queue_delivery_failed", "work_queue_dispatch_failed", "work_queue_start_failed", "work_queue_turn_failed",
 ] as const;
+/** What a reporting site may call its event. A name that isn't in the list fails the typecheck: it would arrive as
+ * `unknown_event`, where faults that have nothing in common share one group. */
+export type TelemetryEvent = (typeof TELEMETRY_EVENTS)[number];
 export const TELEMETRY_ERROR_TYPES = ["Error", "TypeError", "RangeError", "TimeoutError", "AbortError", "SyntaxError", "ReferenceError", "BrowserKeeperError", "PersonalRelayError", "ControlStoreError", "DatabaseError", "RecoveryPaused"] as const;
 export const TELEMETRY_ERROR_CODES = [
   "invalid_arguments", "cancelled", "http_client_error", "http_server_error", "http_error", "unknown",

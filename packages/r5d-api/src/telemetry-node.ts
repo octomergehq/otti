@@ -2,6 +2,7 @@ import http from "node:http";
 import https from "node:https";
 import { discoverTelemetry, sanitizeTelemetryEvent, sentryReportingAllowed } from "./telemetry-common";
 
+import type { TelemetryEvent } from "./telemetry-classification";
 import { classifyCliError, type CliDiagnostic, type CliInvocationDiagnostic } from "./telemetry-cli";
 export { CliValidationError, CliCancellationError, classifyCliError, classifyCliHttpError, type CliDiagnostic, type CliInvocationDiagnostic } from "./telemetry-cli";
 
@@ -67,7 +68,7 @@ export async function initializeCliTelemetry(component: string, version: string,
     identity = nextIdentity;
   } catch { console.error(`[${component}] Sentry initialization failed; continuing without telemetry`); }
 }
-export function reportCliError(error: unknown, event = "cli_error", diagnostic: CliDiagnostic & Partial<CliInvocationDiagnostic> = classifyCliError(error)) {
+export function reportCliError(error: unknown, event: TelemetryEvent = "cli_error", diagnostic: CliDiagnostic & Partial<CliInvocationDiagnostic> = classifyCliError(error)) {
   try {
     return sdk?.captureException(error, {
       level: diagnostic.outcome === "unexpected" ? "error" : "info",
