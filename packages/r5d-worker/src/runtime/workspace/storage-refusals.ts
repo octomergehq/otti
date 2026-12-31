@@ -132,6 +132,10 @@ export type StorageRefusalDetail = z.infer<typeof StorageRefusalDetail>;
  *     newest one both share (its tree `root`), and acknowledges that one. With
  *     `root` null (`sequence` 0) the store keeps none, and the worker merges
  *     against the empty tree as a first copy does.
+ * - `busy`:
+ *   - `others_turn`: another worker of the account, which lost to the others
+ *     twice, publishes first. Nothing was changed: the same publish is sent
+ *     again shortly. Other `busy` refusals carry no reason.
  * - `not_found`:
  *   - `object_missing`: storage holds none of `ids` (at most 10,000; more may
  *     be missing): upload them, or read the snapshot again.
@@ -163,6 +167,7 @@ export const StorageRefusalReason = z.discriminatedUnion("code", [
   z.object({ code: z.literal("offset_mismatch"), id: ReasonObjectId, offset: z.number().int().nonnegative() }),
   z.object({ code: z.literal("operation_cancelled") }),
   z.object({ code: z.literal("transfer_expired") }),
+  z.object({ code: z.literal("others_turn") }),
   z.object({ code: z.literal("object_missing"), ids: z.array(ReasonObjectId).max(10_000) }),
   z.object({ code: z.literal("path_missing"), path: ReasonPath }),
   z.object({ code: z.literal("commit_gone"), commit: ReasonObjectId.optional() }),
