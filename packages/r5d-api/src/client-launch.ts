@@ -1,10 +1,11 @@
-import { spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { accessSync, constants, realpathSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { FRONT_DOOR_OF, FRONT_DOOR_PACKAGES, isFrontDoorCommand, type FrontDoorCommand } from "./command-names";
-import { WORKER_MINIMUM_BUN_TEXT } from "./worker-state";
+import { olderBun } from "./bun-version";
+import { WORKER_MINIMUM_BUN, WORKER_MINIMUM_BUN_TEXT } from "./worker-state";
 
 /**
  * How an r5d client process was started, and the command that starts
@@ -370,11 +371,17 @@ export function findExecutable(name: string, searchPath: string | undefined, env
  * yet. */
 export function findBun(env: Record<string, string | undefined>): string | undefined {
   const bun = process.platform === "win32" ? "bun.exe" : "bun";
+  let onPath = findExecutable("bun", searchPathOf(env), env);
+  // npm's Bun is a `bun.cmd` on Windows, which starts only in a shell: the program that it starts, else the next one on PATH.
+  if (onPath && /\.(?:cmd|bat)$/i.test(onPath)) {
+    const installedByNpm = path.join(path.dirname(onPath), "node_modules", "bun", "bin", bun);
+    onPath = isExecutableFile(installedByNpm) ? installedByNpm : findExecutable(bun, searchPathOf(env), env);
+  }
   const installed = envValue(env, "BUN_INSTALL");
   // Git Bash's HOME (/c/Users/…) is no Windows path: Windows' home is the profile.
   const home = process.platform === "win32" ? os.homedir() : env.HOME || os.homedir();
   return (
-    findExecutable("bun", searchPathOf(env), env) ??
+    onPath ??
     [installed ? path.join(installed, "bin", bun) : undefined, path.join(home, ".bun", "bin", bun)].find((file): file is string => !!file && isExecutableFile(file))
   );
 }
@@ -387,7 +394,8 @@ export function findBun(env: Record<string, string | undefined>): string | undef
  * every other one, and a `bunfig.toml` that is broken, or preloads what isn't
  * installed, would keep the client from starting. The null device in the place
  * of each leaves the folder as the working directory and nothing else.
- * (`--no-env-file` is ignored by a Bun before 1.3.3.)
+ * (`--no-env-file` is ignored by a Bun before 1.3.3, and on Windows a Bun
+ * before 1.4 crashes on this `--config`: `olderBunFound` keeps it out.)
  */
 export const CLIENT_BUN_OPTIONS: readonly string[] = Object.freeze([`--env-file=${os.devNull}`, `--config=${os.devNull}`]);
 
@@ -406,6 +414,25 @@ export function missingBunMessage(client: Exclude<LaunchedClient, "r5dctl">, com
     `A service that runs ${command} needs bun's directory on its PATH.\n`
   );
 }
+
+/** On Windows, why `command` doesn't start on the Bun that was found, and what
+ * to do; null when that Bun will do. The client says the same where it runs on
+ * an older one (`olderBun`), but such a Bun crashes there on the launcher's own
+ * options (`CLIENT_BUN_OPTIONS`) before the client comes to it. */
+function olderBunFound(command: string, bun: string): string | null {
+  if (process.platform !== "win32") return null;
+  try {
+    // Asked in the folder where the client starts: a version manager's `bun.exe` chooses the Bun by the folder. (`--version`
+    // reads no configuration there.)
+    return olderBun(command, WORKER_MINIMUM_BUN, execFileSync(bun, ["--version"], { encoding: "utf8", timeout: 20_000, windowsHide: true }).trim(), bun);
+  } catch {
+    // The start says why it doesn't run.
+    return null;
+  }
+}
+
+/** What a client exits with when a setting of its start needs changing, so that a service doesn't start it again. */
+const START_REFUSED_EXIT_CODE = 78;
 
 /**
  * r5d-worker's and r5d-browser's bin, and their front doors' (`otti-worker`,
@@ -433,6 +460,11 @@ export async function launchClient(input: { client: Exclude<LaunchedClient, "r5d
   if (!bun) {
     process.stderr.write(missingBunMessage(input.client, input.command ?? input.client));
     process.exit(MISSING_BUN_EXIT_CODE);
+  }
+  const older = olderBunFound(input.command ?? input.client, bun);
+  if (older) {
+    process.stderr.write(`${older}\n`);
+    process.exit(START_REFUSED_EXIT_CODE);
   }
   const child = spawn(bun, [...CLIENT_BUN_OPTIONS, main, ...process.argv.slice(2)], { stdio: "inherit", env });
   // A terminal's Ctrl+C and hangup reach the client as well; a stop sent to
