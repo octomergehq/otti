@@ -1065,11 +1065,16 @@ snapshot can hold it, and no tree of it can be read back (`TreeDecoder`).
   like any change.
 - A burst of unsettled new content over 5 MiB in one scope stops the worker
   before it settles (files over the file limit are left to the file rule).
-  Sizes are
+  One check runs at a time. Sizes are
   kept per path and looked at again only once the path changed; a scope over
   the limit is measured again alone with the cycles, against the base as it
   is then, before it stops anything. That measure leaves out the files whose
   content moved there from another path (Moved content, below).
+- A program that writes each file under another name first and then renames
+  it (`sed -i`) leaves a path where nothing is for each time it wrote one:
+  a hundred thousand after a few passes over a large project. The burst check
+  looks at such a path once, whatever the base is, and a cycle looks at many
+  of them together (`isNothing` in `ours.ts`).
 - A large-content stop, a burst's or a cycle's, outside a confirmation and
   on a worker that was not stopped, is reported only once its content stayed
   (`LARGE_CONTENT_RECHECK_MS`, 10 s). It is recorded at once, as any

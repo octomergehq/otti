@@ -201,7 +201,7 @@ export async function buildOurs(input: OursInput): Promise<OursResult> {
   const held = new Set<string>(), blocked = new Set<string>();
   const oversized = new Set<string>();
   const lfsPointers = new Set<string>();
-  const real = new Map<string, boolean>();
+  const real = new Map<string, Promise<boolean>>();
   const isDeleted = deletedSoon();
   /** Directories scanned whole in this build: paths beneath them are done. */
   const scanned: string[] = [];
@@ -285,19 +285,20 @@ export async function buildOurs(input: OursInput): Promise<OursResult> {
     return true;
   };
 
+  const isRealDirectory = async (directory: string) => {
+    const stat = await look(directory, fs.lstat(path.join(input.workspaceRoot, directory))), isReal = !!stat?.isDirectory();
+    if (stat && !isReal && (await displaced(directory, stat))) throw new Unseen();
+    return isReal;
+  };
   /** Whether `directory` and each of its ancestors is a real directory. */
   const realDirectory = async (directory: string) => {
     let current = "";
     for (const part of directory ? directory.split("/") : []) {
       current = current ? `${current}/${part}` : part;
+      // One look for all that ask at the same time (`isNothing`): `deletedSoon` waits for a few looks only.
       let known = real.get(current);
-      if (known === undefined) {
-        const stat = await look(current, fs.lstat(path.join(input.workspaceRoot, current)));
-        known = !!stat?.isDirectory();
-        if (stat && !known && (await displaced(current, stat))) throw new Unseen();
-        real.set(current, known);
-      }
-      if (!known) return false;
+      if (!known) real.set(current, (known = isRealDirectory(current)));
+      if (!(await known)) return false;
     }
     return true;
   };
@@ -500,6 +501,14 @@ export async function buildOurs(input: OursInput): Promise<OursResult> {
       if (row) arrived.push(row);
     }
   };
+  /** Whether nothing is at `file`, and ours has nothing there: then `single` has
+   * nothing to do. A program that writes each file under another name first
+   * (`sed -i`) leaves thousands of such paths, so they are looked at together. */
+  const isNothing = async (file: string): Promise<boolean> => {
+    if (input.excluded(file) || isUnseen(file) || isMisspelled(file) || workspacePathViolation(file)) return false;
+    if ((await entryAt(store, previous, file)) || (await otherSpellings(file)).length || (await leftOut(file))) return false;
+    return !(await realDirectory(parentOf(file))) || fs.lstat(path.join(input.workspaceRoot, file)).then(() => false, vanished);
+  };
   /** One file, link or directory named on its own (a dirty path): a file or
    * link to consider, or done here (a directory scanned, a path removed). */
   const single = async (file: string, followed = false, siblings = true): Promise<DiskEntry | null> => {
@@ -613,8 +622,13 @@ export async function buildOurs(input: OursInput): Promise<OursResult> {
   // In path order, so a directory comes before the paths beneath it, which
   // its scan already took.
   scanned.push(...scans);
+  const paths = [...new Set(input.paths)].filter((file) => file && !scans.some((directory) => within(file, directory))).sort(byPath), named: string[] = [];
+  for (let from = 0; from < paths.length; from += STAT_CONCURRENCY) {
+    const some = paths.slice(from, from + STAT_CONCURRENCY), nothing = await Promise.all(some.map((file) => unlessUnseen(isNothing(file))));
+    for (const [index, file] of some.entries()) if (nothing[index]) stats.set(file, null); else named.push(file);
+  }
   let batch: DiskEntry[] = [];
-  for (const file of [...new Set(input.paths)].filter(Boolean).sort(byPath)) {
+  for (const file of named) {
     if (scanned.some((directory) => within(file, directory))) continue;
     const entry = await unlessUnseen(single(file));
     if (!entry) {

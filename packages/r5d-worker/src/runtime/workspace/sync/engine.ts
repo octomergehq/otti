@@ -509,6 +509,9 @@ export class WorkspaceSync {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private scanTimer: ReturnType<typeof setTimeout> | null = null;
   private burstTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Whether a burst check runs, and whether something changed since it began. */
+  private burstChecking = false;
+  private burstAgain = false;
   private written = COLLECT_AFTER_OBJECTS;
   private closed = false;
   private lastCycle: { at: string; outcome: string; error?: string } | null = null;
@@ -631,8 +634,9 @@ export class WorkspaceSync {
   private watcherRetryMs = WATCHER_RETRY_MS;
   /** The unwatched subtrees the log last spoke of (0: none). */
   private loggedUnwatched = 0;
-  /** The burst check's sizes of unsettled paths, against one base root. */
-  private burstSizes: { root: string; sizes: Map<string, { changedAt: number; bytes: number }> } = { root: "", sizes: new Map() };
+  /** The burst check's sizes of unsettled paths, against one base root
+   * (null: nothing is there, whatever the base). */
+  private burstSizes: { root: string; sizes: Map<string, { changedAt: number; bytes: number | null }> } = { root: "", sizes: new Map() };
   /** Files of the base that left their paths lately: what a file at a new
    * path is recognized as moved content by (`moves.ts`). */
   private readonly departures = new DepartureLedger();
@@ -4699,9 +4703,20 @@ export class WorkspaceSync {
   /** A burst of new content passing 5 MiB before it settles stops the worker. */
   private scheduleBurstCheck() {
     if (this.burstTimer || this.closed) return;
+    // One at a time: a check of many files takes longer than the time to the
+    // next one, and each would look at all that is left itself.
+    if (this.burstChecking) {
+      this.burstAgain = true;
+      return;
+    }
     this.burstTimer = setTimeout(() => {
       this.burstTimer = null;
-      void this.checkBurst().catch((error) => this.log(`burst check deferred: ${error instanceof Error ? error.message : String(error)}`));
+      this.burstChecking = true;
+      void this.checkBurst().catch((error) => this.log(`burst check deferred: ${error instanceof Error ? error.message : String(error)}`)).finally(() => {
+        this.burstChecking = false;
+        if (this.burstAgain) this.scheduleBurstCheck();
+        this.burstAgain = false;
+      });
     }, BURST_CHECK_MS);
     this.burstTimer.unref?.();
   }
@@ -4713,8 +4728,11 @@ export class WorkspaceSync {
   private async checkBurst() {
     if (this.state.stop() || this.closed) return;
     const base = this.state.base() ?? EMPTY_BASE;
-    if (this.burstSizes.root !== base.root) this.burstSizes = { root: base.root, sizes: new Map() };
     const sizes = this.burstSizes.sizes;
+    if (this.burstSizes.root !== base.root) {
+      this.burstSizes.root = base.root;
+      for (const [file, { bytes }] of sizes) if (bytes !== null) sizes.delete(file);
+    }
     const seen = new Set<string>();
     let complete = true;
     for (const scope of this.dirty.unsettledScopes()) {
@@ -4723,7 +4741,7 @@ export class WorkspaceSync {
         seen.add(file);
         let known = sizes.get(file);
         if (!known || known.changedAt !== changedAt) sizes.set(file, (known = { changedAt, bytes: await this.burstBytes(file, base.root) }));
-        bytes += known.bytes;
+        bytes += known.bytes ?? 0;
         if (bytes > UNEXPLAINED_LIMIT_BYTES) break;
       }
       if (bytes <= UNEXPLAINED_LIMIT_BYTES) continue;
@@ -4757,12 +4775,14 @@ export class WorkspaceSync {
   /** The bytes an unsettled path adds to a burst: a file or link that is
    * new content (not the engine's own write, not known to the stat cache,
    * tracked by no checkout, absent from the base, synchronized, and within
-   * the file rule), else 0. */
-  private async burstBytes(file: string, baseRoot: string): Promise<number> {
+   * the file rule), else 0. Null: nothing is there. A program that writes each
+   * file under another name first (`sed -i`) leaves thousands of such paths. */
+  private async burstBytes(file: string, baseRoot: string): Promise<number | null> {
     if (this.state.hasStat(file)) return 0;
-    if ((await this.options.inclusion.isTracked(file)) || (await entryAt(this.objects, baseRoot, file))) return 0;
-    const stat = await fs.lstat(path.join(this.options.workspaceRoot, file), { bigint: true }).catch(() => null);
+    const stat = await fs.lstat(path.join(this.options.workspaceRoot, file), { bigint: true }).catch((error: unknown) => (vanished(error) ? null : undefined));
+    if (stat === null) return null;
     if (!stat || !(stat.isFile() || stat.isSymbolicLink())) return 0;
+    if ((await this.options.inclusion.isTracked(file)) || (await entryAt(this.objects, baseRoot, file))) return 0;
     // The engine's own write, as long as the path still holds it.
     const own = this.echo.get(file);
     if (own && (await this.holdsOwnWrite(file, own, stat))) return 0;
