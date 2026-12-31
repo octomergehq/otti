@@ -612,6 +612,10 @@ export function advanceTransientDevicePollBackoff(intervalMs: number, transientB
   return { delayMs: getTransientDevicePollDelay(intervalMs, transientBackoffMs), nextBackoffMs: Math.min(30_000, transientBackoffMs * 2) };
 }
 
+/** How long the server lets a code be approved, counted here from when it issued it. It also names the end, but by its own
+ * clock, and this computer's may be minutes or hours away from that. It answers itself that a code has expired. */
+export const DEVICE_CODE_LASTS_MS = 10 * 60_000;
+
 type DeviceStart = { requestId: string; deviceCode: string; userCode: string; verificationUri: string; verificationUriComplete: string; expiresAt: string; intervalMs: number };
 type DevicePoll =
   | { status: "pending"; expiresAt: string; intervalMs: number }
@@ -978,6 +982,7 @@ export async function loginClient(input: ClientLoginInput): Promise<ClientLoginR
     again,
     pollImmediately: false,
     start,
+    lastsMs: DEVICE_CODE_LASTS_MS,
   });
 }
 
@@ -1132,9 +1137,11 @@ async function pollDeviceAuthorization(input: {
   flagWords: string[];
   again: string;
   pollImmediately: boolean;
-  start: { requestId: string; deviceCode: string; expiresAt: string; intervalMs: number };
+  start: { requestId: string; deviceCode: string; intervalMs: number };
+  /** For how much longer the code can be approved. */
+  lastsMs: number;
 }): Promise<ClientLoginResult> {
-  const { client, origin, configPath, configExplicit, json, headers, stdout, fetchImpl, deviceName, requested, beforeScopes, upgradeToken, paired, flagWords, again, pollImmediately, start } = input;
+  const { client, origin, configPath, configExplicit, json, headers, stdout, fetchImpl, deviceName, requested, beforeScopes, upgradeToken, paired, flagWords, again, pollImmediately, start, lastsMs } = input;
   const asked = describeCredentialScopes(requested);
   const allowsRequested = (scopes: readonly CredentialScope[]) => requested.every((scope) => credentialAllows(scopes, scope));
   const command = clientLoginCommand(origin, { client, configPath: configExplicit ? configPath : undefined, flags: flagWords });
@@ -1156,12 +1163,13 @@ async function pollDeviceAuthorization(input: {
     write(result, `Login successful. This machine's sign-in to ${origin} now allows ${describeCredentialScopes(scopes)}.\nIts credential in ${configPath} stays the same, so r5dctl, r5d-worker and r5d-browser here keep using it.\n${shortfall(scopes)}`);
     return result;
   };
-  const expiresAtMs = new Date(start.expiresAt).getTime();
+  // By a clock that nobody sets meanwhile.
+  const until = performance.now() + lastsMs;
   let intervalMs = start.intervalMs, nextDelayMs = intervalMs, transientBackoffMs = 1_000;
   let firstAttempt = true;
-  while (Date.now() < expiresAtMs) {
+  while (performance.now() < until) {
     if (!firstAttempt || !pollImmediately) {
-      await sleep(Math.min(nextDelayMs, Math.max(0, expiresAtMs - Date.now())));
+      await sleep(Math.min(nextDelayMs, Math.max(0, until - performance.now())));
     }
     firstAttempt = false;
     let polled: JsonResponse;
@@ -1308,7 +1316,8 @@ export async function startClientLogin(input: ClientLoginInput): Promise<ClientL
     deviceCode: start.deviceCode,
     deviceName,
     requestedScopes: requested,
-    expiresAt: start.expiresAt,
+    // By this computer's clock, which `auth finish` compares it with.
+    expiresAt: new Date(Date.now() + DEVICE_CODE_LASTS_MS).toISOString(),
     intervalMs: start.intervalMs,
     upgrade: !!upgrade,
     client: input.client,
@@ -1317,8 +1326,6 @@ export async function startClientLogin(input: ClientLoginInput): Promise<ClientL
   });
 
   // Never include deviceCode in stdout, stderr, or the returned value.
-  const expiresAtMs = Date.parse(start.expiresAt);
-  const expiresIn = Number.isFinite(expiresAtMs) ? Math.max(0, Math.round((expiresAtMs - Date.now()) / 1000)) : 0;
   const pendingResult: ClientLoginStartResult = {
     status: "pending",
     requestId: start.requestId,
@@ -1326,7 +1333,7 @@ export async function startClientLogin(input: ClientLoginInput): Promise<ClientL
     verificationUri: start.verificationUri,
     verificationUriComplete: start.verificationUriComplete,
     expiresAt: start.expiresAt,
-    expiresIn,
+    expiresIn: DEVICE_CODE_LASTS_MS / 1000,
     baseUrl: input.origin,
     requestedScopes: requested,
     upgrade: !!upgrade,
@@ -1427,9 +1434,9 @@ export async function finishClientLogin(input: ClientLoginFinishInput): Promise<
       start: {
         requestId: selected.requestId,
         deviceCode: selected.deviceCode,
-        expiresAt: selected.expiresAt,
         intervalMs: selected.intervalMs,
       },
+      lastsMs: Math.min(Date.parse(selected.expiresAt) - Date.now(), DEVICE_CODE_LASTS_MS),
     });
     removePendingAuthEntry(pendingPath, selected.requestId);
     return result;

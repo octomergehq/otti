@@ -48,6 +48,7 @@ import { parseShellOption, resolveWorkerShell, shellFallbackNotice, WindowsShell
 import { startWorkerToolsCheck } from "./tools";
 import { bunStartupRefusal, runningBun } from "./bun-version";
 import { prepareHostLoad, sampleHostLoad } from "./host-load";
+import { leaseOnThisClock } from "./lease-clock";
 import { CLIENT_CUTOVER_CAPABILITY, CLIENT_REGISTRY_CAPABILITY, clientPackageRegistry, GIT_BRANCH_NAMES_CAPABILITY, GIT_REMOTES_CAPABILITY, PROJECT_RENAMES_CAPABILITY, PROJECT_SLUGS_CAPABILITY, type ClientUpdater } from "@ricsam/r5d-api/client-update";
 import { createPrivateJson } from "@ricsam/r5d-api/private-access";
 import { credentialSwapNotice, swapEarlierFormatCredential } from "@ricsam/r5d-api/client-login";
@@ -831,10 +832,14 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
       awaited.delete(answer);
     }
   }
+  /** The worker's authority ends by this computer's clock, also where that is wrong. */
+  const byThisClock = leaseOnThisClock((by) =>
+    void process.stderr.write(`${WORKER_LOG} this computer's clock is ${by} the server's. The worker works all the same, but where this clock is the wrong one, the times of commands, files and commits are wrong until it is set\n`));
   /** One request, answered before `limit` ends it. The reports of a stop go
    * out this way: they are sent whether the server answered the stop or not. */
   async function send<T extends PersonalResponseBody = PersonalResponseBody>(pathname: string, body: unknown, limit: AbortSignal, signal?: AbortSignal): Promise<T> {
     let response: Response;
+    const sentAt = Date.now();
     try {
       response = await fetch(options.baseUrl + pathname, {
         method: "POST",
@@ -848,7 +853,7 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
       throw transportFailure(error);
     }
     try {
-      return await readPersonalResponse<T>(response);
+      return byThisClock(await readPersonalResponse<T>(response), sentAt);
     } catch (error) {
       if (signal?.aborted) throw new PersonalWorkerStopped();
       // It began to answer and didn't finish in time.
