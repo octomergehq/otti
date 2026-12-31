@@ -1,5 +1,20 @@
 import { LAUNCHER_VARIABLE_NAMES } from "@ricsam/r5d-api/client-launch";
 
+/** How many threads Bun does its file system calls and name lookups on, as the
+ * environment a process starts with says it. By itself Bun has one for each
+ * processor. */
+const THREADS_VARIABLE = "UV_THREADPOOL_SIZE";
+/** As many the worker and its keeper have. An fsync holds one for as long as the
+ * disk takes, and while another program fills the disk several wait at once:
+ * the stores' (`store-log.ts`) and up to 32 of the workspace's synchronization
+ * (`sync/durable.ts`). With no thread left, nothing else is read and no server
+ * is found by its name meanwhile. The number is one that nobody else chooses, so
+ * that the worker's commands don't get it (`hostEnvironment`). */
+const WORKER_THREADS = "47";
+/** The environment to start the worker or its keeper with: this process's, with
+ * its threads, unless the person set their number. */
+export const workerProcessEnvironment = (env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv => ({ [THREADS_VARIABLE]: WORKER_THREADS, ...env });
+
 /** The environment every process the worker spawns for the user runs with.
  *
  * It is the host account's own environment, as the worker itself was started
@@ -26,7 +41,7 @@ import { LAUNCHER_VARIABLE_NAMES } from "@ricsam/r5d-api/client-launch";
  * after an update's restart (no client reads it any more, but those launchers
  * keep running until their install is replaced); nor the life vest's
  * (`OTTI_LIFE_VEST`, `R5D_LIFE_VEST`), which names where the worker writes its
- * heartbeat.
+ * heartbeat; nor the worker's own number of threads (`WORKER_THREADS`).
  *
  * On Windows the search path is `Path` and every variable
  * name compares without regard to case, so no POSIX PATH is added beside it,
@@ -37,6 +52,7 @@ const LAUNCHER_VARIABLES = new Set(LAUNCHER_VARIABLE_NAMES);
 export function hostEnvironment(): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [name, value] of Object.entries(process.env)) if (typeof value === "string" && !LAUNCHER_VARIABLES.has(name)) env[name] = value;
+  if (env[THREADS_VARIABLE] === WORKER_THREADS) delete env[THREADS_VARIABLE];
   if (process.platform !== "win32" && !env.PATH) env.PATH = "/usr/local/bin:/usr/bin:/bin";
   if (!environmentValue(env, "LANG") && !environmentValue(env, "LC_ALL")) env.LANG = "C.UTF-8";
   return env;

@@ -1,5 +1,5 @@
 import fs from "node:fs/promises";
-import { constants, createReadStream, readFileSync, type BigIntStats } from "node:fs";
+import { closeSync, constants, createReadStream, fstatSync, lstatSync, openSync, readFileSync, type BigIntStats } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
@@ -124,6 +124,25 @@ export async function mountPoints(): Promise<string[]> {
 export async function readRegular(file: string, limit = 32 * 1024 * 1024): Promise<Buffer> {
   await noSymlinkAncestors(file);
   return readRegularFile(file, limit);
+}
+/** `readRegular` in the thread, for a small file that nearly everything the worker
+ * does looks at first. It needs none of the threads that other file system calls
+ * run on, which may all be waiting for a busy disk (`store-log.ts`). */
+export function readRegularNow(file: string, limit: number): Buffer {
+  let current = path.parse(file).root;
+  for (const part of file.slice(current.length).split(path.sep).filter(Boolean)) {
+    current = path.join(current, part);
+    if (lstatSync(current).isSymbolicLink()) throw new WorkspaceError("unsafe_path", "Symlink path component rejected");
+  }
+  const descriptor = openSync(file, constants.O_RDONLY | (WINDOWS ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK));
+  try {
+    const st = fstatSync(descriptor);
+    if (!st.isFile() || st.nlink !== 1 || st.size > limit || (WINDOWS && !sameFile(lstatSync(file), st)))
+      throw new WorkspaceError("unsafe_file", "Only bounded single-link regular files accepted");
+    return readFileSync(descriptor);
+  } finally {
+    closeSync(descriptor);
+  }
 }
 /** Link contents are portable metadata, never an instruction to read a target. */
 export function symlinkTarget(bytes: Buffer): string {

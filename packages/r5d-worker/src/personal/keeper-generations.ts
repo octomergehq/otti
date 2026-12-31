@@ -6,8 +6,9 @@ import { syncDirectory } from "@ricsam/r5d-api/private-access";
 import { RUN_UNREADABLE_CODE } from "@ricsam/r5d-api/worker-execution";
 import type { OperationEnvelope, OwnershipFence } from "@ricsam/r5d-api/runtime-protocol";
 import type { ExecutorStreamHandlers, HostExecutorClient } from "../runtime/client";
-import { EXECUTOR_DISCARD_CAPABILITY, EXECUTOR_END_TIME_CAPABILITY, EXECUTOR_LAST_KNOWN_END_CAPABILITY, EXECUTOR_MEMORY_GUARD_CAPABILITY, EXECUTOR_OUTPUT_BATCHED_CAPABILITY, EXECUTOR_START_CREDENTIALS_CAPABILITY, EXECUTOR_STORE_RECOVERY_CAPABILITY, ExecutorError, isDefiniteStartRejection, type DiscardResult, type RunIdentity, type RunReceipt, type StopReason } from "../runtime/protocol";
+import { EXECUTOR_DISCARD_CAPABILITY, EXECUTOR_END_TIME_CAPABILITY, EXECUTOR_LAST_KNOWN_END_CAPABILITY, EXECUTOR_MEMORY_GUARD_CAPABILITY, EXECUTOR_OUTPUT_BATCHED_CAPABILITY, EXECUTOR_START_CREDENTIALS_CAPABILITY, EXECUTOR_STORE_RECOVERY_CAPABILITY, EXECUTOR_UNWAITED_STORE_CAPABILITY, ExecutorError, isDefiniteStartRejection, type DiscardResult, type RunIdentity, type RunReceipt, type StopReason } from "../runtime/protocol";
 import { readPrivateJson, renamePatiently } from "../runtime/storage";
+import { runNotFound } from "../runtime/waiting-start";
 import { WorkspaceError } from "../runtime/workspace/contracts";
 
 /**
@@ -51,11 +52,13 @@ import { WorkspaceError } from "../runtime/workspace/contracts";
  * while no worker process runs, as during an update, would end when the
  * worker is back; when a run was last known to run
  * (`host-last-known-end-v1`): so would one that goes down with a keeper
- * without it, however long the machine was off; and credentials inside the
+ * without it, however long the machine was off; credentials inside the
  * start (`host-start-credentials-v1`): a keeper without it reads each
- * command's secrets from a file; and an eye on the machine's memory
+ * command's secrets from a file; an eye on the machine's memory
  * (`host-memory-guard-v1`): under a keeper without it, commands that use up
- * the memory freeze the machine. */
+ * the memory freeze the machine; and records that rarely wait for the disk
+ * (`host-store-unwaited-v1`): a keeper without it stands still at each of
+ * them while another program fills the disk. */
 export const REQUIRED_KEEPER_CAPABILITIES: readonly string[] = [
   EXECUTOR_OUTPUT_BATCHED_CAPABILITY,
   EXECUTOR_DISCARD_CAPABILITY,
@@ -64,6 +67,7 @@ export const REQUIRED_KEEPER_CAPABILITIES: readonly string[] = [
   EXECUTOR_LAST_KNOWN_END_CAPABILITY,
   EXECUTOR_START_CREDENTIALS_CAPABILITY,
   EXECUTOR_MEMORY_GUARD_CAPABILITY,
+  EXECUTOR_UNWAITED_STORE_CAPABILITY,
 ];
 /** The capabilities a keeper lacks of those, by its executor hello. */
 export const missingKeeperCapabilities = (capabilities: readonly string[]) =>
@@ -150,7 +154,6 @@ export function isKeeperCommand(command: string, stateRoot: string): boolean {
 }
 const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-const runNotFound = (error: unknown) => error instanceof ExecutorError && error.code === "run_not_found";
 /** Whether a keeper refused a request for the authority it named: it has
  * another one by now, or that one lapsed. It checks this before anything else,
  * so nothing of the request was done. */

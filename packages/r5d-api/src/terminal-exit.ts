@@ -16,6 +16,7 @@ function terminalExitReason(reason: unknown): string | null {
     case "executor_shutdown": return "The worker's shell executor shut down.";
     case "pty_helper_lost": return "The worker lost the terminal helper process.";
     case "spawn_failed": return "The worker could not start the shell process.";
+    case "disk_busy": return "The worker's disk was too busy to start the shell.";
     case "output_persistence_failed": return "The worker could not save shell output.";
     case "process_cleanup_uncertain": return "The worker could not confirm that all shell processes stopped.";
     case "admission_outcome_uncertain": return "The worker could not confirm whether the shell started.";

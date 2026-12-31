@@ -21,6 +21,7 @@ import {
 import { join } from "node:path";
 import { makePrivateDirectories, privateAccessProblem, sameFile } from "@ricsam/r5d-api/private-access";
 import { ExecutorError, type OutputOrder, type RunReceipt, type StreamRead } from "./protocol";
+import { StoreLog, timedSync } from "./store-log";
 
 const windows = process.platform === "win32";
 
@@ -153,6 +154,10 @@ function privateDatabase(path: string): Database {
  * tables, `output_order` (`host-output-order-v1`) and `run_ends`
  * (`host-end-time-v1`) are additions an earlier keeper never reads. */
 export const EXECUTOR_STORE_FORMAT = 1;
+/** In the place of the start of a run's leader (`run_hosts`) as long as nothing
+ * of the run was started: its first record waits for the disk. An earlier
+ * release's keeper had nothing there until the leader's start was known. */
+const NOT_STARTED = -1;
 /** How long a statement of the store waits for a lock another process holds
  * on it, as the worker's other databases wait, instead of failing at once
  * (`SQLITE_BUSY`). The keeper is the store's only writer, but a process that
@@ -225,18 +230,21 @@ export type OrderedRead = { stdout: StreamRead; stderr: StreamRead; order: Outpu
 /** Single host authority: a separate rollback-mode SQLite exclusive lock survives no process death. */
 export class ExecutorStore {
   readonly db!: Database;
+  private readonly log!: StoreLog;
   private readonly lock: Database;
   /**
    * `epoch` is what the host's processes share until it restarts
    * (`hostProcessEpoch`). A run recorded under another epoch ended with the
    * host: it is settled `cancelled` with reason `host_restarted` instead of
-   * becoming unknown.
+   * becoming unknown. `unsaved` is told when the disk refused what was
+   * committed without waiting for it (`unwaited`).
    */
   constructor(
     readonly root: string,
     installationId: string,
     workerId: string,
-    epoch: string | null = null,
+    private readonly epoch: string | null = null,
+    unsaved?: (error: unknown) => void,
   ) {
     privateDirectory(root);
     this.lock = privateDatabase(join(root, "authority.lock.sqlite"));
@@ -261,6 +269,7 @@ export class ExecutorStore {
         CREATE TABLE IF NOT EXISTS output_order (run_id TEXT NOT NULL, seq INTEGER NOT NULL, stream INTEGER NOT NULL, start INTEGER NOT NULL, length INTEGER NOT NULL, PRIMARY KEY(run_id,seq)) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS output_order_stream ON output_order(run_id,stream,start);
         CREATE INDEX IF NOT EXISTS runs_unknown ON runs(id) WHERE json_extract(receipt,'$.state')='unknown';`);
+      this.log = new StoreLog(this.db, join(root, "receipts.sqlite"), unsaved);
       // `runs_unknown` serves `unresolved()`, which every status and start
       // reads: without it each read scans every receipt the store ever kept
       // (half a second for 400 000 of them).
@@ -276,14 +285,15 @@ export class ExecutorStore {
       privateDirectory(join(root, "secrets"));
       // Admission is never replayed. No guessing about PIDs following a daemon
       // crash/reboot: a run is settled only when its host restarted since (its
-      // processes are gone); the executor checks the rest (reconcileOrphans).
+      // processes are gone), or when its keeper ended before it started
+      // anything of it; the executor checks the rest (reconcileOrphans).
       // That holds for a run a previous keeper had left unresolved too.
       for (const receipt of this.all()) {
         if (receipt.state === "accepted" || receipt.state === "running" || receipt.state === "unknown") {
-          const recorded = this.host(receipt.operationId)?.epoch;
-          if (epoch && recorded && recorded !== epoch) {
+          const host = this.host(receipt.operationId), restarted = !!epoch && !!host?.epoch && host.epoch !== epoch;
+          if (restarted || host?.started === false) {
             receipt.state = "cancelled";
-            receipt.reason = "host_restarted";
+            receipt.reason = restarted ? "host_restarted" : "executor_restarted";
             receipt.stdinClosed = true;
             // A crash of the host can take the last moments of output its
             // files had not made durable yet (`writeOutput`).
@@ -300,6 +310,7 @@ export class ExecutorStore {
       removeEntries(join(root, "secrets"));
       privateDirectory(join(root, "secrets"));
     } catch (error) {
+      this.log?.close();
       this.db?.close();
       this.lock.close();
       throw error;
@@ -379,18 +390,35 @@ export class ExecutorStore {
     this.forgetWritten(id);
     this.db.transaction(() => {
       this.db.query("DELETE FROM run_ends WHERE run_id=?").run(id);
+      this.db.query("DELETE FROM run_hosts WHERE run_id=?").run(id);
       this.db.query("DELETE FROM runs WHERE id=?").run(id);
     }).immediate();
   }
-  /** The host a run's processes started on: its epoch and the leader's start
-   * (`processStartTicks`), recorded at spawn. */
+  /** Records a run whose processes started (`put`), with the leader's start
+   * (`processStartTicks`), in one commit. */
+  started(receipt: RunReceipt, startTicks: number | undefined): void {
+    this.db.transaction(() => {
+      this.recordHost(receipt.operationId, this.epoch, startTicks);
+      this.put(receipt);
+    }).immediate();
+  }
+  /** Marks a recorded run whose processes start now (`begin`): from here on
+   * some may exist, whatever else is known of it. */
+  starts(id: string): void {
+    this.recordHost(id, this.epoch, undefined);
+  }
+  /** The host a run's processes start on: its epoch, and once they started
+   * the leader's start. */
   recordHost(id: string, epoch: string | null, startTicks: number | undefined): void {
     this.db.query("INSERT INTO run_hosts VALUES (?,?,?) ON CONFLICT(run_id) DO UPDATE SET epoch=excluded.epoch,start_ticks=excluded.start_ticks")
       .run(id, epoch, startTicks ?? null);
   }
-  host(id: string): { epoch: string | null; startTicks: number | null } | null {
+  /** `started`: whether processes of the run may have started. */
+  host(id: string): { epoch: string | null; startTicks: number | null; started: boolean } | null {
     const row = this.db.query("SELECT epoch,start_ticks FROM run_hosts WHERE run_id=?").get(id) as { epoch: string | null; start_ticks: number | null } | null;
-    return row ? { epoch: row.epoch, startTicks: row.start_ticks } : null;
+    if (!row) return null;
+    const started = row.start_ticks !== NOT_STARTED;
+    return { epoch: row.epoch, startTicks: started ? row.start_ticks : null, started };
   }
   private recordEnd(id: string, at: string): void {
     this.db.query("INSERT INTO run_ends VALUES (?,?) ON CONFLICT(run_id) DO UPDATE SET ended_at=excluded.ended_at").run(id, at);
@@ -431,12 +459,17 @@ export class ExecutorStore {
    * (`append`). `torn`: a write failed part way. A run's go with its final
    * receipt. */
   private readonly written = new Map<string, Rotation & { end: number; torn?: boolean }>();
-  /** Records a run that starts now (`put`), and that it is known to run
-   * (`noteRunning`). From here on its output is read without asking the
-   * database, which may fail while the run goes on. */
+  /** Records a run that starts now (`put`), with the host's epoch, that nothing
+   * of it was started yet (`starts`), and that it is known to run
+   * (`noteRunning`). Nothing of it starts before the disk has this
+   * (`durable`). So whatever a power failure takes of the run's later records,
+   * the next keeper finds it and knows that it went down with its host. From
+   * here on its output is read without asking the database, which may fail
+   * while the run goes on. */
   begin(receipt: RunReceipt): void {
     this.db.transaction(() => {
       this.put(receipt);
+      this.recordHost(receipt.operationId, this.epoch, NOT_STARTED);
       this.recordEnd(receipt.operationId, new Date().toISOString());
     }).immediate();
     for (const stream of STREAMS) this.written.set(`${stream}:${receipt.operationId}`, { prevBase: null, base: 0, end: 0 });
@@ -454,28 +487,29 @@ export class ExecutorStore {
     const rotation = this.rotation(id, stream);
     return rotation.prevBase ?? rotation.base;
   }
-  /** Runs `write` (statements or a transaction) without making its commit
-   * wait for the disk: the store syncs on every commit (`synchronous=FULL`)
-   * except these, which reach the disk with the next commit that syncs or
-   * the next checkpoint. Only for records the keeper can afford to lose to a
-   * crash of the host, never to a crash of the keeper: output progress, which
-   * the files themselves bound after such a crash (`clampToFiles`), and the
-   * authority's lease, which every start of the store expires anyway. */
-  relaxed<T>(write: () => T): T {
-    // SQLite changes the setting only outside a transaction, so a relaxed
-    // write inside another one (a savepoint) commits with the outer one, as
-    // that one is set. Reentrant: the outermost relaxed write sets it.
-    const set = this.relaxing === 0 && !this.db.inTransaction;
-    if (set) this.db.exec("PRAGMA synchronous=NORMAL");
-    this.relaxing++;
-    try {
-      return write();
-    } finally {
-      this.relaxing--;
-      if (set) this.db.exec("PRAGMA synchronous=FULL");
-    }
+  /** Runs `write` (statements or a transaction) without making its commit wait
+   * for the disk, which has it about a second later (`StoreLog`): the keeper's
+   * one thread answers everybody, and a disk that another program fills can
+   * take half a minute. For all that a power failure may take of a run that
+   * the store knows (`begin`): that its processes started, input to them. The
+   * processes went down with the host, and the next keeper says so. How a run
+   * ended is written so too, and told once the disk has it
+   * (`HostExecutor.settleFinishedRun`). A crash of the keeper takes nothing. */
+  unwaited<T>(write: () => T): T {
+    return this.log.unwaited(write);
   }
-  private relaxing = 0;
+  /** Resolves once the disk has everything the store took so far. */
+  durable(): Promise<void> {
+    return this.log.durable();
+  }
+  /** As `unwaited`, and left to the next write that has to reach the disk, or
+   * to the system: for what is written all the time and what nobody misses
+   * after a crash of the host. That is output progress, which the files
+   * themselves bound then (`clampToFiles`), and the authority's lease, which
+   * every start of the store expires anyway. */
+  relaxed<T>(write: () => T): T {
+    return this.log.unwaited(write, { flush: false });
+  }
   /**
    * Appends output whose first byte has logical offset `total`. A stream keeps
    * at most two files of `segmentBytes`: once the current one would grow
@@ -603,20 +637,22 @@ export class ExecutorStore {
   /**
    * Makes the files `writeOutput` wrote durable: an fsync of each, and of the
    * output directory when its entries changed. Asynchronous file system
-   * calls, which run on a thread of their own, so the keeper answers its
+   * calls, which run on other threads, so the keeper answers its
    * worker meanwhile however long the disk takes. A file that is gone (a
    * later rotation replaced it) needs nothing. Windows opens no directory for
    * an fsync (EPERM), and NTFS journals its directories (`syncDirectory` in
    * private-access.ts). An fsync of a file there (`FlushFileBuffers`) needs a
    * handle that may write: on a read-only one it fails (EPERM), so there each
    * file is opened for writing, without creating, truncating or appending.
+   * How long they take tells the store how quick the disk is (`timedSync`):
+   * while commands only print, nothing else asks it.
    */
   async syncOutputFiles(files: Iterable<string>, directory: boolean): Promise<void> {
     const sync = async (path: string) => {
       let handle: Awaited<ReturnType<typeof fsp.open>> | undefined;
       try {
-        handle = await fsp.open(path, windows ? constants.O_WRONLY : constants.O_RDONLY | constants.O_NOFOLLOW);
-        await handle.sync();
+        const file = (handle = await fsp.open(path, windows ? constants.O_WRONLY : constants.O_RDONLY | constants.O_NOFOLLOW));
+        await timedSync(() => file.sync());
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       } finally {
@@ -846,6 +882,7 @@ export class ExecutorStore {
     return cut;
   }
   close(): void {
+    this.log.close();
     this.db.close();
     this.lock.close();
   }

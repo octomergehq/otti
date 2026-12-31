@@ -7,7 +7,9 @@ import { privateAccessProblem } from "@ricsam/r5d-api/private-access";
 import type { OperationEnvelope, OwnershipFence } from "@ricsam/r5d-api/runtime-protocol";
 import {
   AdapterConfig,
+  answeredByDisk,
   DISCARD_UNSUPPORTED_MESSAGE,
+  DISK_ANSWER_MS,
   EXECUTOR_DISCARD_CAPABILITY,
   EXECUTOR_NUL_INPUT_CAPABILITY,
   EXECUTOR_OUTPUT_ORDER_CAPABILITY,
@@ -173,7 +175,7 @@ export class HostExecutorClient {
         if (error) reject(error);
         else resolve(value!);
       };
-      socket.setTimeout(this.config.timeoutMs, () => finish(new ExecutorError("transport_outcome_unknown")));
+      socket.setTimeout(answeredByDisk(command.method) ? Math.max(this.config.timeoutMs, DISK_ANSWER_MS) : this.config.timeoutMs, () => finish(new ExecutorError("transport_outcome_unknown")));
       socket.once("connect", () => socket.write(request));
       socket.on("error", (error) => finish(transportFailure(error)));
       socket.once("close", () => finish(new ExecutorError("transport_outcome_unknown")));

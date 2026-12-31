@@ -3,10 +3,13 @@
  * reports, and its answers to the server's requests
  * (`@ricsam/r5d-api/computer`).
  *
- * An `act` runs once. Its delivery is a row of the relay ledger, and before
- * each step that row takes what ran so far: a worker that was stopped, or
- * whose machine went down, finds the row after its start and answers from it
- * (`interrupted`) instead of running the steps again.
+ * An `act` runs once. Its delivery is a row of the relay ledger, which is on
+ * the disk before the first step, and before each step that row takes what ran
+ * so far: a worker that was stopped, or whose machine went down, finds the row
+ * after its start and answers from it (`interrupted`) instead of running the
+ * steps again. What the row says of the last ones can be lost with the
+ * machine's power, so an interrupted act always says that more may have been
+ * done.
  */
 import { createHash } from "node:crypto";
 import {
@@ -99,7 +102,7 @@ export class WorkerComputers {
   /** The receipt of an act that a stop of this worker interrupted, from what `journal` kept. */
   interrupted(raw: unknown, kept: unknown): ComputerActReceipt {
     const command = this.command(raw), receipt = ComputerActReceipt.safeParse(kept);
-    if (!receipt.success || command.method !== "act") return { computer: command.computerName, ran: 0, failed: { step: 1, code: "worker_stopped" } };
+    if (!receipt.success || command.method !== "act") return { computer: command.computerName, ran: 0, failed: { step: 1, code: "worker_stopped", partial: true } };
     return { ...receipt.data, failed: { step: Math.min(receipt.data.ran + 1, COMPUTER_LIMITS.steps), code: "worker_stopped", partial: true } };
   }
 

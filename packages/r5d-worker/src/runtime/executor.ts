@@ -28,6 +28,7 @@ import {
   type KillableSubprocess,
 } from "../process-tree";
 import {
+  DISK_BUSY_CODE,
   ExecutorConfig,
   ExecutorCredential,
   ExecutorError,
@@ -39,6 +40,7 @@ import {
   EXECUTOR_LAST_KNOWN_END_CAPABILITY,
   EXECUTOR_LIFETIME_CAPABILITY,
   EXECUTOR_MEMORY_GUARD_CAPABILITY,
+  EXECUTOR_UNWAITED_STORE_CAPABILITY,
   EXECUTOR_NUL_INPUT_CAPABILITY,
   EXECUTOR_OUTPUT_BATCHED_CAPABILITY,
   EXECUTOR_OUTPUT_ORDER_CAPABILITY,
@@ -67,6 +69,7 @@ import {
   type RunEnd,
   type RunIdentity,
   type RunReceipt,
+  type StopReason,
   type StreamRead,
   type StreamSink,
   type SubscribeResult,
@@ -74,6 +77,8 @@ import {
 import { ExecutorStore, openPrivateFile, outputCounts, privateDirectory, removeEntries, storeFailureCode, type OutputChunk, type OutputCounts, type OutputWrite } from "./storage";
 import { continueHeld, heldBytes, heldEnds, heldTail, type HeldOutput } from "./held-output";
 import { compactSqliteStore, describeSqliteCompaction, type SqliteCompactionLimits } from "./sqlite-compaction";
+import { diskIsSlow } from "./store-log";
+import { WaitingStart } from "./waiting-start";
 import { AdapterGrantRegistry, digest } from "./releases/grants";
 import { underCwdRoot } from "./cwd-roots";
 import { hostEnvironment, mergeEnvironment } from "./host-environment";
@@ -140,6 +145,9 @@ type ActiveRun = {
   unrecordedHost?: boolean;
   /** The store did not take its receipt as it is now (`record`). */
   unrecorded?: boolean;
+  /** It ended by itself, and that waits for the disk: until then it is told to
+   * run (`settleFinishedRun`). */
+  settling?: boolean;
   /** It is ended because memory ran out (`endForMemory`): why, as the last
    * line of its output. */
   memoryEnd?: string;
@@ -185,8 +193,20 @@ const OUTPUT_SYNC_MS = 2_000;
 const RUNNING_NOTE_MS = 10_000;
 /** How often a store that failed is tried again (`recoverStore`). */
 const STORE_RETRY_MS = 1_000;
-/** How long a run's final receipt waits for its output to be durable. */
-const OUTPUT_FINAL_SYNC_WAIT_MS = 5_000;
+/** How long a run's end waits for the disk: first for its output, then for the
+ * receipt that counts it. */
+const END_DISK_WAIT_MS = 5_000;
+/** Waits for `done`, however it ends, but not past `until` (monotonic). */
+async function waitUntil(until: number, done: Promise<unknown>): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    done.catch(() => {}),
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, Math.max(0, until - performance.now()));
+    }),
+  ]);
+  clearTimeout(timer);
+}
 /** How long `status.runs`, a count of every receipt, may be: the worker asks
  * for status every few seconds, and a store may hold hundreds of thousands of
  * receipts. Admissions and forgetting discards keep it current meanwhile. */
@@ -228,6 +248,19 @@ export type HostExecutorHooks = {
   memory?(): HostMemory | null;
 };
 
+/** A start that was recorded and whose processes have not started yet, since
+ * the disk doesn't have the record. */
+class Launch extends WaitingStart<StopReason | "executor_shutdown"> {
+  /** What becomes of it, which the start is answered with. */
+  receipt!: Promise<RunReceipt>;
+  /** Somebody was told that it was accepted (`poll`): then it leaves a receipt,
+   * whatever becomes of it. */
+  told = false;
+  constructor(readonly lane: Lane) {
+    super();
+  }
+}
+
 /** Resource owner, never instantiated in a replaceable adapter. No legacy worker singleton imports. */
 export class HostExecutor {
   readonly config: ResolvedConfig;
@@ -239,10 +272,13 @@ export class HostExecutor {
    * they ended, waits to be saved (`recoverStore`). They hold no slot, and are
    * read from here meanwhile. */
   private readonly unsaved = new Map<string, ActiveRun>();
-  /** Nothing runs, and nothing that ran waits to be saved. */
-  get idle() { return this.active.size === 0 && this.unsaved.size === 0; }
-  /** Whether a command or terminal still runs. */
-  get running() { return this.active.size > 0; }
+  /** Starts whose record waits for the disk. Nothing of them runs yet, and
+   * each has its slot. */
+  private readonly launching = new Map<string, Launch>();
+  /** Nothing runs or is about to, and nothing that ran waits to be saved. */
+  get idle() { return !this.running && this.unsaved.size === 0; }
+  /** Whether a command or terminal still runs, or is about to. */
+  get running() { return this.active.size > 0 || this.launching.size > 0; }
   private readonly subscribers = new Map<StreamSink, Subscriber>();
   private readonly leaseTimer: ReturnType<typeof setInterval>;
   private closing = false;
@@ -314,7 +350,7 @@ export class HostExecutor {
   ) {
     this.config = ExecutorConfig.parse(config);
     this.epoch = hostProcessEpoch();
-    this.store = new ExecutorStore(this.config.stateDir, this.config.installationId, this.config.workerId, this.epoch);
+    this.store = new ExecutorStore(this.config.stateDir, this.config.installationId, this.config.workerId, this.epoch, (error) => this.storeFailed(error));
     try {
       this.adapters = new AdapterGrantRegistry(this.store.db, this.config);
       const row = this.store.db.query("SELECT fence, valid_until FROM authority WHERE id=1").get() as { fence: string; valid_until: number } | null;
@@ -346,6 +382,7 @@ export class HostExecutor {
         EXECUTOR_LAST_KNOWN_END_CAPABILITY,
         EXECUTOR_START_CREDENTIALS_CAPABILITY,
         EXECUTOR_MEMORY_GUARD_CAPABILITY,
+        EXECUTOR_UNWAITED_STORE_CAPABILITY,
         ...(windows ? [EXECUTOR_WINDOWS_SHELLS_CAPABILITY] : []),
         ...(nativePty ? [EXECUTOR_PTY_CAPABILITY] : []),
       ],
@@ -375,8 +412,9 @@ export class HostExecutor {
       this.hangUpUnattachedTerminals();
       if (this.storeFailure && now - this.storeFailure.triedAt >= STORE_RETRY_MS) this.recoverStore();
       if (now - this.runningNotedAt >= RUNNING_NOTE_MS) this.noteRunning();
-      // What discards deleted goes back to the file system, now and then.
-      if (this.compactionDue && !this.storeFailure && now - this.compactedAt >= STORE_COMPACTION_INTERVAL_MS) this.compactStore();
+      // What discards deleted goes back to the file system, now and then, which
+      // waits for the disk in the thread.
+      if (this.compactionDue && !this.storeFailure && !diskIsSlow() && now - this.compactedAt >= STORE_COMPACTION_INTERVAL_MS) this.compactStore();
       // A lapsed authority ends no run: the worker cannot reach its
       // server, and polls and stops are admitted again once it renews. A run
       // ends when the worker process itself is gone: it stopped contacting
@@ -461,17 +499,20 @@ export class HostExecutor {
     this.hooks.log?.(`the store works again after ${Math.max(1, Math.round((Date.now() - failure.since) / 1000))} s: new commands start again${waiting ? `; the output of ${waiting} command(s) that waited is saved` : ""}${ended ? `; so is how ${ended} of them ended` : ""}`);
     return true;
   }
-  /** Records a run's receipt as it is and, the first time, the host its
-   * processes started on (before the running receipt: a keeper that restarts
-   * later knows it with the leader's start). What the store does not take
-   * waits for it. Answers whether it took it. */
+  /** Records a run's receipt as it is and, the first time, its leader's start
+   * (a keeper that restarts later knows it by that). It doesn't wait for the
+   * disk. What the store does not take waits for it. Answers whether it took
+   * it. */
   private record(run: ActiveRun): boolean {
     run.unrecorded = true;
     if (!this.writing) return false;
     try {
-      if (run.unrecordedHost) this.store.recordHost(run.receipt.operationId, this.epoch, run.startTicks);
+      this.store.unwaited(() => {
+        if (run.unrecordedHost && run.receipt.state === "running") return this.store.started(run.receipt, run.startTicks);
+        if (run.unrecordedHost) this.store.recordHost(run.receipt.operationId, this.epoch, run.startTicks);
+        this.store.put(run.receipt, run.endedAt);
+      });
       run.unrecordedHost = false;
-      this.store.put(run.receipt, run.endedAt);
       run.unrecorded = false;
       return true;
     } catch (error) {
@@ -662,19 +703,24 @@ export class HostExecutor {
    * The live terminal channel (subscribe, input) carries no durable action and
    * never waits behind that boundary: a keystroke is not queued behind a spawn.
    * A cancellation is admitted in order, and its reply then waits briefly for
-   * the run to settle outside that boundary.
+   * the run to settle outside that boundary, as a discard's waits for the disk.
+   * So does a start between its record and its processes (`launch`): on a busy
+   * disk that takes a while, and everything else goes on.
    */
   handle(input: unknown, sink?: StreamSink): Promise<unknown> {
     let request: ReturnType<typeof ExecutorRequest.parse>;
     try {
       request = ExecutorRequest.parse(input);
-      if (["authority", "subscribe", "input"].includes(request.command.method)) return this.dispatch(request, sink);
     } catch (error) {
       return Promise.reject(error);
     }
-    const task = this.serial.then(() => this.dispatch(input));
-    this.serial = task.catch(() => {});
     const command = request.command;
+    if (["authority", "subscribe", "input"].includes(command.method)) return this.dispatch(request, sink);
+    const queued = this.serial.then(() => this.dispatch(input));
+    this.serial = queued.catch(() => {});
+    const task = queued.then((result) => (result instanceof Launch ? result.receipt : result));
+    // From its answer on the worker forgets the runs too, so that comes once the disk has it.
+    if (command.method === "discard") return task.then((result) => this.store.durable().then(() => result));
     if (command.method !== "cancel") return task;
     return task.then(async (result) => {
       // A stop that tries again to end an unresolved run waits for
@@ -734,7 +780,7 @@ export class HostExecutor {
           // file (`flushOutput`), so reading the store up to it never
           // observes a torn tail.
           const run = this.tracked(subscriber.operationId);
-          const receipt = run?.receipt ?? this.store.get(subscriber.operationId);
+          const receipt = run ? this.toldReceipt(run) : this.store.get(subscriber.operationId);
           if (!receipt) throw new ExecutorError("run_not_found");
           // While the store fails, what it did not take is read from memory.
           const held = this.heldOutput(run), ahead = held && subscriber.offset >= receipt.stdoutBytes ? heldBytes(held, 0, subscriber.offset, STREAM_CHUNK_BYTES) : null;
@@ -799,11 +845,17 @@ export class HostExecutor {
     if (error) this.storeFailed(error);
     return new ExecutorError("reconciliation_required", KEEPER_STORE_FAILED_MESSAGE, true);
   }
+  /** A lane's live runs, and those about to start. */
+  private liveRuns(lane: Lane): number {
+    let live = 0;
+    for (const run of this.active.values()) if (run.receipt.lane === lane) live++;
+    for (const launch of this.launching.values()) if (launch.lane === lane) live++;
+    return live;
+  }
   /** Slots of a lane in use: its live runs, and its unresolved runs this
    * keeper holds no process handle for. */
   private heldSlots(lane: Lane, unresolved: RunReceipt[] = this.store.unresolved()): number {
-    let held = 0;
-    for (const run of this.active.values()) if (run.receipt.lane === lane) held++;
+    let held = this.liveRuns(lane);
     for (const receipt of unresolved) if (receipt.lane === lane && !this.active.has(receipt.operationId)) held++;
     return held;
   }
@@ -847,9 +899,12 @@ export class HostExecutor {
     const run = this.tracked(operationId);
     if (this.withdrawn.has(operationId)) return null;
     if (!run) return this.store.get(operationId);
-    // How a process exited counts once the run settled, as in the store.
-    const { receipt } = run, here = receipt.state === "running" ? { ...receipt, exitCode: null, signal: null } : receipt;
-    return run.unrecorded ? here : (this.readStore(() => this.store.get(operationId)) ?? here);
+    return run.unrecorded || run.settling ? this.toldReceipt(run) : (this.readStore(() => this.store.get(operationId)) ?? this.toldReceipt(run));
+  }
+  /** A run's receipt as others are told it. How its process exited counts once
+   * the run settled, and that it settled once the disk has it. */
+  private toldReceipt({ receipt, settling }: ActiveRun): RunReceipt {
+    return settling || receipt.state === "running" ? { ...receipt, state: "running", exitCode: null, signal: null } : receipt;
   }
   /** The output of a run that the store did not take, while it fails. */
   private heldOutput(run: ActiveRun | undefined): HeldOutput | null {
@@ -869,7 +924,8 @@ export class HostExecutor {
     const runs: MeasuredRun[] = [];
     let ending = false;
     for (const run of this.active.values()) {
-      if (run.memoryEnd !== undefined) ending = true;
+      // One that settles has freed its memory.
+      if (run.memoryEnd !== undefined) ending ||= !run.settling;
       else if (!run.terminal && run.receipt.lane === "general" && !run.finishing && !run.cleanupPending && run.process.pid)
         runs.push({ id: run.receipt.operationId, pid: run.process.pid, ...(run.job ? { job: run.job } : {}) });
     }
@@ -966,7 +1022,7 @@ export class HostExecutor {
         workerId: this.config.workerId,
         authority: this.authority(),
         capacity: this.config.capacity,
-        active: perLane((lane) => [...this.active.values()].filter((r) => r.receipt.lane === lane).length),
+        active: perLane((lane) => this.liveRuns(lane)),
         unknown: unresolved.length,
         // Only a keeper whose store fails refuses every start; an unresolved
         // run holds its own slot instead.
@@ -1033,7 +1089,7 @@ export class HostExecutor {
       const previous = readable(() => this.stored(operation.operationId));
       if (previous) {
         if (previous.payloadHash !== hash) throw new ExecutorError("operation_payload_mismatch");
-        return previous;
+        return this.launching.get(operation.operationId) ?? previous;
       }
       // A store that failed is tried again first. While it takes no writes, no
       // start can be recorded, so nothing starts.
@@ -1070,187 +1126,246 @@ export class HostExecutor {
         reason: null,
       };
       try {
-        this.store.begin(receipt); // Intent is durable before credential staging or spawn.
+        // Intent is durable before credential staging or spawn: the start waits for that beside this queue.
+        this.store.unwaited(() => this.store.begin(receipt));
       } catch (error) {
         throw this.storeRefusal(error);
       }
       if (this.runCount) this.runCount.value++;
-      const secrets = join(this.config.stateDir, "secrets", tokenHash(operation.operationId));
-      // Whether a process may exist: set just before the spawn.
-      let spawning = false;
-      let job: RunJob | undefined;
-      let exitHandle: WindowsHandle | undefined;
-      try {
-        privateDirectory(secrets);
-        // The host account's own environment, exactly as the worker was started
-        // with: its HOME, PATH, agent sockets and configs. The worker is a
-        // machine boundary, not a sandbox; re-pointing HOME at the checkout was
-        // tried and abandoned (tools ignored it, caches landed in checkouts and
-        // synchronized). Isolation is a dedicated account or machine. On
-        // Windows a name replaces the host's under another spelling (PATH
-        // replaces Path).
-        const env: Record<string, string> = mergeEnvironment(hostEnvironment(), payload.env);
-        for (const credential of credentials) {
-          mergeEnvironment(env, credential.env);
-          for (const [name, content] of Object.entries(credential.files)) {
-            const path = join(secrets, `${tokenHash(credential.id)}-${name}`);
-            writeFileSync(path, content, { flag: "wx", mode: 0o600 });
-            mergeEnvironment(env, { [name]: path });
-          }
-        }
-        let child: ChildProcessWithoutNullStreams | undefined;
-        let pty: PtySession | undefined;
-        let resolveExit!: (code: number) => void;
-        const exited = new Promise<number>((resolve) => {
-          resolveExit = resolve;
-        });
-        let resolveOutputClosed!: () => void;
-        const outputClosed = new Promise<void>((resolve) => { resolveOutputClosed = resolve; });
-        // cmd's command is a batch file in the run's private directory (`secrets`), which outlives the command.
-        const spawned = shellSpawnArguments(payload.argv, env, { directory: secrets, pty: !!payload.pty });
-        // On Windows each run has a job of its own (`windows-jobs.ts`), made
-        // before anything starts: one that cannot be made started nothing. A
-        // terminal's helper runs in its job too.
-        if (windows) job = createRunJob(this.config.installationId, operation.operationId);
-        spawning = true;
-        if (payload.pty) {
-          pty = new PtySession({ argv: spawned.argv, cwd, env: spawned.env, cols: payload.pty.cols, rows: payload.pty.rows, ...(job ? { job: job.name } : {}), ...(spawned.verbatim ? { verbatim: true as const } : {}) });
-          await pty.ready;
-        } else if (job) {
-          // The job host is the run's process: detached (no console, a process
-          // group of its own, never the keeper's), it joins the job and starts
-          // the command hidden, in its directory, with these pipes.
-          child = spawn(process.execPath, [JOB_HOST_ENTRYPOINT, jobHostArgument(job.name, spawned.argv, { cwd, verbatim: spawned.verbatim })], { env: spawned.env, detached: true, stdio: "pipe", windowsHide: true });
-          // Bun reports only the low 8 bits of a Windows exit code: this
-          // handle, opened before Bun can let the process go, reads all of it.
-          if (child.pid) exitHandle = windowsOpenProcess(child.pid) ?? undefined;
-        } else {
-          child = spawn(spawned.argv[0]!, spawned.argv.slice(1), { cwd, env: spawned.env, detached: true, stdio: "pipe" });
-        }
-        receipt.pid = pty?.runPid ?? child?.pid ?? null;
-        receipt.state = "running";
-        const terminal = !!payload.pty || payload.terminal === true;
-        const run: ActiveRun = {
-          receipt,
-          child,
-          pty,
-          job,
-          exitHandle,
-          secrets,
-          terminal,
-          // The client that opened it attaches next.
-          attachedAt: performance.now(),
-          cancelled: false,
-          exited: false,
-          outputClosed,
-          pending: [],
-          pendingBytes: 0,
-          outputLimit: OUTPUT_PAUSE_BYTES,
-          ...(receipt.pid ? { startTicks: processStartTicks(receipt.pid), unrecordedHost: true } : {}),
-          process: {
-            pid: receipt.pid ?? 0,
-            exited,
-            kill: (signal) => {
-              if (pty) pty.kill(typeof signal === "string" ? signal : undefined);
-              else child!.kill(signal);
-            },
-          },
-        };
-        // A command lasts as long as it runs: no implicit lifetime
-        // timer. A terminal is a long-lived workspace too: it ends when
-        // no client has been attached to it for a while
-        // (`hangUpUnattachedTerminals`). An explicit timeout still bounds a
-        // run; cancellation and the worker's own end (`worker_gone`, a worker
-        // stop) apply to every run.
-        if (payload.timeoutMs !== undefined) {
-          run.timer = setTimeout(
-            () => {
-              void this.finish(run, true, "runtime_limit").catch(() => {});
-            },
-            Math.min(payload.timeoutMs, this.config.maxRunMs),
-          );
-        }
-        // From here on the run is this keeper's, whatever the store takes.
-        this.active.set(receipt.operationId, run);
-        this.record(run);
-        const onExit = (code: number | null, signal: string | null) => {
-          run.exited = true;
-          run.endedAt = new Date().toISOString();
-          // The job host's exit code is the command's, all 32 bits of it.
-          if (run.exitHandle) {
-            try {
-              code = windowsExitCode(run.exitHandle) ?? 259;
-            } catch {
-              // Bun's low 8 bits, then.
-            }
-          }
-          resolveExit(code ?? -1);
-          receipt.exitCode = code;
-          receipt.signal = signal;
-          void this.finish(run, false).catch(() => {});
-        };
-        if (pty) {
-          pty.onData((data) => this.output(run, "stdout", Buffer.from(data)));
-          pty.onExit(({ exitCode, signal }) => {
-            resolveOutputClosed();
-            // A helper that vanished (a stop signal reached it, or it died)
-            // ended the shell rather than let it finish: the run was cut
-            // short, which is a cancellation, not an uncertain outcome. The
-            // finish below still verifies the shell's process group is gone.
-            if (exitCode === -1) {
-              receipt.reason = "pty_helper_lost";
-              run.cancelled = true;
-            }
-            onExit(exitCode, signal ? String(signal) : null);
-          });
-        } else {
-          child!.stdout.on("data", (data: Buffer) => this.output(run, "stdout", data));
-          child!.stderr.on("data", (data: Buffer) => this.output(run, "stderr", data));
-          child!.stdin.on("error", () => {
-            receipt.stdinClosed = true;
-          });
-          child!.once("error", () => {
-            receipt.reason = "spawn_failed";
-          });
-          // OS exit and pipe closure are different events. A detached child
-          // may hold stderr after this process and its group are gone.
-          child!.once("exit", onExit);
-          child!.once("close", (code, signal) => {
-            resolveOutputClosed();
-            // A failed spawn has no exit event; close still settles its pipes.
-            if (!run.exited) onExit(code, signal);
-          });
-          if (!payload.interactive) child!.stdin.end();
-        }
-        return { ...receipt };
-      } catch {
-        // A failure before the spawn (staging its credentials, or making its
-        // job) started nothing: the run ended without running, and holds no
-        // slot. From the spawn on, a process may exist; a job a previous
-        // keeper's successor can find by its name. A run that became active
-        // keeps its handles: its exit settles it.
-        if (!this.active.has(operation.operationId)) {
-          if (exitHandle) windowsCloseHandle(exitHandle);
-          if (job) closeRunJob(job);
-        }
-        if (!spawning) this.refuseUnstarted(receipt, secrets);
-        if (spawning) {
-          receipt.state = "unknown";
-          receipt.reason = "admission_outcome_uncertain";
-        } else {
-          receipt.state = "cancelled";
-          receipt.reason = "spawn_failed";
-          receipt.stdinClosed = true;
-        }
-        const live = this.active.get(operation.operationId);
-        if (live) this.record(live);
-        else this.store.put(receipt, new Date().toISOString());
-        removeEntries(secrets);
-        return receipt;
-      }
+      const launch = new Launch(payload.lane);
+      launch.receipt = this.launch(launch, receipt, () => this.startProcesses(receipt, payload, cwd, credentials));
+      // Whoever asked may be gone.
+      launch.receipt.catch(() => {});
+      this.launching.set(receipt.operationId, launch);
+      return launch;
     }
     if (command.method === "discard") return this.discard(principal, command.runs, command.forget);
-    const receipt = this.receipt(principal, command.run);
+    return this.aboutRun(principal, command, sink);
+  }
+  /** Starts a recorded run (`start`) once the disk has its record, in its turn
+   * among the other requests. What becomes of it is its receipt. A record that
+   * the disk refuses, or takes too long for (`WaitingStart`), is taken back and
+   * the start refused, for certain; and a stop, or the keeper's own, ends the
+   * run before anything of it starts. */
+  private async launch(launch: Launch, receipt: RunReceipt, start: () => Promise<RunReceipt>): Promise<RunReceipt> {
+    try {
+      if (this.closing) launch.takeBack("executor_shutdown");
+      const refusal = await launch.recorded(this.store.durable()).then(
+        () => null,
+        (error: unknown) => (error instanceof ExecutorError ? error : this.storeRefusal(error)),
+      );
+      const task = this.serial.then(() => {
+        if (this.closing) launch.takeBack("executor_shutdown");
+        if (refusal && launch.taken === null && !launch.told) {
+          this.withdraw(receipt);
+          throw refusal;
+        }
+        if (!refusal && launch.goOn()) return start();
+        Object.assign(receipt, { state: "cancelled", reason: launch.taken ?? (refusal?.code === DISK_BUSY_CODE ? DISK_BUSY_CODE : "spawn_failed"), stdinClosed: true });
+        try {
+          this.store.unwaited(() => this.store.put(receipt, new Date().toISOString()));
+        } catch (error) {
+          // The next keeper finds the run as it was recorded, and settles it. This one forgets it, once the store works
+          // again: a poll would find it accepted for good.
+          this.storeFailed(error);
+          if (!this.closing) this.withdraw(receipt);
+        }
+        return receipt;
+      });
+      this.serial = task.catch(() => {});
+      return await task;
+    } finally {
+      this.launching.delete(receipt.operationId);
+    }
+  }
+  /** The second part of a start: its credentials' files, then its processes. */
+  private async startProcesses(receipt: RunReceipt, payload: ReturnType<typeof ShellPayload.parse>, cwd: string, credentials: readonly ExecutorCredential[]): Promise<RunReceipt> {
+    const secrets = join(this.config.stateDir, "secrets", tokenHash(receipt.operationId));
+    // Whether a process may exist: set just before the spawn.
+    let spawning = false;
+    let job: RunJob | undefined;
+    let exitHandle: WindowsHandle | undefined;
+    try {
+      // Only for what has to lie in a file.
+      if (windows || credentials.some((credential) => Object.keys(credential.files).length)) privateDirectory(secrets);
+      // The host account's own environment, exactly as the worker was started
+      // with: its HOME, PATH, agent sockets and configs. The worker is a
+      // machine boundary, not a sandbox; re-pointing HOME at the checkout was
+      // tried and abandoned (tools ignored it, caches landed in checkouts and
+      // synchronized). Isolation is a dedicated account or machine. On
+      // Windows a name replaces the host's under another spelling (PATH
+      // replaces Path).
+      const env: Record<string, string> = mergeEnvironment(hostEnvironment(), payload.env);
+      for (const credential of credentials) {
+        mergeEnvironment(env, credential.env);
+        for (const [name, content] of Object.entries(credential.files)) {
+          const path = join(secrets, `${tokenHash(credential.id)}-${name}`);
+          writeFileSync(path, content, { flag: "wx", mode: 0o600 });
+          mergeEnvironment(env, { [name]: path });
+        }
+      }
+      let child: ChildProcessWithoutNullStreams | undefined;
+      let pty: PtySession | undefined;
+      let resolveExit!: (code: number) => void;
+      const exited = new Promise<number>((resolve) => {
+        resolveExit = resolve;
+      });
+      let resolveOutputClosed!: () => void;
+      const outputClosed = new Promise<void>((resolve) => { resolveOutputClosed = resolve; });
+      // cmd's command is a batch file in the run's private directory (`secrets`), which outlives the command.
+      const spawned = shellSpawnArguments(payload.argv, env, { directory: secrets, pty: !!payload.pty });
+      // On Windows each run has a job of its own (`windows-jobs.ts`), made
+      // before anything starts: one that cannot be made started nothing. A
+      // terminal's helper runs in its job too.
+      if (windows) job = createRunJob(this.config.installationId, receipt.operationId);
+      this.store.unwaited(() => this.store.starts(receipt.operationId));
+      spawning = true;
+      if (payload.pty) {
+        pty = new PtySession({ argv: spawned.argv, cwd, env: spawned.env, cols: payload.pty.cols, rows: payload.pty.rows, ...(job ? { job: job.name } : {}), ...(spawned.verbatim ? { verbatim: true as const } : {}) });
+        await pty.ready;
+      } else if (job) {
+        // The job host is the run's process: detached (no console, a process
+        // group of its own, never the keeper's), it joins the job and starts
+        // the command hidden, in its directory, with these pipes.
+        child = spawn(process.execPath, [JOB_HOST_ENTRYPOINT, jobHostArgument(job.name, spawned.argv, { cwd, verbatim: spawned.verbatim })], { env: spawned.env, detached: true, stdio: "pipe", windowsHide: true });
+        // Bun reports only the low 8 bits of a Windows exit code: this
+        // handle, opened before Bun can let the process go, reads all of it.
+        if (child.pid) exitHandle = windowsOpenProcess(child.pid) ?? undefined;
+      } else {
+        child = spawn(spawned.argv[0]!, spawned.argv.slice(1), { cwd, env: spawned.env, detached: true, stdio: "pipe" });
+      }
+      receipt.pid = pty?.runPid ?? child?.pid ?? null;
+      receipt.state = "running";
+      const terminal = !!payload.pty || payload.terminal === true;
+      const run: ActiveRun = {
+        receipt,
+        child,
+        pty,
+        job,
+        exitHandle,
+        secrets,
+        terminal,
+        // The client that opened it attaches next.
+        attachedAt: performance.now(),
+        cancelled: false,
+        exited: false,
+        outputClosed,
+        pending: [],
+        pendingBytes: 0,
+        outputLimit: OUTPUT_PAUSE_BYTES,
+        ...(receipt.pid ? { startTicks: processStartTicks(receipt.pid), unrecordedHost: true } : {}),
+        process: {
+          pid: receipt.pid ?? 0,
+          exited,
+          kill: (signal) => {
+            if (pty) pty.kill(typeof signal === "string" ? signal : undefined);
+            else child!.kill(signal);
+          },
+        },
+      };
+      // A command lasts as long as it runs: no implicit lifetime
+      // timer. A terminal is a long-lived workspace too: it ends when
+      // no client has been attached to it for a while
+      // (`hangUpUnattachedTerminals`). An explicit timeout still bounds a
+      // run; cancellation and the worker's own end (`worker_gone`, a worker
+      // stop) apply to every run.
+      if (payload.timeoutMs !== undefined) {
+        run.timer = setTimeout(
+          () => {
+            void this.finish(run, true, "runtime_limit").catch(() => {});
+          },
+          Math.min(payload.timeoutMs, this.config.maxRunMs),
+        );
+      }
+      // From here on the run is this keeper's, whatever the store takes.
+      this.active.set(receipt.operationId, run);
+      this.record(run);
+      const onExit = (code: number | null, signal: string | null) => {
+        run.exited = true;
+        run.endedAt = new Date().toISOString();
+        // The job host's exit code is the command's, all 32 bits of it.
+        if (run.exitHandle) {
+          try {
+            code = windowsExitCode(run.exitHandle) ?? 259;
+          } catch {
+            // Bun's low 8 bits, then.
+          }
+        }
+        resolveExit(code ?? -1);
+        receipt.exitCode = code;
+        receipt.signal = signal;
+        void this.finish(run, false).catch(() => {});
+      };
+      if (pty) {
+        pty.onData((data) => this.output(run, "stdout", Buffer.from(data)));
+        pty.onExit(({ exitCode, signal }) => {
+          resolveOutputClosed();
+          // A helper that vanished (a stop signal reached it, or it died)
+          // ended the shell rather than let it finish: the run was cut
+          // short, which is a cancellation, not an uncertain outcome. The
+          // finish below still verifies the shell's process group is gone.
+          if (exitCode === -1) {
+            receipt.reason = "pty_helper_lost";
+            run.cancelled = true;
+          }
+          onExit(exitCode, signal ? String(signal) : null);
+        });
+      } else {
+        child!.stdout.on("data", (data: Buffer) => this.output(run, "stdout", data));
+        child!.stderr.on("data", (data: Buffer) => this.output(run, "stderr", data));
+        child!.stdin.on("error", () => {
+          receipt.stdinClosed = true;
+        });
+        child!.once("error", () => {
+          receipt.reason = "spawn_failed";
+        });
+        // OS exit and pipe closure are different events. A detached child
+        // may hold stderr after this process and its group are gone.
+        child!.once("exit", onExit);
+        child!.once("close", (code, signal) => {
+          resolveOutputClosed();
+          // A failed spawn has no exit event; close still settles its pipes.
+          if (!run.exited) onExit(code, signal);
+        });
+        if (!payload.interactive) child!.stdin.end();
+      }
+      return { ...receipt };
+    } catch {
+      // A failure before the spawn (staging its credentials, or making its
+      // job) started nothing: the run ended without running, and holds no
+      // slot. From the spawn on, a process may exist; a job a previous
+      // keeper's successor can find by its name. A run that became active
+      // keeps its handles: its exit settles it.
+      if (!this.active.has(receipt.operationId)) {
+        if (exitHandle) windowsCloseHandle(exitHandle);
+        if (job) closeRunJob(job);
+      }
+      if (!spawning) this.refuseUnstarted(receipt, secrets);
+      if (spawning) {
+        receipt.state = "unknown";
+        receipt.reason = "admission_outcome_uncertain";
+      } else {
+        receipt.state = "cancelled";
+        receipt.reason = "spawn_failed";
+        receipt.stdinClosed = true;
+      }
+      const live = this.active.get(receipt.operationId);
+      if (live) this.record(live);
+      else this.store.unwaited(() => this.store.put(receipt, new Date().toISOString()));
+      removeEntries(secrets);
+      return receipt;
+    }
+  }
+  /** A request about one run: what it printed, input to it, a stop. */
+  private async aboutRun(principal: Principal, command: Extract<ReturnType<typeof ExecutorRequest.parse>["command"], { run: RunIdentity }>, sink?: StreamSink): Promise<unknown> {
+    const receipt = this.receipt(principal, command.run), launch = this.launching.get(receipt.operationId);
+    // Its record waits for the disk, and nothing of it runs yet: it is accepted, printed nothing and takes no input, and a
+    // stop takes it back.
+    if (launch) {
+      if (command.method === "cancel" && launch.takeBack(command.reason ?? "requested")) return { actionId: command.actionId, state: "completed" } satisfies ActionReceipt;
+      if (command.method === "poll") launch.told = true;
+      else if (command.method !== "release") throw new ExecutorError("run_not_running");
+    }
     if (command.method === "release") return this.release(receipt);
     if (command.method === "poll") {
       if (command.attach) this.attached(receipt.operationId);
@@ -1361,7 +1476,8 @@ export class HostExecutor {
     const recorded = stop ? this.writing : this.recoverStore();
     if (!recorded && !stop) throw new ExecutorError("invalid_request", KEEPER_STORE_FAILED_MESSAGE);
     try {
-      if (recorded) this.store.db.query("INSERT INTO actions VALUES (?,?,?,'accepted')").run(receipt.operationId, command.actionId, actionHash);
+      // Not waited for: what a power failure takes with it is input to a command that went down too.
+      if (recorded) this.store.unwaited(() => this.store.db.query("INSERT INTO actions VALUES (?,?,?,'accepted')").run(receipt.operationId, command.actionId, actionHash));
     } catch (error) {
       this.storeFailed(error);
       if (!stop) throw error;
@@ -1394,7 +1510,7 @@ export class HostExecutor {
           this.record(run);
         }
       }
-      if (!stop || this.writing) this.store.db.query("UPDATE actions SET state='completed' WHERE run_id=? AND id=?").run(receipt.operationId, command.actionId);
+      if (!stop || this.writing) this.store.unwaited(() => this.store.db.query("UPDATE actions SET state='completed' WHERE run_id=? AND id=?").run(receipt.operationId, command.actionId));
       return { actionId: command.actionId, state: "completed" };
     } catch {
       // The stop signal was sent, whatever the store took.
@@ -1406,9 +1522,9 @@ export class HostExecutor {
         if (command.method === "write") {
           // A buffered write may still arrive. Reject new input behind its unknown outcome.
           run.receipt.stdinClosed = true;
-          this.store.put(run.receipt);
+          this.store.unwaited(() => this.store.put(run.receipt));
         }
-        this.store.db.query("UPDATE actions SET state='unknown' WHERE run_id=? AND id=?").run(receipt.operationId, command.actionId);
+        this.store.unwaited(() => this.store.db.query("UPDATE actions SET state='unknown' WHERE run_id=? AND id=?").run(receipt.operationId, command.actionId));
       } catch {
         // The action row stays `accepted`, which a repeat answers as unsettled too.
       }
@@ -1454,7 +1570,7 @@ export class HostExecutor {
     }
     if (!this.recoverStore()) throw new ExecutorError("store_failed", this.storeFailure!.code);
     try {
-      this.store.discardOutput(settled, forget);
+      this.store.unwaited(() => this.store.discardOutput(settled, forget));
     } catch (error) {
       this.storeFailed(error);
       throw error;
@@ -1537,7 +1653,7 @@ export class HostExecutor {
     if (live) {
       live.unrecorded = true;
       if (!this.saveEnd(live)) this.unsaved.set(released.operationId, live);
-    } else if (this.recoverStore()) this.store.put(released);
+    } else if (this.recoverStore()) this.store.unwaited(() => this.store.put(released));
     else throw new ExecutorError("store_failed", this.storeFailure!.code);
     this.notify(released.operationId);
     return { receipt: { ...released }, released: true, ...this.endOf(released) };
@@ -1711,9 +1827,9 @@ export class HostExecutor {
   }
   /** Makes a settling run's output durable before its final receipt: its
    * files, the directory when its entries changed, after a pass already in
-   * flight. Waits at most `OUTPUT_FINAL_SYNC_WAIT_MS`: a disk that takes
-   * longer delays no run's end. */
-  private async syncRunOutput(run: ActiveRun): Promise<void> {
+   * flight. Waits until `until` at most: a disk that takes longer delays no
+   * run's end. */
+  private async syncRunOutput(run: ActiveRun, until: number): Promise<void> {
     const files: string[] = [];
     for (const [file, operationId] of this.unsynced)
       if (operationId === run.receipt.operationId) {
@@ -1724,17 +1840,13 @@ export class HostExecutor {
     this.directoryUnsynced = false;
     if (!files.length && !directory && !this.syncing) return;
     const inFlight = this.syncing;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    await Promise.race([
+    await waitUntil(
+      until,
       (async () => {
         await inFlight?.catch(() => {});
         await this.store.syncOutputFiles(files, directory);
       })().catch((error: unknown) => this.syncFailed(error)),
-      new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, OUTPUT_FINAL_SYNC_WAIT_MS);
-      }),
-    ]);
-    clearTimeout(timer);
+    );
   }
   /**
    * Settles an agent's command that is ended because this machine runs out of
@@ -1745,7 +1857,7 @@ export class HostExecutor {
    */
   private endForMemory(operationId: string, why: string): void {
     const run = this.active.get(operationId);
-    if (!run || run.cancelled || (run.finishing && run.receipt.exitCode === 0)) return;
+    if (!run || run.cancelled || run.settling || (run.finishing && run.receipt.exitCode === 0)) return;
     run.memoryEnd = why;
     if (run.finishing) {
       run.cancelled = true;
@@ -1858,15 +1970,24 @@ export class HostExecutor {
     }
     // Everything it delivered is written, and durable, before the final
     // receipt counts it.
+    const until = performance.now() + END_DISK_WAIT_MS;
     this.flushOutput(run);
-    await this.syncRunOutput(run);
+    await this.syncRunOutput(run, until);
     this.closeWindowsHandles(run);
+    // That it ended by itself is told once the disk has it, too: after a power
+    // failure a run whose end is lost counts as cut off, and is started again.
+    // On a disk that takes longer than `END_DISK_WAIT_MS` it is told all the
+    // same. One that was stopped didn't finish either way, and a keeper that
+    // stops makes everything durable.
+    run.settling = run.receipt.state === "running" && !run.cancelled && !this.closing;
     run.receipt.state = run.cancelled ? "cancelled" : "completed";
     run.receipt.stdinClosed = true;
     // It ended whether or not the store takes that now: it frees its slot, and
     // its end and output are answered from memory until they are saved.
     run.unrecorded = true;
     if (!this.saveEnd(run)) this.unsaved.set(run.receipt.operationId, run);
+    else if (run.settling) await waitUntil(until, this.store.durable());
+    run.settling = false;
     this.active.delete(run.receipt.operationId);
     this.notify(run.receipt.operationId);
   }
@@ -1895,16 +2016,25 @@ export class HostExecutor {
     } catch (error) {
       this.storeFailed(error);
     }
-    this.withdrawn.add(receipt.operationId);
+    this.withdraw(receipt);
     try {
-      this.store.withdraw(receipt.operationId);
-      this.withdrawn.delete(receipt.operationId);
       removeEntries(secrets);
     } catch {
-      // `recoverStore` deletes the record, and the store's next start its files.
+      // The store's next start deletes them.
+    }
+    throw this.storeRefusal();
+  }
+  /** Takes back the record of a start that started nothing, now or once the
+   * store works (`recoverStore`). */
+  private withdraw(receipt: RunReceipt): void {
+    this.withdrawn.add(receipt.operationId);
+    try {
+      this.store.unwaited(() => this.store.withdraw(receipt.operationId));
+      this.withdrawn.delete(receipt.operationId);
+    } catch {
+      // `recoverStore` tries again.
     }
     if (this.runCount) this.runCount.value--;
-    throw this.storeRefusal();
   }
   /** A settled or released run's job and host handles (Windows). An empty
    * job goes with its last handle. */
@@ -1927,7 +2057,10 @@ export class HostExecutor {
       this.unsubscribe(sink);
       sink.end();
     }
+    // Those that wait for the disk start nothing any more.
+    for (const launch of this.launching.values()) launch.takeBack("executor_shutdown");
     await this.serial;
+    await Promise.allSettled([...this.launching.values()].map((launch) => launch.receipt));
     await Promise.allSettled([...this.active.values()].map((run) => this.finish(run, true, "executor_shutdown")));
     // What a run without a final receipt (an unresolved one) delivered is
     // written, and the last written output made durable. A store that failed

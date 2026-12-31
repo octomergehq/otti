@@ -19,6 +19,8 @@ import { privateDirectory, readPrivateJson } from "../runtime/storage";
 import { assertNoUnfinishedMove, canonicalPath, DEFAULT_WORKER_ROOT, defaultWorkerRoot, installationDirectory, isWorkerRoot, personalWorkerKey, within, WorkerSettingError } from "./state-paths";
 import { mergedStateRoot } from "./merge-links";
 import { compactSqliteStore, type SqliteCompaction, type SqliteCompactionLimits } from "../runtime/sqlite-compaction";
+import { diskIsSlow, StoreLog } from "../runtime/store-log";
+import { START_LEFT_CODE } from "../runtime/waiting-start";
 import { EXECUTOR_CAPABILITY, ExecutorError } from "../runtime/protocol";
 import { openPersonalWorkerRuntime, PersonalWorkerGrant, type PersonalWorkerRuntime } from "./runtime";
 import { openPersonalRemoteRuntime, type PersonalRemoteRuntime } from "./remote";
@@ -26,7 +28,7 @@ import { personalExecutorSocketPath } from "./executor-host";
 import { inWindowsKeeperFolder, prepareWindowsKeeperFolder } from "./keeper-socket";
 import { deleteWorkerData, interruptedRemoval, REMOVAL_MARKER, writeRemovalMarker, type DataDeletion, type RemovalMarker } from "./removal";
 import { FRONT_DOOR_UPDATE_COMMANDS, installCliUpdate, R5D_UPDATE_COMMANDS } from "../cli-update";
-import { lacksRoom, recorded, storeProblem, storeProblemMessage, storeProblemReason, unrecordedProblem, unrecordedRequestMessage } from "../runtime/store-problem";
+import { lacksRoom, recorded, refusedByDisk, storeProblem, storeProblemMessage, storeProblemReason, unrecordedProblem, unrecordedRequestMessage } from "../runtime/store-problem";
 import { WorkspaceError } from "../runtime/workspace/contracts";
 import { GIT_MISSING_CODE, gitProgram } from "../runtime/workspace/git-program";
 import { ARCHIVE_WORKSPACE_LOCK_OPTION } from "../runtime/workspace/lock";
@@ -585,8 +587,16 @@ const preparationRequest = (request: unknown) => {
 /** A durable action that begun twice does nothing more than once: a read, a
  * run's control (the keeper knows it by its ID), a checkout's preparation, and
  * this worker's removal, which is answered again until the server has it. */
-const repeatableRequest = (request: unknown) =>
-  personalActionClass(request) !== "mutation" || preparationRequest(request) || (request as { kind?: unknown } | null)?.kind === "remove";
+const repeatableRequest = (request: unknown) => unrecordedRequest(request) || (request as { kind?: unknown } | null)?.kind === "remove";
+/** One of these that is never recorded at all: once its answer is lost, the
+ * same is simply done again. (A removal's is kept: the worker stops for good
+ * once the server has it.) A checkout is prepared before each of an agent's
+ * commands, and every record is a write to the disk. */
+const unrecordedRequest = (request: unknown) => personalActionClass(request) !== "mutation" || preparationRequest(request);
+/** What nothing but its record keeps from being begun a second time: an
+ * installation, and steps on a computer's screen. Any other action has a
+ * receipt of its own where it takes effect, which a second delivery meets. */
+const onceByRecord = (request: unknown) => ["update-clis", COMPUTER_REQUEST_KIND].includes(String((request as { kind?: unknown } | null)?.kind));
 /** What a read or a run control gets from the keeper when the executor's
  * authority rotated while it ran: a release handoff no longer waits for them.
  * The keeper checks the fence and the principal before any effect, so
@@ -1175,6 +1185,7 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
       searchPath,
       cliEntrypoint: cli.entrypoint,
       grant,
+      log: (line) => process.stderr.write(`${WORKER_LOG} ${line}\n`),
     });
     else runtime = await openPersonalWorkerRuntime({
       onStartupRenew: renew => { renewStartup = renew; },
@@ -1323,6 +1334,7 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     throw error;
   }
   const activeRuntime = runtime, activeLedger = ledger;
+  const ledgerLog = new StoreLog(activeLedger, ledgerFile, refusedByDisk("relay.sqlite", (line) => process.stderr.write(`${WORKER_LOG} ${line}\n`)));
   const telemetry = createWorkerTelemetryQueue();
   let stopped = false,
     metadataAt = 0;
@@ -1433,18 +1445,35 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     }
   }
   let receiptCursor = "";
+  /** Records of actions the server is done with. They go with the next record,
+   * or before the next look at what the ledger holds: a write of its own for
+   * each would be one more for every command. A stop leaves them to the next
+   * start, which asks the server about them. */
+  const settledActions = new Set<string>();
+  function withoutSettled(write?: () => void) {
+    if (!settledActions.size) return write && ledgerLog.unwaited(write);
+    const ids = [...settledActions];
+    ledgerLog.unwaited(() =>
+      activeLedger.transaction(() => {
+        for (const id of ids) activeLedger.query("DELETE FROM actions WHERE id=?").run(id);
+        write?.();
+      }).immediate(),
+    );
+    for (const id of ids) settledActions.delete(id);
+  }
   const deliveryLifetime = new PersonalActionLifecycle({
     // A stop cancels an admission in flight: what it admits is not started any
     // more, and an admission is repeatable while the action is pending.
     admit: input => request<{ execute: boolean; retired: boolean }>(`${endpoint}/admit`, { instanceId: identity.instanceId, ...input }, undefined, halt.signal),
     candidates: () => {
+      // What the disk does not take now is retired again later.
+      recorded(() => withoutSettled());
       const ids = (activeLedger.query("SELECT id FROM actions WHERE id > ? ORDER BY id LIMIT 256").all(receiptCursor) as { id: string }[]).map(row => row.id);
       receiptCursor = ids.at(-1) ?? "";
       return ids;
     },
     retired: async ids => (await request<{ retiredIds: string[] }>(`${endpoint}/retire`, { instanceId: identity.instanceId, ids }, undefined, halt.signal)).retiredIds,
-    // What the disk does not take now is retired again later.
-    remove: id => { recorded(() => activeLedger.query("DELETE FROM actions WHERE id=?").run(id)); },
+    remove: id => { settledActions.add(id); },
   });
   let lastReceiptReconciliation = 0, lastLedgerCompaction = Date.now();
   async function action(input: { id: string; requestHash: string; transient?: boolean; request: unknown }) {
@@ -1477,12 +1506,17 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     }
   }
   /** Records an action before it begins, so that it is not begun again as if
-   * for the first time. When the disk takes no record, one that may be repeated
-   * goes on without (`repeatableRequest`), and any other is refused with why:
-   * nothing of it began, and it does not wait at the server for room. */
-  function recordAction(input: { id: string; requestHash: string; request: unknown }): WorkspaceError | null {
+   * for the first time, unless that does no harm (`unrecordedRequest`). It
+   * waits for the disk only where nothing else would tell after a power
+   * failure (`onceByRecord`), beside the worker's thread. When the disk takes
+   * no record, one that may be repeated goes on without (`repeatableRequest`),
+   * and any other is refused with why: nothing of it began, and it does not
+   * wait at the server for room. */
+  async function recordAction(input: { id: string; requestHash: string; request: unknown }): Promise<WorkspaceError | null> {
+    if (unrecordedRequest(input.request)) return null;
     try {
-      activeLedger.query("INSERT INTO actions VALUES(?,?,'pending',NULL)").run(input.id, input.requestHash);
+      withoutSettled(() => { activeLedger.query("INSERT INTO actions VALUES(?,?,'pending',NULL)").run(input.id, input.requestHash); });
+      if (onceByRecord(input.request)) await ledgerLog.durable();
       return null;
     } catch (error) {
       const problem = unrecordedProblem(error, root);
@@ -1507,7 +1541,12 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     let state = previous?.state,
       result = previous?.result ? JSON.parse(previous.result) : undefined;
     if (!previous || state === "pending") {
-      const refusal = previous ? null : recordAction(input);
+      const refusal = previous ? null : await recordAction(input);
+      // The stop came while it waited for its record: nothing of it began, and the next start gets it.
+      if (!previous && halted()) {
+        recorded(() => ledgerLog.unwaited(() => activeLedger.query("DELETE FROM actions WHERE id=?").run(input.id)));
+        return false;
+      }
       try {
         if (refusal) throw refusal;
         if (kind === "update-clis") {
@@ -1545,10 +1584,13 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
         else if (kind === COMPUTER_REQUEST_KIND)
           result = previous
             ? activeComputers.interrupted(input.request, result)
-            : await activeComputers.act(input.request, receipt => { activeLedger.query("UPDATE actions SET result=? WHERE id=? AND state='pending'").run(canonicalJson(receipt), input.id); });
+            : await activeComputers.act(input.request, receipt => { ledgerLog.unwaited(() => activeLedger.query("UPDATE actions SET result=? WHERE id=? AND state='pending'").run(canonicalJson(receipt), input.id)); });
         else result = await dispatch(input.request);
         state = "completed";
       } catch (error) {
+        // The stop came before it began: like an action that arrives then, it
+        // stays pending at the server, for the next start.
+        if (error instanceof ExecutorError && error.code === START_LEFT_CODE) return false;
         // `unknown` is how a worker says "this may have half-happened", and the
         // server turns it into `action_unknown` for the caller. A read cannot
         // half-happen, so an inspect failure is always a definite refusal that
@@ -1564,8 +1606,10 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
       // process closing underneath them would be reported as their outcome.
       if (switching && personalActionClass(input.request) !== "mutation") return false;
       // The server gets the result all the same when the disk does not take it:
-      // offered again, the action would be done a second time.
-      recorded(() => activeLedger.query("UPDATE actions SET state=?,result=? WHERE id=?").run(state!, canonicalJson(result), input.id));
+      // offered again, the action would be done a second time. It gets it at
+      // once: from then on it asks for it no more.
+      if (!unrecordedRequest(input.request))
+        recorded(() => ledgerLog.unwaited(() => activeLedger.query("UPDATE actions SET state=?,result=? WHERE id=?").run(state!, canonicalJson(result), input.id)));
     }
     if (switching && personalActionClass(input.request) !== "mutation") return false;
     const acknowledge = () => request<{ retired?: boolean }>(`${endpoint}/ack`, { instanceId: identity.instanceId, id: input.id, requestHash: input.requestHash, state, result });
@@ -1788,8 +1832,8 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
       lastReceiptReconciliation = Date.now();
       void deliveryLifetime.reconcile().catch(error => { if (!halted()) log(`receipt retirement deferred: ${safeError(error)}`); });
     }
-    // Synchronous, between the ledger's other statements, which never span an await.
-    if (Date.now() - lastLedgerCompaction >= RELAY_LEDGER_COMPACTION_INTERVAL_MS) {
+    // Synchronous, between the ledger's other statements, which never span an await. It waits for the disk in the thread.
+    if (Date.now() - lastLedgerCompaction >= RELAY_LEDGER_COMPACTION_INTERVAL_MS && !diskIsSlow()) {
       lastLedgerCompaction = Date.now();
       compactRelayLedger(activeLedger, ledgerFile, ledgerCompactionLog);
     }
@@ -2190,8 +2234,9 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
           await terminalStream.close();
           await forwardStream?.close();
           // The commands and terminals end first, whatever the stop still
-          // waits for. A remote's end with its keeper.
-          if (orderly && activeRuntime.remote === null) void activeRuntime.endRuns().catch((error: unknown) => log(`stopping: ${safeError(error)}`));
+          // waits for. A remote's end with its keeper, but for those that
+          // haven't begun.
+          if (orderly) void activeRuntime.endRuns().catch((error: unknown) => log(`stopping: ${safeError(error)}`));
           await loop;
           await stateCollection;
           // A handover never waits on a read that the successor can answer:
@@ -2207,6 +2252,7 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
             await activeComputers.close();
             await activeRuntime.close(closeOptions.handover || closeOptions.keepRuns ? { handover: true } : {});
           } finally {
+            ledgerLog.close();
             activeLedger.close();
             // Nothing works here any more, or the updated worker goes on in seconds.
             keepAwake.stop({ restarting: closeOptions.update });

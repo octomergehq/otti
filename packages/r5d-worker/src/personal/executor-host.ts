@@ -7,7 +7,7 @@ import type { KeeperIdentity } from "@ricsam/r5d-api/client-identity";
 import { CommandSlots, DEFAULT_COMMAND_SLOTS } from "@ricsam/r5d-api/worker-capacity";
 import { HostExecutorClient } from "../runtime/client";
 import { tokenHash } from "../runtime/executor";
-import { EXECUTOR_CAPABILITY, EXECUTOR_CAPACITY_CAPABILITY, EXECUTOR_PIPE_TERMINAL_CAPABILITY, EXECUTOR_RELEASE_CAPABILITY, EXECUTOR_STORE_RECOVERY_CAPABILITY, ExecutorError, PRODUCT_CREDENTIAL_ID, type AdapterGrant, type ExecutorCredential, type ExecutorStatus } from "../runtime/protocol";
+import { DISK_BUSY_CODE, DISK_BUSY_MESSAGE, EXECUTOR_CAPABILITY, EXECUTOR_CAPACITY_CAPABILITY, EXECUTOR_PIPE_TERMINAL_CAPABILITY, EXECUTOR_RELEASE_CAPABILITY, EXECUTOR_STORE_RECOVERY_CAPABILITY, ExecutorError, isDefiniteStartRejection, PRODUCT_CREDENTIAL_ID, type AdapterGrant, type ExecutorCredential, type ExecutorStatus } from "../runtime/protocol";
 import { privateDirectory, readPrivateJson, removePatiently, renamePatiently } from "../runtime/storage";
 import { lacksRoom, storeProblem, storeProblemMessage, storeProblemReason, type StoreProblem } from "../runtime/store-problem";
 import { CLIENT_BUN_OPTIONS } from "@ricsam/r5d-api/client-launch";
@@ -183,12 +183,19 @@ export function degradedKeeperMessage(keeperCapabilities: readonly string[], sto
   if (keeperCapabilities.includes(EXECUTOR_RELEASE_CAPABILITY)) return storeProblemMessage(store, keeperCapabilities.includes(EXECUTOR_STORE_RECOVERY_CAPABILITY));
   return "This worker's keeper, of an earlier release that the worker keeps while its processes run, starts no new process while one of its processes could not be confirmed stopped: otti ps list shows that process as unresolved. It starts processes again once that process has ended, and the worker replaces the keeper the next time it starts with no process running.";
 }
-/** What a refused start says (`reconciliation_required`): the refusal's own
+/** Whether a start was refused, for certain, because the worker or its keeper
+ * could not record it: the keeper refuses every start then, or the disk was too
+ * busy for this one (`disk_busy`). The server is told either as
+ * `reconciliation_required`, with why (`keeperRefusalMessage`). */
+export const isUnrecordedStart = (error: unknown): error is ExecutorError =>
+  isDefiniteStartRejection(error) && (error.code === "reconciliation_required" || error.code === DISK_BUSY_CODE);
+/** What such a refusal says: the refusal's own
  * reason where it carries one (`RoutedExecutorClient.start` gives it one, a
  * repeated start has its own), else why its keeper refuses every start
  * (`degradedKeeperMessage`): the keeper's reply over the socket carries only
  * the code. */
 export function keeperRefusalMessage(error: ExecutorError, keeperCapabilities: readonly string[]) {
+  if (error.code === DISK_BUSY_CODE) return DISK_BUSY_MESSAGE;
   if (keeperCapabilities.includes(EXECUTOR_RELEASE_CAPABILITY) && error.message && error.message !== error.code) return error.message;
   return degradedKeeperMessage(keeperCapabilities);
 }

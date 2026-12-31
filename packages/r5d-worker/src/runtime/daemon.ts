@@ -5,7 +5,7 @@ import { windowsAccessProblem } from "@ricsam/r5d-api/private-access";
 import { loadWindowsNative, windowsNativeProblem, WindowsApiError } from "@ricsam/r5d-api/windows-native";
 import { prepareHostMemory } from "../host-memory";
 import { HostExecutor, type HostExecutorHooks } from "./executor";
-import { ExecutorConfig, ExecutorError, isStartNonAdmissionCode, MAX_FRAME_BYTES, type ExecutorConfig as Config, type StreamFrame, type StreamSink } from "./protocol";
+import { answeredByDisk, DISK_ANSWER_MS, ExecutorConfig, ExecutorError, isStartNonAdmissionCode, MAX_FRAME_BYTES, type ExecutorConfig as Config, type StreamFrame, type StreamSink } from "./protocol";
 import { preflightNativePty } from "./pty";
 import { nativePtyBlockedOnMusl } from "./pty-support";
 import { prepareRunMemory } from "./run-memory";
@@ -136,6 +136,8 @@ export async function startHostExecutor(input: Config, hooks: HostExecutorHooks 
       let sink: StreamSink | undefined;
       let ready: (() => void) | undefined;
       if (method !== "subscribe") replying.add(socket);
+      // The disk may take longer than the ten seconds of any other answer.
+      if (answeredByDisk(method)) socket.setTimeout(DISK_ANSWER_MS);
       if (method === "subscribe") {
         // A subscription keeps its socket: frames follow the admission reply
         // for as long as the PTY lives, so the one-request idle timeout must

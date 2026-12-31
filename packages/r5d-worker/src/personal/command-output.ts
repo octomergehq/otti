@@ -42,6 +42,7 @@ import {
 } from "@ricsam/r5d-api/command-output";
 import type { DiscardResult, OutputOrder, PollResult, RunReceipt } from "../runtime/protocol";
 import { compactSqliteStore, describeSqliteCompaction, type SqliteCompaction, type SqliteCompactionLimits } from "../runtime/sqlite-compaction";
+import { diskIsSlow, neverWaits } from "../runtime/store-log";
 import { formatBytes, formatCount } from "../runtime/workspace/storage-refusals";
 
 /** How long the worker keeps its copy of a command's output after the server
@@ -450,6 +451,9 @@ export function startCommandOutputUploader(options: {
     return null;
   }
   const ledger = db;
+  // What a power failure takes of it is found out again: a run is looked for from the cursor of that time on, the server
+  // says what it has of its output, and a keeper what it has deleted.
+  const release = neverWaits(ledger);
   const abort = new AbortController();
   let closed = false, announced = false;
   /** One request at a time: after failed ones, not before this (ms). */
@@ -888,7 +892,7 @@ export function startCommandOutputUploader(options: {
    * the run records give their free pages back to the file system once
    * enough of them is free. */
   function compact() {
-    if (!deletedSinceCompaction || Date.now() - compactedAt < COMPACTION_INTERVAL_MS) return;
+    if (!deletedSinceCompaction || Date.now() - compactedAt < COMPACTION_INTERVAL_MS || diskIsSlow()) return;
     compactedAt = Date.now();
     deletedSinceCompaction = 0;
     try {
@@ -993,6 +997,7 @@ export function startCommandOutputUploader(options: {
       abort.abort();
       // Nothing of the ledger runs now (its statements are synchronous); a
       // step that resumes later sees `closed` first.
+      release();
       ledger.close();
     },
   };

@@ -14,7 +14,8 @@ import { EXECUTOR_PTY_CAPABILITY, EXECUTOR_TERMINAL_CAPABILITY, EXECUTOR_WINDOWS
 import { interactiveShellArgv } from "../runtime/shell-command";
 import { terminalsUnavailableReason } from "../runtime/pty-support";
 import { privateDirectory } from "../runtime/storage";
-import { recorded, refuseUnrecordedStart } from "../runtime/store-problem";
+import { recorded, refusedByDisk, refuseUnrecordedStart } from "../runtime/store-problem";
+import { runNotFound, StartsUnderWay } from "../runtime/waiting-start";
 import type { ExecutorStreamHandlers, ExecutorSubscription } from "../runtime/client";
 import { WorkspaceError } from "../runtime/workspace/contracts";
 import { describeLockHolder, inspectWorkspaceLock } from "../runtime/workspace/lock";
@@ -23,12 +24,12 @@ import { readAgentFile, listAgentDirectory, agentFileError } from "../runtime/wo
 import { walkDirectoryTree } from "../runtime/workspace/walk";
 import { searchDirectoryTree } from "../runtime/workspace/search";
 import { durableJson, readRegular } from "../runtime/workspace/files";
-import { definiteControlRefusal, definiteReleaseRefusal, unansweredRun } from "../runtime/workspace/authority";
+import { definiteControlRefusal, definiteReleaseRefusal, unansweredRun, undelivered } from "../runtime/workspace/authority";
 import { fileWriteOutcome, writeFileOnce } from "../runtime/workspace/file-write";
 import { gitBashPath } from "../runtime/workspace/host-files";
 import { RESERVED_ARTIFACT_ENV } from "../runtime/workspace/artifacts";
 import { isPortablePath, PORTABLE_ROOT, portablePath, refuseRetiredPortableRoot } from "../runtime/workspace/portable-paths";
-import { commandLimitMessage, keeperRefusalMessage, openPersonalExecutorHost, PersonalWorkerGrant, startDirectoryRefusalMessage, TERMINAL_LANE, terminalLimitMessage, terminalOpenPayload } from "./executor-host";
+import { commandLimitMessage, isUnrecordedStart, keeperRefusalMessage, openPersonalExecutorHost, PersonalWorkerGrant, startDirectoryRefusalMessage, TERMINAL_LANE, terminalLimitMessage, terminalOpenPayload } from "./executor-host";
 import type { AgentSearchPath } from "./search-path";
 import { resolveWorkerShell } from "./shell";
 import { PersonalRemoteRequest, WORKER_WITHOUT_WORKSPACE } from "./remote-protocol";
@@ -37,6 +38,7 @@ import { installationDirectory } from "./state-paths";
 import { RUN_RECORD_COMPACTION, type CommandOutputSource, type EndedRun } from "./command-output";
 import type { SessionFolders } from "./deleted-sessions";
 import { compactSqliteStore } from "../runtime/sqlite-compaction";
+import { StoreLog } from "../runtime/store-log";
 
 const sha256 = (value: Buffer | string) => createHash("sha256").update(value).digest("hex");
 /** The states of a run that ended. One its keeper can't confirm (`unknown`) is not among them: its keeper goes on
@@ -102,6 +104,8 @@ export async function openPersonalRemoteRuntime(options: {
   version?: string;
   shell?: WorkerShell;
   searchPath: AgentSearchPath;
+  /** The worker's log. */
+  log: (line: string) => void;
 }) {
   const grant = PersonalWorkerGrant.parse(options.grant),
     root = path.resolve(options.root),
@@ -173,6 +177,7 @@ export async function openPersonalRemoteRuntime(options: {
     await releaseLock();
     throw error;
   }
+  const runsLog = new StoreLog(ledger, runsFile, refusedByDisk("runs.sqlite", options.log));
   options.onStartupRenew?.(host.renew);
   type RunRow = { operation_id: string; session_id: string; request_hash: string; argv: string; cwd: string; state: string; receipt: string | null; started_at: string; updated_at: string; completed_at: string | null };
   const runRow = (operationId: string) => ledger.query("SELECT * FROM runs WHERE operation_id=?").get(operationId) as RunRow | null;
@@ -190,8 +195,9 @@ export async function openPersonalRemoteRuntime(options: {
       const now = new Date().toISOString();
       completedAt = settled ? recordedEnd(answer.endedAt, previous.started_at, now) : null;
       kept = recorded(() =>
-        ledger.query("UPDATE runs SET state=?,receipt=?,updated_at=?,completed_at=? WHERE operation_id=?")
-          .run(receipt.state, canonicalJson(receipt), now, completedAt, receipt.operationId));
+        runsLog.unwaited(() =>
+          ledger.query("UPDATE runs SET state=?,receipt=?,updated_at=?,completed_at=? WHERE operation_id=?")
+            .run(receipt.state, canonicalJson(receipt), now, completedAt, receipt.operationId)));
     }
     // One that was not recorded holds only where the keeper gave it: `now`
     // would be another one each time.
@@ -203,8 +209,12 @@ export async function openPersonalRemoteRuntime(options: {
   const refusedStarts = new Set<string>();
   function forgetRefusedStarts() {
     for (const operationId of refusedStarts)
-      if (recorded(() => ledger.query("DELETE FROM runs WHERE operation_id=?").run(operationId))) refusedStarts.delete(operationId);
+      if (recorded(() => runsLog.unwaited(() => ledger.query("DELETE FROM runs WHERE operation_id=?").run(operationId)))) refusedStarts.delete(operationId);
   }
+  const starting = new StartsUnderWay();
+  /** Whether a run's record says no more than that its start was asked for. */
+  const untouched = (row: RunRow | null) => row?.state === "unknown" && row.receipt === null && row.updated_at === row.started_at;
+  const openedAt = Date.now();
   const ownedArtifacts = new OwnedArtifactStore(remoteRoot);
   // `leaving`: the switch to the updated process began. Nothing new starts here
   // then, but what runs is read, typed into and stopped until the close, as on
@@ -223,8 +233,10 @@ export async function openPersonalRemoteRuntime(options: {
   }
   const runIdentity = (sessionId: string, operationId: string) => ({ operationId: RuntimeId.parse(operationId), userId: grant.userId, sessionId, fence: host.current.workerFence });
   /** A run this remote never admitted for this conversation answers
-   * not-found, definitely: a client probing a lost open may open another. */
-  function ownedRun(sessionId: string, operationId: string) {
+   * not-found, definitely: a client probing a lost open may open another. One
+   * on its way to the keeper is waited for, unless `alsoStarting`. */
+  async function ownedRun(sessionId: string, operationId: string, alsoStarting = false) {
+    if (!alsoStarting) await starting.answered(operationId);
     const row = runRow(operationId);
     if (!row || row.session_id !== sessionId)
       throw new WorkspaceError("run_not_found", "No run with this operation id was started on this remote for this conversation", true);
@@ -254,40 +266,68 @@ export async function openPersonalRemoteRuntime(options: {
   }
 
   async function startRun(sessionId: string, operation: z.infer<typeof OperationEnvelope>, requestHash: string, argv: string[]) {
+    // An earlier delivery of it that is still on its way to the keeper.
+    await starting.answered(operation.operationId);
     forgetRefusedStarts();
-    const previous = refusedStarts.has(operation.operationId) ? null : runRow(operation.operationId);
+    let previous = refusedStarts.has(operation.operationId) ? null : runRow(operation.operationId);
     if (previous) {
       if (previous.session_id !== sessionId || previous.request_hash !== requestHash)
         throw new WorkspaceError("operation_payload_mismatch", "Run ID is already bound to another command", true);
       // A receipt query only: never a second start, even after a lost reply.
-      return (await host.client.poll(runIdentity(sessionId, operation.operationId), 0, 0, 1)).receipt;
+      const left = untouched(previous);
+      const answer = await host.client.poll(runIdentity(sessionId, operation.operationId), 0, 0, 1).catch((error: unknown) => {
+        if (runNotFound(error) && left) return null;
+        throw error;
+      });
+      if (answer) return answer.receipt;
+      // No keeper has it, so nothing of it ran: this remote's last process ended before it handed the start over. It
+      // goes on now, with a new record if a report gave this one up while the keeper was asked (`currentState`); a keeper
+      // that had it all the same would know it by its ID.
+      forgetRefusedStarts();
+      previous = refusedStarts.has(operation.operationId) ? null : runRow(operation.operationId);
     }
     const now = new Date().toISOString();
-    try {
-      ledger.query("INSERT INTO runs(operation_id,session_id,request_hash,argv,cwd,state,started_at,updated_at) VALUES(?,?,?,?,?,'unknown',?,?)")
-        .run(operation.operationId, sessionId, requestHash, JSON.stringify(argv.slice(0, 128).map(value => value.slice(0, 4096))), cwd, now, now);
-    } catch (error) {
-      // Nothing of it was sent to the keeper.
-      throw refuseUnrecordedStart(error, root);
-    }
-    for (let attempt = 0; ; attempt++) {
-      try {
-        const receipt = await host.client.start({ ...operation, fence: host.current.workerFence });
-        recordAnswer({ receipt });
-        return receipt;
-      } catch (error) {
-        // Only the keeper can prove that nothing was admitted; then the record
-        // goes, and the relay's own receipt keeps the refusal for a retry. A
-        // start directory it refused admitted nothing either.
-        if (!(isDefiniteStartRejection(error) || isStartDirectoryRefusal(error))) throw error;
-        if (error.code !== "stale_fence" || attempt === 2) {
-          refusedStarts.add(operation.operationId);
-          forgetRefusedStarts();
-          throw error;
+    const undo = () => {
+      refusedStarts.add(operation.operationId);
+      forgetRefusedStarts();
+    };
+    return starting.run(operation.operationId, {
+      // The start waits until the disk has its record, and nothing else of this remote does.
+      record: async () => {
+        try {
+          runsLog.unwaited(() => {
+            // One that was left begins now, however long ago it was recorded.
+            if (previous) ledger.query("UPDATE runs SET started_at=?1,updated_at=?1 WHERE operation_id=?2").run(now, operation.operationId);
+            else
+              ledger.query("INSERT INTO runs(operation_id,session_id,request_hash,argv,cwd,state,started_at,updated_at) VALUES(?,?,?,?,?,'unknown',?,?)")
+                .run(operation.operationId, sessionId, requestHash, JSON.stringify(argv.slice(0, 128).map(value => value.slice(0, 4096))), cwd, now, now);
+          });
+          await runsLog.durable();
+        } catch (error) {
+          throw refuseUnrecordedStart(error, root);
         }
-        await Bun.sleep(250);
-      }
-    }
+      },
+      undo,
+      send: async () => {
+        for (let attempt = 0; ; attempt++) {
+          try {
+            const receipt = await host.client.start({ ...operation, fence: host.current.workerFence });
+            recordAnswer({ receipt });
+            return receipt;
+          } catch (error) {
+            // Only the keeper can prove that nothing was admitted; then the record
+            // goes, and the relay's own receipt keeps the refusal for a retry. A
+            // start directory it refused admitted nothing either.
+            if (!(isDefiniteStartRejection(error) || isStartDirectoryRefusal(error))) throw error;
+            if (error.code !== "stale_fence" || attempt === 2) {
+              undo();
+              throw error;
+            }
+            await Bun.sleep(250);
+          }
+        }
+      },
+    });
   }
   async function shellPayload(sessionId: string, credentials: Array<{ id: string; generation: number }>, input: { argv: string[]; env?: Record<string, string>; interactive?: boolean; pty?: { cols: number; rows: number }; lane?: unknown; timeoutMs?: unknown; terminal?: true }) {
     if (input.env && RESERVED_ARTIFACT_ENV.some(name => name in input.env!))
@@ -348,8 +388,7 @@ export async function openPersonalRemoteRuntime(options: {
             if (isDefiniteStartRejection(error) && error.code === "capacity_busy")
               throw new WorkspaceError("capacity_busy", commandLimitMessage(keeper.lanes?.capacity.general, keeper.lanes?.unresolved?.general), true);
             // A keeper that refuses every start says why.
-            if (isDefiniteStartRejection(error) && error.code === "reconciliation_required")
-              throw new WorkspaceError("reconciliation_required", keeperRefusalMessage(error, keeper.capabilities), true);
+            if (isUnrecordedStart(error)) throw new WorkspaceError("reconciliation_required", keeperRefusalMessage(error, keeper.capabilities), true);
             if (isStartDirectoryRefusal(error)) throw new WorkspaceError(error.code, startDirectoryRefusalMessage(cwd), true);
             throw error;
           }
@@ -382,8 +421,7 @@ export async function openPersonalRemoteRuntime(options: {
           } catch (error) {
             if (isDefiniteStartRejection(error) && error.code === "capacity_busy")
               throw new WorkspaceError("capacity_busy", terminalLimitMessage(keeper.capabilities.includes(EXECUTOR_TERMINAL_CAPABILITY), keeper.lanes?.unresolved?.[TERMINAL_LANE]), true);
-            if (isDefiniteStartRejection(error) && error.code === "reconciliation_required")
-              throw new WorkspaceError("reconciliation_required", keeperRefusalMessage(error, keeper.capabilities), true);
+            if (isUnrecordedStart(error)) throw new WorkspaceError("reconciliation_required", keeperRefusalMessage(error, keeper.capabilities), true);
             if (isStartDirectoryRefusal(error)) throw new WorkspaceError(error.code, startDirectoryRefusalMessage(cwd), true);
             throw error;
           }
@@ -391,7 +429,7 @@ export async function openPersonalRemoteRuntime(options: {
       case "poll":
         return track(async () => {
           const run = RunRef.parse(command.run);
-          ownedRun(sessionId, run.operationId);
+          await ownedRun(sessionId, run.operationId);
           // `attach`: the Shell page reading a terminal's screen keeps it
           // attached; an agent's poll does not. `ordered`/`tail`: the
           // output in the order it was written, where the keeper records it.
@@ -406,12 +444,12 @@ export async function openPersonalRemoteRuntime(options: {
       case "cancel":
         return track(async () => {
           const run = RunRef.parse(command.run), actionId = RuntimeId.parse(command.actionId);
-          ownedRun(sessionId, run.operationId);
+          await ownedRun(sessionId, run.operationId, method === "cancel");
           const identity = runIdentity(sessionId, run.operationId);
           try {
             const receipt = method === "write" ? await host.client.write(identity, actionId, z.string().max(100_000).parse(command.data), command.eof === true)
               : method === "resize" ? await host.client.resize(identity, actionId, command.cols, command.rows)
-              : await host.client.cancel(identity, actionId);
+              : await starting.cancel(run.operationId, () => host.client.cancel(identity, actionId), { actionId, state: "completed" });
             if (receipt.state !== "completed") throw new WorkspaceError("action_unknown", "Executor action receipt is unsettled");
             return receipt;
           } catch (error) {
@@ -429,7 +467,7 @@ export async function openPersonalRemoteRuntime(options: {
         // changes nothing a repeat would undo, and every refusal is definite.
         return track(async () => {
           const run = RunRef.parse(command.run);
-          ownedRun(sessionId, run.operationId);
+          await ownedRun(sessionId, run.operationId);
           let result: ReleaseResult;
           try {
             result = await host.client.release(runIdentity(sessionId, run.operationId));
@@ -472,7 +510,7 @@ export async function openPersonalRemoteRuntime(options: {
   async function subscribeTerminal(input: { sessionId: string; operationId: string; offset: number }, handlers: ExecutorStreamHandlers) {
     if (closing) throw new WorkspaceError("authority_closed", "The remote is stopping", true);
     const sessionId = RuntimeId.parse(input.sessionId);
-    ownedRun(sessionId, input.operationId);
+    await ownedRun(sessionId, input.operationId);
     const holder: { subscription?: ExecutorSubscription } = {};
     holder.subscription = await host.client.subscribe(runIdentity(sessionId, input.operationId), input.offset, {
       frame: frame => {
@@ -491,7 +529,7 @@ export async function openPersonalRemoteRuntime(options: {
   async function terminalInput(input: { sessionId: string; operationId: string; data?: string; resize?: { cols: number; rows: number } }) {
     return track(async () => {
       const sessionId = RuntimeId.parse(input.sessionId);
-      ownedRun(sessionId, input.operationId);
+      await ownedRun(sessionId, input.operationId);
       return host.client.input(runIdentity(sessionId, input.operationId), input.data, input.resize);
     });
   }
@@ -508,12 +546,23 @@ export async function openPersonalRemoteRuntime(options: {
     ];
     const processes = [];
     for (let row of rows) {
-      if (refusedStarts.has(row.operation_id)) continue;
+      if (refusedStarts.has(row.operation_id) || starting.has(row.operation_id)) continue;
       let receipt: RunReceipt | null = row.receipt ? JSON.parse(row.receipt) : null, endedAt: string | undefined;
       if (!receipt || !SETTLED_STATES.has(receipt.state)) {
         try {
           ({ receipt, endedAt } = recordAnswer(await host.client.poll(runIdentity(row.session_id, row.operation_id), 0, 0, 1)));
         } catch (error) {
+          // A start that a process of this remote which ended never handed
+          // over: once the server doesn't deliver it again any more, its record
+          // goes, since nothing of it ran. One that was delivered while the
+          // keeper was asked is in the next report.
+          if (runNotFound(error) && untouched(row)) {
+            if (starting.has(row.operation_id) || !untouched(runRow(row.operation_id))) continue;
+            if (undelivered(row.started_at, openedAt)) {
+              refusedStarts.add(row.operation_id);
+              continue;
+            }
+          }
           // Its admission was never confirmed and no keeper has it, or the
           // keeper that may have it is not open: as it was last recorded then.
           const missing = unansweredRun(error, { operationId: row.operation_id, userId: grant.userId, sessionId: row.session_id, payloadHash: row.request_hash, state: row.state });
@@ -581,9 +630,11 @@ export async function openPersonalRemoteRuntime(options: {
     discard: (runs, forget) => track(() => host.client.discard(runs.map((run) => runIdentity(run.sessionId, run.runId)), forget)),
     forget: (runs) =>
       track(async () => {
-        ledger.transaction(() => {
-          for (const run of runs) ledger.query("DELETE FROM runs WHERE operation_id=? AND state IN ('completed','cancelled')").run(run.runId);
-        })();
+        runsLog.unwaited(() =>
+          ledger.transaction(() => {
+            for (const run of runs) ledger.query("DELETE FROM runs WHERE operation_id=? AND state IN ('completed','cancelled')").run(run.runId);
+          })());
+        await runsLog.durable();
       }),
     compact: () => (closing ? null : { name: "runs.sqlite", result: compactSqliteStore(ledger, runsFile, RUN_RECORD_COMPACTION), limits: RUN_RECORD_COMPACTION }),
   };
@@ -636,14 +687,26 @@ export async function openPersonalRemoteRuntime(options: {
       leaving = true;
       return true;
     },
+    /** The first step of a stop: a command whose record waits for the disk,
+     * here or in the keeper, doesn't begin any more. Those that run end with
+     * the keeper (`close`). */
+    async endRuns(): Promise<void> {
+      starting.stop();
+      await Promise.all(starting.operationIds.map(async (operationId) => {
+        const row = runRow(operationId), actionId = `stop-${sha256(operationId).slice(0, 40)}`;
+        if (row) await starting.cancel(operationId, () => host.client.cancel(runIdentity(row.session_id, operationId), actionId, "worker_stopped"), { actionId, state: "completed" }, "worker_stopped");
+      }));
+    },
     close(closeOptions: { handover?: boolean } = {}): Promise<void> {
       return (closed ??= (async () => {
         closing = true;
+        if (!closeOptions.handover) starting.stop();
         for (const subscription of subscriptions) subscription.close();
         while (actions.size) await Promise.allSettled([...actions]);
         try {
           await ownedArtifacts.close();
         } finally {
+          runsLog.close();
           ledger.close();
           await releaseLock();
           if (closeOptions.handover) keeper.detach();

@@ -3,6 +3,7 @@ import fs, { type BigIntStats } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import { PublicationEvidence } from "@ricsam/r5d-api/runtime-protocol";
+import { pacedLog, timedSync } from "../../store-log";
 import { WorkspaceError } from "../contracts";
 import { syncPath } from "./durable";
 import { vanished } from "./looks";
@@ -91,9 +92,11 @@ const json = <T>(schema: z.ZodType<T>, value: string | null): T => schema.parse(
 export class SyncState {
   /** The write-ahead log, where the file system lets SQLite keep one. */
   private readonly log: string | null;
+  private readonly pace: ReturnType<typeof pacedLog>;
   private readonly place: BigIntStats;
   private constructor(private readonly db: Database, private readonly file: string) {
     this.log = (db.query("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode === "wal" ? `${file}-wal` : null;
+    this.pace = pacedLog(db);
     this.place = fs.statSync(file, { bigint: true });
   }
   /** Whether the open database still is the file at its path. Somebody can delete
@@ -129,6 +132,7 @@ export class SyncState {
     }
   }
   close() {
+    this.pace.release();
     this.db.close();
   }
   meta(key: string): string | null {
@@ -238,11 +242,12 @@ export class SyncState {
       this.db.exec("PRAGMA synchronous = FULL");
     }
   }
-  /** While the disk is busy with files (`busy`), the write-ahead log is not
-   * moved into the database: SQLite would wait for the disk there, and the
-   * event loop with it. */
+  /** While the engine keeps the disk busy with files (`busy`), the
+   * write-ahead log is not moved into the database: SQLite would wait for the
+   * disk there, and the event loop with it. Otherwise it is at the pace of
+   * the worker's other stores (`pacedLog`). */
   diskBusy(busy: boolean) {
-    if (this.log !== null) this.db.exec(`PRAGMA wal_autocheckpoint = ${busy ? 0 : 1000}`);
+    this.pace.hold(busy);
   }
   pending(): PendingRow | null {
     const row = this.db.query("SELECT expected, root, created_at FROM pending WHERE id = 1").get() as { expected: number; root: string; created_at: string } | null;
@@ -253,7 +258,8 @@ export class SyncState {
    * still has a first copy to write. */
   async commit<T>(fn: (tx: SyncStateTransaction) => T): Promise<T> {
     const result = this.unwaited(() => this.transaction(fn));
-    if (this.log !== null) await syncPath(this.log);
+    const { log } = this;
+    if (log !== null) await timedSync(() => syncPath(log));
     return result;
   }
   /** One immediate transaction; `fn` is synchronous and commits entirely or not at all. */

@@ -2049,7 +2049,13 @@ and 120 s).
 
 `state.sqlite` is WAL with `synchronous = FULL`. A cycle's transaction is
 fsynced off the event loop instead (`SyncState.commit`): on a disk that still
-writes a first copy, an fsync takes seconds. What a state transaction
+writes a first copy, an fsync takes seconds. SQLite moves the log into the
+database on the event loop, which waits for the disk there: not at all while
+the engine writes many files (`diskBusy`), and otherwise as the worker's other
+stores do, once an fsync was quick (`pacedLog` in `../../store-log.ts`; how
+long the log's own takes counts for them too). The rare records
+beside the cycles (a stop's incident, a history step, the files Git writes
+itself) still wait there. What a state transaction
 names is durable before it commits (`durable.ts`): local objects
 (`LocalObjectStore.flush`), and the workspace files an apply wrote, which
 the stat cache records (else a power loss could leave a file empty or old

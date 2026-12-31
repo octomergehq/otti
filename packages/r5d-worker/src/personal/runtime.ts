@@ -18,7 +18,7 @@ import { terminalsUnavailableReason } from "../runtime/pty-support";
 import { interactiveShellArgv } from "../runtime/shell-command";
 import { replaceFile, WINDOWS } from "../runtime/workspace/host-files";
 import { privateDirectory, readPrivateJson } from "../runtime/storage";
-import { commandLimitMessage, keeperRefusalMessage, openPersonalExecutorHost, PersonalWorkerGrant, TERMINAL_LANE, terminalLimitMessage, terminalOpenPayload } from "./executor-host";
+import { commandLimitMessage, isUnrecordedStart, keeperRefusalMessage, openPersonalExecutorHost, PersonalWorkerGrant, TERMINAL_LANE, terminalLimitMessage, terminalOpenPayload } from "./executor-host";
 import { refuseUnrunnableShellCommand, remoteProcessHolder } from "./remote";
 import { PersonalRunRequest } from "./run-protocol";
 import { WorkspaceAuthority, checkoutRelocation, slugRenameTransition, CHECKOUT_NOT_IN_SNAPSHOT_CODE, unheldCheckout, WORKSPACE_SYNC_STARTING_CODE, WORKSPACE_SYNC_UNAVAILABLE_CODE, workspaceSyncStarting, workspaceSyncUnavailable, workspaceSyncUnavailableReason, type WorkspaceSyncFailure } from "../runtime/workspace/authority";
@@ -1471,8 +1471,7 @@ export async function openPersonalWorkerRuntime(options: {
             if (isDefiniteStartRejection(error) && error.code === "capacity_busy")
               throw new WorkspaceError("capacity_busy", commandLimitMessage(keeper.lanes?.capacity.general, keeper.lanes?.unresolved?.general), true);
             // A keeper that refuses every start says why.
-            if (isDefiniteStartRejection(error) && error.code === "reconciliation_required")
-              throw new WorkspaceError("reconciliation_required", keeperRefusalMessage(error, keeper.capabilities), true);
+            if (isUnrecordedStart(error)) throw new WorkspaceError("reconciliation_required", keeperRefusalMessage(error, keeper.capabilities), true);
             throw error;
           }
           return { ...receipt, workerLabel: grant.label ?? grant.resourceId };
@@ -1586,8 +1585,7 @@ export async function openPersonalWorkerRuntime(options: {
             // nothing was admitted.
             if (isDefiniteStartRejection(error) && error.code === "capacity_busy")
               throw new WorkspaceError("capacity_busy", commandLimitMessage(keeper.lanes?.capacity.general, keeper.lanes?.unresolved?.general), true);
-            if (isDefiniteStartRejection(error) && error.code === "reconciliation_required")
-              throw new WorkspaceError("reconciliation_required", keeperRefusalMessage(error, keeper.capabilities), true);
+            if (isUnrecordedStart(error)) throw new WorkspaceError("reconciliation_required", keeperRefusalMessage(error, keeper.capabilities), true);
             throw error;
           }
         }

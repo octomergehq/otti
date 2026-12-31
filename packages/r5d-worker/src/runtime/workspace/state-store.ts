@@ -7,6 +7,8 @@ import { WorkspaceError, type WorkspaceRun, type WorkspaceState } from "./contra
 import { GitOid } from "./storage-wire";
 import { Lane, type RunReceipt } from "../protocol";
 import { compactSqliteStore, type SqliteCompaction, type SqliteCompactionLimits } from "../sqlite-compaction";
+import { StoreLog } from "../store-log";
+import { refusedByDisk } from "../store-problem";
 
 /** The workspace authority's durable metadata and run records live in one
  * worker-local SQLite database, `<root>/state/workspace.sqlite`. It is owned
@@ -373,11 +375,14 @@ export class WorkspaceStateTransaction {
   }
 }
 
-/** One writer connection in WAL mode with FULL synchronous commits: an
- * acknowledged transaction survives process and power loss, and an
- * interrupted one leaves no trace. Run records are individual rows, so a
- * state transition touches only its own record and a query reads only what
- * it selects. Reads are synchronous and see every committed write. */
+/** One writer connection in WAL mode with FULL synchronous commits: a
+ * transaction survives process and power loss, and an interrupted one leaves no
+ * trace. Whoever writes says who waits for the disk: the worker's one thread
+ * (`transaction`), the caller alone (`commit`), or nobody (`unwaited`), whose
+ * write a power failure can take for about a second (`StoreLog`). Run records
+ * are individual rows, so a state transition touches only its own record and a
+ * query reads only what it selects. Reads are synchronous and see every
+ * committed write. */
 export class WorkspaceStateStore {
   private lockId: string | null = null;
   private closed = false;
@@ -386,16 +391,20 @@ export class WorkspaceStateStore {
   diagnostics() { return { ...this.writes }; }
   private readonly writer: WorkspaceStateTransaction;
   private readonly begin: { immediate: (fn: () => unknown) => unknown };
+  private readonly log: StoreLog;
   private constructor(
     readonly file: string,
     private readonly handle: Database,
     readonly readOnly: boolean,
+    log: (line: string) => void = () => {},
   ) {
     this.writer = new WorkspaceStateTransaction(handle);
     this.begin = handle.transaction((fn: () => unknown) => fn());
+    this.log = new StoreLog(handle, file, refusedByDisk(WORKSPACE_STATE_DATABASE, log));
   }
-  /** Opens the database, creating it private and empty when absent. */
-  static open(file: string, installationId: string) {
+  /** Opens the database, creating it private and empty when absent. `log`: the
+   * worker's, for a disk that refuses what was written. */
+  static open(file: string, installationId: string, log?: (line: string) => void) {
     privateDatabaseFiles(file, true);
     const db = new Database(file);
     try {
@@ -443,7 +452,7 @@ export class WorkspaceStateStore {
         CREATE INDEX IF NOT EXISTS runs_ends_recorded ON runs(updated_at DESC, seq DESC) WHERE state IN ('completed','cancelled');
         DROP INDEX IF EXISTS runs_current_history;
         DROP INDEX IF EXISTS runs_current_ended;`);
-      return new WorkspaceStateStore(file, db, false);
+      return new WorkspaceStateStore(file, db, false, log);
     } catch (error) {
       db.close();
       throw error;
@@ -506,6 +515,24 @@ export class WorkspaceStateStore {
     this.writes.logicalBytes += this.writer.logicalBytes - bytesBefore;
     this.writes.changedRows += (db.query("SELECT total_changes() AS count").get() as { count: number }).count - before;
     return result;
+  }
+  /** As `transaction`, and on the disk once the answer is there: only the
+   * caller waits for that. The write itself is made at the call, and seen by
+   * every reader from then on. For what has to outlast a power failure before
+   * something happens that names it. */
+  async commit<T>(fn: (tx: WorkspaceStateTransaction) => T): Promise<T> {
+    const result = this.unwaited(fn);
+    await this.durable();
+    return result;
+  }
+  /** Resolves once the disk has everything that was committed so far. */
+  durable(): Promise<void> {
+    return this.log.durable();
+  }
+  /** As `transaction`, and nobody waits for the disk, which has it about a
+   * second later. For what the keeper knows as well: how a run goes on. */
+  unwaited<T>(fn: (tx: WorkspaceStateTransaction) => T): T {
+    return this.log.unwaited(() => this.transaction(fn));
   }
   workbench(id: string): { manifest: unknown; state: WorkspaceState } | null {
     const row = this.db.query("SELECT manifest, state FROM workbenches WHERE id = ?").get(id) as { manifest: string | null; state: string } | null;
@@ -686,6 +713,7 @@ export class WorkspaceStateStore {
   close() {
     if (this.closed) return;
     this.closed = true;
+    this.log.close();
     this.handle.close();
   }
 }

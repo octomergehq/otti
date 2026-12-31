@@ -15,6 +15,7 @@ import { DISCARD_UNSUPPORTED_MESSAGE, ExecutorError, isDefiniteStartRejection, N
 import type { ExecutorSubscription } from "../client";
 import type { SqliteCompaction, SqliteCompactionLimits } from "../sqlite-compaction";
 import { recorded, refuseUnrecordedStart } from "../store-problem";
+import { runNotFound, StartsUnderWay } from "../waiting-start";
 import {
   ApprovedWorkbench,
   WorkspaceConfig,
@@ -23,6 +24,7 @@ import {
   linkedCheckoutSegments,
   type ExecutorRoute,
   type WorkspaceIdentity,
+  type WorkspaceRun,
   type WorkspaceState,
   type ApprovedWorkbench as ApprovedWorkbenchInput,
 } from "./contracts";
@@ -80,6 +82,7 @@ import {
   reachedPlainly,
   readHostRegular,
   readRegular,
+  readRegularNow,
   removeTree,
   selectedTree,
   sha256,
@@ -369,6 +372,15 @@ async function removeEmptyDirectories(directory: string): Promise<boolean> {
 }
 /** Windows: how often the empty folder of a deleted checkout that a program works in is tried again. */
 const EMPTIED_RETRY_MS = 30_000;
+/** How long a worker process keeps a start that an earlier one left, in case the server delivers it again. It does so within
+ * seconds of the worker's return, however long that took, while the start's call waits. One that comes after this is
+ * refused for certain, and is sent anew. */
+const UNDELIVERED_START_MS = 10 * 60_000;
+/** Whether a start that was recorded at `startedAt` is given up by a process that began at `openedAt`. */
+export const undelivered = (startedAt: string, openedAt: number): boolean => Date.now() - Math.max(Date.parse(startedAt), openedAt) >= UNDELIVERED_START_MS;
+/** Whether a run's record says no more than that its start was asked for: nobody heard of it from a keeper since. */
+const untouched = (run: WorkspaceRun | null): run is WorkspaceRun & { startedAt: string } => run?.state === "unknown" && run.startedAt !== undefined && run.updatedAt === run.startedAt;
+const alreadyRejected = (code: string) => new ExecutorError(code, "Original attempt definitively rejected before admission; choose a new operation ID", true);
 /** Refuses, before anything is installed, a checkout of `commit` on a disk that
  * can't hold a name in it: Git refuses such an index (`core.protectNTFS`), and
  * one it took would count those files as deleted, which the next commit of
@@ -801,7 +813,7 @@ export class WorkspaceAuthority {
     // The first open of a root written by an earlier release creates the
     // database and converts that root's JSON state into it (`state-conversion.ts`).
     await noSymlinkAncestors(stateRoot);
-    this.store = WorkspaceStateStore.open(path.join(stateRoot, WORKSPACE_STATE_DATABASE), config.installationId);
+    this.store = WorkspaceStateStore.open(path.join(stateRoot, WORKSPACE_STATE_DATABASE), config.installationId, (line) => this.options.log?.(line));
     this.store.claim(this.lockId);
     if (fresh) {
       for (const b of config.workbenches) {
@@ -999,7 +1011,7 @@ export class WorkspaceAuthority {
           await fs.mkdir(config.cwd, { recursive: true, mode: 0o700 });
           await this.ensureRepository(config, directory);
           const initial = initialWorkspaceState(config);
-          this.store.transaction((tx) => tx.insertWorkbench(config.id, config, initial));
+          await this.store.commit((tx) => tx.insertWorkbench(config.id, config, initial));
           state = initial;
         }
         await noSymlinkAncestors(config.cwd);
@@ -1121,6 +1133,7 @@ export class WorkspaceAuthority {
     const b = await this.bench(identity), route = await this.route(b, identity);
     const result = [];
     for (const [operationId, metadata] of this.store.processRuns(b.config.id, identity.sessionId, identity.sessionId === b.config.sessionId, options)) {
+      if (this.starting.has(operationId)) continue;
       const retained = this.store.retainedReceipt(b.config.id, operationId);
       if (retained) {
         this.inspectionCounts.retainedReceipts++;
@@ -1152,6 +1165,7 @@ export class WorkspaceAuthority {
     const boundedText = (value: string | null, max: number) => (typeof value === "string" ? value.slice(0, max) : null);
     const result = [];
     for (const entry of this.store.currentProcessRuns()) {
+      if (this.starting.has(entry.operationId)) continue;
       const b = this.benches.get(entry.workbenchId);
       if (!b) throw new WorkspaceError("invalid_state", "Process has no retained workbench identity");
       const manifest = b.config;
@@ -1167,6 +1181,7 @@ export class WorkspaceAuthority {
           receipt = polled.receipt;
           endedAt = await this.recordRunState(b,entry.operationId,polled);
         } catch (error) {
+          if (this.neverStarted(b, entry.operationId, entry.run, error)) continue;
           receipt = unansweredRun(error, { operationId: entry.operationId, userId: manifest.userId, sessionId, payloadHash: entry.run.payloadHash, state: entry.run.state });
           if (!receipt) throw error;
         }
@@ -1244,16 +1259,18 @@ export class WorkspaceAuthority {
   }
   /** Deletes settled runs' records and the receipts retained with them, once
    * the keeper forgot them: each workbench's in one transaction, on its runs'
-   * queue. A live or unresolved record stays. */
+   * queue, which every read of a run goes through, so the disk is waited for
+   * after it. A live or unresolved record stays. */
   async forgetRuns(runs: Array<{ workbenchId: string; operationId: string }>): Promise<void> {
     const byWorkbench = new Map<string, string[]>();
     for (const run of runs) byWorkbench.set(run.workbenchId, [...(byWorkbench.get(run.workbenchId) ?? []), run.operationId]);
     for (const [workbenchId, operationIds] of byWorkbench)
       await this.serialKey(`runs:${workbenchId}`, async () => {
-        this.store.transaction((tx) => {
+        this.store.unwaited((tx) => {
           for (const operationId of operationIds) tx.forgetRun(workbenchId, operationId);
         });
       }, false, false);
+    await this.store.durable();
   }
   /** Returns the state database's free pages to the file system once enough
    * of it is free, after deleted run records: null while the authority
@@ -1439,16 +1456,18 @@ export class WorkspaceAuthority {
 
   /** A workbench's metadata is one in-memory object that several queues
    * update (checkout work, publication, remediation). A save writes all of it
-   * in one transaction; if that fails, the object is reloaded from the
-   * database, so memory never claims a state that was not made durable. Run
-   * records never pass through here: each is its own row (`state-store.ts`). */
+   * in one transaction, and answers once the disk has it. If that fails, the
+   * object is reloaded from the database: a write that failed changed nothing,
+   * and one that only the disk refused stands there, and is on the disk with
+   * the next one that it takes. Run records never pass through here: each is
+   * its own row (`state-store.ts`). */
   private async save(b: Bench): Promise<void> {
     return this.saveAll([b]);
   }
   /** Related transitions of several workbenches commit together or not at all. */
   private async saveAll(benches: Bench[]): Promise<void> {
     try {
-      this.store.transaction((tx) => {
+      await this.store.commit((tx) => {
         for (const b of benches) tx.saveWorkbench(b.config.id, b.state);
       });
     } catch (error) {
@@ -1468,7 +1487,7 @@ export class WorkspaceAuthority {
   }
   private async owned(admitted = false) {
     if (this.closing && !admitted) throw new WorkspaceError("authority_closed", "Workspace authority is closing", true);
-    const owner = JSON.parse((await readRegular(path.join(this.config.root, WORKSPACE_LOCK, "owner.json"), 4096)).toString());
+    const owner = JSON.parse(readRegularNow(path.join(this.config.root, WORKSPACE_LOCK, "owner.json"), 4096).toString());
     if (owner.lockId !== this.lockId) throw new WorkspaceError("authority_lost", "Workspace authority lock changed");
   }
   /** Removes the lock this authority took; never a successor's. */
@@ -1623,6 +1642,8 @@ export class WorkspaceAuthority {
     if (!unsettled.length) return receipts;
     const observed: Array<{ operationId: string; state: string; startedAt: string | undefined; answer: RunAnswer | undefined }> = [];
     for (const [operationId, run] of unsettled) {
+      // Not with its keeper yet, which would know nothing of it.
+      if (this.starting.has(operationId)) continue;
       let state: string;
       let answer: RunAnswer | undefined;
       try {
@@ -1643,7 +1664,7 @@ export class WorkspaceAuthority {
     // What the disk does not take now is observed again next time.
     if (observed.length)
       recorded(() =>
-        this.store.transaction((tx) => {
+        this.store.unwaited((tx) => {
           const now = new Date().toISOString();
           for (const { operationId, state, startedAt, answer } of observed) {
             tx.setRunState(b.config.id, operationId, state, { updatedAt: now, ...(["completed", "cancelled"].includes(state) ? { completedAt: recordedEnd(answer?.endedAt, startedAt, now) } : {}) });
@@ -1732,7 +1753,7 @@ export class WorkspaceAuthority {
       // Only this session's records are read, in admission order.
       const state = {
         ...structuredClone(b.state),
-        runs: Object.fromEntries(this.store.sessionRuns(b.config.id, identity.sessionId, identity.sessionId === b.config.sessionId)),
+        runs: Object.fromEntries(this.store.sessionRuns(b.config.id, identity.sessionId, identity.sessionId === b.config.sessionId).filter(([operationId]) => !this.starting.has(operationId))),
       };
       // An account row reports the engine's copy and its stop, but shells
       // and file writes are refused by the workbench's own block: name it
@@ -4065,54 +4086,88 @@ export class WorkspaceAuthority {
       // Resolve execution ownership here, not in a replaceable gateway's stale route snapshot.
       operation.fence = route.workerFence;
       const hash = await operationPayloadHash(operation);
+      // An earlier delivery of it that is still on its way to the keeper.
+      await this.starting.answered(operation.operationId);
       this.settleRefusedStarts();
       const previous = this.store.run(b.config.id, operation.operationId);
+      delivery.begun = !!previous;
       if (previous) {
         if (previous.payloadHash !== hash)
           throw new WorkspaceError("operation_payload_mismatch", "Run ID is already bound to another command");
         const refused = this.refusedStarts.get(operation.operationId), state = refused ? refused.state ?? "rejected_reconciliation" : previous.state;
-        if (state === "rejected_capacity" || state === "rejected_reconciliation")
-          throw new ExecutorError(
-            state === "rejected_capacity" ? "capacity_busy" : "reconciliation_required",
-            "Original attempt definitively rejected before admission; choose a new operation ID",
-            true,
-          );
+        if (state === "rejected_capacity" || state === "rejected_reconciliation") throw alreadyRejected(state === "rejected_capacity" ? "capacity_busy" : "reconciliation_required");
         // Receipt query only, no duplicate start even after unknown delivery.
-        const answer = await route.client.poll({ operationId: operation.operationId, userId: identity.userId, sessionId: identity.sessionId, fence: route.workerFence }, 0, 0, 1);
-        this.recordStart(b, operation.operationId, previous.startedAt, answer);
-        return answer.receipt;
+        const answer = await route.client.poll({ operationId: operation.operationId, userId: identity.userId, sessionId: identity.sessionId, fence: route.workerFence }, 0, 0, 1).catch((error: unknown) => {
+          if (runNotFound(error) && untouched(previous)) return null;
+          throw error;
+        });
+        if (answer) {
+          this.recordStart(b, operation.operationId, previous.startedAt, answer);
+          return answer.receipt;
+        }
+        // No keeper has it, so nothing of it ran: this worker's last process ended before it handed the start over. It
+        // goes on now, unless a report gave it up while the keeper was asked (`neverStarted`); a keeper that had it all
+        // the same would know it by its ID.
+        if (this.refusedStarts.has(operation.operationId) || !untouched(this.store.run(b.config.id, operation.operationId))) throw alreadyRejected("reconciliation_required");
+        delivery.begun = false;
       }
       const admittedAt = new Date().toISOString();
-      // Persist same-ID intent before the executor can spawn. A write that
-      // fails commits nothing, so no record of an unadmitted run remains.
-      this.store.transaction((tx) =>
-        tx.insertRun(b.config.id, operation.operationId, { artifactEnvironment: true, sessionId: identity.sessionId, payloadHash: hash, mutating: true, state: "unknown", argv: payload.argv, cwd: payload.cwd, startedAt: admittedAt, updatedAt: admittedAt }),
-      );
-      this.sync()?.runStarted(b.config.cwd);
-      delivery.begun = true;
-      for (let attempt = 0; ; attempt++) {
-        try {
-          const receipt = await route.client.start(operation);
-          this.recordStart(b, operation.operationId, admittedAt, { receipt });
-          return receipt;
-        } catch (error) {
-          if (!isDefiniteStartRejection(error)) throw error;
-          if (error.code !== "stale_fence") {
-            // Durable negative receipt, not an absent receipt inferred from polling.
-            // Preserve ID/hash so redelivery cannot silently admit after capacity frees.
-            this.refusedStart(b, operation.operationId, error.code === "capacity_busy" ? "rejected_capacity" : "rejected_reconciliation");
-            throw error; // no retry: later work must be explicitly chosen by the caller
+      return this.starting.run(operation.operationId, {
+        // Persist same-ID intent before the executor can spawn: the start waits until the disk has it, and nothing else
+        // of this worker does. A write that fails commits nothing, so no record of an unadmitted run remains.
+        record: async () => {
+          // One that was left begins now, however long ago it was recorded.
+          this.store.unwaited((tx) => {
+            if (previous) tx.deleteRun(b.config.id, operation.operationId);
+            tx.insertRun(b.config.id, operation.operationId, { ...(previous ?? { artifactEnvironment: true, sessionId: identity.sessionId, payloadHash: hash, mutating: true, state: "unknown", argv: payload.argv, cwd: payload.cwd }), startedAt: admittedAt, updatedAt: admittedAt });
+          });
+          await this.store.durable();
+        },
+        // The disk refused the record or took too long, or a stop came first: nothing starts for it.
+        undo: (again) => this.refusedStart(b, operation.operationId, again ? null : "rejected_reconciliation"),
+        send: async () => {
+          this.sync()?.runStarted(b.config.cwd);
+          delivery.begun = true;
+          for (let attempt = 0; ; attempt++) {
+            try {
+              const receipt = await route.client.start(operation);
+              this.recordStart(b, operation.operationId, admittedAt, { receipt });
+              return receipt;
+            } catch (error) {
+              if (!isDefiniteStartRejection(error)) throw error;
+              if (error.code !== "stale_fence") {
+                // Durable negative receipt, not an absent receipt inferred from polling.
+                // Preserve ID/hash so redelivery cannot silently admit after capacity frees.
+                this.refusedStart(b, operation.operationId, error.code === "capacity_busy" ? "rejected_capacity" : "rejected_reconciliation");
+                throw error; // no retry: later work must be explicitly chosen by the caller
+              }
+              if (attempt === 2) {
+                this.refusedStart(b, operation.operationId, null);
+                throw error;
+              }
+              route = await this.route(b,identity);
+              operation.fence = route.workerFence; // same stable ID and payload only, definitive non-admission
+            }
           }
-          if (attempt === 2) {
-            this.refusedStart(b, operation.operationId, null);
-            throw error;
-          }
-          route = await this.route(b,identity);
-          operation.fence = route.workerFence; // same stable ID and payload only, definitive non-admission
-        }
-      }
+        },
+      });
     });
   }
+  private readonly starting = new StartsUnderWay();
+  /** Whether a report leaves out a run that no keeper has: a start that a
+   * process of this worker which ended never handed over. Once the server
+   * doesn't deliver it again any more (`undelivered`), its record says that
+   * nothing of it ran. One that was delivered while the keeper was asked is in
+   * the next report. */
+  private neverStarted(b: Bench, operationId: string, run: WorkspaceRun, error: unknown): boolean {
+    if (!runNotFound(error) || !untouched(run)) return false;
+    if (this.starting.has(operationId) || !untouched(this.store.run(b.config.id, operationId))) return true;
+    if (!undelivered(run.startedAt, this.openedAt)) return false;
+    this.refusedStart(b, operationId, "rejected_reconciliation");
+    return true;
+  }
+  /** When this process opened the workspace. */
+  private readonly openedAt = Date.now();
   /** Records the state a start's run is in, as its keeper answered. It may
    * have ended already: it could not be started, or it is a repeated start of
    * one that ran while its worker was away. The record says `unknown` where the
@@ -4120,7 +4175,7 @@ export class WorkspaceAuthority {
   private recordStart(b: Bench, operationId: string, startedAt: string | undefined, { receipt, endedAt }: RunAnswer) {
     const now = new Date().toISOString();
     const stamp = ["completed", "cancelled"].includes(receipt.state) ? { updatedAt: now, completedAt: recordedEnd(endedAt, startedAt, now) } : undefined;
-    recorded(() => this.store.transaction((tx) => tx.setRunState(b.config.id, operationId, receipt.state, stamp)));
+    recorded(() => this.store.unwaited((tx) => tx.setRunState(b.config.id, operationId, receipt.state, stamp)));
   }
   /** Starts the keeper refused whose records do not say so yet, since the
    * disk did not take it: what each becomes, or null for one that is deleted
@@ -4134,7 +4189,7 @@ export class WorkspaceAuthority {
     const refused = [...this.refusedStarts];
     if (!refused.length) return;
     const settled = recorded(() =>
-      this.store.transaction((tx) => {
+      this.store.unwaited((tx) => {
         for (const [operationId, { workbenchId, state }] of refused)
           if (state) tx.setRunState(workbenchId, operationId, state);
           else tx.deleteRun(workbenchId, operationId);
@@ -4152,8 +4207,11 @@ export class WorkspaceAuthority {
   /** `locate` says how the run's checkout is found: `workbench`, the one
    * the request's conversation is approved for here; `record`, the
    * one whose record names the run, for a request that names no checkout
-   * (`kind: "run"`). Either way the run must belong to the conversation. */
-  private async runRoute(identity: WorkspaceIdentity, run: RunIdentity, locate: RunLocation = "workbench") {
+   * (`kind: "run"`). Either way the run must belong to the conversation. A run
+   * on its way to the keeper is waited for, unless `alsoStarting` takes it as
+   * it is. */
+  private async runRoute(identity: WorkspaceIdentity, run: RunIdentity, locate: RunLocation = "workbench", alsoStarting = false) {
+    if (!alsoStarting) await this.starting.answered(run.operationId);
     const b = locate === "record" ? this.recordedBench(run.operationId) : await this.bench(identity);
     // A run this workbench never admitted answers not-found, definitively: a
     // client probing an open whose acknowledgement was lost learns that no
@@ -4229,7 +4287,7 @@ export class WorkspaceAuthority {
         // A disk that takes nothing fails no read of a run: the next
         // observation records it. Until then a run whose keeper gives no end
         // has none: `now` would be another one each time.
-        const kept = recorded(() => this.store.transaction(tx => {
+        const kept = recorded(() => this.store.unwaited(tx => {
           if (!unchanged) tx.setRunState(b.config.id, operationId, state, { updatedAt: now, ...(end ? { completedAt: end } : {}) });
           if (retain) tx.retainReceipt(b.config.id, receipt);
         }));
@@ -4327,8 +4385,9 @@ export class WorkspaceAuthority {
   }
   async cancel(identity: WorkspaceIdentity, run: RunIdentity, actionId: string, locate: RunLocation = "workbench") {
     return this.action(async () => {
-      const { b, route } = await this.runRoute(identity, run, locate);
-      return this.actionOutcome(b, actionId, () => route.client.cancel({ ...run, fence: route.workerFence }, actionId));
+      const { b, route } = await this.runRoute(identity, run, locate, true);
+      const stop = () => route.client.cancel({ ...run, fence: route.workerFence }, actionId);
+      return this.actionOutcome(b, actionId, () => this.starting.cancel(run.operationId, stop, { actionId, state: "completed" }));
     });
   }
   /** Releases a run of this checkout whose processes could not be
@@ -4469,6 +4528,7 @@ export class WorkspaceAuthority {
     if (this.closed) return Promise.resolve();
     if (this.closeTask) return this.closeTask;
     this.closing = true;
+    this.starting.stop();
     const task = this.finishClose();
     this.closeTask = task;
     // A failed close may be retried; it never reopens admissions. Concurrent
@@ -4510,8 +4570,11 @@ export class WorkspaceAuthority {
    * before it is killed. Outcomes that stay unknown after the drain carry over
    * to the next start. A stop begins with it, so that nothing else it waits
    * for, such as the server's answer, keeps the runs going, and `close` does
-   * it again for those that started since. */
+   * it again for those that started since. A start whose record waits for the
+   * disk isn't handed to the keeper any more, and one that waits there is
+   * stopped before it begins. */
   endLiveRuns(): Promise<void> {
+    this.starting.stop();
     const before = this.endingRuns;
     return (this.endingRuns = (async () => {
       await before?.catch(() => undefined);
@@ -4519,7 +4582,7 @@ export class WorkspaceAuthority {
     })());
   }
   private async drainLiveRuns() {
-    const live = (b: Bench) => this.store.unsettledRuns(b.config.id).filter(([, run]) => run.state !== "unknown");
+    const live = (b: Bench) => this.store.unsettledRuns(b.config.id).filter(([operationId, run]) => run.state !== "unknown" || this.starting.has(operationId));
     const told = new Set<string>();
     let deadline = 0;
     for (;;) {
@@ -4541,7 +4604,8 @@ export class WorkspaceAuthority {
         try {
           const identity = { userId: b.config.userId, sessionId };
           const route = await this.route(b, identity);
-          await route.client.cancel({ ...identity, operationId, fence: route.workerFence }, `drain-${this.lockId.slice(0, 8)}-${sha256(operationId).slice(0, 16)}`, "worker_stopped");
+          const actionId = `drain-${this.lockId.slice(0, 8)}-${sha256(operationId).slice(0, 16)}`;
+          await this.starting.cancel(operationId, () => route.client.cancel({ ...identity, operationId, fence: route.workerFence }, actionId, "worker_stopped"), { actionId, state: "completed" }, "worker_stopped");
         } catch {
           // The executor may already be gone; the refresh below records what it can prove.
         }

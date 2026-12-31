@@ -92,6 +92,25 @@ export const EXECUTOR_START_CREDENTIALS_CAPABILITY = "host-start-credentials-v1"
  * `OUT_OF_MEMORY_REASON`), and a poll says when memory is short
  * (`PollResult.memory`). */
 export const EXECUTOR_MEMORY_GUARD_CAPABILITY = "host-memory-guard-v1";
+/** How long a start waits for the disk to have its record (`WaitingStart`), in
+ * the worker and again in its keeper. */
+export const START_DISK_WAIT_MS = 45_000;
+/** How long a request that is answered once the disk has it (a start, a
+ * discard) may take, so that a start's refusal arrives; any other request has
+ * ten seconds. */
+export const DISK_ANSWER_MS = 60_000;
+export const answeredByDisk = (method: unknown) => method === "start" || method === "discard";
+/** The refusal of a start whose record the disk did not have in time, and why a
+ * run ended that way after somebody was told that it was accepted. */
+export const DISK_BUSY_CODE = "disk_busy";
+export const DISK_BUSY_MESSAGE = `This worker's disk is so busy that a start could not be recorded within ${START_DISK_WAIT_MS / 1000} seconds, so nothing ran. Another program fills it, such as a download or a build. Try again in a moment.`;
+/** A store that doesn't hold up the keeper: a start waits until the disk has
+ * the run's first record, beside the keeper's one thread, and the later records
+ * reach the disk by themselves (`store-log.ts`). A keeper without it waits in
+ * its thread at least four times for each command. While another program fills
+ * the disk, each wait can take many seconds, and meanwhile the keeper starts,
+ * reads and stops nothing. */
+export const EXECUTOR_UNWAITED_STORE_CAPABILITY = "host-store-unwaited-v1";
 /** A native Windows keeper that runs PowerShell 7, Windows PowerShell and cmd
  * commands by their own rules (`shell-command.ts`).
  * A keeper without it would start `pwsh.exe -c …` as an ordinary program,
@@ -600,8 +619,8 @@ export class ExecutorError extends Error {
     this.name = "ExecutorError";
   }
 }
-export function isStartNonAdmissionCode(code: unknown): code is "stale_fence" | "capacity_busy" | "reconciliation_required" {
-  return code === "stale_fence" || code === "capacity_busy" || code === "reconciliation_required";
+export function isStartNonAdmissionCode(code: unknown): code is "stale_fence" | "capacity_busy" | "reconciliation_required" | typeof DISK_BUSY_CODE {
+  return code === "stale_fence" || code === "capacity_busy" || code === "reconciliation_required" || code === DISK_BUSY_CODE;
 }
 export function isDefiniteStartRejection(error: unknown): error is ExecutorError {
   return error instanceof ExecutorError && error.rejectedBeforeAdmission === true && isStartNonAdmissionCode(error.code);

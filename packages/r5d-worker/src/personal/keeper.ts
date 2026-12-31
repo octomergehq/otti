@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { KeeperIdentity } from "@ricsam/r5d-api/client-identity";
 import { HostExecutorClient } from "../runtime/client";
+import { workerProcessEnvironment } from "../runtime/host-environment";
 import { EXECUTOR_CAPACITY_CAPABILITY, EXECUTOR_STORE_RECOVERY_CAPABILITY, ExecutorError, KEEPER_EXIT_STORE_BUSY, KeeperConfig, type ExecutorConfig, type ExecutorStatus, type KeeperFacts } from "../runtime/protocol";
 import { privateDirectory } from "../runtime/storage";
 import { WORKER_LOG } from "../log-prefix";
@@ -248,6 +249,7 @@ export async function openPersonalKeeper(options: PersonalKeeperOptions) {
         detached: true,
         stdio: ["ignore", "ignore", "inherit"],
         windowsHide: true,
+        env: workerProcessEnvironment(),
       });
       let ended: { code: number | null; signal: NodeJS.Signals | null; error?: string } | undefined;
       const exit = new Promise<void>((resolve) => {

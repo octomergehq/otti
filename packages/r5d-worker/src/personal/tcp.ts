@@ -13,6 +13,7 @@ import {
   FORWARD_READ_WINDOW_MAX_BYTES,
 } from "@ricsam/r5d-api/forward-stream-protocol";
 import { privateDirectory } from "../runtime/storage";
+import { neverWaits } from "../runtime/store-log";
 import { unrecordedProblem, unrecordedRequestMessage } from "../runtime/store-problem";
 
 export const TCP_CONNECT_WINDOW_MS = 120_000;
@@ -172,6 +173,7 @@ class ByteQueue {
  * and both move the same cursors. */
 export class PersonalTcpManager {
   private readonly db: Database;
+  private readonly release: () => void;
   private readonly connections = new Map<string, Connection>();
   /** Downstream bytes all connections hold. */
   private buffered = 0;
@@ -217,6 +219,8 @@ export class PersonalTcpManager {
       CREATE TABLE IF NOT EXISTS admission_clock(id INTEGER PRIMARY KEY CHECK(id=1),floor INTEGER NOT NULL);
       INSERT OR IGNORE INTO admission_clock VALUES(1,0);
       UPDATE streams SET state='unknown' WHERE state IN ('connecting','open');`);
+    // A power failure ends every connection, whatever it takes of their rows.
+    this.release = neverWaits(this.db);
     if (!(this.db.query("PRAGMA table_info(streams)").all() as { name: string }[]).some(row => row.name === "created_at"))
       this.db.exec("ALTER TABLE streams ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0");
     if (!(this.db.query("PRAGMA table_info(streams)").all() as { name: string }[]).some(row => row.name === "retire_at"))
@@ -633,6 +637,7 @@ export class PersonalTcpManager {
         }),
       ),
     );
+    this.release();
     this.db.close();
   }
 }

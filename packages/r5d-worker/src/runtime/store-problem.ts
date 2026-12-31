@@ -54,6 +54,12 @@ export function storeProblemMessage(problem: StoreProblem, recovers: boolean): s
 export const unrecordedRequestMessage = (problem: StoreProblem): string =>
   `This worker can't record what it is asked to do: ${storeProblemReason(problem)}. So nothing of this request was done. It takes such requests again by itself once ${onceItCan(problem)}.`;
 
+/** Says in the worker's log that the disk refuses what the store `name` holds
+ * (`StoreLog`), once until it takes it again. */
+export const refusedByDisk = (name: string, log: (line: string) => void) => (error: unknown, again: boolean) => {
+  if (!again) log(`${name}: the disk did not take what was written last (${storeFailureCode(error)}); trying again every second`);
+};
+
 const DISK_FAILURE = /^(?:ENOSPC|EDQUOT|EROFS|EIO|SQLITE_(?:FULL|IOERR|READONLY|CANTOPEN)[A-Z_]*)$/;
 /** Whether a write failed because the disk took nothing. */
 export const isDiskFailure = (error: unknown): boolean => DISK_FAILURE.test(storeFailureCode(error));

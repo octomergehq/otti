@@ -9,6 +9,7 @@ import { CLIENT_BUN_OPTIONS, launchVariableValues } from "@ricsam/r5d-api/client
 import { CLIENT_RESTART_EXIT_CODE, currentLockProcess, lockProcessRunning, onStopSignals, restartArguments, type LockProcess } from "@ricsam/r5d-api/client-update";
 import { createPrivateJson } from "@ricsam/r5d-api/private-access";
 import { WORKER_MINIMUM_BUN_TEXT } from "@ricsam/r5d-api/worker-state";
+import { workerProcessEnvironment } from "../runtime/host-environment";
 import { privateDirectory } from "../runtime/storage";
 import { isDiskFailure, lacksRoom, storeProblem, storeProblemReason } from "../runtime/store-problem";
 import { WORKER_COMMAND } from "../log-prefix";
@@ -461,7 +462,7 @@ export async function runLifeVest(options: LifeVestOptions): Promise<"restart" |
   let begun = false;
   const start = (): Run => {
     const args = ["start", ...(begun ? restartArguments(options.args) : options.args)];
-    const child = spawn(process.execPath, [...CLIENT_BUN_OPTIONS, options.entrypoint, ...args], { stdio: "inherit", env: { ...process.env, ...launchVariableValues(LIFE_VEST_VARIABLE, directory) } });
+    const child = spawn(process.execPath, [...CLIENT_BUN_OPTIONS, options.entrypoint, ...args], { stdio: "inherit", env: { ...workerProcessEnvironment(), ...launchVariableValues(LIFE_VEST_VARIABLE, directory) } });
     const started: Run = { child, pid: child.pid ?? 0, startedAt: performance.now(), exit: Promise.resolve({ code: 1, signal: null }), exited: false, hung: null, termAt: null, killed: false };
     started.exit = new Promise<Ended>((resolve) => {
       child.once("exit", (code, signal) => {
