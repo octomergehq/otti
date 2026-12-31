@@ -20,38 +20,23 @@
  * sign-in, so a service manager leaves it stopped until someone upgrades
  * that Bun and starts it again. Its life vest used to start it again every
  * few seconds to 5 minutes, for a Bun upgraded in place, and a terminal
- * scrolled on with failed starts instead of ending with the reason.
+ * scrolled on with failed starts instead of ending with the reason. On
+ * Windows, where nothing works on such a Bun, the start ends before it reads or
+ * registers anything (main.ts).
  *
  * The worker reports the Bun it runs on in its identity (`runtime`), so that
  * Settings → Workers shows it apart from the Bun agents' commands find
  * (`tools.bun`, tools.ts), which can be another: the first on the search path
  * of the person's own shell when the worker started.
  */
+import { olderBun } from "@ricsam/r5d-api/bun-version";
 import { WORKER_MINIMUM_BUN } from "@ricsam/r5d-api/worker-state";
 import { WorkerRuntime } from "@ricsam/r5d-api/client-identity";
 import { WorkspaceError } from "../runtime/workspace/contracts";
 import { WORKER_COMMAND } from "../log-prefix";
 
-export type BunVersion = { major: number; minor: number; patch: number };
 /** A failed start's code when the worker runs on a Bun older than WORKER_MINIMUM_BUN. */
 export const BUN_TOO_OLD_CODE = "bun_too_old";
-
-/** The version `process.versions.bun` names, such as `1.4.5` or
- * `1.4.6-canary.1+0123abc`; null when it names none. `text` is the version
- * as named, bounded. */
-export function parseBunVersion(value: string | undefined): (BunVersion & { text: string }) | null {
-  const match = /^(\d{1,4})\.(\d{1,4})\.(\d{1,4})/.exec(value ?? "");
-  if (!match) return null;
-  return { major: Number(match[1]), minor: Number(match[2]), patch: Number(match[3]), text: value!.slice(0, 40) };
-}
-
-export function bunAtLeast(version: BunVersion, minimum: BunVersion): boolean {
-  if (version.major !== minimum.major) return version.major > minimum.major;
-  if (version.minor !== minimum.minor) return version.minor > minimum.minor;
-  return version.patch >= minimum.patch;
-}
-
-const shown = ({ major, minor, patch }: BunVersion) => `${major}.${minor}${patch ? `.${patch}` : ""}`;
 
 /** The Bun this process runs on, as the worker's identity reports it
  * (`runtime`); undefined when the runtime names no Bun version or the
@@ -65,10 +50,6 @@ export function runningBun(version: string | undefined = process.versions.bun, e
  * will do. A runtime that names no Bun version is not refused here: the
  * worker needs Bun's own modules and fails at once without them. */
 export function bunStartupRefusal(version: string | undefined = process.versions.bun, executable: string = process.execPath): WorkspaceError | null {
-  const running = parseBunVersion(version);
-  if (!running || bunAtLeast(running, WORKER_MINIMUM_BUN)) return null;
-  return new WorkspaceError(
-    BUN_TOO_OLD_CODE,
-    `${WORKER_COMMAND} needs Bun ${shown(WORKER_MINIMUM_BUN)} or newer, and it runs on Bun ${running.text} here (${executable}). Upgrade that Bun (\`bun upgrade\`, or the way it was installed) or put a newer Bun first on the PATH it starts with, then start ${WORKER_COMMAND} again.`,
-  );
+  const problem = olderBun(WORKER_COMMAND, WORKER_MINIMUM_BUN, version, executable);
+  return problem === null ? null : new WorkspaceError(BUN_TOO_OLD_CODE, problem);
 }

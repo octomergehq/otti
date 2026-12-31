@@ -393,13 +393,13 @@ export const CLIENT_BUN_OPTIONS: readonly string[] = Object.freeze([`--env-file=
 
 /** What a client says, and exits with, when it finds no Bun to run on;
  * `command` is the name it was started by. A worker needs Bun
- * WORKER_MINIMUM_BUN, which it checks when it starts; a browser Bun 1.3. */
+ * WORKER_MINIMUM_BUN, and so does a browser on Windows; they check it when
+ * they start. */
 export const MISSING_BUN_EXIT_CODE = 127;
 export function missingBunMessage(client: Exclude<LaunchedClient, "r5dctl">, command: string = client): string {
   const windows = process.platform === "win32";
-  const minimum = client === "r5d-worker" ? WORKER_MINIMUM_BUN_TEXT : "1.3";
   return (
-    `${command} runs on Bun ${minimum} or newer, and no bun was found on PATH or in ${windows ? "%USERPROFILE%\\.bun\\bin" : "~/.bun/bin"}.\n` +
+    `${command} runs on Bun ${WORKER_MINIMUM_BUN_TEXT} or newer, and no bun was found on PATH or in ${windows ? "%USERPROFILE%\\.bun\\bin" : "~/.bun/bin"}.\n` +
     "Install Bun:\n" +
     (windows ? '  powershell -c "irm bun.sh/install.ps1 | iex"\n' : "  curl -fsSL https://bun.sh/install | bash\n") +
     "then open a new terminal and run the command again (https://bun.sh/docs/installation).\n" +

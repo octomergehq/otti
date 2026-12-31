@@ -248,7 +248,7 @@ export function assertSupportedPlatform(platform: NodeJS.Platform = process.plat
   if (platform !== "darwin" && platform !== "linux" && platform !== "win32")
     throw new Error(`r5d-browser supports macOS, Linux and Windows; this machine runs ${PLATFORM_NAMES[platform] ?? platform}.`);
   if (platform === "win32" && process.platform === "win32" && !windowsNativeLoaded())
-    throw new Error(`r5d-browser needs the Windows API on Windows, and ${windowsNativeProblem()}. Run it with Bun 1.3 or newer.`);
+    throw new Error(`r5d-browser needs the Windows API on Windows, and ${windowsNativeProblem()}. Run it with Bun 1.4 or newer.`);
 }
 
 /** Chrome on Linux needs a display (X11's or Wayland's); a server has none

@@ -216,7 +216,7 @@ Adapter replacement is seamless; keeper/helper/OS restart is **not**. On keeper 
 Not implemented by the executor:
 
 - Workspace authority (the mutation gate, hydration, synchronization and publication): `workspace/authority.ts` provides it on top of the executor.
-- cgroup memory isolation, escaped `setsid` descendants, per-command kernel sandboxing, macOS proof. Process-group cleanup handles descendants remaining in the group only. On Windows the keeper runs for a remote only (`otti-worker start --remote`), and admits a PTY when its helper's preflight loads node-pty there.
+- cgroup memory isolation, escaped `setsid` descendants, per-command kernel sandboxing, macOS proof. Process-group cleanup handles descendants remaining in the group only. On Windows the keeper admits a PTY when its helper's preflight loads node-pty there.
 - Admission queuing.
 - Live credential revocation/rotation/reboot protocol, installation key authority, existing credential store import, encrypted config provisioning. Static test configuration is not a replacement for production secret lifecycle. Genuine lease loss remains bounded and fail-closed.
 - Cross-keeper live handoff, multi-user OS isolation, crash-safe cleanup of arbitrary escaped children, total-store disk quotas and promotion/drain policy. Logs are individually bounded. A run's output and receipt are deleted by the worker a day after its server confirmed it keeps the output, and a person's terminal's 7 days after the worker recorded its end (`discard`, above, and "Agents' command output kept by the server", below); a run whose upload the server refused keeps them.

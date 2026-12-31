@@ -17,7 +17,7 @@ client itself.
 ## Requirements
 
 - Google Chrome (stable).
-- Bun 1.3 or newer, which installs and runs the client.
+- Bun 1.4 or newer, which installs and runs the client.
 - Node.js 18 or newer with npm: Node runs the command's launcher, and npm installs automatic updates.
 - macOS, Windows, or Linux with a display ([Platforms](#platforms)).
 

@@ -6,8 +6,10 @@ import { startConfiguredBrowserKeeper } from "./runtime/main";
 import { parseBrowserArgs } from "./cli-options";
 import { BrowserSettingError, startPersonalBrowser, personalBrowserConnected, personalBrowserConnection, personalBrowserStateDirectory } from "./personal-main";
 import { assertSupportedPlatform } from "./chrome-launcher";
+import { olderBun } from "@ricsam/r5d-api/bun-version";
 import { runUpdatingClient } from "@ricsam/r5d-api/client-update";
 import { NotPrivateError } from "@ricsam/r5d-api/private-access";
+import { WORKER_MINIMUM_BUN } from "@ricsam/r5d-api/worker-state";
 import { loadWindowsNative } from "@ricsam/r5d-api/windows-native";
 import { dropUnreadOutput } from "@ricsam/r5d-api/unread-output";
 import { browserStatePathsFloor } from "./state-paths";
@@ -63,7 +65,10 @@ async function main() {
   }
   // Before anything is read, created or sent: a machine that cannot run the
   // browser hears that first, and nothing else. On Windows the checks
-  // ask Windows itself (windows-native.ts).
+  // ask Windows itself (windows-native.ts), whose addresses an older Bun
+  // doesn't take.
+  const older = process.platform === "win32" ? olderBun(BROWSER_COMMAND, WORKER_MINIMUM_BUN) : null;
+  if (older) throw new BrowserSettingError(older);
   await loadWindowsNative();
   assertSupportedPlatform();
   const { origin } = personalBrowserConnection(options);

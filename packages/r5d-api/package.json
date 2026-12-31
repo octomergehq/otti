@@ -53,6 +53,11 @@
       "import": "./dist/mjs/browser-upload.mjs",
       "require": "./dist/cjs/browser-upload.cjs"
     },
+    "./bun-version": {
+      "types": "./dist/types/bun-version.d.ts",
+      "import": "./dist/mjs/bun-version.mjs",
+      "require": "./dist/cjs/bun-version.cjs"
+    },
     "./chrome-update": {
       "types": "./dist/types/chrome-update.d.ts",
       "import": "./dist/mjs/chrome-update.mjs",

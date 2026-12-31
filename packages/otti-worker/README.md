@@ -8,7 +8,7 @@
 bun install --global --backend=copyfile --exact @octomerge/otti-worker @octomerge/otti --registry https://npm.octomerge.dev
 ```
 
-It runs on [Bun](https://bun.sh) 1.3 or newer, with Node.js, npm and Git 2.42 or newer. With npm: `npm install -g @octomerge/otti-worker @octomerge/otti --registry https://npm.octomerge.dev`. Settings → Workers shows the commands pinned to the version your server runs.
+It runs on [Bun](https://bun.sh) 1.4 or newer, with Node.js, npm and Git 2.42 or newer. With npm: `npm install -g @octomerge/otti-worker @octomerge/otti --registry https://npm.octomerge.dev`. Settings → Workers shows the commands pinned to the version your server runs.
 
 ## Sign in and start
 

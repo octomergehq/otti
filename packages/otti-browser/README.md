@@ -8,7 +8,7 @@
 bun install --global --backend=copyfile --exact @octomerge/otti-browser --registry https://npm.octomerge.dev
 ```
 
-It runs on [Bun](https://bun.sh) 1.3 or newer and needs Google Chrome. With npm: `npm install -g @octomerge/otti-browser --registry https://npm.octomerge.dev`. Settings → Browser shows the commands pinned to the version your server runs.
+It runs on [Bun](https://bun.sh) 1.4 or newer and needs Google Chrome. With npm: `npm install -g @octomerge/otti-browser --registry https://npm.octomerge.dev`. Settings → Browser shows the commands pinned to the version your server runs.
 
 ## Sign in and start
 
