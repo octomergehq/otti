@@ -189,10 +189,6 @@ const STOPPED_CYCLE_MS = 5_000;
  * out. */
 const LOOK_MS = 1_000;
 const LOOKS_MAX = 64;
-/** How long that pauses for an update, which needs a moment without a cycle, and
- * how long it goes on before the next pause. */
-const LOOK_PAUSE_MS = 10_000;
-const LOOK_PAUSES_APART_MS = 60_000;
 /** For how long of failing cycles a history step waits for its checkout's turn. */
 const HISTORY_WAITS_MS = 60_000;
 /** The release's sweep for gitfiles the snapshot or the disk tree hold
@@ -784,7 +780,7 @@ export class WorkspaceSync {
    * Linux they are watched before they are looked at: a change after the look
    * is reported. `asked`: somebody waits for them (`sync`). */
   private async takeLooks(asked: boolean): Promise<string[]> {
-    if (!this.firstLook || (!asked && performance.now() < this.lookPausedUntil)) return [];
+    if (!this.firstLook || (!asked && this.pausing)) return [];
     const looks = this.toLookAt().slice(0, this.firstLook.next);
     // One in another's folder takes part only once that one does.
     for (const directory of [...looks]) for (let above = parentOf(directory); above; above = parentOf(above)) if (this.notLookedAt.has(above) && !looks.includes(above)) looks.push(above);
@@ -862,21 +858,26 @@ export class WorkspaceSync {
     await this.watchLooks(rest);
     return rest;
   }
-  /** An update waits for a moment without a cycle and asks for it again and
-   * again: the first look pauses, and the next worker process begins it anew.
-   * If something else holds the update, the look goes on all the same. */
-  pauseLook() {
-    const now = performance.now();
-    if (!this.firstLook || this.closed || now < this.lookPausedUntil + LOOK_PAUSES_APART_MS) return;
-    this.lookPausedUntil = now + LOOK_PAUSE_MS;
-    this.lookTimer = setTimeout(() => {
-      this.lookTimer = null;
-      this.trigger();
-    }, LOOK_PAUSE_MS);
-    this.lookTimer.unref?.();
+  /** From now until `resumeCycles` no cycle starts by itself: neither for changes, nor
+   * for what others publish, nor for more of the first look. One that somebody
+   * waits for runs. Resolves once the cycle that runs now has ended. An update
+   * needs that moment, which doesn't come by itself while the first look goes on
+   * or other workers publish all the time: one cycle follows the other then. */
+  async pauseCycles(): Promise<void> {
+    this.pausing = true;
+    this.endBusyWait();
+    await this.running;
   }
-  private lookPausedUntil = -Infinity;
-  private lookTimer: ReturnType<typeof setTimeout> | null = null;
+  resumeCycles() {
+    if (!this.pausing) return;
+    this.pausing = false;
+    this.trigger();
+  }
+  private pausing = false;
+  /** Whether cycles wait for `resumeCycles`. */
+  private paused(): boolean {
+    return this.pausing && !this.waiters.length && !this.confirmation;
+  }
   /** How far the first look is, for whoever shows it; null once it is through. */
   firstLookReport(): { startedAt: string; checkouts: number; looked: number } | null {
     if (!this.firstLook) return null;
@@ -1534,7 +1535,7 @@ export class WorkspaceSync {
     if (this.closed) return;
     this.requests++;
     if (!this.started) return;
-    if (this.running) {
+    if (this.running || this.paused()) {
       this.again = true;
       return;
     }
@@ -1640,7 +1641,7 @@ export class WorkspaceSync {
       if (!this.state.stop()) this.schedule();
       this.scheduleStandInScan("outcome" in cycle ? cycle.outcome : null);
       // More of the first look: the next cycle at once.
-      if ("outcome" in cycle && !cycle.outcome.held && performance.now() >= this.lookPausedUntil && !this.state.stop() && this.toLookAt().length) this.again = true;
+      if ("outcome" in cycle && !cycle.outcome.held && !this.pausing && !this.state.stop() && this.toLookAt().length) this.again = true;
       // Storage busy (its decode gate full): a cycle asked for meanwhile
       // waits out the first retry's wait, never one more refusal at once
       // (`halt` ends the wait).
@@ -1652,9 +1653,15 @@ export class WorkspaceSync {
           }, Math.max(0, this.retryAt - performance.now()));
           this.busyWait = { timer, resolve };
         });
-    } while (this.again && !this.closed);
+    } while (this.again && !this.closed && !this.paused());
   }
   private busyWait: { timer: ReturnType<typeof setTimeout>; resolve: () => void } | null = null;
+  private endBusyWait() {
+    if (!this.busyWait) return;
+    clearTimeout(this.busyWait.timer);
+    this.busyWait.resolve();
+    this.busyWait = null;
+  }
   /** What the cycle that ended leaves to the history steps, and to the Git
    * set up in checkouts. One that wasn't looked at yet has its step after its
    * turn: the step brings its Git to what the branch is elsewhere, and its files
@@ -8275,20 +8282,16 @@ export class WorkspaceSync {
   /** Starts no further cycle (a process handover or update is next). */
   halt() {
     this.closed = true;
-    if (this.busyWait) {
-      clearTimeout(this.busyWait.timer);
-      this.busyWait.resolve();
-      this.busyWait = null;
-    }
+    this.endBusyWait();
     // The store client's own waits for a busy storage end too: a cycle
     // running finishes with the refusal instead of waiting up to 14 s.
     this.options.store.halt?.();
-    for (const timer of [this.timer, this.scanTimer, this.burstTimer, this.carryTimer, this.reportTimer, this.recheckTimer, this.seedTimer, this.keptRetryTimer, this.tailTimer, this.adoptTimer, this.watcherTimer, this.heldTimer, this.scannerTimer, this.leavingTimer, this.flushTimer, this.lookTimer, ...this.oversizedTimers.values(), ...this.attributeRechecks.values(), ...[...this.lfsRetries.values()].map((retry) => retry.timer)]) if (timer) clearTimeout(timer);
+    for (const timer of [this.timer, this.scanTimer, this.burstTimer, this.carryTimer, this.reportTimer, this.recheckTimer, this.seedTimer, this.keptRetryTimer, this.tailTimer, this.adoptTimer, this.watcherTimer, this.heldTimer, this.scannerTimer, this.leavingTimer, this.flushTimer, ...this.oversizedTimers.values(), ...this.attributeRechecks.values(), ...[...this.lfsRetries.values()].map((retry) => retry.timer)]) if (timer) clearTimeout(timer);
     this.oversizedTimers.clear();
     this.attributeRechecks.clear();
     // Kept (not due now): a run finishing meanwhile saves them as they are.
     for (const retry of this.lfsRetries.values()) retry.timer = null;
-    this.timer = this.scanTimer = this.burstTimer = this.carryTimer = this.reportTimer = this.recheckTimer = this.seedTimer = this.keptRetryTimer = this.tailTimer = this.adoptTimer = this.watcherTimer = this.heldTimer = this.scannerTimer = this.leavingTimer = this.flushTimer = this.lookTimer = null;
+    this.timer = this.scanTimer = this.burstTimer = this.carryTimer = this.reportTimer = this.recheckTimer = this.seedTimer = this.keptRetryTimer = this.tailTimer = this.adoptTimer = this.watcherTimer = this.heldTimer = this.scannerTimer = this.leavingTimer = this.flushTimer = null;
   }
   /** Stops: no further cycle, the watcher closed, the work in progress
    * finished, the state database closed. Repeatable. */

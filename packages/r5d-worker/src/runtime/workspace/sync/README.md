@@ -1922,10 +1922,13 @@ and 120 s).
 - **Moved content** (`moves.ts`): a file that is gone from a checkout whose turn
   is still to come explains the same content elsewhere (`statsHolding`), and
   departures are remembered until the look is through.
-- **An update** waits for a moment without a cycle, so once nothing else holds it,
-  it has the look pause for ten seconds, at most once a minute (`pauseLook`). The
-  next process begins it anew: what the one before had not looked at still has its
-  older base.
+- **An update** waits for a moment without a cycle, and new commands wait for the
+  update. But the look has one cycle follow the other, and so do other workers for
+  as long as they publish all the time. So once nothing else holds the update, no
+  cycle starts by itself until 30 seconds after the running one has ended (`pauseCycles`;
+  the history runs pause with them, `pauseForUpdate` in `personal/runtime.ts`, and what
+  runs has a minute to end); one that somebody waits for runs. The next process begins the look anew: what the one
+  before had not looked at still has its older base.
 - **A checkout without its `.git`** doesn't get it back before its turn
   (`isWhole`): somebody may have moved half of its folder away.
 - **One that has another name now** has its turn before anything is said or done

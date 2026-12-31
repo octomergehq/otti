@@ -114,6 +114,13 @@ const INVENTORY_PROBE_MS = 30 * 60_000;
  * starting no more than INSTALLS_PER_CYCLE; the next run goes on at once. */
 const INSTALL_BUDGET_MS = 25_000;
 const INSTALLS_PER_CYCLE = 20;
+/** For how long neither a cycle nor a history run starts by itself, once those
+ * under way have ended, so that an update finds a moment without either; how long
+ * the pause waits for those to end (a fetch may take minutes, and nothing goes out
+ * meanwhile); and how long they go on before the next pause. */
+const PAUSE_MS = 30_000;
+const PAUSE_WAITS_MS = 60_000;
+const PAUSES_APART_MS = 90_000;
 /** A failed installation is tried again after this long, doubling, at most
  * an hour apart. */
 const INSTALL_RETRY_MS = 2 * 60_000;
@@ -739,7 +746,7 @@ export async function openPersonalWorkerRuntime(options: {
       for (const entry of order) {
         if (closing || pausedFor()) break;
         // The budget ends this round; the next one follows at once.
-        if (installed >= INSTALLS_PER_CYCLE || Date.now() - started >= INSTALL_BUDGET_MS) return { more: true };
+        if (installed >= INSTALLS_PER_CYCLE || Date.now() - started >= INSTALL_BUDGET_MS || historyHalts) return { more: true };
         const parsed = Workbench.safeParse(entry.workbench);
         // A descriptor this release cannot hold is no checkout here.
         if (!parsed.success) continue;
@@ -793,6 +800,8 @@ export async function openPersonalWorkerRuntime(options: {
     type HistoryRequest = { history: Set<string> | "all"; installs: boolean };
     let historyRequest: HistoryRequest | null = null;
     let historyRun: Promise<void> | null = null;
+    /** How many `withoutHistoryRuns` are under way. */
+    let historyHalts = 0;
     let historyRetry: { timer: ReturnType<typeof setTimeout>; at: number } | null = null;
     let historyRetryMs = HISTORY_RETRY_MS;
     /** The checkouts whose deferred history step the log named last. */
@@ -810,13 +819,44 @@ export async function openPersonalWorkerRuntime(options: {
       kickHistory();
     }
     function kickHistory() {
-      if (historyRun || !historyRequest || closing) return;
+      if (historyRun || !historyRequest || closing || historyHalts) return;
       historyRun = runHistory().catch((error) => { log(`checkout history steps deferred: ${publicationFailureDetail(error).code}`); }).finally(() => {
         historyRun = null;
         // A request that arrived as the run ended.
         kickHistory();
       });
     }
+    /** No history run starts while `task` runs, and the one under way ends after
+     * the checkout it is at: setting up Git in every checkout of a large
+     * workspace takes up to an hour. What waited goes on afterwards. */
+    async function withoutHistoryRuns<T>(task: () => Promise<T>): Promise<T> {
+      historyHalts++;
+      try {
+        return await task();
+      } finally {
+        historyHalts--;
+        kickHistory();
+      }
+    }
+    /** An update waits for a moment without a cycle and without a history run, and
+     * new commands wait for the update. But one cycle follows the other for as long
+     * as other workers publish all the time, and setting up Git in all checkouts of
+     * a large workspace takes up to an hour. So once nothing else holds the update,
+     * both pause. If something holds it all the same, they go on. */
+    function pauseForUpdate() {
+      if (closing || pausing || performance.now() < pausedAt + PAUSES_APART_MS) return;
+      pausing = true;
+      const after = (ms: number) => new Promise<"later">((resolve) => void setTimeout(resolve, ms, "later").unref?.());
+      void withoutHistoryRuns(async () => {
+        const ended = Promise.all([workspaceSync?.pauseCycles(), historyRun]);
+        if ((await Promise.race([ended, after(PAUSE_WAITS_MS)])) !== "later") await after(PAUSE_MS);
+      }).finally(() => {
+        workspaceSync?.resumeCycles();
+        pausing = false;
+        pausedAt = performance.now();
+      });
+    }
+    let pausing = false, pausedAt = -Infinity;
     /** One retry of failed history steps, at the earliest time one is due. */
     function retryHistory(delayMs: number, request: HistoryRequest) {
       historyRetrying = mergeHistory(historyRetrying, request);
@@ -853,10 +893,11 @@ export async function openPersonalWorkerRuntime(options: {
      * saves the restore record when a step checked a restore
      * (`restoreChecked`). A refusal's own sentence (`message`, the worker's
      * typed refusals only) is for a removal's problems: the publication
-     * state keeps its code and detail. */
-    async function checkoutHistorySteps(wanted: (root: string) => boolean) {
+     * state keeps its code and detail. A history run's steps end early where
+     * runs are halted (`rest`: those it didn't come to). */
+    async function checkoutHistorySteps(wanted: (root: string) => boolean, { halts = false }: { halts?: boolean } = {}) {
       const results: Array<SynchronizeResult & { root: string; message?: string }> = [];
-      const failed = new Set<string>();
+      const failed = new Set<string>(), rest = new Set<string>();
       const heads = await currentHeads();
       // A restore of the server's database since the last run, as
       // the inventory these heads came with names it.
@@ -874,6 +915,10 @@ export async function openPersonalWorkerRuntime(options: {
         if (!manifest || manifest.rootProfile !== "project") continue;
         const root = workspaceRelative(manifest.cwd);
         if (!wanted(root)) continue;
+        if (halts && historyHalts) {
+          rest.add(root);
+          continue;
+        }
         // To be deleted by this start's reset, its commits too.
         if (awaitingReset?.has(workbenchId)) continue;
         if (keptHere(workbenchId, root)) {
@@ -904,7 +949,7 @@ export async function openPersonalWorkerRuntime(options: {
           failed.add(root);
         }
       }
-      return { results, failed, heads, restoreChecked };
+      return { results, failed, rest, heads, restoreChecked };
     }
     /** The history step of the checkout a conversation moves with, at once,
      * as a run does it: its commits are published, and what the branch became
@@ -930,7 +975,7 @@ export async function openPersonalWorkerRuntime(options: {
       }
     }
     async function runHistory() {
-      while (historyRequest && !closing) {
+      while (historyRequest && !closing && !historyHalts) {
         const next = historyRequest;
         historyRequest = null;
         try {
@@ -953,7 +998,8 @@ export async function openPersonalWorkerRuntime(options: {
             });
             if (waits) nextInstall = RECONNECT_RETRY_MS;
           }
-          const { results, failed, heads, restoreChecked } = await checkoutHistorySteps((root) => next.history === "all" || next.history.has(root));
+          const { results, failed, rest, heads, restoreChecked } = await checkoutHistorySteps((root) => next.history === "all" || next.history.has(root), { halts: true });
+          if (rest.size) requestHistory({ history: rest, installs: false });
           if (setsUp) {
             const installs = await installMissingCheckouts(heads).catch((error) => {
               log(`checkout installation deferred: ${publicationFailureDetail(error).code}`);
@@ -1765,7 +1811,7 @@ export async function openPersonalWorkerRuntime(options: {
        * course. Nothing that fails to publish throws; only a worker that
        * stops meanwhile refuses.
        */
-      async prepareRemoval(): Promise<WorkerRemovalProblem[]> {
+      prepareRemoval: (): Promise<WorkerRemovalProblem[]> => withoutHistoryRuns(async () => {
         const stopping = () => new WorkspaceError("authority_closed", "The worker is stopping, so it was not removed", true);
         if (closing) throw stopping();
         const problems: WorkerRemovalProblem[] = [];
@@ -1799,7 +1845,7 @@ export async function openPersonalWorkerRuntime(options: {
         if (closing) throw stopping();
         // Mirrors don't move under a remediation, as a history run's don't.
         if (!pausedFor()) {
-          // The history run the cycle above asked for, or one under way, goes first.
+          // One under way ends first.
           await historyRun;
           const steps = await checkoutHistorySteps(() => true);
           if (steps.restoreChecked) await saveHistoryRestore().catch((error) => log(`the history steps' restore record was not saved: ${error instanceof Error ? error.message : String(error)}`));
@@ -1809,7 +1855,7 @@ export async function openPersonalWorkerRuntime(options: {
         for (const entry of workspaceSync?.keptCheckouts() ?? []) problem(entry.directory, CHECKOUT_KEPT_CODE);
         if (closing) throw stopping();
         return problems;
-      },
+      }),
       /** Facts about the keeper process that owns this worker's runs. */
       keeper: {
         get pid(): number | null {
@@ -1846,7 +1892,9 @@ export async function openPersonalWorkerRuntime(options: {
         if (closing || !tcp.idle) return false;
         if (workspaceSync?.busy() || historyRun) {
           // No process holds it, so a moment without a cycle is all it lacks.
-          if (await keeper.idle()) workspaceSync?.pauseLook();
+          if (await keeper.idle()) {
+            pauseForUpdate();
+          }
           return false;
         }
         if (!(await keeper.idle()) || !await authority.readyForUpdate()) return false;
@@ -1867,7 +1915,7 @@ export async function openPersonalWorkerRuntime(options: {
       async prepareForHandover() {
         if (!(await authority.readyForHandover()) || closing) return false;
         if (workspaceSync?.busy() || historyRun) {
-          workspaceSync?.pauseLook();
+          pauseForUpdate();
           return false;
         }
         closing = true;
