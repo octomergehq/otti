@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import { z } from "zod";
 import type { ClientUpdatePolicy } from "./client-identity";
 import { CLIENT_BUN_OPTIONS, CLIENT_UPDATE_CHILD_VARIABLE, clientCommandName, clientPackageRegistry, findExecutable, launchVariableValues, readLaunchVariable, searchPathOf } from "./client-launch";
-import { createPrivateJson, makePrivateDirectories, othersMayChange, privateAccessProblem, syncDirectory } from "./private-access";
+import { createPrivateJson, makePrivateDirectories, NotPrivateError, othersMayChange, privateAccessProblem, syncDirectory } from "./private-access";
 import { loadWindowsNative, windowsBootId, windowsNativeLoaded, windowsProcess, windowsProcessIds } from "./windows-native";
 
 export { clientPackageRegistry };
@@ -149,7 +149,7 @@ function privateDirectory(directory: string) {
 function assertPrivateDirectory(directory: string) {
   const stat = fs.lstatSync(directory);
   const problem = notPrivate(directory, stat, "directory");
-  if (problem) throw new Error(`Update directory ${directory} must be private and owned by this user: ${problem}`);
+  if (problem) throw new NotPrivateError(`${directory} has to be this account's alone, and it isn't: ${problem}`);
 }
 function readJson(filename: string): unknown {
   const stat = fs.lstatSync(filename);

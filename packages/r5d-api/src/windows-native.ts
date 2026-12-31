@@ -4,7 +4,7 @@
  * line and executable), when it started, whether it still runs, how it
  * exited and how much memory it holds; the processes of this machine and its
  * memory; which boot this is; who owns a file
- * and who may access it, and a directory only this account may enter; which
+ * and who may access it, and a directory or file only this account may open; which
  * process is in front, and letting another come to the front; whether anyone
  * sees this session's desktop; keeping the computer awake; the job objects
  * and consoles a native Windows worker runs its commands and its own Git in;
@@ -629,6 +629,32 @@ export function windowsCreatePrivateDirectory(directory: string): boolean {
     const code = kernel32.GetLastError();
     if (code === ERROR_ALREADY_EXISTS) return false;
     throw new WindowsApiError(`CreateDirectory(${directory})`, code);
+  } finally {
+    kernel32.LocalFree(address(descriptor));
+  }
+}
+
+const CREATE_NEW = 1;
+const FILE_ATTRIBUTE_NORMAL = 0x80;
+const ERROR_FILE_EXISTS = 80;
+
+/**
+ * As `windowsCreatePrivateDirectory`, for the empty file `file`: nobody else can open it, not even before something
+ * is written into it. Answers false, changing nothing, when something exists at that path already. Throws a
+ * WindowsApiError otherwise. A drive without access lists (FAT, exFAT) takes no notice of the list.
+ */
+export function windowsCreatePrivateFile(file: string): boolean {
+  const { kernel32 } = loaded();
+  const descriptor = securityDescriptor(`D:P(A;;FA;;;${windowsUserSid()})(A;;FA;;;SY)(A;;FA;;;BA)`);
+  try {
+    const handle = kernel32.CreateFileW(wide(path.win32.toNamespacedPath(file)), GENERIC_WRITE, 0, securityAttributes(descriptor), CREATE_NEW, FILE_ATTRIBUTE_NORMAL, null);
+    if (handle !== -1n) {
+      kernel32.CloseHandle(handle);
+      return true;
+    }
+    const code = kernel32.GetLastError();
+    if (code === ERROR_FILE_EXISTS || code === ERROR_ALREADY_EXISTS) return false;
+    throw new WindowsApiError(`CreateFile(${file})`, code);
   } finally {
     kernel32.LocalFree(address(descriptor));
   }

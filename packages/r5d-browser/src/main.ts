@@ -7,6 +7,7 @@ import { parseBrowserArgs } from "./cli-options";
 import { BrowserSettingError, startPersonalBrowser, personalBrowserConnected, personalBrowserConnection, personalBrowserStateDirectory } from "./personal-main";
 import { assertSupportedPlatform } from "./chrome-launcher";
 import { runUpdatingClient } from "@ricsam/r5d-api/client-update";
+import { NotPrivateError } from "@ricsam/r5d-api/private-access";
 import { loadWindowsNative } from "@ricsam/r5d-api/windows-native";
 import { dropUnreadOutput } from "@ricsam/r5d-api/unread-output";
 import { browserStatePathsFloor } from "./state-paths";
@@ -112,7 +113,7 @@ void main().catch(async (error) => {
   // restarts a failed browser leaves it stopped until someone signs in;
   // so does the browser's state in two places, which only the person who
   // runs it can sort out.
-  process.exitCode = error instanceof ClientCredentialError || error instanceof BrowserSettingError ? CLIENT_CREDENTIAL_EXIT_CODE : 1;
+  process.exitCode = error instanceof ClientCredentialError || error instanceof BrowserSettingError || error instanceof NotPrivateError ? CLIENT_CREDENTIAL_EXIT_CODE : 1;
 });
 
 /** The message says what to do; a programming error also carries its stack for a bug report. */

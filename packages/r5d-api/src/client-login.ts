@@ -43,7 +43,7 @@ import {
 import { MACHINE_SIGN_IN_HEADER, type MachineSignIn } from "./client-identity";
 import { clientCommand, currentClientLaunch } from "./client-launch";
 import { FRONT_DOOR_OF, installedCommandNames, withCommandNames } from "./command-names";
-import { createPrivateJson } from "./private-access";
+import { createPrivateJson, makePrivateDirectory, NotPrivateError, openPrivateFile } from "./private-access";
 
 /** The one sign-in of every r5d client. `r5dctl auth login`,
  * `r5d-worker auth login` and `r5d-browser auth login` run `loginClient`: the
@@ -375,6 +375,10 @@ function fileFailure(error: unknown): string {
   return (code ? known[code] : undefined) ?? (error instanceof Error ? error.message : String(error));
 }
 
+/** Why no file could be made in `directory`, or written there. */
+const unsaved = (step: "create" | "write", directory: string, error: unknown): string =>
+  error instanceof NotPrivateError ? `${error.message}: choose a folder on another drive` : `can't ${step} files in ${directory} (${fileFailure(error)})`;
+
 /** Create the configuration file's directory, and those above it, where they
  * are missing: each directory this creates is private (0700). A directory
  * that exists keeps its permissions: /tmp, the home directory or the
@@ -396,7 +400,7 @@ function createConfigDirectory(configPath: string, directory: string): void {
   try {
     for (const created of missing) {
       try {
-        fs.mkdirSync(created, { mode: 0o700 });
+        makePrivateDirectory(created);
       } catch (error) {
         // Made by someone else meanwhile: theirs, like any directory that exists.
         if ((error as NodeJS.ErrnoException).code === "EEXIST" && fs.statSync(created).isDirectory()) continue;
@@ -450,9 +454,9 @@ function unwritableDirectory(directory: string): string | null {
 }
 
 /** Save the r5dctl configuration: only `baseUrl`, `token`, `apiKey` and the
- * `servers` that hold a credential, in a file only its owner can read (0600),
- * replaced atomically. The directories it creates for the file are private;
- * existing ones keep their permissions. A failure throws
+ * `servers` that hold a credential, in a file only its owner can read
+ * (`openPrivateFile`), replaced atomically. The directories it creates for the
+ * file are private; existing ones keep their permissions. A failure throws
  * ClientConfigWriteError, which says why. */
 export function writeClientConfig(configPath: string, config: ClientConfigValues): void {
   const target = path.resolve(configPath), directory = path.dirname(target);
@@ -470,7 +474,7 @@ export function writeClientConfig(configPath: string, config: ClientConfigValues
   let descriptor: number | undefined;
   let step: "create" | "write" | "replace" = "create";
   try {
-    descriptor = fs.openSync(temporary, "wx", 0o600);
+    descriptor = openPrivateFile(temporary);
     step = "write";
     // The umask may take more than the group's and others' access: exactly 0600.
     fs.fchmodSync(descriptor, 0o600);
@@ -492,11 +496,7 @@ export function writeClientConfig(configPath: string, config: ClientConfigValues
     } catch {
       // Never created.
     }
-    const failure = fileFailure(error);
-    throw new ClientConfigWriteError(
-      configPath,
-      step === "replace" ? (unreplaceable(target) ?? `can't replace it (${failure})`) : `can't ${step} files in ${directory} (${failure})`,
-    );
+    throw new ClientConfigWriteError(configPath, step === "replace" ? (unreplaceable(target) ?? `can't replace it (${fileFailure(error)})`) : unsaved(step, directory, error));
   }
 }
 
@@ -529,13 +529,13 @@ export function assertClientConfigWritable(configPath: string, consequence: stri
   let descriptor: number | undefined;
   let step: "create" | "write" = "create";
   try {
-    descriptor = fs.openSync(probe, "wx", 0o600);
+    descriptor = openPrivateFile(probe);
     step = "write";
     // About what a saved configuration takes, so that a full disk shows now.
     fs.writeFileSync(descriptor, " ".repeat(512));
     fs.fsyncSync(descriptor);
   } catch (error) {
-    refuse(`can't ${step} files in ${directory} (${fileFailure(error)})`);
+    refuse(unsaved(step, directory, error));
   } finally {
     if (descriptor !== undefined)
       try {
@@ -1075,7 +1075,7 @@ function writePendingAuthEntries(pendingPath: string, entries: readonly PendingC
   let descriptor: number | undefined;
   let step: "create" | "write" | "replace" = "create";
   try {
-    descriptor = fs.openSync(temporary, "wx", 0o600);
+    descriptor = openPrivateFile(temporary);
     step = "write";
     fs.fchmodSync(descriptor, 0o600);
     fs.writeFileSync(descriptor, `${JSON.stringify({ version: 1, requests: live }, null, 2)}\n`, "utf8");
@@ -1089,11 +1089,7 @@ function writePendingAuthEntries(pendingPath: string, entries: readonly PendingC
       try { fs.closeSync(descriptor); } catch { /* failing already */ }
     }
     try { fs.unlinkSync(temporary); } catch { /* never created */ }
-    const failure = fileFailure(error);
-    throw new ClientConfigWriteError(
-      pendingPath,
-      step === "replace" ? (unreplaceable(target) ?? `can't replace it (${failure})`) : `can't ${step} files in ${directory} (${failure})`,
-    );
+    throw new ClientConfigWriteError(pendingPath, step === "replace" ? (unreplaceable(target) ?? `can't replace it (${fileFailure(error)})`) : unsaved(step, directory, error));
   }
 }
 

@@ -23,6 +23,7 @@ import { stopSignalOrigin } from "./life-vest/stop-origin";
 import { LOG_TIMESTAMPS_VARIABLE, stampLogLines, type LogTimestamps } from "./log-timestamps";
 import { WORKER_COMMAND, WORKER_LOG, workerNamed } from "./log-prefix";
 import { currentClientLaunch } from "@ricsam/r5d-api/client-launch";
+import { NotPrivateError } from "@ricsam/r5d-api/private-access";
 import { loadWindowsNative } from "@ricsam/r5d-api/windows-native";
 import { dropUnreadOutput } from "@ricsam/r5d-api/unread-output";
 import { CLI_COMMAND_HEADER, installedCommandNames, withCommandNames } from "@ricsam/r5d-api/command-names";
@@ -332,7 +333,7 @@ void main().then(endSoon, async error => {
   // So does a workspace lock that refuses the start: it names its
   // process, or what to do about a lock that cannot tell; and another start
   // that runs with the same state; and a Bun too old to run the worker.
-  if (error instanceof ClientConnectionError || error instanceof ClientAlreadyRunningError) console.error(`Worker startup failed: ${workerNamed(error.message)}`);
+  if (error instanceof ClientConnectionError || error instanceof ClientAlreadyRunningError || error instanceof NotPrivateError) console.error(`Worker startup failed: ${workerNamed(error.message)}`);
   else if (error instanceof WorkspaceError && EXPLAINED_START_REFUSALS.has(error.code)) console.error(`Worker startup failed (${error.code}): ${workerNamed(error.message)}`);
   // One line a start on a full disk, which its life vest or service repeats.
   else if (isDiskFailure(error)) console.error(`Worker startup failed: its disk takes no files (${(error as Error).message})`);
@@ -342,7 +343,7 @@ void main().then(endSoon, async error => {
   // so has a setting only the person starting it can change. A Bun too old
   // has one its life vest stops on, instead of starting it again (link.ts).
   process.exitCode =
-    error instanceof ClientCredentialError || error instanceof WorkerSettingError ? CLIENT_CREDENTIAL_EXIT_CODE
+    error instanceof ClientCredentialError || error instanceof WorkerSettingError || error instanceof NotPrivateError ? CLIENT_CREDENTIAL_EXIT_CODE
     : error instanceof WorkspaceError && error.code === BUN_TOO_OLD_CODE ? BUN_TOO_OLD_EXIT_CODE
     : 1;
   endSoon();

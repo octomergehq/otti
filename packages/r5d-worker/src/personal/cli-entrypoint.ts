@@ -3,7 +3,8 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { promises as fs, realpathSync } from "node:fs";
 import { currentClientLaunch } from "@ricsam/r5d-api/client-launch";
-import { othersMayChange } from "@ricsam/r5d-api/private-access";
+import { othersMayChange, privateFixCommand } from "@ricsam/r5d-api/private-access";
+import { WorkerSettingError } from "./state-paths";
 
 const PACKAGE_NAME = "@ricsam/r5dctl";
 
@@ -57,15 +58,28 @@ async function inspectInternal(candidate: string): Promise<string> {
   // internal CLI shares its ownership boundary. World-writable bytes, links,
   // foreign ownership and non-files still fail closed.
   if (!stat.isFile() || stat.nlink !== 1 || !trustedPackageFile(entrypoint, stat, 0o002))
-    throw new Error(`Untrusted internal r5dctl entrypoint ${entrypoint}: ${untrustedPackageFile(stat, 0o002, entrypoint)}`);
+    throw untrusted(entrypoint, stat, 0o002);
   return entrypoint;
 }
 
-/** Why a package file is refused, and for links what to do instead. */
+/** The refusal of a package file. Starting again changes nothing about it. */
+const untrusted = (file: string, stat: import("node:fs").Stats, writable: number) =>
+  new WorkerSettingError(`This worker doesn't run installed files that somebody else may have changed. ${file}: ${untrustedPackageFile(stat, writable, file)}`);
+
+/** Why a package file is refused, and for links and on Windows what to do
+ * instead: there every file made in a folder takes that folder's access list,
+ * which on a second drive lets all accounts in, as a rule. */
 export function untrustedPackageFile(stat: import("node:fs").Stats, writable = 0o002, file?: string): string {
   if (!stat.isFile()) return "it is not a regular file";
   if (stat.nlink !== 1) return `it has ${stat.nlink} hard links. ${linkedInstallFix()}`;
-  if (process.platform === "win32") return `another account owns it or may change it${file ? ` (icacls "${file}" shows who)` : ""}`;
+  if (process.platform === "win32") {
+    if (!file) return "another account owns it or may change it";
+    const parts = file.split(path.sep), packages = parts.indexOf("node_modules");
+    const above = packages > 0 ? parts.slice(0, packages).join(path.sep) : path.dirname(file);
+    // Installed at a drive's root: its packages alone, never the whole drive.
+    const folder = packages > 0 && `${above}${path.sep}` === path.parse(file).root ? parts.slice(0, packages + 1).join(path.sep) : above;
+    return `other accounts of this computer may change it, as in most folders outside your own. Keep them out of the folder it is installed in: ${privateFixCommand(folder, "directory")}`;
+  }
   if (stat.mode & writable) return `other users can write it (mode ${(stat.mode & 0o777).toString(8).padStart(3, "0")})`;
   return `it belongs to another user (uid ${stat.uid})`;
 }
@@ -74,14 +88,14 @@ async function inspectPackage(candidate: string): Promise<{ entrypoint: string; 
   const entrypoint = await fs.realpath(candidate);
   const entrypointStat = await fs.lstat(entrypoint);
   if (!entrypointStat.isFile() || entrypointStat.nlink !== 1 || !trustedPackageFile(entrypoint, entrypointStat, 0o022))
-    throw new Error(`Untrusted installed r5dctl entrypoint ${entrypoint}: ${untrustedPackageFile(entrypointStat, 0o022, entrypoint)}`);
+    throw untrusted(entrypoint, entrypointStat, 0o022);
   let directory = path.dirname(entrypoint);
   for (let depth = 0; depth < 6; depth += 1) {
     const manifest = path.join(directory, "package.json");
     try {
       const stat = await fs.lstat(manifest);
       if (!stat.isFile() || stat.nlink !== 1 || !trustedPackageFile(manifest, stat, 0o022))
-        throw new Error(`Untrusted installed r5dctl package manifest ${manifest}: ${untrustedPackageFile(stat, 0o022, manifest)}`);
+        throw untrusted(manifest, stat, 0o022);
       const parsed = JSON.parse(await fs.readFile(manifest, "utf8"));
       if (parsed?.name === PACKAGE_NAME) {
         if (typeof parsed.version !== "string" || !/^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/.test(parsed.version))

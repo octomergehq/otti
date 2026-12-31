@@ -10,6 +10,7 @@ import { r5dctlIdentityHeaders, ShellName } from "@ricsam/r5d-api/client-identit
 import { clientCommandName, currentClientLaunch, takeClientLaunch } from "@ricsam/r5d-api/client-launch";
 import { installedCommandNames, withCommandNames } from "@ricsam/r5d-api/command-names";
 import { isModelSpeed, MODEL_SPEEDS, runOptionsOf, type ModelRunOptions } from "@ricsam/r5d-api/model-options";
+import { openPrivateFile } from "@ricsam/r5d-api/private-access";
 import { describeCredentialScopes, normalizeCredentialScopes, parseCredentialScopeArgument, type CredentialScope } from "@ricsam/r5d-api/credential-scopes";
 import {
   clientCredentialKind,
@@ -5437,7 +5438,14 @@ export function parseApiKeyCreateArgs(args: readonly string[]): { name: string; 
 }
 
 /** Writes a new file that only this user can read, never in place of another one. */
-const writeNewPrivateFile = (file: string, text: string) => fs.writeFileSync(file, text, { flag: "wx", mode: 0o600 });
+function writeNewPrivateFile(file: string, text: string): void {
+  const descriptor = openPrivateFile(file);
+  try {
+    fs.writeFileSync(descriptor, text);
+  } finally {
+    fs.closeSync(descriptor);
+  }
+}
 
 async function handleAuthApiKeyCreate(
   client: R5dctlClient,
