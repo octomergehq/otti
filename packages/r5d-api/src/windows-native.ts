@@ -46,6 +46,8 @@ const KERNEL32 = {
   FreeConsole: { args: [], returns: "i32" },
   GenerateConsoleCtrlEvent: { args: ["u32", "u32"], returns: "i32" },
   SetConsoleCtrlHandler: { args: ["ptr", "i32"], returns: "i32" },
+  GetConsoleMode: { args: ["i64", "ptr"], returns: "i32" },
+  SetConsoleMode: { args: ["i64", "u32"], returns: "i32" },
   CreateFileW: { args: ["ptr", "u32", "u32", "ptr", "u32", "u32", "ptr"], returns: "i64" },
   FindFirstFileW: { args: ["ptr", "ptr"], returns: "i64" },
   FindClose: { args: ["i64"], returns: "i32" },
@@ -866,6 +868,7 @@ export function windowsReplaceFile(from: string, to: string): void {
 
 /** NtFlushBuffersFileEx's flag to hand a file's data and metadata to the drive without waiting until it has them for good. */
 const FLUSH_FLAGS_NO_SYNC = 0x2;
+const GENERIC_READ = 0x8000_0000;
 const GENERIC_WRITE = 0x4000_0000;
 
 /**
@@ -882,6 +885,45 @@ export function windowsWriteOut(file: string): boolean {
   } finally {
     kernel32.CloseHandle(handle);
   }
+}
+
+const ENABLE_MOUSE_INPUT = 0x10;
+const ENABLE_INSERT_MODE = 0x20;
+const ENABLE_QUICK_EDIT_MODE = 0x40;
+const ENABLE_EXTENDED_FLAGS = 0x80;
+const ENABLE_AUTO_POSITION = 0x100;
+/** The flags of a console's window, which only count together with the third of them. */
+const WINDOW_FLAGS = ENABLE_INSERT_MODE | ENABLE_QUICK_EDIT_MODE | ENABLE_EXTENDED_FLAGS | ENABLE_AUTO_POSITION;
+
+/**
+ * Switches off that a click into this process's console window selects something there, and returns what gives the window
+ * its flags back; null where there is nothing to switch off. While something is selected, Windows' own console lets no
+ * program write, so a client that writes a line stands still, with all it does, until somebody presses Esc there. (Windows
+ * Terminal selects by itself and doesn't hold a program up.) The flags are the window's: they count for each program in it.
+ *
+ * The mouse goes with it. Without QuickEdit a console hands it to its program, which reads none of it: the wheel would no
+ * longer scroll the window, and Windows Terminal would neither select nor scroll by it.
+ */
+export function windowsClicksSelectNothing(): (() => void) | null {
+  const { kernel32 } = loaded();
+  /** Runs `change` on the window's present flags and sets what it returns: the flags before, or null without a console. */
+  const change = (next: (flags: number) => number): number | null => {
+    // The console itself, also where this process's input is a file or nothing.
+    const input = kernel32.CreateFileW(wide("CONIN$"), GENERIC_READ + GENERIC_WRITE, FILE_SHARE_ALL, null, OPEN_EXISTING, 0, null);
+    if (input === -1n) return null;
+    try {
+      const mode = new Uint32Array(1);
+      if (!kernel32.GetConsoleMode(input, mode)) return null;
+      // A window whose flags no program has set doesn't name them: these are Windows' own.
+      const flags = (mode[0]! & ENABLE_EXTENDED_FLAGS ? mode[0]! & WINDOW_FLAGS : WINDOW_FLAGS) | (mode[0]! & ENABLE_MOUSE_INPUT);
+      kernel32.SetConsoleMode(input, (mode[0]! & ~(WINDOW_FLAGS | ENABLE_MOUSE_INPUT)) | next(flags));
+      return flags;
+    } finally {
+      kernel32.CloseHandle(input);
+    }
+  };
+  const off = ENABLE_QUICK_EDIT_MODE | ENABLE_MOUSE_INPUT, before = change((flags) => flags & ~off);
+  return before === null || !(before & off) ? null : () => void change(() => before);
 }
 
 /**

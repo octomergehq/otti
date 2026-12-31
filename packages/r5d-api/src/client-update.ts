@@ -7,7 +7,7 @@ import { z } from "zod";
 import type { ClientUpdatePolicy } from "./client-identity";
 import { CLIENT_BUN_OPTIONS, CLIENT_UPDATE_CHILD_VARIABLE, clientCommandName, clientPackageRegistry, findExecutable, launchVariableValues, readLaunchVariable, searchPathOf } from "./client-launch";
 import { createPrivateJson, makePrivateDirectories, NotPrivateError, othersMayChange, privateAccessProblem, syncDirectory } from "./private-access";
-import { loadWindowsNative, windowsBootId, windowsNativeLoaded, windowsProcess, windowsProcessIds } from "./windows-native";
+import { loadWindowsNative, windowsBootId, windowsClicksSelectNothing, windowsNativeLoaded, windowsProcess, windowsProcessIds } from "./windows-native";
 
 export { clientPackageRegistry };
 
@@ -1400,6 +1400,10 @@ export async function runUpdatingClient(input: {
 }) {
   // On Windows the private checks and the locks below ask Windows itself (windows-native.ts).
   await loadWindowsNative();
+  // A click into the client's window would hold all of it up (windowsClicksSelectNothing). Each process of the client asks:
+  // the launcher may be of an earlier release. Whoever switched it off gives it back, to the shell that started the client.
+  const selectAgain = windowsNativeLoaded() ? windowsClicksSelectNothing() : null;
+  if (selectAgain) process.once("exit", selectAgain);
   // Automatic updates are on unless a start chose otherwise. A client
   // run from source (`bun run r5d-worker`, version "development") keeps them
   // off: the environment's release would replace the code under development.
