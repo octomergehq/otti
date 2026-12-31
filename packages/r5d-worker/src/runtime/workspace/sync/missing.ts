@@ -102,7 +102,8 @@ export class MissingFiles {
   private readonly groups = new Map<string, Group>();
   /** What this cycle decided. It is over with the save that has it (`saved`). */
   private decided: MissingVerdict = NOTHING;
-  /** Those of a checkout that it let go at once. */
+  /** Those of a checkout that it let go at once, but for what was only moved: nobody has to
+   * ask about that again (`doubted`). */
   private atOnce: ReadonlySet<string> = new Set();
   /** Which folder is at each place at the top (`identityOf`). */
   private readonly folders = new Map<string, string>();
@@ -256,7 +257,8 @@ export class MissingFiles {
       const waiting = new Set(going.filter((file) => !elsewhere.has(file)));
       for (const file of files) if (!waiting.has(file)) {
         deleted.add(file);
-        if (!isFinal) atOnce.add(file);
+        // One that lies elsewhere now was moved there, whatever goes next.
+        if (!isFinal && !elsewhere.has(file)) atOnce.add(file);
       }
       if (waiting.size) for (const file of await over(checkout, [...waiting], ms, MAX_MS.other)) deleted.add(file);
     }

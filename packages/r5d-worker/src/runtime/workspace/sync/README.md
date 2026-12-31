@@ -320,7 +320,9 @@ Project history is separate: each checkout mirrors its branch through the
     down, twenty files at once. What Git took away (`git rm`, `git stash`, another
     branch) doesn't wait: its index listed that until then (`leftIndex`). Nor does
     a file whose folder is still there. Those are asked about once more right
-    before they are published (`doubted`).
+    before they are published (`doubted`). What was renamed isn't: it lies elsewhere,
+    and with that question it would wait until nobody remembers that it was
+    renamed, two minutes (`ARRIVED_MS`).
   - The rules of a missing `.gitignore` hold until it counts as deleted, outside
     the checkouts also where the worker starts again meanwhile (`rulesOfMissing`).
     Else what it keeps out would go to everyone, and the scan that follows would
