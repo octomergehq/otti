@@ -603,8 +603,10 @@ export class WorkspaceStateStore {
   currentProcessRuns(): Array<{ workbenchId: string; operationId: string; run: WorkspaceRun }> {
     const active = this.db.query(`SELECT workbench_id, ${RUN_COLUMNS} FROM runs WHERE state NOT IN (${SETTLED_SQL}) ORDER BY seq DESC LIMIT 10001`).all() as (RunRow & {workbench_id:string})[];
     if (active.length > 10000) throw new WorkspaceError("inventory_too_large", "Current process inventory exceeds snapshot capacity");
-    const history = this.db.query(`SELECT workbench_id, ${RUN_COLUMNS} FROM runs WHERE state IN ('completed','cancelled') ORDER BY updated_at DESC, seq DESC LIMIT 200`).all() as (RunRow & {workbench_id:string})[];
-    return [...active,...history].map(row => ({workbenchId:row.workbench_id,operationId:row.operation_id,run:runFromRow(row)}));
+    // Where somebody set this computer's clock back, the ends recorded before lie later than now: they come beside the last ones up to now, which they would else push out.
+    const now = new Date().toISOString();
+    const ended = (when: string) => this.db.query(`SELECT workbench_id, ${RUN_COLUMNS} FROM runs WHERE state IN ('completed','cancelled') AND ${when} ORDER BY updated_at DESC, seq DESC LIMIT 200`).all(now) as (RunRow & {workbench_id:string})[];
+    return [...active,...ended("(updated_at IS NULL OR updated_at <= ?1)"),...ended("updated_at > ?1")].map(row => ({workbenchId:row.workbench_id,operationId:row.operation_id,run:runFromRow(row)}));
   }
   retainedReceipt(workbenchId: string, operationId: string): RunReceipt | null {
     const row = this.db.query("SELECT receipt FROM process_receipts WHERE workbench_id = ? AND operation_id = ?").get(workbenchId, operationId) as { receipt: string } | null;

@@ -74,9 +74,9 @@ export class WorkspaceStorageClient {
   async read<T>(request: Exclude<StorageRequest, StorageMutation>): Promise<T> {
     return this.transport(StorageRequest.parse(request)) as Promise<T>;
   }
-  /** The authority's current greeting, fetched at most once per TTL. */
+  /** The authority's current greeting, fetched at most once per TTL (again after a sleep, and when the clock was set). */
   async hello(): Promise<StorageHello> {
-    if (this.greeting && Date.now() - this.greeting.at < this.helloTtlMs) return this.greeting.value;
+    if (this.greeting && Math.abs(Date.now() - this.greeting.at) < this.helloTtlMs) return this.greeting.value;
     const value = StorageHello.parse(await this.read({ method: "hello" }));
     if (value.installationId !== this.installationId) throw new WorkspaceError("wrong_installation", "Storage authority belongs to another installation");
     this.greeting = { value, at: Date.now() };

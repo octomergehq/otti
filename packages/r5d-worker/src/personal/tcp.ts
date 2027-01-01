@@ -17,6 +17,8 @@ import { neverWaits } from "../runtime/store-log";
 import { unrecordedProblem, unrecordedRequestMessage } from "../runtime/store-problem";
 
 export const TCP_CONNECT_WINDOW_MS = 120_000;
+/** How far the clock of the browser's computer may be ahead of this one's. */
+const CLOCKS_APART_MS = 30_000;
 const MAX_RETAINED_STREAMS = 1024;
 const MAX_OPEN_SOCKETS = 64;
 /** Flow control of browser port forwards: the worker stops
@@ -229,8 +231,13 @@ export class PersonalTcpManager {
     // re-admitted because every new connect now requires its immutable deadline.
     this.expire();
   }
+  /** Now, and never before what expired already: that can't open again. A floor far ahead is from before somebody set this
+   * clock back, and doesn't count: every new connection would be refused until the clock has passed it. What expired by it
+   * was created later than now and is refused as such; only when the clock comes to that time again could it open for two
+   * minutes, if its browser still sent it. */
   private currentTime() {
-    return Math.max(this.now(), (this.db.query("SELECT floor FROM admission_clock WHERE id=1").get() as { floor: number }).floor);
+    const now = this.now(), { floor } = this.db.query("SELECT floor FROM admission_clock WHERE id=1").get() as { floor: number };
+    return floor > now + TCP_CONNECT_WINDOW_MS ? now : Math.max(now, floor);
   }
   /** Writes to the store in one transaction; false when the store does not
    * take it. Immediate: it takes the write lock before it reads, where SQLite
@@ -269,6 +276,8 @@ export class PersonalTcpManager {
     const now = this.currentTime();
     let expired: { id: string }[] = [];
     const taken = this.catchUp() && this.store(() => {
+      // Closed before the clock was set back: they go as if they had closed now.
+      this.db.query("UPDATE streams SET retire_at=?1+?2 WHERE state NOT IN ('open','connecting') AND retire_at>?1+?2+?3").run(now, TCP_CONNECT_WINDOW_MS, CLOCKS_APART_MS);
       expired = this.db.query("SELECT id FROM streams WHERE state NOT IN ('open','connecting') AND retire_at<=?").all(now) as { id: string }[];
       if (expired.length) this.db.query("UPDATE admission_clock SET floor=MAX(floor,?) WHERE id=1").run(now);
       for (const { id } of expired) this.db.query("DELETE FROM streams WHERE id=?").run(id);
@@ -342,7 +351,7 @@ export class PersonalTcpManager {
     }
     // The admission deadline is immutable across HTTP retries. Once a closed
     // connection's tombstone expires, that same request can never open again.
-    if (createdAt > this.currentTime() + 30_000 || createdAt + TCP_CONNECT_WINDOW_MS <= this.currentTime()) throw new PersonalTcpError("tcp_connect_expired");
+    if (createdAt > this.currentTime() + CLOCKS_APART_MS || createdAt + TCP_CONNECT_WINDOW_MS <= this.currentTime()) throw new PersonalTcpError("tcp_connect_expired");
     if ((this.db.query("SELECT count(*) AS count FROM streams").get() as { count: number }).count >= MAX_RETAINED_STREAMS)
       throw new PersonalTcpError("tcp_stream_capacity");
     if (this.openSockets() >= MAX_OPEN_SOCKETS) throw new PersonalTcpError("tcp_stream_capacity");
@@ -507,6 +516,8 @@ export class PersonalTcpManager {
     clearTimeout(connection.idleTimer ?? undefined);
     const check = () => {
       if (!connection.socket || this.connections.get(connection.id) !== connection) return;
+      // Later than now where the clock was set back since: idle from now on.
+      connection.activityAt = Math.min(connection.activityAt, this.now());
       const idleFor = this.now() - connection.activityAt;
       if (idleFor >= IDLE_MS) return this.fail(connection, { code: "tcp_stream_idle", detail: "No byte crossed the connection for 5 minutes" });
       connection.idleTimer = setTimeout(check, IDLE_MS - idleFor);
@@ -574,7 +585,7 @@ export class PersonalTcpManager {
   private keepWhileRead(connection: Connection) {
     if (connection.socket) return;
     const now = this.now();
-    if (now - connection.retireExtendedAt < RETIRE_EXTENSION_INTERVAL_MS) return;
+    if (Math.abs(now - connection.retireExtendedAt) < RETIRE_EXTENSION_INTERVAL_MS) return;
     connection.retireExtendedAt = now;
     const retireAt = this.currentTime() + TCP_CONNECT_WINDOW_MS;
     this.change(() => this.db.query("UPDATE streams SET retire_at=MAX(retire_at,?) WHERE id=? AND state NOT IN ('open','connecting')").run(retireAt, connection.id));

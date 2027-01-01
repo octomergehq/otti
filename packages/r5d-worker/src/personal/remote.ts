@@ -214,7 +214,7 @@ export async function openPersonalRemoteRuntime(options: {
   const starting = new StartsUnderWay();
   /** Whether a run's record says no more than that its start was asked for. */
   const untouched = (row: RunRow | null) => row?.state === "unknown" && row.receipt === null && row.updated_at === row.started_at;
-  const openedAt = Date.now();
+  const openedAt = performance.now();
   const ownedArtifacts = new OwnedArtifactStore(remoteRoot);
   // `leaving`: the switch to the updated process began. Nothing new starts here
   // then, but what runs is read, typed into and stopped until the close, as on
@@ -540,9 +540,12 @@ export async function openPersonalRemoteRuntime(options: {
    * started after it, and so is one that ended while the remote was away. */
   async function currentState() {
     forgetRefusedStarts();
+    const now = new Date().toISOString();
     const rows = [
       ...(ledger.query("SELECT * FROM runs WHERE state NOT IN ('completed','cancelled') OR receipt IS NULL ORDER BY seq DESC LIMIT 1000").all() as RunRow[]),
-      ...(ledger.query(`SELECT * FROM runs WHERE ${ENDED} ORDER BY updated_at DESC, seq DESC LIMIT 200`).all() as RunRow[]),
+      ...(ledger.query(`SELECT * FROM runs WHERE ${ENDED} AND updated_at <= ?1 ORDER BY updated_at DESC, seq DESC LIMIT 200`).all(now) as RunRow[]),
+      // Recorded before somebody set this computer's clock back.
+      ...(ledger.query(`SELECT * FROM runs WHERE ${ENDED} AND updated_at > ?1 ORDER BY updated_at DESC, seq DESC LIMIT 200`).all(now) as RunRow[]),
     ];
     const processes = [];
     for (let row of rows) {

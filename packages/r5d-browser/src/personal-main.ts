@@ -982,7 +982,7 @@ export async function startPersonalBrowser(
         retired: async ids => (await request(`${route}/retire`, { instanceId, ids })).retiredIds,
         remove: id => processor.retire(id),
       });
-      let lastReceiptReconciliation = 0;
+      let lastReceiptReconciliation = -Infinity;
       // Whether the last poll was refused for the credential: the message is written once per streak.
       let credentialRefused = false;
       // A staged release that doesn't run here, already told (Linux).
@@ -1017,8 +1017,8 @@ export async function startPersonalBrowser(
               return acknowledged;
             });
           }
-          if (Date.now() - lastReceiptReconciliation >= 5000) {
-            lastReceiptReconciliation = Date.now();
+          if (performance.now() - lastReceiptReconciliation >= 5000) {
+            lastReceiptReconciliation = performance.now();
             await deliveryLifetime.reconcile();
           }
           // Between actions: a session's Chrome without tabs for a while stops.

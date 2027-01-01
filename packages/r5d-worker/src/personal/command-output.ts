@@ -465,7 +465,7 @@ export function startCommandOutputUploader(options: {
   /** When the next request may carry backlog (ms), for its pace, and when the
    * next request may go at all (`RUNS_PER_SECOND`). */
   let backlogAt = 0, paceAt = 0;
-  let compactedAt = 0, deletedSinceCompaction = 0;
+  let compactedAt = -Infinity, deletedSinceCompaction = 0;
   const compactionLog = { ledger: {} as { deferred?: boolean }, records: {} as { deferred?: boolean } };
   /** Codes this process logged already: one line each. */
   const logged = new Set<string>();
@@ -474,7 +474,7 @@ export function startCommandOutputUploader(options: {
     logged.add(key);
     log(line);
   };
-  const summary = { at: Date.now(), uploaded: 0, uploadedBytes: 0, deleted: 0, discarded: 0, terminals: 0, again: 0 };
+  const summary = { at: performance.now(), uploaded: 0, uploadedBytes: 0, deleted: 0, discarded: 0, terminals: 0, again: 0 };
 
   const cursor = (name: string): string | null => (ledger.query("SELECT value FROM cursors WHERE name=?").get(name) as { value: string } | null)?.value ?? null;
   const setCursor = (name: string, value: string) => ledger.query("INSERT INTO cursors VALUES (?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value").run(name, value);
@@ -506,7 +506,8 @@ export function startCommandOutputUploader(options: {
 
   /**
    * Finds the runs that ended: those after the forward cursor (from the
-   * first start on), page by page; the REREAD_MS before the cursor again;
+   * first start on), page by page; the REREAD_MS before the cursor again,
+   * and those before now while the clock is behind the cursor;
    * and, while few backlog runs wait, the next page of the backlog, which
    * walks back from the first start, the latest first.
    */
@@ -524,6 +525,14 @@ export function startCommandOutputUploader(options: {
     const windowStart = later(since, minus(forward.at, REREAD_MS));
     if (windowStart < forward.at) {
       const runs = source.endedRunsAfter({ at: windowStart, seq: 0 }, PAGE_RUNS * 4, forward);
+      ledger.transaction(() => {
+        for (const run of runs) takeOn(run, false);
+      })();
+    }
+    // Somebody set this computer's clock back: until it has passed the cursor again, ends are recorded before it.
+    const now = new Date().toISOString();
+    if (now < forward.at) {
+      const runs = source.endedRunsAfter({ at: minus(now, REREAD_MS), seq: 0 }, PAGE_RUNS * 4, { at: now, seq: Number.MAX_SAFE_INTEGER });
       ledger.transaction(() => {
         for (const run of runs) takeOn(run, false);
       })();
@@ -695,7 +704,7 @@ export function startCommandOutputUploader(options: {
         setAside(items[0]!.row, "refused", code);
         isolate = false;
       } else isolate = true;
-      requestRetryAt = Date.now() + REQUEST_FAILURE_DELAYS_MS[0]!;
+      requestRetryAt = performance.now() + REQUEST_FAILURE_DELAYS_MS[0]!;
       return;
     }
     // A server without the route announced it all the same: nothing is sent
@@ -703,8 +712,8 @@ export function startCommandOutputUploader(options: {
     if (code === "personal_route_not_found") announced = false;
     requestFailures++;
     const delay = REQUEST_FAILURE_DELAYS_MS[Math.min(requestFailures, REQUEST_FAILURE_DELAYS_MS.length) - 1]!;
-    requestRetryAt = Date.now() + delay;
-    const now = Date.now();
+    const now = performance.now();
+    requestRetryAt = now + delay;
     if (!failureLogged || failureLogged.code !== code || now - failureLogged.at >= 30 * 60_000) {
       log(`uploading command output failed (${code}${status ? `, ${status}` : ""}); it is tried again in ${delay < 60_000 ? `${delay / 1000} s` : `${delay / 60_000} min`}${requestFailures > 1 ? ` (${requestFailures} failures in a row)` : ""}`);
       failureLogged = { code, at: now };
@@ -721,7 +730,7 @@ export function startCommandOutputUploader(options: {
   /** Sends one request: the next runs' chunks, up to its limits. Answers
    * whether there was anything to do. */
   async function uploadOnce(): Promise<boolean> {
-    const backlog = Date.now() >= backlogAt;
+    const backlog = performance.now() >= backlogAt;
     const rows = candidates(isolate ? 1 : COMMAND_OUTPUT_REQUEST_RUNS, backlog);
     if (!rows.length) return false;
     const items: Prepared[] = [];
@@ -760,8 +769,8 @@ export function startCommandOutputUploader(options: {
     const backlogItems = items.filter((item) => item.row.backlog);
     const backlogBytes = backlogItems.reduce((sum, item) => sum + item.bytes, 0);
     if (backlogItems.length)
-      backlogAt = Math.max(Date.now(), backlogAt) + Math.max(backlogBytes / BACKLOG_BYTES_PER_SECOND, backlogItems.length / BACKLOG_RUNS_PER_SECOND) * 1000;
-    paceAt = Date.now() + (items.length / RUNS_PER_SECOND) * 1000;
+      backlogAt = Math.max(performance.now(), backlogAt) + Math.max(backlogBytes / BACKLOG_BYTES_PER_SECOND, backlogItems.length / BACKLOG_RUNS_PER_SECOND) * 1000;
+    paceAt = performance.now() + (items.length / RUNS_PER_SECOND) * 1000;
     return true;
   }
 
@@ -867,7 +876,7 @@ export function startCommandOutputUploader(options: {
       budget -= rows.length;
       if (!(await deleteCopies(rows))) return;
     }
-    while (budget > 0 && !closed && announced && Date.now() >= requestRetryAt) {
+    while (budget > 0 && !closed && announced && performance.now() >= requestRetryAt) {
       const rows = ledger
         .query("SELECT * FROM runs WHERE delete_at IS NOT NULL AND delete_at <= ? AND state = 'stored' ORDER BY delete_at LIMIT ?")
         .all(Date.now(), Math.min(COMMAND_OUTPUT_CONFIRM_RUNS, budget)) as LedgerRow[];
@@ -892,8 +901,8 @@ export function startCommandOutputUploader(options: {
    * the run records give their free pages back to the file system once
    * enough of them is free. */
   function compact() {
-    if (!deletedSinceCompaction || Date.now() - compactedAt < COMPACTION_INTERVAL_MS || diskIsSlow()) return;
-    compactedAt = Date.now();
+    if (!deletedSinceCompaction || performance.now() - compactedAt < COMPACTION_INTERVAL_MS || diskIsSlow()) return;
+    compactedAt = performance.now();
     deletedSinceCompaction = 0;
     try {
       const line = describeSqliteCompaction(COMMAND_OUTPUT_LEDGER, compactSqliteStore(ledger, options.file, LEDGER_COMPACTION), LEDGER_COMPACTION, compactionLog.ledger);
@@ -912,7 +921,7 @@ export function startCommandOutputUploader(options: {
 
   /** At most once a minute, what the uploader did. */
   function summarize() {
-    if (Date.now() - summary.at < SUMMARY_INTERVAL_MS) return;
+    if (performance.now() - summary.at < SUMMARY_INTERVAL_MS) return;
     const parts: string[] = [];
     const commands = (count: number) => `${formatCount(count)} command${count === 1 ? "" : "s"}`;
     if (summary.uploaded || summary.uploadedBytes) parts.push(`uploaded the output of ${commands(summary.uploaded)} (${formatBytes(summary.uploadedBytes)}) to the server`);
@@ -921,7 +930,7 @@ export function startCommandOutputUploader(options: {
     if (summary.terminals) parts.push(`deleted the output of ${formatCount(summary.terminals)} terminal${summary.terminals === 1 ? "" : "s"} that ended over ${TERMINAL_OUTPUT_RETENTION_MS / 86_400_000} days ago`);
     if (summary.again) parts.push(`${commands(summary.again)} the server no longer held ${summary.again === 1 ? "is" : "are"} uploaded again`);
     if (parts.length) log(`command output: ${parts.join("; ")}`);
-    Object.assign(summary, { at: Date.now(), uploaded: 0, uploadedBytes: 0, deleted: 0, discarded: 0, terminals: 0, again: 0 });
+    Object.assign(summary, { at: performance.now(), uploaded: 0, uploadedBytes: 0, deleted: 0, discarded: 0, terminals: 0, again: 0 });
   }
 
   /** Waits `ms`, or until the uploader stops. */
@@ -949,14 +958,14 @@ export function startCommandOutputUploader(options: {
     if (closed || !announced) return;
     await deleteDue();
     if (undiscovered) throw undiscovered.error;
-    const until = Date.now() + UPLOAD_SLICE_MS;
-    while (!closed && announced && Date.now() < until && Date.now() >= requestRetryAt) {
-      if (Date.now() < paceAt) await pause(Math.min(paceAt - Date.now(), until - Date.now()));
-      if (closed || !announced || Date.now() >= until) break;
+    const until = performance.now() + UPLOAD_SLICE_MS;
+    while (!closed && announced && performance.now() < until && performance.now() >= requestRetryAt) {
+      if (performance.now() < paceAt) await pause(Math.min(paceAt, until) - performance.now());
+      if (closed || !announced || performance.now() >= until) break;
       if (await uploadOnce()) continue;
-      if (closed || Date.now() < requestRetryAt) break;
+      if (closed || performance.now() < requestRetryAt) break;
       // Only backlog is left, and its pace holds it back for a moment.
-      if (Date.now() < backlogAt && backlogWaiting()) await pause(Math.min(backlogAt - Date.now(), until - Date.now()));
+      if (performance.now() < backlogAt && backlogWaiting()) await pause(Math.min(backlogAt, until) - performance.now());
       else break;
     }
     if (closed) return;

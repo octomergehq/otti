@@ -782,7 +782,11 @@ async function renameDirectory(from: string, to: string): Promise<void> {
 }
 
 export class ClientUpdater {
+  // Intervals go by a clock that nobody sets (`steady`): a client whose computer's clock was set back by hours asked for
+  // no update until the clock had passed the last check again.
   private checkedAt = -Infinity;
+  /** The same by this computer's clock (`answerAgeMs`). */
+  private checkedOn = -Infinity;
   private retryAt = 0;
   private target?: ClientRelease;
   private staged?: ClientRelease;
@@ -795,6 +799,8 @@ export class ClientUpdater {
     release: ClientRelease;
     state: StagedCutover["state"];
     verifiedAt?: number;
+    /** When its build was last checked (`steady`). */
+    checkedAt?: number;
     activate: boolean;
     terminateShells: boolean;
   };
@@ -815,6 +821,7 @@ export class ClientUpdater {
     private readonly now = Date.now,
     private readonly log = (message: string) => process.stderr.write(`[${clientCommandName(store.kind)}] ${message}\n`),
     private readonly floor?: StatePathsFloor,
+    private readonly steady = () => performance.now(),
   ) {
     this.base = { enabled: store.enabled, state: store.enabled ? "current" : "disabled" };
   }
@@ -862,8 +869,13 @@ export class ClientUpdater {
     const held = this.cutover;
     return held ? { cutoverId: held.id, version: held.release.version, state: held.state, verifiedAt: held.verifiedAt ? new Date(held.verifiedAt).toISOString() : null } : undefined;
   }
+  /** How old the server's last advice is, by whichever clock says more: `steady` stands still while a laptop sleeps, and
+   * this computer's own may have been set meanwhile. Either way the server is asked at once. */
+  private get answerAgeMs(): number {
+    return Math.max(this.steady() - this.checkedAt, Math.abs(this.now() - this.checkedOn));
+  }
   checkRequested() {
-    return this.store.enabled && this.now() - this.checkedAt >= 60_000;
+    return this.store.enabled && this.answerAgeMs >= 60_000;
   }
   /** The policy as it runs, for the client's reported identity. */
   get policy(): ClientUpdatePolicy {
@@ -874,7 +886,8 @@ export class ClientUpdater {
    * where the update is downloaded from. */
   observe(value: unknown, installationId: string, registry?: unknown) {
     if (!this.store.enabled || this.abort.signal.aborted) return;
-    this.checkedAt = this.now();
+    this.checkedAt = this.steady();
+    this.checkedOn = this.now();
     // A cutover holds this client: its build activates only on the cutover's
     // word, never through ordinary target advice.
     if (this.cutover) return;
@@ -890,12 +903,12 @@ export class ClientUpdater {
       this.retryAt = 0;
     }
     this.target = target;
-    if (this.staged || this.task || this.now() < this.retryAt) return;
+    if (this.staged || this.task || this.steady() < this.retryAt) return;
     // A target this client installed already and keeps off (the floor): it
     // stays `failed`, checked again after the retry delay, without a download
     // or a line in the log, which named it once when it was installed.
     if (this.installed(target) && this.belowFloor(target, installationId)) {
-      this.retryAt = this.now() + 5 * 60_000;
+      this.retryAt = this.steady() + 5 * 60_000;
       this.status = { enabled: true, state: "failed", version: target.version };
       return;
     }
@@ -910,7 +923,7 @@ export class ClientUpdater {
           // floor): it stays installed, unselected, and is checked again with
           // the next advice after the retry delay.
           if (this.belowFloor(target, installationId)) {
-            this.retryAt = this.now() + 5 * 60_000;
+            this.retryAt = this.steady() + 5 * 60_000;
             this.status = { enabled: true, state: "failed", version: target.version };
             return;
           }
@@ -921,7 +934,7 @@ export class ClientUpdater {
       })
       .catch((error: unknown) => {
         if (!this.abort.signal.aborted && this.target && releaseKey(this.target) === releaseKey(target)) {
-          this.retryAt = this.now() + 5 * 60_000;
+          this.retryAt = this.steady() + 5 * 60_000;
           this.status = { enabled: true, state: "failed", version: target.version };
           this.log(`Update failed (${updateFailure(error)}); keeping the current version. Will retry in five minutes.`);
         }
@@ -952,7 +965,7 @@ export class ClientUpdater {
       }
       return;
     }
-    const now = this.now();
+    const now = this.steady();
     if (!this.cutover || this.cutover.id !== cutover.id || releaseKey(this.cutover.release) !== releaseKey(cutover.release)) {
       this.cutover = { id: cutover.id, release: cutover.release, state: "downloading", activate: false, terminateShells: false };
       this.cutoverRetryAt = 0;
@@ -964,10 +977,11 @@ export class ClientUpdater {
     const held = this.cutover;
     held.activate = cutover.activate;
     held.terminateShells = cutover.terminateShells === true;
-    if (held.state === "verified" && (held.activate || now - (held.verifiedAt ?? 0) >= STAGED_REVALIDATE_MS)) {
+    if (held.state === "verified" && (held.activate || now - (held.checkedAt ?? -Infinity) >= STAGED_REVALIDATE_MS)) {
       try {
         this.store.verify(held.release);
-        held.verifiedAt = now;
+        held.verifiedAt = this.now();
+        held.checkedAt = now;
       } catch {
         held.state = "failed";
         held.verifiedAt = undefined;
@@ -989,18 +1003,19 @@ export class ClientUpdater {
             // The floor holds for a cutover's build too: never staged, so never activated.
             if (this.belowFloor(release, installationId)) {
               this.cutover.state = "failed";
-              this.cutoverRetryAt = this.now() + STAGED_RETRY_MS;
+              this.cutoverRetryAt = this.steady() + STAGED_RETRY_MS;
               return;
             }
             this.cutover.state = "verified";
             this.cutover.verifiedAt = this.now();
+            this.cutover.checkedAt = this.steady();
             this.log(`Cutover ${id}: ${release.version} downloaded and verified; it activates only when the environment asks.`);
           }
         })
         .catch((error: unknown) => {
           if (this.cutover?.id === id && releaseKey(this.cutover.release) === releaseKey(release)) {
             this.cutover.state = "failed";
-            this.cutoverRetryAt = this.now() + STAGED_RETRY_MS;
+            this.cutoverRetryAt = this.steady() + STAGED_RETRY_MS;
             this.log(`Cutover ${id}: staging ${release.version} failed (${updateFailure(error)}); keeping the current version. Will retry in two minutes.`);
           }
         })
@@ -1012,6 +1027,7 @@ export class ClientUpdater {
       if (!this.staged) this.log(`Cutover ${held.id}: activating ${held.release.version}.`);
       this.target = this.staged = held.release;
       this.checkedAt = now;
+      this.checkedOn = this.now();
     } else if (this.staged && releaseKey(this.staged) === releaseKey(held.release)) this.staged = undefined;
   }
   /** An activation the operator approved to end the keeper's shells:
@@ -1020,7 +1036,7 @@ export class ClientUpdater {
     return !!this.cutover?.activate && this.cutover.terminateShells && !!this.staged && releaseKey(this.staged) === releaseKey(this.cutover.release);
   }
   get ready() {
-    return !!this.staged && !this.abort.signal.aborted && this.now() - this.checkedAt < 90_000;
+    return !!this.staged && !this.abort.signal.aborted && this.answerAgeMs < 90_000;
   }
   /** The version `activate` would select, while an update is staged. */
   get stagedVersion(): string | undefined {

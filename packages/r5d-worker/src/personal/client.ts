@@ -903,6 +903,8 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
   // A staged update this process is leaving for. Always reported (null when
   // not draining) so that a new process's registration clears its predecessor's.
   let drain: PersonalWorkerDrain | null = null;
+  /** When `drain` began (`performance.now()`); its own `startedAt` is for people. */
+  let drainingSince = 0;
   // Consecutive polls refused for the credential; one is checked again, two are definite.
   let credentialRefusals = 0;
   let startup: { state: "initializing" | "ready" | "failed"; code?: string; detail?: string } = { state: "initializing" };
@@ -1337,7 +1339,7 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
   const ledgerLog = new StoreLog(activeLedger, ledgerFile, refusedByDisk("relay.sqlite", (line) => process.stderr.write(`${WORKER_LOG} ${line}\n`)));
   const telemetry = createWorkerTelemetryQueue();
   let stopped = false,
-    metadataAt = 0;
+    metadataAt = -Infinity;
   let reportedStatus = "";
   // Set once this process has decided to hand over: reads and controls still
   // in flight are then left unacknowledged and pending, so the successor
@@ -1391,7 +1393,7 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
   }
   const adoptsKeeper = () => !!updates && (options.targetAdoptsKeeper ?? stagedReleaseAdoptsKeeper)(updates);
   // After a drain that could not switch in time, the next one waits.
-  let drainRetryAt = 0;
+  let drainRetryAt = -Infinity;
   /** Whether a staged update may be applied now. It restarts this worker,
    * whose next start has to write (its locks, its records) and might fail on a
    * disk without room: the update waits then, which the log says once, and this
@@ -1404,10 +1406,12 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     heldUpdate = held;
     return !held;
   };
-  let stateDirty = true, stateStartedAt = 0, stateSequence = 0, stateSent = 0;
+  // Intervals go by a clock that nobody sets: a computer whose clock was fast by hours, until somebody or its time server
+  // set it right, would else wait for all of them to pass once more.
+  let stateDirty = true, stateStartedAt = -Infinity, stateSequence = 0, stateSent = 0;
   let stateReport: ReturnType<typeof WorkerStateReport.parse> | undefined, stateCollection: Promise<void> | undefined;
   function collectState() {
-    const now = Date.now();
+    const now = performance.now();
     if (stateCollection || now-stateStartedAt<500 || (!stateDirty && now-stateStartedAt<WORKER_STATE_INTERVAL_MS)) return;
     stateStartedAt=now; stateDirty=false;
     const collectionBoot=bootId;
@@ -1475,7 +1479,7 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     retired: async ids => (await request<{ retiredIds: string[] }>(`${endpoint}/retire`, { instanceId: identity.instanceId, ids }, undefined, halt.signal)).retiredIds,
     remove: id => { settledActions.add(id); },
   });
-  let lastReceiptReconciliation = 0, lastLedgerCompaction = Date.now();
+  let lastReceiptReconciliation = -Infinity, lastLedgerCompaction = performance.now();
   async function action(input: { id: string; requestHash: string; transient?: boolean; request: unknown }) {
     if (createHash("sha256").update(canonicalJson(input.request)).digest("hex") !== input.requestHash)
       throw new Error("Worker action digest mismatch");
@@ -1800,9 +1804,9 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
    * answer's announcement, without which it uploads and deletes nothing. A
    * ledger that cannot be opened is tried again 10 minutes later; one a later
    * release wrote is left alone. */
-  let commandOutput: CommandOutputUploader | null = null, commandOutputFailedAt = 0;
+  let commandOutput: CommandOutputUploader | null = null, commandOutputFailedAt = -Infinity;
   const observeCommandOutput = (announced: boolean) => {
-    if (announced && !commandOutput && !stopped && Date.now() - commandOutputFailedAt >= 10 * 60_000) {
+    if (announced && !commandOutput && !stopped && performance.now() - commandOutputFailedAt >= 10 * 60_000) {
       try {
         commandOutput = startCommandOutputUploader({
           file: path.join(root, COMMAND_OUTPUT_LEDGER),
@@ -1813,7 +1817,7 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
         });
         if (!commandOutput) commandOutputFailedAt = Number.POSITIVE_INFINITY;
       } catch (error) {
-        commandOutputFailedAt = Date.now();
+        commandOutputFailedAt = performance.now();
         log(`uploading command output could not start (${safeError(error)}${error instanceof Error && error.message ? `: ${error.message.replace(/\s+/g, " ").slice(0, 200)}` : ""}); it is tried again in 10 minutes`);
       }
     }
@@ -1828,13 +1832,13 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     log,
   });
   const poll = async () => {
-    if (Date.now() - lastReceiptReconciliation >= 5000) {
-      lastReceiptReconciliation = Date.now();
+    if (performance.now() - lastReceiptReconciliation >= 5000) {
+      lastReceiptReconciliation = performance.now();
       void deliveryLifetime.reconcile().catch(error => { if (!halted()) log(`receipt retirement deferred: ${safeError(error)}`); });
     }
     // Synchronous, between the ledger's other statements, which never span an await. It waits for the disk in the thread.
-    if (Date.now() - lastLedgerCompaction >= RELAY_LEDGER_COMPACTION_INTERVAL_MS && !diskIsSlow()) {
-      lastLedgerCompaction = Date.now();
+    if (performance.now() - lastLedgerCompaction >= RELAY_LEDGER_COMPACTION_INTERVAL_MS && !diskIsSlow()) {
+      lastLedgerCompaction = performance.now();
       compactRelayLedger(activeLedger, ledgerFile, ledgerCompactionLog);
     }
     collectState();
@@ -1850,7 +1854,7 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     const status = JSON.stringify([updates?.status ?? null, drain, activeRuntime.keeper.identity, publication && { ...publication, checkedAt: null, ...(publication.firstLook ? { firstLook: Math.floor(Date.now() / 10_000) } : {}) }, activeRuntime.keeper.slots, tools.current() ?? null, lifeVest?.revision ?? null,
       // A change of whether it takes work is reported at once; its count of attempts goes with the next report.
       notTakingWork && { since: notTakingWork.since, reason: notTakingWork.reason }, activeComputers.reported(), keepAwake.report]);
-    const sendMetadata = Date.now() - metadataAt > 60000 || status !== reportedStatus;
+    const sendMetadata = performance.now() - metadataAt > 60000 || status !== reportedStatus;
     // A stop cancels it: a poll delivers nothing that is lost when its
     // answer is not read, because the server offers every pending action and
     // queued read or control again on each poll until it is acknowledged,
@@ -1868,12 +1872,12 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     });
     if (workerState) stateSent=workerState.sequence;
     if (sendMetadata) {
-      if (Date.now() - metadataAt > 60_000) {
+      if (performance.now() - metadataAt > 60_000) {
         const { samples: _, ...diagnostics } = scheduler.diagnostics();
         telemetry.emit("personal_action_scheduler", { queued: diagnostics.pending, running: diagnostics.active });
         process.stderr.write(JSON.stringify({ event: "personal_action_scheduler", ...diagnostics, workspace: activeRuntime.diagnostics() }) + "\n");
       }
-      metadataAt = Date.now(); reportedStatus = status;
+      metadataAt = performance.now(); reportedStatus = status;
     }
     return response;
   };
@@ -1926,7 +1930,7 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     registeredBootId = current.bootId;
     rotation = null;
     credentialRefusals = 0;
-    metadataAt = Date.now();
+    metadataAt = performance.now();
     log(`${current.cause}; re-registered with a new boot id (epoch ${rotated.workerFence.epoch})${current.attempts > 1 ? ` after ${current.attempts} attempts in ${duration(Date.now() - current.startedAt)}` : ""}`);
     tools.recheck();
     // The server holds the new boot id whatever the keeper answers now: a
@@ -1956,7 +1960,7 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
   async function switchOver() {
     stopped = true;
     drain = { ...drain!, phase: "switching" };
-    telemetry.emit("personal_worker_drain", { drainPhase: "switching", targetVersion: drain.targetVersion, durationMs: Date.now() - drain.startedAt });
+    telemetry.emit("personal_worker_drain", { drainPhase: "switching", targetVersion: drain.targetVersion, durationMs: performance.now() - drainingSince });
     try {
       const response = await poll();
       await activeRuntime.renew({ ...grant, ...response });
@@ -1983,7 +1987,7 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     // row: since when, and what the log last said. The next poll waits
     // longer each time, from 250 ms up to RENEWAL_RETRY_MAX_DELAY_MS, and the
     // log says it once, when the reason changes, and every few minutes.
-    let refusedRenewals: { count: number; since: number; logged: { reason: string; at: number } | null } | null = null;
+    let refusedRenewals: { count: number; since: string; startedAt: number; logged: { reason: string; at: number } | null } | null = null;
     lifeVest?.phase("running");
     while (!stopped) {
       // Each turn counts in the life vest's heartbeat: a loop that
@@ -1994,19 +1998,20 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
       // activation that the operator approved to end this worker's shells
       // (a cutover that replaces the keeper) does not hand them over.
       const fits = updateFits();
-      if (!drain && fits && updates && Date.now() >= drainRetryAt && adoptsKeeper() && !updates.activationTerminatesShells) {
+      if (!drain && fits && updates && performance.now() >= drainRetryAt && adoptsKeeper() && !updates.activationTerminatesShells) {
         drain = { id: randomUUID(), kind: "update", targetVersion: updates.stagedVersion!, startedAt: Date.now(), phase: "draining" };
+        drainingSince = performance.now();
         telemetry.emit("personal_worker_update", { targetVersion: drain.targetVersion, drainPhase: "draining" });
         log(`update ${drain.targetVersion} ready; draining: new shells and workspace operations wait for the updated worker, running processes move to it`);
       } else if (drain && !fits) {
-        telemetry.emit("personal_worker_drain", { drainPhase: "cancelled", targetVersion: drain.targetVersion, durationMs: Date.now() - drain.startedAt });
+        telemetry.emit("personal_worker_drain", { drainPhase: "cancelled", targetVersion: drain.targetVersion, durationMs: performance.now() - drainingSince });
         log(updates?.ready ? "drain cancelled" : "staged update withdrawn or stale; drain cancelled");
         drain = null;
-      } else if (drain && Date.now() - drain.startedAt >= DRAIN_MAX_MS) {
-        telemetry.emit("personal_worker_drain", { drainPhase: "expired", targetVersion: drain.targetVersion, durationMs: Date.now() - drain.startedAt });
+      } else if (drain && performance.now() - drainingSince >= DRAIN_MAX_MS) {
+        telemetry.emit("personal_worker_drain", { drainPhase: "expired", targetVersion: drain.targetVersion, durationMs: performance.now() - drainingSince });
         log(`could not switch to ${drain.targetVersion} within ${Math.round(DRAIN_MAX_MS / 60_000)} minutes (workspace operations still running); resuming normal work and retrying later`);
         drain = null;
-        drainRetryAt = Date.now() + DRAIN_RETRY_MS;
+        drainRetryAt = performance.now() + DRAIN_RETRY_MS;
       }
       // A rotation goes first: no poll until the server holds its boot id.
       if (rotation) {
@@ -2062,19 +2067,19 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
       } catch (error) {
         if (!isStaleFence(error)) {
           // Nothing this poll delivered starts: the server offers it again.
-          const now = Date.now(), isFolderGone = activeRuntime.remote === null && (await activeRuntime.isFolderGone()), reason = isFolderGone ? WORKER_FOLDER_GONE_CODE : renewalFailure(error);
+          const now = performance.now(), isFolderGone = activeRuntime.remote === null && (await activeRuntime.isFolderGone()), reason = isFolderGone ? WORKER_FOLDER_GONE_CODE : renewalFailure(error);
           if (refusedRenewals) refusedRenewals.count += 1;
-          else refusedRenewals = { count: 1, since: now, logged: null };
+          else refusedRenewals = { count: 1, since: new Date().toISOString(), startedAt: now, logged: null };
           const refused = refusedRenewals;
           // Reported with the next poll once it has lasted a while: the server
           // holds this worker's work and says why, instead of waiting for each
           // request to time out. A shorter failure is a passing moment.
-          if (now - refused.since >= WORKER_NOT_TAKING_WORK_AFTER_MS)
-            notTakingWork = { since: new Date(refused.since).toISOString(), reason, attempts: refused.count, keeperPid: activeRuntime.keeper.pid ?? null };
+          if (now - refused.startedAt >= WORKER_NOT_TAKING_WORK_AFTER_MS)
+            notTakingWork = { since: refused.since, reason, attempts: refused.count, keeperPid: activeRuntime.keeper.pid ?? null };
           const delay = Math.min(RENEWAL_RETRY_MAX_DELAY_MS, 250 * 2 ** Math.min(refused.count - 1, 6));
           if (!refused.logged || refused.logged.reason !== reason || now - refused.logged.at >= ROTATION_LOG_INTERVAL_MS) {
             log(refused.logged?.reason === reason
-              ? `still not renewing the executor authority after ${refused.count} attempts in ${duration(now - refused.since)}: ${reason}; polling every ${duration(delay)}, taking no work until it renews`
+              ? `still not renewing the executor authority after ${refused.count} attempts in ${duration(now - refused.startedAt)}: ${reason}; polling every ${duration(delay)}, taking no work until it renews`
               : `executor authority not renewed: ${reason}; polling again in ${duration(delay)} and less often while it fails, up to ${duration(RENEWAL_RETRY_MAX_DELAY_MS)} apart, taking no work until it renews`);
             refused.logged = { reason, at: now };
           }
@@ -2093,7 +2098,7 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
         continue;
       }
       if (refusedRenewals) {
-        log(`renewed the executor authority after ${refusedRenewals.count} failed attempt(s) in ${duration(Date.now() - refusedRenewals.since)}`);
+        log(`renewed the executor authority after ${refusedRenewals.count} failed attempt(s) in ${duration(performance.now() - refusedRenewals.startedAt)}`);
         refusedRenewals = null;
       }
       notTakingWork = null;

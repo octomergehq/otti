@@ -376,8 +376,12 @@ const EMPTIED_RETRY_MS = 30_000;
  * seconds of the worker's return, however long that took, while the start's call waits. One that comes after this is
  * refused for certain, and is sent anew. */
 const UNDELIVERED_START_MS = 10 * 60_000;
-/** Whether a start that was recorded at `startedAt` is given up by a process that began at `openedAt`. */
-export const undelivered = (startedAt: string, openedAt: number): boolean => Date.now() - Math.max(Date.parse(startedAt), openedAt) >= UNDELIVERED_START_MS;
+/** Whether a start that was recorded at `startedAt` is given up by a process that began at `openedAt`
+ * (`performance.now()`). One recorded later than now is from before somebody set this clock back: it is old. */
+export const undelivered = (startedAt: string, openedAt: number): boolean => {
+  const age = Date.now() - Date.parse(startedAt);
+  return performance.now() - openedAt >= UNDELIVERED_START_MS && (age < 0 || age >= UNDELIVERED_START_MS);
+};
 /** Whether a run's record says no more than that its start was asked for: nobody heard of it from a keeper since. */
 const untouched = (run: WorkspaceRun | null): run is WorkspaceRun & { startedAt: string } => run?.state === "unknown" && run.startedAt !== undefined && run.updatedAt === run.startedAt;
 const alreadyRejected = (code: string) => new ExecutorError(code, "Original attempt definitively rejected before admission; choose a new operation ID", true);
@@ -4167,7 +4171,7 @@ export class WorkspaceAuthority {
     return true;
   }
   /** When this process opened the workspace. */
-  private readonly openedAt = Date.now();
+  private readonly openedAt = performance.now();
   /** Records the state a start's run is in, as its keeper answered. It may
    * have ended already: it could not be started, or it is a repeated start of
    * one that ran while its worker was away. The record says `unknown` where the

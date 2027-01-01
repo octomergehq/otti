@@ -319,7 +319,7 @@ export async function openPersonalWorkerRuntime(options: {
       const transport = counted(scope, options.storage(scope));
       return (request) => {
         if (request.method !== "hello") return transport(request);
-        if (!historyGreeting || Date.now() - historyGreeting.at >= HISTORY_GREETING_MS) {
+        if (!historyGreeting || Math.abs(Date.now() - historyGreeting.at) >= HISTORY_GREETING_MS) {
           const value = transport(request);
           historyGreeting = { value, at: Date.now() };
           value.catch(() => {
@@ -759,7 +759,7 @@ export async function openPersonalWorkerRuntime(options: {
         const head = Object.hasOwn(repositoryHeads, workbench.branch) ? repositoryHeads[workbench.branch]! : null;
         // Another commit may have none of the names this disk can't hold.
         const retry = installRetries.get(workbench.id);
-        if (retry && Date.now() < retry.at && !(retry.unheld && retry.unheld.head !== head)) continue;
+        if (retry && performance.now() < retry.at && !(retry.unheld && retry.unheld.head !== head)) continue;
         hold(workbench.id);
         try {
           // A checkout a conversation already approved keeps its row; the
@@ -778,7 +778,7 @@ export async function openPersonalWorkerRuntime(options: {
         } catch (error) {
           const delayMs = retry ? Math.min(retry.delayMs * 2, 60 * 60_000) : INSTALL_RETRY_MS;
           const unheld = error instanceof WorkspaceError && error.code === UNHELD_NAMES_CODE ? { head, detail: error.message.slice(0, 300), since: retry?.unheld?.since ?? new Date().toISOString() } : undefined;
-          installRetries.set(workbench.id, { at: Date.now() + delayMs, delayMs, ...(unheld ? { unheld } : {}) });
+          installRetries.set(workbench.id, { at: performance.now() + delayMs, delayMs, ...(unheld ? { unheld } : {}) });
           const failure = publicationFailureDetail(error);
           log(`installing the checkout of ${describe(workbench.id)} deferred for ${Math.round(delayMs / 60_000)} min: ${failure.code}${failure.detail ? ` (${failure.detail})` : ""}`);
         } finally {
@@ -1011,7 +1011,7 @@ export async function openPersonalWorkerRuntime(options: {
             const listed = new Set((inventory?.value.branches ?? []).map((entry) => entry.workbench.id));
             for (const [workbenchId, retry] of installRetries) {
               if (!listed.has(workbenchId) || authority.checkoutSettled(workbenchId)) installRetries.delete(workbenchId);
-              else if (retry.at > Date.now()) nextInstall = Math.min(nextInstall, retry.at - Date.now());
+              else if (retry.at > performance.now()) nextInstall = Math.min(nextInstall, retry.at - performance.now());
             }
             await pruneManifest().catch((error) => log(`workbench maintenance deferred: ${publicationFailureDetail(error).code}`));
           }
@@ -1229,7 +1229,7 @@ export async function openPersonalWorkerRuntime(options: {
         const failure = openFailureOf(error);
         const delayMs = activationFailure ? Math.min(activationFailure.delayMs * 2, ACTIVATION_RETRY_MAX_MS) : ACTIVATION_RETRY_MS;
         if (activationFailure?.code !== failure.code) log(`workspace synchronization did not open, tried again later: ${failure.code}${failure.detail ? ` (${failure.detail})` : ""}`);
-        activationFailure = { ...failure, retryAt: Date.now() + delayMs, delayMs };
+        activationFailure = { ...failure, retryAt: performance.now() + delayMs, delayMs };
         recordPublicationCycle([{ workbenchId: "workspace", error: WORKSPACE_SYNC_UNAVAILABLE_CODE, detail: workspaceSyncUnavailableReason(failure) }]);
         throw error;
       });
@@ -1240,7 +1240,7 @@ export async function openPersonalWorkerRuntime(options: {
       announcedWorkspace = announcement;
       if (closing) return;
       if (workspaceSync) return workspaceSync.observe(announcement);
-      if (activationFailure && Date.now() < activationFailure.retryAt) return;
+      if (activationFailure && performance.now() < activationFailure.retryAt) return;
       void activateWorkspaceSync().catch(() => undefined);
     }
     function requireWorkspaceSync() {

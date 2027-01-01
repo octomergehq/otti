@@ -524,7 +524,7 @@ export async function openPersonalExecutorHost(options: {
   }
   /** When this process last asked for a new epoch for an earlier
    * generation (`needsNewEpoch`). */
-  let lastEpochRequest = 0;
+  let lastEpochRequest = -Infinity;
   /** A keeper this call started has no runs; an adopted one keeps its
    * predecessor's processes and is left running for the next attempt. */
   async function release() {
@@ -1188,8 +1188,8 @@ export async function openPersonalExecutorHost(options: {
        * every KEEPER_EPOCH_RETRY_MS. */
       needsNewEpoch(): string | null {
         const stale = previous.filter((generation) => generation.refused?.stale);
-        if (!stale.length || Date.now() - lastEpochRequest < KEEPER_EPOCH_RETRY_MS) return null;
-        lastEpochRequest = Date.now();
+        if (!stale.length || performance.now() - lastEpochRequest < KEEPER_EPOCH_RETRY_MS) return null;
+        lastEpochRequest = performance.now();
         return stale.every((generation) => !generation.keeper.adopted)
           ? `the keeper of ${stale.map((generation) => generation.name).join(", ")} (an earlier generation) started anew on its store and takes the next epoch`
           : `the executor authority of the keeper of ${stale.map((generation) => generation.name).join(", ")} (an earlier generation) lapsed while it did not answer`;

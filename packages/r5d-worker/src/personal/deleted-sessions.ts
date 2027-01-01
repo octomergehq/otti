@@ -131,23 +131,23 @@ export function startDeletedSessionsCleanup(options: {
       failureLogged = undefined;
       if (only) return;
       checked = announced;
-      dueAt = Date.now() + CHECK_INTERVAL_MS;
-      again = deleted.size ? { at: Date.now() + AGAIN_MS, sessions: deleted } : null;
+      dueAt = performance.now() + CHECK_INTERVAL_MS;
+      again = deleted.size ? { at: performance.now() + AGAIN_MS, sessions: deleted } : null;
     } catch (error) {
       if (abort.signal.aborted) return;
       const delay = FAILURE_DELAYS_MS[Math.min(failures++, FAILURE_DELAYS_MS.length - 1)]!, code = errorCode(error);
-      earliestAt = Date.now() + delay;
+      earliestAt = performance.now() + delay;
       if (failureLogged !== code) log(`looking for the files of deleted conversations failed (${code}); it is tried again in ${delay < 60_000 ? `${delay / 1000} s` : `${delay / 60_000} min`}`);
       failureLogged = code;
     } finally {
       running = false;
-      earliestAt = Math.max(earliestAt, Date.now() + PAUSE_MS);
+      earliestAt = Math.max(earliestAt, performance.now() + PAUSE_MS);
     }
   }
 
   return {
     observe(announced) {
-      const now = Date.now();
+      const now = performance.now();
       if (announced === null || running || abort.signal.aborted || now < earliestAt) return;
       if (announced !== checked || now >= dueAt) void run(announced, null);
       else if (again && now >= again.at) {

@@ -156,7 +156,7 @@ export async function openGitChannel(options: {
     try {
       const request = ChannelRequest.parse(JSON.parse(await header(socket)));
       repositoryId = request.repositoryId;
-      if (!request.request && advertisement && Date.now() - advertisement.at < ADVERTISEMENT_MAX_AGE_MS) {
+      if (!request.request && advertisement && Math.abs(Date.now() - advertisement.at) < ADVERTISEMENT_MAX_AGE_MS) {
         const { bytes } = advertisement;
         await write(socket, `${JSON.stringify({ ok: true, size: bytes.length })}\n`);
         answerBytes = bytes.length;
