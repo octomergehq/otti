@@ -83,11 +83,11 @@ export function searchDirectories(searchPath: string): string[] {
 }
 
 /** The worker's own folders: those of the terminal, service or container it
- * was started in. The Node.js and Bun that the desktop app keeps in its data
- * folder, for the programs it starts, are left out: a terminal doesn't find
- * them. */
+ * was started in. The Node.js and Bun that the desktop app keeps for the
+ * programs it starts, in its data folder or in WSL in `programs`, are left
+ * out: a terminal doesn't find them. */
 function ownDirectories(): string[] {
-  return searchDirectories(hostEnvironment().PATH ?? "").filter((directory) => !/\/Otti Desktop(?: \([^/]*\))?\/runtime\//.test(directory));
+  return searchDirectories(hostEnvironment().PATH ?? "").filter((directory) => !/\/Otti Desktop(?: \([^/]*\))?\/runtime\/|\/otti-desktop\/programs\//.test(directory));
 }
 
 /** Where the usual installers put programs on this system. */
