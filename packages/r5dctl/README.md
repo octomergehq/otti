@@ -694,11 +694,12 @@ A rule is made of these words:
 
 | Word | What it says of a chat |
 | --- | --- |
-| `needs-you` | It is yours to act on: an agent asks you something, its answer is unseen, or it stopped and needs you to go on. |
-| `unseen`, `seen` | You haven't seen its latest answer, or you have. |
+| `needs-you` | It is yours to act on: it is flagged, an agent asks you something, or it stopped and needs you to go on. |
+| `flagged` | It is flagged, by its agent or by you. |
+| `snoozed` | It would need you, but you snoozed it. |
 | `draft` | A draft waits in it or in one of its subagents: a message that isn't sent yet. |
 | `asking`, `running`, `waiting`, `stopped` | One of its agents asks you something, works, waits (for a timer, its subagents or a worker), or stopped before it was finished. |
-| `done` | Its own agent finished and asks nothing, whether or not you have seen its answer. |
+| `finished` | Its own agent finished and asks nothing. |
 | `pr:open` | Its branch has an open pull request, or a draft one. Also `pr:draft`, `pr:merged`, `pr:closed`, and `pr:none`: it has none. |
 | `project:storefront` | It is in that project. A name with spaces goes in quotes, `project:"web shop"`, and a team's project by its repository, `project:acme/api`. `project:none`: it is in no project. |
 | `branch:login` | Its branch's name contains the text. |
@@ -735,8 +736,8 @@ otti sidebar add 'Open pull requests' 'pr:open' --before Running
 otti sidebar add Storefront 'project:storefront active:7d' --first
 otti sidebar set - <<'EOF'
 Needs you: needs-you
-Open pull requests: pr:open not done
-Not done: not done
+Open pull requests: pr:open not finished
+Not finished: not finished
 Everything else: rest:hidden
 EOF
 ```
