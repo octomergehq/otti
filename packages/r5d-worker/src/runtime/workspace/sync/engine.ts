@@ -538,7 +538,7 @@ export class WorkspaceSync {
    * wrote there. So it is the folder it was, and only its `.git` came from
    * elsewhere, with other files that somebody copied into it. */
   private async isStillIn(directory: string): Promise<boolean> {
-    for (const row of this.state.statsUnder(directory).slice(0, 1000)) {
+    for (const row of this.state.statPages(directory, 1000).next().value ?? []) {
       const stat = await fs.lstat(path.join(this.options.workspaceRoot, row.path), { bigint: true }).catch(() => null);
       if (stat && String(stat.ino) === row.ino && stat.birthtimeNs <= BigInt(row.ctime)) return true;
     }
@@ -4634,9 +4634,9 @@ export class WorkspaceSync {
     const ids = new Set(rest.map((arrival) => arrival.id)), waiting = await this.waitingDepartures(baseRoot, oursRoot, ids);
     // Or of one that a checkout lost which wasn't looked at yet since the start.
     // Asked only where the files would stop this worker: it reads all of the
-    // stat cache.
+    // stat cache beneath those checkouts.
     if (this.notLookedAt.size && rest.reduce((bytes, arrival) => bytes + (arrival.bytes ?? 0), 0) > UNEXPLAINED_LIMIT_BYTES)
-      for (const row of this.state.statsHolding(ids)) if ([...this.notLookedAt].some((directory) => within(row.path, directory)) && !(await this.onDisk(row.path))) waiting.push({ path: row.path, id: row.id, size: row.size, ino: row.ino, mtime: row.mtime });
+      for (const row of await this.state.statsHolding(ids, [...this.notLookedAt])) if (!(await this.onDisk(row.path))) waiting.push({ path: row.path, id: row.id, size: row.size, ino: row.ino, mtime: row.mtime });
     if (!waiting.length) return moved;
     this.departures.observe(waiting, now);
     for (const file of await this.departures.explain(ordered(rest), checks)) moved.add(file);
@@ -8265,7 +8265,6 @@ export class WorkspaceSync {
       lastCycle: this.lastCycle,
       lastError: this.lastError,
       watcher: { ...(this.watcher?.state() ?? { mode: "none" as const, directories: 0, error: "not started", since: null }), scans: this.standInReport() },
-      files: this.state.statCount(),
       oversized: this.oversizedReport(),
       lfsPointers: this.lfsPointerReport(),
       lfsAttributesUnknown: this.attributeFailureReport(),

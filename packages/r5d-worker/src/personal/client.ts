@@ -164,6 +164,9 @@ export type PersonalWorkerDrain = { id: string; kind: "update"; targetVersion: s
  * it stopped, and whether it is a shutdown, which keeps it on the account's
  * lists (and never deletes anything). */
 export type WorkerRemoval = { removalId: string; deleteFiles: boolean; shutdown: boolean };
+/** A stop waits this long at most for its last heartbeat, which says so (`phase`): the disk has nearly always had the time
+ * that the rest of the stop took. */
+const LAST_HEARTBEAT_MS = 5_000;
 /** How long a switching worker waits for reads and controls already in flight
  * before leaving them, unacknowledged, to its successor. */
 const SWITCH_SETTLE_MS = 5000;
@@ -759,7 +762,7 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     const subject = options.remote ? "remote" : "worker";
     log(`removal: this ${subject} was removed from your account, and its last run stopped before it had deleted its files: deleting its data directory ${root}`);
     // Its heartbeat would write there again.
-    lifeVest?.close();
+    await lifeVest?.close();
     const files = await deleteWorkerData(root);
     const report: WorkerRemovalReport = { removalId: marker.removalId, files: files.files, directory: root, leftover: files.leftover, ...(files.files === "partial" ? { detail: files.detail } : {}) };
     try {
@@ -1706,7 +1709,7 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     if (failure) log(`removal: the ${options.remote ? "remote" : "worker"} did not stop cleanly (${safeError(failure.error)}); its removal goes on`);
     // The updater's releases and status are in the data directory (`cli-updates`).
     await updates?.close().catch((error: unknown) => log(`removal: the updater did not stop cleanly (${safeError(error)})`));
-    lifeVest?.close();
+    await lifeVest?.close();
     let files: DataDeletion | { files: "kept"; leftover: null } = { files: "kept", leftover: null };
     if (removal.deleteFiles) {
       log(`removal: deleting its data directory ${root}`);
@@ -1988,7 +1991,10 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
     // longer each time, from 250 ms up to RENEWAL_RETRY_MAX_DELAY_MS, and the
     // log says it once, when the reason changes, and every few minutes.
     let refusedRenewals: { count: number; since: string; startedAt: number; logged: { reason: string; at: number } | null } | null = null;
-    lifeVest?.phase("running");
+    const begun = lifeVest?.phase("running");
+    // As long as the heartbeat says `starting`, the life vest starts a worker that crashed with the person's own options,
+    // and a reset would delete every checkout once more, with what was made in it since.
+    if (options.initialSync === "reset") await begun;
     while (!stopped) {
       // Each turn counts in the life vest's heartbeat: a loop that
       // stops turning while the worker runs is a hung worker.
@@ -2212,8 +2218,8 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
       commandOutput?.close();
       // Nor does the deletion of deleted conversations' files: the next start finds what is left.
       deletedSessions.close();
-      // Its poll loop ends now: the life vest stops expecting it to turn.
-      lifeVest?.phase("stopping");
+      // Its poll loop ends now: the life vest stops expecting it to turn, and goes by this once the process ended.
+      const told = lifeVest?.phase("stopping");
       // Steps under way on a screen stop after the current one, and are acknowledged.
       activeComputers.stop();
       // A user stop cancels the poll in flight and the loop's pauses at once,
@@ -2278,6 +2284,10 @@ export async function startPersonalWorker(options: PersonalWorkerOptions, versio
         if (activeRuntime.remote === null && (await activeRuntime.isFolderGone())) log(`stopping without the worker's folder: ${safeError(error)}`);
         else failure = { error };
       }
+      // A superseded worker stays until it is stopped, and its heartbeat goes on. Any other ends now: a heartbeat on its way
+      // would keep an update waiting.
+      const patience = new Promise((resolve) => setTimeout(resolve, LAST_HEARTBEAT_MS).unref?.());
+      await Promise.race([closeOptions.keepRuns ? told : Promise.resolve(told).then(() => lifeVest?.close()), patience, deadline ?? patience]);
       // A removal the server acknowledged, before this close or while it
       // waited for the actions under way (a user stop meanwhile changes
       // nothing then), ends this stop whatever failed to close: the server

@@ -164,13 +164,6 @@ export class SyncState {
   hasStat(file: string): boolean {
     return this.db.query("SELECT 1 FROM stat WHERE path = ?").get(file) !== null;
   }
-  /** Entries at or beneath `directory` (`""`: all). */
-  statsUnder(directory: string): StatRow[] {
-    const rows = directory
-      ? (this.db.query("SELECT * FROM stat WHERE path = ? OR (path >= ? AND path < ?) ORDER BY path").all(directory, `${directory}/`, `${directory}0`) as RawStat[])
-      : (this.db.query("SELECT * FROM stat ORDER BY path").all() as RawStat[]);
-    return rows.map(statRow);
-  }
   /** The entries beneath `directory` (`""`: all), some at a time, in path
    * order: for hundreds of thousands. A row changed or removed meanwhile is
    * met as it is then. */
@@ -184,10 +177,22 @@ export class SyncState {
       after = rows.at(-1)!.path;
     }
   }
-  /** The files recorded with one of these contents. It reads the whole table. */
-  statsHolding(ids: ReadonlySet<string>): StatRow[] {
-    return (this.db.query("SELECT * FROM stat WHERE id IN (SELECT value FROM json_each(?))").all(JSON.stringify([...ids])) as RawStat[]).map(statRow);
+  /** The files beneath `directories` recorded with one of these contents. It reads all that is recorded there, some at a
+   * time, so that hundreds of thousands never hold the event loop up at once. */
+  async statsHolding(ids: ReadonlySet<string>, directories: Iterable<string>, size = 2000): Promise<StatRow[]> {
+    const wanted = JSON.stringify([...ids]), found: StatRow[] = [];
+    for (const directory of directories)
+      for (let after = `${directory}/`, last: string | undefined; ; after = last) {
+        last = (this.db.query("SELECT path FROM stat WHERE path > ? AND path < ? ORDER BY path LIMIT 1 OFFSET ?").get(after, `${directory}0`, size - 1) as { path: string } | null)?.path;
+        const rows = this.db.query(`SELECT * FROM stat WHERE path > ? AND path ${last === undefined ? "<" : "<="} ? AND id IN (SELECT value FROM json_each(?))`).all(after, last ?? `${directory}0`, wanted) as RawStat[];
+        found.push(...rows.map(statRow));
+        await new Promise((resolve) => setImmediate(resolve));
+        if (last === undefined) break;
+      }
+    return found;
   }
+  /** It reads the whole table, and the event loop waits: a workspace of a
+   * million files has 300 MB of it, which a busy disk takes many seconds for. */
   statCount(): number {
     return (this.db.query("SELECT count(*) AS count FROM stat").get() as { count: number }).count;
   }

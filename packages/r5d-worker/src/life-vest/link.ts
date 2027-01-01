@@ -6,6 +6,7 @@ import { LifeVestIdentity } from "@ricsam/r5d-api/client-identity";
 import { LIFE_VEST_VARIABLE, readLaunchVariable } from "@ricsam/r5d-api/client-launch";
 import { ExecutorError } from "../runtime/protocol";
 import { openPrivateFile, renamePatiently } from "../runtime/storage";
+import { replaceFile } from "../runtime/workspace/host-files";
 
 /**
  * What the life vest (the process `r5d-worker start` runs first) and the
@@ -31,6 +32,10 @@ export const LOCK_FILE = "lock.json";
 /** A stop the life vest passes on to the worker: `LifeVestStop`. */
 export const STOP_FILE = "stop.json";
 export const HEARTBEAT_INTERVAL_MS = 5_000;
+/** A heartbeat on its way to the disk for this long is written in the worker's own thread instead. The threads that file
+ * system calls share can all wait for the disk at once, and the life vest stops a worker, with all it runs, whose
+ * heartbeat is two minutes late (BEAT_STALL_MS). */
+const HEARTBEAT_WAIT_MS = 60_000;
 /** A worker whose start the person starting it declined (they kept a
  * workspace lock its start asked about): its life vest stops too, with this
  * code, instead of starting it again. */
@@ -102,6 +107,21 @@ export function writePrivateFile(file: string, text: string) {
   }
 }
 
+/** The same beside the thread. Whoever puts a file in another's place waits
+ * until the file system has sent the new one to the disk: ext4 does that at
+ * once then, and before it, a mirrored disk (RAID 1) notes where it writes.
+ * With another program filling the disk, that took seconds. */
+async function replacePrivateFile(file: string, text: string): Promise<void> {
+  const temporary = `${file}.${randomBytes(6).toString("hex")}.next`;
+  try {
+    await fs.promises.writeFile(temporary, text, { flag: "wx", mode: 0o600 });
+    await replaceFile(temporary, file);
+  } catch (error) {
+    await fs.promises.rm(temporary, { force: true });
+    throw error;
+  }
+}
+
 /** A private file's JSON (a regular file of this user that no one else may
  * access, at most `maxBytes`, `openPrivateFile`); undefined when there is none. */
 export function readPrivateFile(file: string, maxBytes = 64 * 1024): unknown {
@@ -134,7 +154,9 @@ export function readHeartbeat(directory: string): WorkerHeartbeat | null {
 export type LifeVestLink = {
   /** The poll loop turned once more. */
   loop(): void;
-  phase(phase: WorkerHeartbeat["phase"]): void;
+  /** Resolves once the heartbeat says so, or could not be written: after little
+   * more than HEARTBEAT_WAIT_MS at the latest. */
+  phase(phase: WorkerHeartbeat["phase"]): Promise<void>;
   /** Where the heartbeat reads the keeper's PID. */
   keeper(pid: () => number | null): void;
   /** The life vest as the worker reports it; null until its state is read. */
@@ -144,25 +166,42 @@ export type LifeVestLink = {
   /** The stop its life vest sent with `signal` just now, if it sent one: the
    * worker received it from its life vest, which logged why. */
   stopRequest(signal: string): LifeVestStop | null;
-  close(): void;
+  /** Ends the heartbeat: none is written any more once this resolved. */
+  close(): Promise<void>;
 };
 
 /** Starts the heartbeat when this process is the worker a life vest runs (its
  * variable names an absolute directory); null for the life vest itself. A
  * heartbeat that cannot be written is skipped: while none can be, the life
- * vest only resumes the worker and starts it again after an exit. */
+ * vest only resumes the worker and starts it again after an exit. It is
+ * written beside the worker's one thread, so that a busy disk holds up nothing
+ * but the heartbeat. */
 export function openLifeVestLink(environment: Record<string, string | undefined> = process.env): LifeVestLink | null {
   const directory = readLaunchVariable(environment, LIFE_VEST_VARIABLE);
   if (!directory || !path.isAbsolute(directory)) return null;
   const heartbeatFile = path.join(directory, HEARTBEAT_FILE), stateFile = path.join(directory, STATE_FILE);
   let beat = 0, loop: number | null = null, phase: WorkerHeartbeat["phase"] = "starting", keeperPid: () => number | null = () => null;
   let report: LifeVestIdentity | null = null, revision = 0, stateStamp = "";
-  const write = () => {
-    try {
-      writePrivateFile(heartbeatFile, JSON.stringify({ pid: process.pid, keeperPid: keeperPid(), beat, loop, phase } satisfies WorkerHeartbeat));
-    } catch {
-      // Skipped this time; the next beat tries again.
-    }
+  const text = () => JSON.stringify({ pid: process.pid, keeperPid: keeperPid(), beat, loop, phase } satisfies WorkerHeartbeat);
+  // One at a time, so that none replaces a later one: what is asked for meanwhile goes with the one after it.
+  let writing: Promise<void> | null = null, following: Promise<void> | null = null, begunAt = 0, closed = false;
+  // Resolves when one is written in the thread.
+  let inThread = Promise.withResolvers<void>();
+  /** Resolves once the heartbeat says what is known now, or could not be
+   * written: it is skipped then, and the next beat tries again. */
+  const write = (): Promise<void> => {
+    if (closed) return Promise.resolve();
+    if (writing)
+      return (following ??= writing.then(() => {
+        following = null;
+        return write();
+      }));
+    begunAt = performance.now();
+    return (writing = (async () => replacePrivateFile(heartbeatFile, text()))()
+      .catch(() => undefined)
+      .then(() => {
+        writing = null;
+      }));
   };
   const readState = () => {
     try {
@@ -179,12 +218,27 @@ export function openLifeVestLink(environment: Record<string, string | undefined>
       // Not written yet, or being replaced: the next beat reads it.
     }
   };
+  // What a process that ended in the middle of a heartbeat left.
+  try {
+    for (const name of fs.readdirSync(directory)) if (name.startsWith(`${HEARTBEAT_FILE}.`)) fs.rmSync(path.join(directory, name), { force: true });
+  } catch {
+    // The next start tries again.
+  }
   readState();
-  write();
+  void write();
   const timer = setInterval(() => {
     beat += 1;
-    write();
     readState();
+    if (!writing || performance.now() - begunAt < HEARTBEAT_WAIT_MS) return void write();
+    begunAt = performance.now();
+    try {
+      writePrivateFile(heartbeatFile, text());
+    } catch {
+      // Skipped as well.
+      return;
+    }
+    inThread.resolve();
+    inThread = Promise.withResolvers<void>();
   }, HEARTBEAT_INTERVAL_MS);
   timer.unref?.();
   return {
@@ -192,13 +246,12 @@ export function openLifeVestLink(environment: Record<string, string | undefined>
       loop = (loop ?? 0) + 1;
     },
     phase(next) {
-      if (phase === next) return;
       phase = next;
-      write();
+      return Promise.race([write(), inThread.promise]);
     },
     keeper(pid) {
       keeperPid = pid;
-      write();
+      void write();
     },
     report: () => report,
     get revision() {
@@ -214,8 +267,10 @@ export function openLifeVestLink(environment: Record<string, string | undefined>
         return null;
       }
     },
-    close() {
+    async close() {
       clearInterval(timer);
+      closed = true;
+      while (writing || following) await (following ?? writing);
     },
   };
 }
