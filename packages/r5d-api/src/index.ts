@@ -1399,6 +1399,9 @@ export type R5dctlSessionObservation = {
       | "worker_not_taking_work"
       /** The session stopped without a usable worker; selecting one continues it. */
       | "worker_required"
+      /** The computer that the session's own agent (Claude Code, Codex, Antigravity) runs on isn't connected; the
+       * session continues once it is back. */
+      | "agent_host_away"
       /** The session waits until another agent finishes: its account, or the server, runs as many at once as it may.
        * It starts by itself. */
       | "agents_at_once"
