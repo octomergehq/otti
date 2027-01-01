@@ -43,8 +43,9 @@ export interface WorkspaceStore {
    * and 500 objects; a larger object in slices. */
   put(objects: AsyncIterable<StoredObject | LargeStoredObject> | Iterable<StoredObject | LargeStoredObject>): Promise<void>;
   publish(expected: number, root: string): Promise<{ sequence: number }>;
-  /** Ends the waits for a busy storage (`whenNotBusy`): the engine halts,
-   * so a request waiting to be sent again fails with its refusal at once. */
+  /** The engine halts: a request that waits to be sent again to a busy
+   * storage fails with its refusal at once, and of a large copy only what is
+   * on its way still arrives. */
   halt?(): void;
 }
 
@@ -66,10 +67,12 @@ const PARALLEL_READS = 4;
 /** The workspace store through the relay's `account` scope. A request
  * storage refuses `busy` is sent again as it was (`whenNotBusy`): a slice
  * of an upload too, which storage took back, so it is never counted as
- * uploaded. `halt` ends those waits. */
+ * uploaded. `halt` ends those waits, and a large copy: what is on its way
+ * still arrives, the rest comes with the next start. */
 export function relayWorkspaceStore(client: WorkspaceStorageClient): WorkspaceStore {
   const base64 = (bytes: Buffer) => bytes.toString("base64");
   let halted = false;
+  const stopping = () => new WorkspaceError("authority_closed", "The workspace synchronization is stopping", true);
   const waits = new Set<() => void>();
   const whenNotBusy = async <T>(send: () => Promise<T>): Promise<T> => {
     for (let attempt = 0; ; attempt++) {
@@ -101,6 +104,7 @@ export function relayWorkspaceStore(client: WorkspaceStorageClient): WorkspaceSt
     try {
       while (queue.length) {
         const first = partial.get(queue[0]!.id);
+        if (first && halted) throw stopping();
         const ids = first ? [queue[0]!.id] : queue.slice(0, WORKSPACE_WIRE_LIMITS.objects).map((object) => object.id);
         const value = WorkspaceObjectsAnswer.parse(await read({ method: "workspace.objects.get", ids, ...(first ? { offset: first.offset } : {}) }));
         if (!value.objects.length) throw new WorkspaceError("invalid_response", "Storage answered no object of a workspace read");
@@ -167,7 +171,10 @@ export function relayWorkspaceStore(client: WorkspaceStorageClient): WorkspaceSt
       }
       let failure: { error: unknown } | null = null;
       await Promise.all(Array.from({ length: Math.min(PARALLEL_READS, batches.length) }, async () => {
-        for (let batch = batches.shift(); batch && !failure; batch = batches.shift()) await readBatch(batch, each, large).catch((error: unknown) => void (failure ??= { error }));
+        for (let batch = batches.shift(); batch && !failure; batch = batches.shift()) {
+          await readBatch(batch, each, large).catch((error: unknown) => void (failure ??= { error }));
+          if (halted && batches.length) failure ??= { error: stopping() };
+        }
       }));
       if (failure) throw (failure as { error: unknown }).error;
     },

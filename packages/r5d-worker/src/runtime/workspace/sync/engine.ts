@@ -2972,8 +2972,7 @@ export class WorkspaceSync {
         }
         throw error;
       }
-      const wanted = [];
-      for (const object of answer.objects) if (!(await this.objects.has(object.id))) wanted.push(object);
+      const wanted = await this.lacking(answer);
       if (wanted.length) await this.options.store.objects(wanted, async (object) => {
         await this.objects.putStored(object.id, object.stored);
         this.written++;
@@ -2984,6 +2983,16 @@ export class WorkspaceSync {
       if (!answer.next) break;
       after = answer.next;
     }
+  }
+  /** What the local store lacks of a page. A stop doesn't wait for the pages
+   * of a large copy: what has arrived stays, and the next start gets the rest. */
+  private async lacking({ objects, next }: Awaited<ReturnType<WorkspaceStore["missing"]>>) {
+    const wanted = [];
+    for (const object of objects) {
+      if (next && this.closed) throw new WorkspaceError("authority_closed", "The workspace synchronization is stopping", true);
+      if (!(await this.objects.has(object.id))) wanted.push(object);
+    }
+    return wanted;
   }
   /** Every object of the tree `root` the local store lacks, from storage
    * (a snapshot storage keeps, its objects fetched again); with `have` (a
@@ -3003,8 +3012,7 @@ export class WorkspaceSync {
         }
         throw error;
       }
-      const wanted = [];
-      for (const object of answer.objects) if (!(await this.objects.has(object.id))) wanted.push(object);
+      const wanted = await this.lacking(answer);
       if (wanted.length) await this.options.store.objects(wanted, async (object) => {
         await this.objects.putStored(object.id, object.stored);
         this.written++;
@@ -5568,9 +5576,10 @@ export class WorkspaceSync {
    * cycles once enough was written since the last time (and at start), but
    * not before a first copy is complete, whose contents would be fetched
    * again, nor while the disk may still go back to older versions of files,
-   * nor before all checkouts were looked at after a start: it takes seconds. */
+   * nor before all checkouts were looked at after a start, nor in a stop: it
+   * takes seconds. */
   private async collectIfDue() {
-    if (this.written < COLLECT_AFTER_OBJECTS || !this.state.hydrated() || this.unflushed.size || this.lookFirst || this.firstLook) return;
+    if (this.closed || this.written < COLLECT_AFTER_OBJECTS || !this.state.hydrated() || this.unflushed.size || this.lookFirst || this.firstLook) return;
     const keep = new Set<string>();
     const base = this.state.base();
     try {
